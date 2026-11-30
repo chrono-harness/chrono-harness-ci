@@ -30,6 +30,9 @@ pub mod migrate;
 #[path = "release.rs"]
 pub mod release_projection;
 #[cfg(verus_keep_ghost)]
+#[path = "scoped.rs"]
+pub mod scoped;
+#[cfg(verus_keep_ghost)]
 #[path = "lib.rs"]
 pub mod single_projection;
 #[cfg(verus_keep_ghost)]

@@ -11,22 +11,6 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Selection and process observations must describe the same native outcome.
-pub fn scoped_comparison(selected: bool, skipped: bool, success: bool, failure: bool,
-        correct_unit: bool, process: Option<i64>) -> (agrees: bool)
-    ensures agrees == (if !selected { skipped && process.is_none() }
-        else { match process {
-            Some(code) => (code == 0 && success && correct_unit) || (code != 0 && failure),
-            None => false,
-        } }),
-{
-    if !selected { return skipped && process.is_none(); }
-    match process {
-        Some(code) => (code == 0 && success && correct_unit) || (code != 0 && failure),
-        None => false,
-    }
-}
-
 pub fn detector_succeeded(result: Option<&str>) -> (succeeded: bool)
     ensures succeeded == policy::optional_text_is(result, "success"),
 {

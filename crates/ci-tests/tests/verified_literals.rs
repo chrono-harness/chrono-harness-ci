@@ -292,6 +292,11 @@ fn selected_downloads_require_unique_anchors_and_only_the_declared_writer_saves(
 
 #[cfg(verus_keep_ghost)]
 fn native_status_keeps_selection_errors_before_job_results() {
+    let skipped = policy::scoped::scoped_comparison(false, true, false, false, false, None);
+    let passed = policy::scoped::scoped_comparison(true, false, true, false, true, Some(0));
+    let correctly_failed = policy::scoped::scoped_comparison(true, false, false, true, false, Some(2));
+    let wrong_unit = policy::scoped::scoped_comparison(true, false, true, false, false, Some(0));
+    assert!(skipped && passed && correctly_failed && !wrong_unit);
     use policy::gating::{detector_succeeded, unit_status};
     proof {
         reveal_strlit("true");
