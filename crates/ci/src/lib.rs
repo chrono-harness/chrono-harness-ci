@@ -76,6 +76,8 @@ use crate::{
 #[cfg(not(verus_keep_ghost))]
 mod codec;
 #[cfg(not(verus_keep_ghost))]
+mod scoped;
+#[cfg(not(verus_keep_ghost))]
 pub use codec::value_digest;
 #[cfg(not(verus_keep_ghost))]
 mod files;
@@ -931,6 +933,9 @@ fn prepare_policy_fixed(
 }
 #[cfg(not(verus_keep_ghost))]
 pub fn dispatch(args: &[String]) -> Result<String, String> {
+    if args.first().map(String::as_str) == Some("compare-scoped-unit") {
+        return scoped::dispatch(args);
+    }
     if args.first().map(String::as_str) == Some("production") {
         return gating::production(args);
     }
