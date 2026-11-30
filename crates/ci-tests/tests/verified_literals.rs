@@ -291,6 +291,15 @@ fn selected_downloads_require_unique_anchors_and_only_the_declared_writer_saves(
 }
 
 #[cfg(verus_keep_ghost)]
+fn required_receipt_rejections(plan: &[Vec<u8>], receipts: &[(Vec<u8>, i32)], i: usize)
+    requires i < plan.len(), i < receipts.len(),
+        plan@[i as int]@ != receipts@[i as int].0@ || receipts@[i as int].1 != 0,
+{
+    let ok = policy::incremental_receipts::required_passes(plan, receipts);
+    assert(!ok);
+}
+
+#[cfg(verus_keep_ghost)]
 fn native_status_keeps_selection_errors_before_job_results() {
     let skipped = policy::scoped::scoped_comparison(false, true, false, false, false, None);
     let passed = policy::scoped::scoped_comparison(true, false, true, false, true, Some(0));
@@ -704,4 +713,65 @@ fn runtime_replies_require_the_last_line_feed() {
     assert!(complete_line(b"{\"ready\":true}\n"));
     assert!(!complete_line(b"{\"ready\":true}"));
     assert!(!complete_line(b""));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn native_job_receipts_reject_missing_duplicate_failed_and_replayed_observations() {
+    use serde_json::{Value, json};
+    use std::process::Command;
+
+    let bin = std::env::var("CHRONO_TEST_CI").expect("the test runner supplies the current CLI");
+    let binding = json!({"base":"a".repeat(40),"candidate":"b".repeat(40),"plan":"c".repeat(64),"run":"123-1"});
+    let selected = json!({"first":true,"second":true,"third":false});
+    let emit = |name: &str| {
+        let p = Command::new(&bin)
+            .args(["record-unit", name, "0"])
+            .env("CHRONO_UNIT_BINDING", binding.to_string())
+            .output()
+            .unwrap();
+        assert!(p.status.success());
+        serde_json::from_slice::<Value>(&p.stdout).unwrap()
+    };
+    let first = emit("first");
+    let second = emit("second");
+    let observe =
+        |receipt: &Value| json!({"result":"success","outputs":{"receipt":receipt.to_string()}});
+    let run = |jobs: Value| {
+        Command::new(&bin)
+            .arg("check-unit-receipts")
+            .env("CHRONO_UNIT_BINDING", binding.to_string())
+            .env("CHRONO_UNIT_SELECTION", selected.to_string())
+            .env("CHRONO_CI_NEEDS", jobs.to_string())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(run(json!({"a":observe(&second),"b":observe(&first)})));
+    assert!(!run(json!({"a":observe(&first)})));
+    assert!(!run(json!({"a":observe(&first),"b":observe(&first)})));
+    assert!(!run(
+        json!({"a":observe(&second),"b":observe(&first),"c":observe(&second)})
+    ));
+    for (field, bad) in [
+        ("base", "f".repeat(40)),
+        ("candidate", "f".repeat(40)),
+        ("plan", "a".repeat(64)),
+        ("run", "123-2".into()),
+    ] {
+        let mut foreign = first.clone();
+        foreign["binding"][field] = json!(bad);
+        assert!(!run(
+            json!({"first":observe(&foreign),"second":observe(&second)})
+        ));
+    }
+    let mut failed = first.clone();
+    failed["exit_code"] = json!(2);
+    assert!(!run(
+        json!({"first":observe(&failed),"second":observe(&second)})
+    ));
+    let mut job = observe(&first);
+    job["result"] = json!("failure");
+    assert!(!run(json!({"first":job,"second":observe(&second)})));
 }
