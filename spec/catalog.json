@@ -1,0 +1,142 @@
+{
+  "schema": 1,
+  "repository": "chrono-harness/chrono-harness-ci",
+  "requirements": [
+    {
+      "id": "ci/section-4-1",
+      "title": "4.1 显式单元与独立条件 job",
+      "requires": [],
+      "text": "### 4.1 显式单元与独立条件 job\n\n短入口仅在原报告发布后投影，不另执行判官或业务。失败生产者与版本探针保留原始回执，解码／校验失败引用原 acquisition；完成报告发布前的执行错误另留原错误，不能称为已完成报告。保留失败时如实返回原错误与保留失败，不伪造路径；早期配置／选择错误仍为原 E_CHECK，不宣称普遍输出上界。\n\n无论仓库规模，每个能独立验收、独立重跑的单元均生成独立 job；当前目标是一份 parent workflow，先 detector，再 job 级 if 条件单元，最后 `always()` aggregate（needs detector 与全部单元），仅 aggregate 为必需检查。边界由宿主显式登记，必要前置与完整测试义务仍须保留。各单元具有独立检查名、checkout、启动命令、边界、报告及重跑。\n\n单元及完整测试计划的对应在宿主 `.chrono-harness/` 显式登记；不得按目录、语言或自动发现依赖分组。计划须恰有一个所属单元，漏登、重登和未知计划先报错。跨单元共用操作须逐项声明由哪些单元各自重复；本版不隐式传输产物或推断单元间依赖。\n\n现役 config schema4 支持固定 root invocation `check`、`check --unit ID`、无值 `check --collect`；非根 bare check 保留全局 DELTA，显式 standalone 初始化绑定见 §12。\n\n固定配置／原生 selector、bound Git、工具／环境／协议约束及 source-local/CI action 在执行前解析；`CHRONO_CHECK_SOURCE` 必须显式继承，无值／local 和 ci 各有唯一登记生产者，无混合覆盖、猜范围或手工 prepare。\n\nrunner 分别保留真实 argv/cwd 与 PreparedCheck 的配置、端点、scope、context 原字节／语义摘要及原始生产证据，执行现役判官；canonical consumers 拒绝伪造展开 argv 和 selector 不一致。\n\nworktree v2 的 start/reconstruct 自动发布目的地 birth association，full unscoped 的 schema2 context 保留原 fork／birth，观察当前 HEAD／target／时间，引用实际历史输入，缺证据失败。local collection 由 CI owner 根据显式报告路径及独立执行物 pin 产生登记 manifest，无业务调度；provider v4/full provider v2 生成同一短 check step。原生报告收集由 `check --collect` 内部执行，不提供独立 `chrono-ci gather` CLI；传输、固定来源与 attempt、报告原件及最终判官验收义务仍保留。\n\n旧合同显式拼写仅留给旧登记。full 独立短单元／汇总已接入显式 execution_units 与原始证据；当前实现不宣称 native 完成或完整 SPEC 验收。\n\n现役源码扩展 `chrono-ci-check/v3` 的 `policy.units` 与 `shared_operations`。判官先完成两端 DELTA、移除／替代义务及全局所选操作图验证，再按 `--unit ID` 过滤执行；不能借单元过滤隐藏全局操作环。单元报告分别列本单元所选、全局所选、交给其它单元、所需单元及真正不需要的义务。某单元成功只承担自身结果，其失败不取消不相关 workflow。本地及该 workflow 均追加完全相同的 `--unit ID` 到登记 check 指令；v1/v2 原调用行为保留。\n\n同一入口的 `--collect MANIFEST` 只重建当前义务并核所需原始单元报告，不能重跑业务测试。它检查完整报告集合、固定端点／配置／执行物 pin、原始判官输出、计划身份及候选操作／顺序／边界、工具观察、逐操作原始回执和成功状态；缺漏、重复、陈旧或失败报告不得全局通过。执行物 pin 由明确调用输入承担，不宣称据此证明构建产地、外部输入完整或跨环境同判。\n\nCI 的执行结果转换与终态使用同源 Verus：完整 passed／blocked 状态分别映射为 Passed／Blocked，其余均 Failed，\n原因保留原错误或既有默认值；退出只在原 Passed 或原非零退出时保留。\n单元和 collection 的终态由真实结果列表产生，存在 Failed／Blocked 当且仅当失败；\n库存异常及诊断失败由同一证明所有者产生对应失败记录和状态。\n这些局部证明不替代 projects 原结果生产、原件准入、JSON 解码和完整覆盖门，范围见 [Verus 说明](docs/verus.md)。\n\n`chrono-github-units/v1` 从明确的 provider 生成单个父工作流，其中各单元与汇总各有一个 job。provider 只准备固定输入、收集和运输对应 candidate/event/attempt 的原始报告并运行上述指令；最终裁决仍归判官。push／pull_request 自动汇总核实际 workflow 源和 attempt 未漂移；本地组合使用显式 manifest，父工作流不提供手动触发。启动工具按各单元显式配置，不默认构建所有项目。\n\n完整字段、共享／重试合同、初始输入及当前采用边界见 [并发 CI 合同](docs/ci-units.md)。此扩展不自动启用完整七判官治理；产品仓库按登记将完整测试计划分配给显式单元，当前通过 `job_gating` 投影为一份 parent 内的独立条件 job；启动核心及共享操作也由宿主登记。\n\n`job_gating` 是 `chrono-github-units/v1` scoped／v2 full 的必需调度声明。独立单元工作流拓扑已退役；单元不登记虚拟 `workflow_path`，gather 不接受已无使用方的 `wait_seconds`／`poll_seconds`。旧发布与历史证据保留原事实，不构成现役源码的兼容执行路径。检测复用 judge-ci collection inventory；full 调度复用 FILEMAP/routes 的纯声明选测及两端 assignment，SDK 输入快照仍归实际 full 准入。检测不得调用业务 check/probe、选全兜底或推断目录／语言／import；允许按宿主显式 source inputs 启动产品本身。\n\nGit 完整树／登记 blob 在不物化全部宿主源时可读，PR 固定原生 workflow 合并提交 M 及其第一父 B，校验第二父为事件 head H；所有作业检出 M，`candidate=M` 与 `event_head=H` 分别绑定测试和 GitHub 运行归属、默认 push 完整 before/after，既有 integration `push_baselines` 保留并由 detector 一次固定。浅 blobless depth2 是可用起点，缺端点明确补取；禁止静默 HEAD^／merge-base 和 workflow paths／paths-ignore。完整 Git DELTA 不设路径数量门，超过平台 API 路径上限仍完整处理。\n\naggregate 的 Rust provider 必须拒绝 detection 失败及任一 required 单元非 success（含 cancelled、missing、unexpected skip）；仅 nonrequired 单元允许 skip。汇总仍经固定 `check --collect` 核原始报告及最终判官，不以 GitHub 状态代替准入。\n\n单元重跑保留同一 parent 的原 detector／成功前置 attempt，逐项核最新实际 job 与相应 original artifact attempt；不轮询其它 workflow 或等待自己完成。投影切换统一归显式 migrate：按前一 provider 快照核精确旧投影字节和所有新目标冲突后退役旧输出，保留自定义并拒覆盖 user files。普通 init/generate/verify 只处理当前 provider 的投影，不派生另一拓扑、读取或退役其投影。\n\n详细字段、原生环境登记、full context／external input 与历史 decoder 的未完成边界见 [CI units](docs/ci-units.md)。\n\nfull-v3/v4 的 `execution_units` 由同一 assignment/select/required 与七判官 DAG 裁决。schema4 日常入口仍为 `check`、`check --unit ID`、`check --collect`；裸 check 保留全局 DELTA，单元贡献不等于准入。汇总消费 `chrono-full-collection/v1` 的原始报告、请求、七判官绑定与回执，不执行业务或业务版本命令。\n\n`chrono-github-full-ci/v2` 保留显式 exact-context dispatch；`chrono-github-units/v2` 在现有自动 push/PR provider 中显式登记 collection/各 unit 的 full context 路径与上传映射。bootstrap/caller 必须供应同一精确 full context；producer 核它与实际事件端点一致，原生 gather 核 workflow/attempt、下载原始上传目录，再交同一短命令裁决。\n\n缺失或不匹配输入失败。本仓实际 full 启用、公开新二进制和远端原生 full 验收仍未完成。\n\nlocal 独立 scopes 仅在当前端点、birth／role 与输入引用一致且新观察仍满足 workflow 登记的 age 判法时保留同一 context 及原 `observed_at`；超过期限自动保留旧原件并发布新的不可变观察，旧贡献不能满足新 context，当前分支仍由 workflow 拒绝 stale。裸 check 产生新观察。\n\nunit 的 live 文件输入由 registration/input 单一实现按显式 unit plans、操作所有者、FILEMAP 依赖及 closure bindings 选取，含共享操作及治理输入；结构和引用仍全局检查，缺失／漂移／畸形／未知输入失败。capture 复用该投影；collection 核原始 blobs 与逐单元有效输入投影，不启动业务或业务版本工具。这些源码行为不证明远端 full 启用、release 或完整 SPEC 验收。\n\n宿主自定义与更新是交付合同：单元、启动参数、平台、超时及扩展调用由宿主显式配置；安装新二进制不重置这些源。`init` 保留已有宿主源，常规修改仍从该源生成和核验。显式迁移以旧、新 provider 为输入，先核旧投影及所有目标冲突，再更新受管输出、退役不再使用的旧输出；保留新源和无关宿主文件，不推断测试归属或替宿主改登记。当前 `chrono-ci migrate` 支持 scoped v4（无初始清单）／units 到 units，以及同源地址的显式前一配置快照；独立 v4 的初始清单只允许保留同一声明的迁移，full 和 release 合同不在该迁移入口中。完整 CLI 与失败边界见上述合同；投影迁移通过不等于 CI、完整治理或跨文件事务通过。\n\n一个测试项目可以显式登记多个测试组并分别绑定 CI 单元，不为分组另造生产／测试项目。分组须保留原测试义务，使用登记的库存判法核对当前未过滤集合：各组非空、互斥、并集完整，不能按历史数量或隐式发现规则选测。共享编译输出与库存操作仍登记互斥；原未过滤入口、各组执行边界和超时分别明确，不把分组后的多个预算声称为原单项总预算。宿主 projects 的普通测试和真实宿主迁移测试采用此分组，原断言与测试内时限保留，具体登记见 [独立 CI 单元](docs/ci-units.md)。分组不证明总工作量减少或原生时限充分。\n\n共享启动产物须显式登记真实消费者、需求、用途与安装入口。可由已有 detector 构建一次，向所选单元及汇总传递；不新增专门启动 job，不取消实际业务检查。消费者须核原提交／配置、平台及文件身份，保留原构建报告并区分复用与本地构建。重跑使用原生产者的 artifact ID 与绑定，不能按当前 attempt 猜测或在输入缺失时静默成功。二进制传递目录与证据上传目录隔离；转移构建后，删除已无实际生产操作的编译缓存订阅，传输与安装成本从原生 CI 步骤和实际原件核对。生成器只投影登记合同，身份核验及平台适用性由宿主安装器负责，不推断语言或目录。\n\n",
+      "origin": [
+        430,
+        487
+      ]
+    },
+    {
+      "id": "ci/scenario-022",
+      "title": "本地／CI 同命令",
+      "requires": [
+        "ci/issue-11"
+      ],
+      "text": "| 本地与 CI 同一 check 指令 | 同调用/输入解释语义，不单凭命令保证裁决相等 |\n",
+      "origin": [
+        1137,
+        1137
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11",
+        "https://github.com/chrono-harness/chrono-harness-example/actions/runs/45310197136/artifacts/14882942152",
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11#issuecomment-7127583701"
+      ]
+    },
+    {
+      "id": "ci/scenario-023",
+      "title": "完整确定输入相同",
+      "requires": [
+        "ci/issue-11",
+        "inputs/issue-15"
+      ],
+      "text": "| 完整有效输入/政策/执行物/工具链/环境相同且确定性求值 | 相同选择和裁决；不要求非裁决性能测量值相同 |\n",
+      "origin": [
+        1138,
+        1138
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11",
+        "https://github.com/chrono-harness/chrono-harness-inputs/issues/15",
+        "https://github.com/chrono-harness/chrono-harness-example/issues/206#issuecomment-7190052783",
+        "https://github.com/chrono-harness/chrono-harness-example/issues/206#issuecomment-7190437412",
+        "https://github.com/chrono-harness/chrono-harness-example/issues/206#issuecomment-7190771667"
+      ]
+    },
+    {
+      "id": "ci/scenario-024",
+      "title": "同判未建立",
+      "requires": [
+        "ci/issue-11",
+        "inputs/issue-15"
+      ],
+      "text": "| 仅 OID/context/Cargo 相同，其他输入或确定性未证实 | parity:unestablished；普通检查只按现役登记合同裁决，所需输入/证据不足仍报错 |\n",
+      "origin": [
+        1139,
+        1139
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11",
+        "https://github.com/chrono-harness/chrono-harness-inputs/issues/15",
+        "https://github.com/chrono-harness/chrono-harness-example/actions/runs/45310197136/artifacts/14882942152",
+        "https://github.com/chrono-harness/chrono-harness-inputs/issues/15#issuecomment-7130230327",
+        "https://github.com/chrono-harness/chrono-harness-judge-projects/issues/22#issuecomment-7131274732"
+      ]
+    },
+    {
+      "id": "ci/scenario-028",
+      "title": "历史缺失",
+      "requires": [
+        "ci/issue-11"
+      ],
+      "text": "| 浅历史缺 base 或 fork_point | E_HISTORY_MISSING；补取后重跑 |\n",
+      "origin": [
+        1143,
+        1143
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11",
+        "https://github.com/chrono-harness/chrono-harness-example/actions/runs/45610654951/artifacts/15020136057",
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11#issuecomment-7161958336"
+      ]
+    },
+    {
+      "id": "ci/scenario-035",
+      "title": "check CLI",
+      "requires": [
+        "ci/issue-11",
+        "judge-registration/issue-45"
+      ],
+      "text": "| 当前 CLI：check | **已实现**独立 chrono-ci-check/v1、显式 Git 绑定的 v2 与带 --context 的 chrono-judge/v1；完整宿主仍因 proposed/缺绑定/未实现义务非零，具体范围见 §14 |\n",
+      "origin": [
+        1150,
+        1150
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11",
+        "https://github.com/chrono-harness/chrono-harness-judge-registration/issues/45",
+        "https://github.com/chrono-harness/chrono-harness-judge-registration/issues/45#issuecomment-7162451199"
+      ]
+    },
+    {
+      "id": "ci/section-event-preparation",
+      "title": "事件准备与 CI 范围",
+      "requires": [],
+      "text": "当前 scoped CI provider v4 必须明确 `facts_config`，为每次事件准备读取／fetch 选择候选 full config v3 的 Git 绑定。网络观察前核候选政策字节和检出身份。有限 batch probe 只接受精确请求 commit 或精确缺对象响应；只有后者允许 fetch。畸形输出、错误对象类型、执行失败都保留原进程证据且不 fetch；fetch 成功后再探测并核 commit。context 携 `git_facts`，准备失败保留观察、不虚构完成 context。\n\n旧 scoped provider v1／v2／v3 已退役；v4 可明确加入 initial 清单投影，不会推断。固定旧发布包的登记不产生当前源码的兼容义务。绑定不证明网络／凭据／Git 配置完整或当前候选的原生采用，见 [CI 说明](docs/ci.md)。\n\nCI 事件准备允许明确 `push_baselines` 前缀及 origin 基线 ref：匹配的 integration 创建／修复 push，以完整候选对比固定观察 dev 顶端；未配置 push 仍用 before／after，见 docs/ci.md。PR 以同次运行固定 workflow merge commit 的第一父提交为基线、该合并提交为候选；必须恰有两个父提交且第二父提交与事件 head 完整身份相等，否则失败。事件载荷中较早的 base SHA 不决定选测，依赖 job 消费 detector 已固定的两端。准备不认证 workflow 义务。workflow 用真实观察和完成报告核有限分支、integration、退役、迁移合同，见 [workflow 说明](docs/workflow.md)。\n\n完整 Cargo／SDK／外部输入、超出明确根清单 profile 的 initial 采用／bootstrap 来源、原生 full CI／同判、AI 协调与陈旧重建全流程、PR／merge／落地及最终完整 SPEC 审计仍未完成。单个执行者的本地行为检查不证明独立评审、原生 CI 或落地；指令生成的平台／崩溃／并发限制仍有效。原编号要求和每项验收目标全部保留。\n\n",
+      "origin": [
+        1306,
+        1313
+      ]
+    },
+    {
+      "id": "ci/section-gather-artifacts",
+      "title": "CI 收集的报告原件和引用",
+      "requires": [],
+      "text": "当前 CI gather 保留下载报告原字节，不再改写旧内联报告的硬链接；宿主采用 retained-reference/v2 在发布处避免复制报告正文，失败 native／transport 原件继续保留。该有限行为不证明通用全历史回收、完整自动证据终点、native parity、PR／发布或持续目标完成。\n\n\n",
+      "origin": [
+        1411,
+        1413
+      ]
+    },
+    {
+      "id": "ci/issue-11",
+      "title": "在同一固定输入上验收本地短命令与 GitHub 单元、汇总及重跑",
+      "requires": [
+        "runner/section-4",
+        "ci/section-4-1"
+      ],
+      "text": "在同一固定输入上验收本地短命令与 GitHub 单元、汇总及重跑",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11",
+        "https://github.com/chrono-harness/chrono-harness-main/issues/15#issuecomment-7216802916"
+      ]
+    }
+  ],
+  "deliveries": []
+}
