@@ -1466,6 +1466,31 @@
       }
     },
     {
+      "path": "crates/ci/src/scoped.rs",
+      "owner": "ci",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:ci-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/ci/src/verified_literals.rs",
+            "operation": "verify.ci-literals"
+          },
+          {
+            "path": "crates/ci-tests/tests/verified_literals.rs",
+            "operation": "verify.ci-literals-tests"
+          }
+        ]
+      }
+    },
+    {
       "path": "crates/ci/src/startup.rs",
       "owner": "ci",
       "surface": "product",
