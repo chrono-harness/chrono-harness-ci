@@ -24,6 +24,9 @@ pub mod files;
 #[path = "gating.rs"]
 pub mod gating;
 #[cfg(verus_keep_ghost)]
+#[path = "incremental_receipts.rs"]
+pub mod incremental_receipts;
+#[cfg(verus_keep_ghost)]
 #[path = "migrate.rs"]
 pub mod migrate;
 #[cfg(verus_keep_ghost)]
