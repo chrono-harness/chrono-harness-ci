@@ -82,6 +82,8 @@ mod codec;
 #[cfg(not(verus_keep_ghost))]
 mod incremental_receipts;
 #[cfg(not(verus_keep_ghost))]
+mod path_units;
+#[cfg(not(verus_keep_ghost))]
 mod scoped;
 #[cfg(not(verus_keep_ghost))]
 pub use codec::value_digest;
@@ -939,6 +941,9 @@ fn prepare_policy_fixed(
 }
 #[cfg(not(verus_keep_ghost))]
 pub fn dispatch(args: &[String]) -> Result<String, String> {
+    if args.first().map(String::as_str) == Some("select-path-unit") {
+        return path_units::dispatch(args);
+    }
     if args.first().map(String::as_str) == Some("check-result-partition") {
         if args.len() != 1 {
             return Err("check-result-partition reads its request on stdin".into());

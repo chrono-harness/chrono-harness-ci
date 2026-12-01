@@ -36,6 +36,9 @@ pub mod incremental_receipts;
 #[path = "migrate.rs"]
 pub mod migrate;
 #[cfg(verus_keep_ghost)]
+#[path = "path_units.rs"]
+pub mod path_units;
+#[cfg(verus_keep_ghost)]
 #[path = "release.rs"]
 pub mod release_projection;
 #[cfg(verus_keep_ghost)]
