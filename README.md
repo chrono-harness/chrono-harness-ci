@@ -53,6 +53,8 @@ The command uses the two judges to prepare and check the scoped plan, execute th
 
 Run `chrono-ci budget-seconds read FILE MAX_SECONDS` to print the remaining seconds under a nonblocking exclusive file lock. Pass that value to `chrono-ci budget-seconds restore FILE MAX_SECONDS VALUE` in the receiving job. Both commands accept finite binary64 seconds in the inclusive interval from zero through the unsigned whole-second cap. Restore publishes the validated decimal text atomically and fails if the destination exists. The host owns the cap, command timing and job output name.
 
+Run `chrono-ci budget-seconds charge FILE MAX_SECONDS LIMIT_FILE` after a job to obtain the assigned `limit` and whole `remaining` seconds as JSON. The timer is read under the same exclusive lock. The assigned file contains a positive integer at most `MAX_SECONDS`. A finite balance is rounded down and must be between zero and the assigned limit, inclusive. For example, a final balance of 6.5 against a six-second limit yields six remaining seconds.
+
 ### Divide a compute allowance across worker batches
 
 Run `chrono-ci allocate-batches` with a JSON request on stdin. Supply positive whole `seconds`, a `minimum_batch_size`, a `displaced_stage` and ordered `waves`. Each wave lists batches with a globally unique string `id`, a positive `size`, an additional `load`, a `stage` and a `tail_weight`. The response maps each ID to its whole seconds, stage and deferred flag. Input order determines ties and cumulative rounding.
