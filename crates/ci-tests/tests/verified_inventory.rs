@@ -221,6 +221,14 @@ fn partition_rejects_ignored_before_empty_and_empty_before_coverage()
         policy::InventoryPartitionDecision::Empty => true,
         _ => false,
     });
+    proof {
+        assert(policy::inventory_all_members(groups@) =~= empty@);
+        assert(policy::inventory_groups_disjoint(groups@));
+    }
+    expect_true(match policy::decide_result_partition(&empty, &groups) {
+        policy::InventoryPartitionDecision::Complete => true,
+        _ => false,
+    });
     let mut complete = BTreeSet::new();
     complete.insert("one".to_owned());
     expect_true(match policy::decide_inventory_partition(&complete, &empty, &groups) {

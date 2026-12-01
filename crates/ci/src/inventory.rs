@@ -63,6 +63,26 @@ struct Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(crate) fn result_partition(input: impl std::io::Read) -> Result<String, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        members: BTreeSet<String>,
+        groups: BTreeMap<String, BTreeSet<String>>,
+    }
+    let bytes = std::io::read_to_string(input).map_err(|e| e.to_string())?;
+    let request: Request = decode(bytes.as_bytes())?;
+    let decision =
+        crate::verified_inventory::decide_result_partition(&request.members, &request.groups);
+    crate::verified_inventory::inventory_partition_result(
+        decision,
+        |union| format!("{:?}", union.symmetric_difference(&request.members)),
+        &|parts: [&str; 2]| parts.concat(),
+    )?;
+    Ok(String::new())
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn string(value: &Value) -> Result<&str, String> {
     value
         .as_str()

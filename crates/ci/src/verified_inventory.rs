@@ -319,6 +319,37 @@ pub open spec fn inventory_ordered_groups(
             entries.map(|i: int, pair: (String, BTreeSet<String>)| pair.0))
 }
 
+pub open spec fn result_partition_decision(
+    complete: Set<String>, groups: Map<String, BTreeSet<String>>,
+    decision: InventoryPartitionDecision,
+) -> bool {
+    match decision {
+        InventoryPartitionDecision::Ignored => false,
+        InventoryPartitionDecision::Empty => false,
+        InventoryPartitionDecision::Overlap(id) =>
+            inventory_overlapping_group(groups, *id)
+                && exists|entries: Seq<(String, BTreeSet<String>)>, i: int|
+                    inventory_ordered_groups(entries, groups)
+                        && 0 <= i < entries.len() && entries[i].0 == *id
+                        && inventory_prefix_disjoint(entries, i)
+                        && !inventory_prefix_members(entries, i).disjoint(entries[i].1@),
+        InventoryPartitionDecision::Difference(union) =>
+            union@ != complete && union@ == inventory_all_members(groups)
+                && inventory_groups_disjoint(groups)
+                && exists|entries: Seq<(String, BTreeSet<String>)>|
+                    inventory_ordered_groups(entries, groups)
+                        && inventory_prefix_disjoint(entries, entries.len() as int)
+                        && union@ == inventory_prefix_members(entries, entries.len() as int),
+        InventoryPartitionDecision::Complete =>
+            complete == inventory_all_members(groups)
+                && inventory_groups_disjoint(groups)
+                && exists|entries: Seq<(String, BTreeSet<String>)>|
+                    inventory_ordered_groups(entries, groups)
+                        && inventory_prefix_disjoint(entries, entries.len() as int)
+                        && complete == inventory_prefix_members(entries, entries.len() as int),
+    }
+}
+
 pub open spec fn inventory_partition_decision(
     complete: Set<String>, ignored: Set<String>, groups: Map<String, BTreeSet<String>>,
     decision: InventoryPartitionDecision,
@@ -326,30 +357,8 @@ pub open spec fn inventory_partition_decision(
     match decision {
         InventoryPartitionDecision::Ignored => !ignored.is_empty(),
         InventoryPartitionDecision::Empty => ignored.is_empty() && !nonempty_inventory(complete, groups),
-        InventoryPartitionDecision::Overlap(id) =>
-            ignored.is_empty() && nonempty_inventory(complete, groups)
-                && inventory_overlapping_group(groups, *id)
-                && exists|entries: Seq<(String, BTreeSet<String>)>, i: int|
-                    inventory_ordered_groups(entries, groups)
-                        && 0 <= i < entries.len() && entries[i].0 == *id
-                        && inventory_prefix_disjoint(entries, i)
-                        && !inventory_prefix_members(entries, i).disjoint(entries[i].1@),
-        InventoryPartitionDecision::Difference(union) =>
-            ignored.is_empty() && nonempty_inventory(complete, groups)
-                && union@ != complete && union@ == inventory_all_members(groups)
-                && inventory_groups_disjoint(groups)
-                && exists|entries: Seq<(String, BTreeSet<String>)>|
-                    inventory_ordered_groups(entries, groups)
-                        && inventory_prefix_disjoint(entries, entries.len() as int)
-                        && union@ == inventory_prefix_members(entries, entries.len() as int),
-        InventoryPartitionDecision::Complete =>
-            ignored.is_empty() && nonempty_inventory(complete, groups)
-                && complete == inventory_all_members(groups)
-                && inventory_groups_disjoint(groups)
-                && exists|entries: Seq<(String, BTreeSet<String>)>|
-                    inventory_ordered_groups(entries, groups)
-                        && inventory_prefix_disjoint(entries, entries.len() as int)
-                        && complete == inventory_prefix_members(entries, entries.len() as int),
+        _ => ignored.is_empty() && nonempty_inventory(complete, groups)
+            && result_partition_decision(complete, groups, decision),
     }
 }
 
@@ -461,9 +470,21 @@ pub fn decide_inventory_partition<'a>(
 ) -> (decision: InventoryPartitionDecision<'a>)
     requires vstd::laws_cmp::obeys_cmp::<String>(),
     ensures inventory_partition_decision(complete@, ignored@, groups@, decision),
+        (decision is Complete) == inventory_partition_valid(complete@, ignored@, groups@),
 {
     if !inventory_members_empty(ignored) { return InventoryPartitionDecision::Ignored; }
     if !inventory_groups_nonempty(complete, groups) { return InventoryPartitionDecision::Empty; }
+    decide_result_partition(complete, groups)
+}
+
+pub fn decide_result_partition<'a>(
+    complete: &BTreeSet<String>, groups: &'a BTreeMap<String, BTreeSet<String>>,
+) -> (decision: InventoryPartitionDecision<'a>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),
+    ensures result_partition_decision(complete@, groups@, decision),
+        (decision is Complete) == (inventory_groups_disjoint(groups@)
+            && inventory_all_members(groups@) == complete@),
+{
     let mut union = BTreeSet::new();
     let mut remaining = groups.iter();
     let ghost entries = remaining@.1;
@@ -471,7 +492,6 @@ pub fn decide_inventory_partition<'a>(
     loop
         invariant
             vstd::laws_cmp::obeys_cmp::<String>(),
-            ignored@.is_empty(), nonempty_inventory(complete@, groups@),
             inventory_ordered_groups(entries, groups@),
             remaining@.1 == entries,
             0 <= remaining@.0 <= entries.len(),
@@ -498,6 +518,13 @@ pub fn decide_inventory_partition<'a>(
             assert(!inventory_prefix_members(entries, previous_position).disjoint(
                 entries[previous_position].1@));
             proof { inventory_conflict_has_prior_group(entries, groups@, previous_position); }
+            proof {
+                if inventory_groups_disjoint(groups@) {
+                    let prior = choose|prior: String| groups@.contains_key(prior) && prior != *id
+                        && !groups@[prior]@.disjoint(groups@[*id]@);
+                    assert(false);
+                }
+            }
             return InventoryPartitionDecision::Overlap(id);
         }
         proof {
@@ -583,15 +610,6 @@ pub fn check_inventory_partition<Format, Render>(
                 && inventory_partition_response(decision, format_difference, render, response),
 {
     let decision = decide_inventory_partition(complete, ignored, groups);
-    proof {
-        if let InventoryPartitionDecision::Overlap(id) = decision {
-            if inventory_groups_disjoint(groups@) {
-                let prior = choose|prior: String| groups@.contains_key(prior) && prior != *id
-                    && !groups@[prior]@.disjoint(groups@[*id]@);
-                assert(false);
-            }
-        }
-    }
     inventory_partition_result(decision, format_difference, render)
 }
 
