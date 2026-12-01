@@ -4,7 +4,42 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+use vstd::contrib::exec_spec::ExecSpecEq;
+
 verus! {
+/// Compare the two ordered levels of scheduled work.
+pub fn phase_order(wave: u32, stage: u32, selected_wave: u32, selected_stage: u32) -> (order: i8)
+    ensures
+        (order == -1) == (wave < selected_wave || (wave == selected_wave && stage < selected_stage)),
+        (order == 0) == (wave == selected_wave && stage == selected_stage),
+        (order == 1) == (wave > selected_wave || (wave == selected_wave && stage > selected_stage)),
+        -1 <= order <= 1,
+{
+    if wave < selected_wave || (wave == selected_wave && stage < selected_stage) {
+        -1
+    } else if wave == selected_wave && stage == selected_stage {
+        0
+    } else {
+        1
+    }
+}
+
+pub fn names_batch(inputs: &[String], selected: &str) -> (found: bool)
+    ensures found == exists|i: int| 0 <= i < inputs.len() && #[trigger] inputs@[i]@ == selected@,
+{
+    let mut i = 0;
+    while i < inputs.len()
+        invariant i <= inputs.len(), forall|j: int| 0 <= j < i ==> #[trigger] inputs@[j]@ != selected@,
+        decreases inputs.len() - i,
+    {
+        if <&str>::exec_eq(inputs[i].as_str(), selected) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Return the first maximum strictly above the incumbent's weight.
 pub fn first_above(weights: &[u64], baseline: u64) -> (winner: Option<usize>)
     ensures match winner {
@@ -305,6 +340,58 @@ mod native {
         serde_json::to_string(&shares).map_err(|e| e.to_string())
     }
 
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ScheduledBatch {
+        id: String,
+        phase: [u32; 2],
+        inputs: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DependencyRequest {
+        selected: String,
+        batches: Vec<ScheduledBatch>,
+    }
+
+    pub(super) fn dependencies() -> Result<String, String> {
+        let request: DependencyRequest =
+            serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
+        let mut indexed = BTreeMap::new();
+        for batch in &request.batches {
+            if indexed.insert(&batch.id, batch).is_some() {
+                return Err(format!("duplicate batch ID {}", batch.id));
+            }
+        }
+        let selected = indexed
+            .get(&request.selected)
+            .ok_or("unknown selected batch")?;
+        let mut prior = Vec::new();
+        let mut has_later = false;
+        let mut is_prerequisite = false;
+        for batch in &request.batches {
+            let order = super::phase_order(
+                batch.phase[0],
+                batch.phase[1],
+                selected.phase[0],
+                selected.phase[1],
+            );
+            if order < 0 {
+                prior.push(&batch.id);
+            }
+            has_later |= order > 0;
+            is_prerequisite |= super::names_batch(&batch.inputs, &request.selected);
+        }
+        Ok(serde_json::json!({
+            "inputs": selected.inputs,
+            "prior": prior,
+            "has_later": has_later,
+            "is_prerequisite": is_prerequisite,
+        })
+        .to_string())
+    }
+
     pub(super) fn run() -> Result<String, String> {
         let request =
             serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
@@ -317,6 +404,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     match args {
         [command] if command == "allocate-weighted-seconds" => native::weighted_seconds(),
         [command] if command == "allocate-batches" => native::run(),
+        [command] if command == "batch-dependencies" => native::dependencies(),
         [command, ..] => Err(format!("{command} reads its request on stdin")),
         [] => Err("missing allocation command".into()),
     }
