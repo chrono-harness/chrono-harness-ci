@@ -664,6 +664,7 @@ fn component_actions_run_after_checkout_for_registered_jobs() {
 
     let mut config: Config =
         serde_json::from_str(include_str!("../../../.chrono-harness/ci/units.json")).unwrap();
+    config.job_gating.component_actions.clear();
     let path = ".chrono-harness/ci/fixed-components";
     let unit = job_id(config.units.keys().next().unwrap());
     for job in ["detect", unit.as_str()] {
