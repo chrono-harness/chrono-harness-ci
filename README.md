@@ -52,3 +52,11 @@ The command uses the two judges to prepare and check the scoped plan, execute th
 ### Carry a compute allowance between jobs
 
 Run `chrono-ci budget-seconds read FILE MAX_SECONDS` to print the remaining seconds under a nonblocking exclusive file lock. Pass that value to `chrono-ci budget-seconds restore FILE MAX_SECONDS VALUE` in the receiving job. Both commands accept finite binary64 seconds in the inclusive interval from zero through the unsigned whole-second cap. Restore publishes the validated decimal text atomically and fails if the destination exists. The host owns the cap, command timing and job output name.
+
+### Divide a compute allowance across worker batches
+
+Run `chrono-ci allocate-batches` with a JSON request on stdin. Supply positive whole `seconds`, a `minimum_batch_size`, a `displaced_stage` and ordered `waves`. Each wave lists batches with a globally unique string `id`, a positive `size`, an additional `load`, a `stage` and a `tail_weight`. The response maps each ID to its whole seconds, stage and deferred flag. Input order determines ties and cumulative rounding.
+
+In a wave with multiple batches, the first largest batch becomes the initial tail when its size exceeds both the minimum and the integer square root of the total size across waves. Another batch can take that slot with a tail weight strictly greater than the initial tail's size plus load. With no initial tail, the first maximum positive tail weight wins. Moving the initial tail raises its stage to at least the displaced stage. A deferred batch uses stage zero and its deferred flag selects it for last execution.
+
+Each batch receives a weight equal to its size plus the rounded-up mean batch size across waves. Add its load unless an initial tail kept the last slot. The command rounds down the allowance at each cumulative weight boundary and returns the difference between consecutive boundaries. A zero-second share or an invalid batch fails the whole request.

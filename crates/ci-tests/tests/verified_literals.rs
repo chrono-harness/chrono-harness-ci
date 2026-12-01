@@ -1032,3 +1032,65 @@ mod version_output {
         }
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn allocate_batches_uses_ordered_costs_and_fails_before_writing() {
+    use serde_json::{Value, json};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let root = tempfile::tempdir().unwrap();
+    let run = |waves: Value, seconds: u32| {
+        let mut child = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.path())
+            .arg("allocate-batches")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let body = json!({"minimum_batch_size": 8, "displaced_stage": 2, "seconds":seconds, "waves":waves});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let batch = |id, size, load, tail_weight| json!({"id":id,"size":size,"load":load,"stage":1,"tail_weight":tail_weight});
+    let expected =
+        |seconds, stage, deferred| json!({"seconds":seconds,"stage":stage,"deferred":deferred});
+    let big = batch("big", 10u32, 5u32, 0u64);
+    let first = batch("z", 1, 2, 16);
+    let second = batch("a", 1, 2, 16);
+    let plan = json!([[], [big, first, second]]);
+    let result = run(plan.clone(), 100);
+    assert_eq!(result.status.code(), Some(0), "{:?}", result.stderr);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+        json!({"big":expected(57,2,false),"z":expected(21,0,true),"a":expected(22,1,false)})
+    );
+    let tie = run(json!([[big, batch("other", 1, 2, 15)]]), 25);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&tie.stdout).unwrap(),
+        json!({"big":expected(16,0,true),"other":expected(9,1,false)})
+    );
+    let empty = run(json!([[]]), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&empty.stdout).unwrap(),
+        json!({})
+    );
+    for (waves, allowance, message) in [
+        (plan.clone(), 1, "insufficient allowance"),
+        (plan, 0, "positive compute allowance"),
+        (json!([[big], [big]]), 100, "duplicate batch ID"),
+        (json!([[batch("empty", 0, 0, 0)]]), 100, "empty batch"),
+    ] {
+        let result = run(waves, allowance);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(message));
+    }
+}
