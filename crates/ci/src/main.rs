@@ -21,11 +21,15 @@ fn work(
         };
         decoded.push(value.to_string());
     }
-    match chrono_ci::dispatch(decoded.get(1..).unwrap_or_default()) {
-        Ok(output) => {
-            print!("{output}");
-            Ok(0)
-        }
+    let result = chrono_ci::dispatch(decoded.get(1..).unwrap_or_default()).and_then(|output| {
+        let mut stdout = io::stdout().lock();
+        stdout
+            .write_all(output.as_bytes())
+            .and_then(|()| stdout.flush())
+            .map_err(|error| format!("write stdout: {error}"))
+    });
+    match result {
+        Ok(()) => Ok(0),
         Err(error) => {
             let message = format!("E_CI: {error}");
             eprintln!("{message}");
