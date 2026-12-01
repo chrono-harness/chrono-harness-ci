@@ -1327,3 +1327,49 @@ fn named_path_unit_uses_shared_includes_and_its_own_exclusions() {
     }
     assert!(!run("unknown", &rules, b"x\0").status.success());
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scheduled_batch_inputs_preserve_declared_order_and_peer_boundaries() {
+    use serde_json::{Value, json};
+
+    let root = tempfile::tempdir().unwrap();
+    let schedule = json!([
+        {"id":"later","phase":[1,0],"inputs":["middle"]},
+        {"id":"z","phase":[0,0],"inputs":[]},
+        {"id":"middle","phase":[0,3],"inputs":["z","a"]},
+        {"id":"a","phase":[0,0],"inputs":[]},
+        {"id":"peer","phase":[0,3],"inputs":["a"]}
+    ]);
+    let run = |selected: &str, batches: &Value| {
+        let request = json!({"selected":selected, "batches":batches});
+        run_stdin_command(root.path(), &["batch-dependencies"], &request.to_string())
+    };
+    for (id, expected) in [
+        (
+            "middle",
+            json!({"inputs":["z","a"],"prior":["z","a"],"has_later":true,"is_prerequisite":true}),
+        ),
+        (
+            "later",
+            json!({"inputs":["middle"],"prior":["z","middle","a","peer"],"has_later":false,"is_prerequisite":false}),
+        ),
+        (
+            "z",
+            json!({"inputs":[],"prior":[],"has_later":true,"is_prerequisite":true}),
+        ),
+    ] {
+        let result = run(id, &schedule);
+        assert!(result.status.success(), "{:?}", result.stderr);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+            expected
+        );
+    }
+    let duplicate = json!([schedule[0], schedule[0]]);
+    for (selected, request) in [("missing", &schedule), ("later", &duplicate)] {
+        let result = run(selected, request);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+    }
+}

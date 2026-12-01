@@ -59,6 +59,8 @@ Run `chrono-ci budget-seconds charge FILE MAX_SECONDS LIMIT_FILE` after a job to
 
 Run `chrono-ci allocate-batches` with a JSON request on stdin. Supply positive whole `seconds`, a `minimum_batch_size`, a `displaced_stage` and ordered `waves`. Each wave lists batches with a globally unique string `id`, a positive `size`, an additional `load`, a `stage` and a `tail_weight`. The response maps each ID to its whole seconds, stage and deferred flag. Input order determines ties and cumulative rounding.
 
+`chrono-ci batch-dependencies` reads a selected ID and an ordered schedule from stdin, for example `{"selected":"b","batches":[{"id":"a","phase":[0,0],"inputs":[]},{"id":"b","phase":[1,0],"inputs":["a"]}]}`. It returns the selected batch’s direct `inputs`, `prior` batch IDs in declaration order, `has_later`, and `is_prerequisite` if any batch names the selection as an input. The two unsigned phase coordinates are ordered lexicographically. Unknown selections and duplicate batch IDs fail the query.
+
 `chrono-ci allocate-weighted-seconds` redistributes a whole-second allowance in the supplied order. Pass `{"seconds":7,"weights":[1,2,3]}` on stdin to receive `[1,2,4]`. The command takes unsigned 32-bit seconds and positive unsigned 32-bit weights with a total that fits in 64 bits. Each share is the difference between adjacent rounded-down cumulative allocations. Every share must be positive. An empty list returns `[]`. An unfunded weight reports its zero-based index and exits before writing an allocation.
 
 

@@ -958,7 +958,7 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("allocate-batches" | "allocate-weighted-seconds")
+        Some("allocate-batches" | "allocate-weighted-seconds" | "batch-dependencies")
     ) {
         return allocation::dispatch(args);
     }
