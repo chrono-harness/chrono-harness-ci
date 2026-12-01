@@ -1096,8 +1096,7 @@ fn allocate_batches_uses_ordered_costs_and_fails_before_writing() {
     assert_eq!(late_zero.status.code(), Some(1));
     assert!(late_zero.stdout.is_empty());
     assert!(
-        String::from_utf8_lossy(&late_zero.stderr)
-            .contains("insufficient allowance for batch c")
+        String::from_utf8_lossy(&late_zero.stderr).contains("insufficient allowance for batch c")
     );
     let empty = run(json!([[]]), 1);
     assert_eq!(
