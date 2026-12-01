@@ -13,6 +13,16 @@
       "requires": []
     },
     {
+      "id": "ci/compute-budget-handoff",
+      "title": "在两个作业间传递剩余计算秒数",
+      "behavior": "宿主提供整秒上限。读取时取得非阻塞独占文件锁，恢复时验证数值并一次性发布到新文件。",
+      "acceptance": [
+        "有限的非负剩余额度可交接，保留小数和零。负数、非有限数、超额、缺失或被占用的输入使操作失败。",
+        "并发恢复只允许一个写入者发布完整值，重试不能重置现有额度。"
+      ],
+      "requires": []
+    },
+    {
       "id": "ci/conditional-check-jobs",
       "title": "从登记的测试单元生成独立作业并汇总",
       "behavior": "宿主显式将完整计划分配给唯一单元，登记共享操作、运行环境与边界。单个父 workflow 先运行 detector，再按固定输入选择独立 job，最终由依赖全部单元及 detector 的 always() aggregate 收集原报告并执行汇总判官。",

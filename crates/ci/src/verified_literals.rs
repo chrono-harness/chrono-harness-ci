@@ -3,6 +3,9 @@
 #[path = "actions_lock.rs"]
 pub mod actions_lock;
 #[cfg(verus_keep_ghost)]
+#[path = "budget.rs"]
+pub mod budget;
+#[cfg(verus_keep_ghost)]
 #[path = "cache_action.rs"]
 pub mod cache_action;
 #[cfg(verus_keep_ghost)]
