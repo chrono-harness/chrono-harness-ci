@@ -1,0 +1,19 @@
+name: Install fixed CI components
+description: Make the verified executables available to this repository's CI bootstrap.
+runs:
+  using: composite
+  steps:
+    - id: ci
+      uses: chrono-harness/chrono-harness-ci@b206c786bf0f3885e686ce4fb948dfe87c6d1c5f
+    - id: host-bootstrap
+      uses: chrono-harness/chrono-harness-host-bootstrap@f636fead5772c7e6afc5e5a796a3bdcf58497020
+    - id: runner
+      uses: chrono-harness/chrono-harness-runner@d1909ebe0b06154b874f38e6f8813dd0f3ea2247
+    - shell: bash
+      env:
+        CI_EXECUTABLE: ${{ steps.ci.outputs.executable }}
+        BOOTSTRAP_EXECUTABLE: ${{ steps.host-bootstrap.outputs.executable }}
+        RUNNER_EXECUTABLE: ${{ steps.runner.outputs.executable }}
+      run: |
+        printf 'CHRONO_CI_EXECUTABLE=%s\nCHRONO_HOST_BOOTSTRAP_EXECUTABLE=%s\nCHRONO_RUNNER_EXECUTABLE=%s\n' \
+          "$CI_EXECUTABLE" "$BOOTSTRAP_EXECUTABLE" "$RUNNER_EXECUTABLE" >> "$GITHUB_ENV"
