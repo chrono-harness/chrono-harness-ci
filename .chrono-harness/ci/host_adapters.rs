@@ -115,7 +115,9 @@ mod native {
     fn hosted_installer_uses_the_temporary_copy_of_the_fixed_recipe() {
         let source = deployed_ci_installer();
         assert!(source.contains(r#"if [ "$hosted" = 1 ]; then"#));
-        assert!(source.contains(r#".config/mise/conf.d/chrono-harness.toml > "$mise_dir/mise.toml""#));
+        assert!(
+            source.contains(r#".config/mise/conf.d/chrono-harness.toml > "$mise_dir/mise.toml""#)
+        );
         assert!(source.contains("?request=$request"));
         assert!(source.contains(r#"(cd "$mise_dir" && "$manager" "$@")"#));
         assert!(source.contains(r#"mise_tools install "http:$tool""#));
