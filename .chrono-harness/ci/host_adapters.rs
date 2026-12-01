@@ -112,15 +112,37 @@ mod native {
     }
 
     #[test]
-    fn hosted_installer_uses_the_temporary_copy_of_the_fixed_recipe() {
+    fn hosted_check_uses_fixed_chrono_actions_and_a_verified_mise_recipe_for_verus() {
         let source = deployed_ci_installer();
-        assert!(source.contains(r#"if [ "$hosted" = 1 ]; then"#));
+        for (command, variable) in [
+            ("chrono-ci", "CHRONO_CI_EXECUTABLE"),
+            (
+                "chrono-host-bootstrap",
+                "CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE",
+            ),
+            ("chrono-harness", "CHRONO_CI_HARNESS_EXECUTABLE"),
+            ("chrono-worktree", "CHRONO_CI_WORKTREE_EXECUTABLE"),
+            ("chrono-diagnostics", "CHRONO_CI_DIAGNOSTICS_EXECUTABLE"),
+            ("chrono-judge-ci", "CHRONO_CI_JUDGE_CI_EXECUTABLE"),
+            ("chrono-judge-routes", "CHRONO_CI_JUDGE_ROUTES_EXECUTABLE"),
+            (
+                "chrono-judge-registration",
+                "CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE",
+            ),
+            (
+                "chrono-judge-projects",
+                "CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE",
+            ),
+            ("chrono-judge-filemap", "CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE"),
+        ] {
+            assert!(source.contains(&format!("{command}) executable=${{{variable}:?")));
+        }
         assert!(
-            source.contains(r#".config/mise/conf.d/chrono-harness.toml > "$mise_dir/mise.toml""#)
+            source.contains(r#""$RUNNER_TEMP"/chrono-component.*/"$tool") test -x "$executable""#)
         );
-        assert!(source.contains("?request=$request"));
-        assert!(source.contains(r#"(cd "$mise_dir" && "$manager" "$@")"#));
-        assert!(source.contains(r#"mise_tools install "http:$tool""#));
+        assert!(source.contains(r#""$stage/mise.toml""#));
+        assert!(source.contains("http:verus"));
+        assert!(source.contains("?request="));
     }
 
     fn when_selected(condition: &str, installed: &str, pinned: &str) -> String {
