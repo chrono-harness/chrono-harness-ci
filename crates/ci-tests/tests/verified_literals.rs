@@ -654,6 +654,85 @@ fn aggregate_check_can_be_named_for_its_event() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn component_actions_run_after_checkout_for_registered_jobs() {
+    use chrono_ci::gating::job_id;
+    use chrono_ci::units::{Config, render_from, validate};
+
+    let mut config: Config =
+        serde_json::from_str(include_str!("../../../.chrono-harness/ci/units.json")).unwrap();
+    let path = ".chrono-harness/ci/fixed-components";
+    let unit = job_id(config.units.keys().next().unwrap());
+    for job in ["detect", unit.as_str()] {
+        config
+            .job_gating
+            .component_actions
+            .insert(job.into(), path.into());
+    }
+    let rendered = render_from(&config, ".chrono-harness/ci/units.json", |_| {
+        Ok(include_bytes!("../../../.github/workflows/actions.lock").to_vec())
+    })
+    .unwrap();
+    let workflow: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&rendered[&config.collection.workflow_path]).unwrap();
+    for job in ["detect", unit.as_str()] {
+        let steps = workflow["jobs"][job]["steps"].as_sequence().unwrap();
+        assert!(
+            steps[0]["uses"]
+                .as_str()
+                .unwrap()
+                .starts_with("actions/checkout@")
+        );
+        assert_eq!(
+            steps[1]["uses"].as_str(),
+            Some("./.chrono-harness/ci/fixed-components")
+        );
+        assert!(steps.iter().skip(2).any(|step| {
+            step["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("Bootstrap registered"))
+        }));
+    }
+    let aggregate = workflow["jobs"]["aggregate"]["steps"]
+        .as_sequence()
+        .unwrap();
+    assert!(
+        !aggregate
+            .iter()
+            .any(|step| step["name"] == "Install registered Chrono components")
+    );
+
+    config
+        .job_gating
+        .component_actions
+        .insert("detec".into(), path.into());
+    assert!(
+        validate(&config)
+            .unwrap_err()
+            .contains("unregistered job detec")
+    );
+    config.job_gating.component_actions.remove("detec");
+    config
+        .job_gating
+        .component_actions
+        .insert("detect".into(), ".github/actions/absent".into());
+    assert!(
+        validate(&config)
+            .unwrap_err()
+            .contains("checkout does not include component action")
+    );
+    config
+        .job_gating
+        .component_actions
+        .insert("detect".into(), "../foreign".into());
+    assert!(
+        validate(&config)
+            .unwrap_err()
+            .contains("invalid relative path")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn aggregate_reads_detector_output_and_unit_results_in_order() {
     use chrono_ci::gating::{Detection, validate_statuses};
     use chrono_ci::units::Config;

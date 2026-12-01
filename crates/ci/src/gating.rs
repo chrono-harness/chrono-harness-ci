@@ -143,6 +143,8 @@ pub fn completed_native_job(
 pub struct Config {
     pub schema: String,
     pub detector: Detector,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub component_actions: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub aggregate_name_by_event: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +233,36 @@ pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
             return Err("detector sparse checkout must contain unique literal paths".into());
         }
     }
+    for (job, action) in &g.component_actions {
+        relative_path(action)?;
+        if !matches!(job.as_str(), "detect" | "aggregate")
+            && !c.units.keys().any(|unit| job_id(unit) == *job)
+        {
+            return Err(format!("component action names unregistered job {job}"));
+        }
+        if !action
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'/' | b'-' | b'_'))
+            || action.ends_with('/')
+        {
+            return Err(format!(
+                "component action must be a literal checkout directory: {action}"
+            ));
+        }
+        if job == "detect"
+            && !g.detector.sparse_checkout.iter().any(|path| {
+                let path = path.trim_end_matches('/');
+                action == path
+                    || action
+                        .strip_prefix(path)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        {
+            return Err(format!(
+                "detector checkout does not include component action {action}"
+            ));
+        }
+    }
     if let Some(startup) = &g.startup {
         super::startup::validate(c, startup)?;
     }
@@ -249,6 +281,24 @@ pub fn job_id(unit: &str) -> String {
         })
         .collect();
     format!("unit_{encoded}")
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn install_components(g: &Config, job: &str, body: String) -> Result<String, String> {
+    let Some(action) = g.component_actions.get(job) else {
+        return Ok(body);
+    };
+    let checkout = "          persist-credentials: true\n";
+    if body.matches(checkout).count() != 1 {
+        return Err(format!(
+            "component action for {job} needs an unambiguous checkout step"
+        ));
+    }
+    let step = format!(
+        "{checkout}      - name: Install registered Chrono components\n        uses: ./{}\n",
+        action,
+    );
+    Ok(body.replacen(checkout, &step, 1))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -364,10 +414,9 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
         };
         body = super::startup::consumer(startup, &job, body, before)?;
     }
-    Ok(format!(
-        "  {}:\n{body}",
-        unit.map(job_id).unwrap_or("aggregate".into())
-    ))
+    let key = unit.map(job_id).unwrap_or("aggregate".into());
+    let body = install_components(&c.job_gating, &key, body)?;
+    Ok(format!("  {key}:\n{body}"))
 }
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, String>, String> {
@@ -460,6 +509,7 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
         g.startup.as_ref().map(|_| "chrono_startup"),
         None,
     )?;
+    text = install_components(g, "detect", text)?;
     if let Some(directory) = &g.detector.evidence_directory {
         text.push_str(&format!("      - name: Preserve detector evidence\n        if: ${{{{ always() }}}}\n        uses: {}\n        with:\n          name: chrono-detector-evidence-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}\n          path: {}\n          if-no-files-found: error\n{}", c.collection.upload_artifact_action, scalar(directory), super::artifact_hidden_files(c.collection.include_hidden_files)));
         if let Some(days) = g.evidence_retention_days {
