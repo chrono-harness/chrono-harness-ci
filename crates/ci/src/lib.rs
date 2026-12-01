@@ -102,6 +102,8 @@ use std::path::{Path, PathBuf};
 #[cfg(not(verus_keep_ghost))]
 mod actions_lock;
 #[cfg(not(verus_keep_ghost))]
+mod artifact_source;
+#[cfg(not(verus_keep_ghost))]
 pub mod cache;
 #[cfg(not(verus_keep_ghost))]
 mod cache_action;
@@ -941,6 +943,18 @@ fn prepare_policy_fixed(
 }
 #[cfg(not(verus_keep_ghost))]
 pub fn dispatch(args: &[String]) -> Result<String, String> {
+    if args
+        .first()
+        .is_some_and(|name| name == "protected-artifacts")
+    {
+        let [_, flag, parent] = args else {
+            return Err("expected protected-artifacts --stage-parent DIR".into());
+        };
+        if flag != "--stage-parent" {
+            return Err("expected --stage-parent".into());
+        }
+        return artifact_source::run(parent);
+    }
     if args.first().map(String::as_str) == Some("select-path-unit") {
         return path_units::dispatch(args);
     }
