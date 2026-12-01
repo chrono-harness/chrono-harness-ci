@@ -56,17 +56,79 @@ pub fn batch_terms(size: u32, load: u32, stage: u32, displaced_stage: u32,
 /// Widen before multiplication so a large allowance cannot wrap a prefix cut.
 pub fn cumulative_seconds(prefix: u64, total: u64, seconds: u32) -> (cut: u128)
     requires total > 0, prefix <= total,
-    ensures cut == (prefix as int * seconds as int) / total as int,
+    ensures
+        cut == (prefix as int * seconds as int) / total as int,
+        cut <= seconds,
+        prefix == total ==> cut == seconds,
 {
     assert(prefix as int * seconds as int <= u128::MAX) by (nonlinear_arith)
         requires 0 <= prefix as int <= u64::MAX, 0 <= seconds as int <= u32::MAX;
+    proof {
+        vstd::arithmetic::mul::lemma_mul_inequality(prefix as int, total as int, seconds as int);
+        vstd::arithmetic::div_mod::lemma_div_is_ordered(prefix as int * seconds as int,
+            total as int * seconds as int, total as int);
+        vstd::arithmetic::div_mod::lemma_div_multiples_vanish(seconds as int, total as int);
+    }
     (prefix as u128 * seconds as u128) / total as u128
+}
+
+spec fn paid_at(prefixes: Seq<u64>, count: int, seconds: u32) -> int
+    recommends 0 <= count <= prefixes.len(), prefixes.len() > 0, prefixes.last() > 0,
+{
+    if count == 0 { 0 } else { (prefixes[count - 1] as int * seconds as int) / prefixes.last() as int }
+}
+
+spec fn sum_shares(shares: Seq<u32>) -> int
+    decreases shares.len(),
+{
+    if shares.len() == 0 { 0 } else { sum_shares(shares.drop_last()) + shares.last() as int }
+}
+
+/// Return shares up to the first batch whose rounded allowance is not positive.
+/// The caller consumes that prefix in order so earlier duplicate IDs keep their diagnostic.
+fn whole_seconds(prefixes: &[u64], seconds: u32) -> (shares: Vec<u32>)
+    ensures
+        shares.len() <= prefixes.len(),
+        forall|i: int| 0 <= i < shares.len() ==> #[trigger] shares[i] > 0
+            && shares[i] as int == paid_at(prefixes@, i + 1, seconds) - paid_at(prefixes@, i, seconds),
+        0 < prefixes.len() && shares.len() == prefixes.len() ==> sum_shares(shares@) == seconds,
+        shares.len() < prefixes.len() ==> prefixes@.last() == 0
+            || prefixes[shares.len() as int] > prefixes@.last()
+            || paid_at(prefixes@, shares.len() as int + 1, seconds) <= paid_at(prefixes@, shares.len() as int, seconds),
+{
+    let mut shares = Vec::<u32>::new();
+    if prefixes.len() == 0 { return shares; }
+    let total = prefixes[prefixes.len() - 1];
+    if total == 0 { return shares; }
+    let mut paid: u32 = 0;
+    while shares.len() < prefixes.len()
+        invariant
+            total > 0, total == prefixes@.last(),
+            shares.len() <= prefixes.len(),
+            paid == sum_shares(shares@),
+            paid == paid_at(prefixes@, shares.len() as int, seconds),
+            shares.len() == prefixes.len() ==> paid == seconds,
+            forall|i: int| 0 <= i < shares.len() ==> #[trigger] shares[i] > 0
+                && shares[i] as int == paid_at(prefixes@, i + 1, seconds) - paid_at(prefixes@, i, seconds),
+        decreases prefixes.len() - shares.len(),
+    {
+        let i = shares.len();
+        let prefix = prefixes[i];
+        if prefix > total { return shares; }
+        let cut = cumulative_seconds(prefix, total, seconds) as u32;
+        if cut <= paid { return shares; }
+        let ghost prior = shares@;
+        shares.push(cut - paid);
+        assert(shares@.drop_last() =~= prior);
+        paid = cut;
+    }
+    shares
 }
 }
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{batch_terms, cumulative_seconds, first_above};
+    use super::{batch_terms, first_above, whole_seconds};
     use serde::{Deserialize, Serialize};
     use std::collections::BTreeMap;
 
@@ -117,6 +179,7 @@ mod native {
         let setup = total_size.div_ceil(count);
         let threshold = total_size.isqrt().max(request.minimum_batch_size.into());
         let mut ordered = Vec::new();
+        let mut prefixes = Vec::new();
         let mut total_weight = 0u64;
         for wave in request.waves {
             let sizes: Vec<_> = wave.iter().map(|b| u64::from(b.size)).collect();
@@ -142,16 +205,15 @@ mod native {
                     .checked_add(weight)
                     .and_then(|total| total.checked_add(setup))
                     .ok_or("batch weights overflow")?;
-                ordered.push((batch.id, total_weight, stage, last));
+                ordered.push((batch.id, stage, last));
+                prefixes.push(total_weight);
             }
         }
-        let mut previous = 0;
-        for (id, prefix, stage, deferred) in ordered {
-            let cut = cumulative_seconds(prefix, total_weight, request.seconds);
-            let seconds = u32::try_from(cut - previous).map_err(|_| "share exceeds allowance")?;
-            if seconds == 0 {
-                return Err(format!("insufficient allowance for batch {id}"));
-            }
+        let mut shares = whole_seconds(&prefixes, request.seconds).into_iter();
+        for (id, stage, deferred) in ordered {
+            let seconds = shares
+                .next()
+                .ok_or_else(|| format!("insufficient allowance for batch {id}"))?;
             if output
                 .insert(
                     id,
@@ -165,7 +227,6 @@ mod native {
             {
                 return Err("duplicate batch ID".into());
             }
-            previous = cut;
         }
         Ok(output)
     }
