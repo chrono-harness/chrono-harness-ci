@@ -1077,6 +1077,28 @@ fn allocate_batches_uses_ordered_costs_and_fails_before_writing() {
         serde_json::from_slice::<Value>(&tie.stdout).unwrap(),
         json!({"big":expected(16,0,true),"other":expected(9,1,false)})
     );
+    // Large weights force the cumulative product above u64::MAX.
+    let large_a = batch("a", u32::MAX, u32::MAX, 0);
+    let large_b = batch("b", u32::MAX, u32::MAX, 0);
+    let maximum = run(json!([[large_a], [large_b]]), u32::MAX);
+    assert_eq!(maximum.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&maximum.stdout).unwrap(),
+        json!({"a":expected(u32::MAX / 2,1,false), "b":expected(u32::MAX / 2 + 1,1,false)})
+    );
+    // The first batch that rounds to zero can follow an already funded batch.
+    let large = batch("large", 100, 0, 0);
+    let small = batch("small", 1, 0, 0);
+    let late_zero = run(
+        json!([[large, small, batch("c", 1, 0, 0), batch("d", 1, 0, 0)]]),
+        3,
+    );
+    assert_eq!(late_zero.status.code(), Some(1));
+    assert!(late_zero.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&late_zero.stderr)
+            .contains("insufficient allowance for batch c")
+    );
     let empty = run(json!([[]]), 1);
     assert_eq!(
         serde_json::from_slice::<Value>(&empty.stdout).unwrap(),
