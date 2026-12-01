@@ -74,6 +74,8 @@ use crate::{
     files::{no_symlink_parents, relative_path},
 };
 #[cfg(not(verus_keep_ghost))]
+mod budget;
+#[cfg(not(verus_keep_ghost))]
 mod codec;
 #[cfg(not(verus_keep_ghost))]
 mod incremental_receipts;
@@ -940,6 +942,9 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
         Some("check-unit-receipts" | "record-unit" | "bind-units")
     ) {
         return incremental_receipts::dispatch(args);
+    }
+    if args.first().map(String::as_str) == Some("budget-seconds") {
+        return budget::dispatch(args);
     }
     if args.first().map(String::as_str) == Some("compare-scoped-unit") {
         return scoped::dispatch(args);

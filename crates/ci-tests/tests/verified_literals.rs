@@ -46,6 +46,20 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn budget_boundaries(cap: u64)
+    requires cap < 0x7ff0_0000_0000_0000u64,
+{
+    use policy::budget::admitted_seconds;
+    let exhausted = admitted_seconds(0, cap);
+    let negative_zero = admitted_seconds(0x8000_0000_0000_0000u64, cap);
+    let exact = admitted_seconds(cap, cap);
+    let over = admitted_seconds(cap+1, cap);
+    let infinity = admitted_seconds(0x7ff0_0000_0000_0000u64, cap);
+    let nan = admitted_seconds(0x7ff8_0000_0000_0000u64, cap);
+    let negative = admitted_seconds(0xbff0_0000_0000_0000u64, cap);
+    assert(exhausted && negative_zero && exact && !over && !infinity && !nan && !negative);
+}
+
 fn preparation_and_cli_boundaries(current: &str, alternate: &str, code: u8) {
     use policy::{cli_completion::diagnostic_exit,retained_descriptors::transfer_marker,
         initial_profile::inventory_header,profile_selection::selected_profile,session_completion::complete_line};
@@ -774,4 +788,65 @@ fn native_job_receipts_reject_missing_duplicate_failed_and_replayed_observations
     let mut job = observe(&first);
     job["result"] = json!("failure");
     assert!(!run(json!({"first":job,"second":observe(&second)})));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn jobs_exchange_only_an_available_bounded_allowance() {
+    use chrono_ci::dispatch;
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seconds").to_string_lossy().into_owned();
+    let invoke = |operation: &str, cap: &str, values: &[&str]| {
+        let mut args = vec!["budget-seconds", operation, &path, cap];
+        args.extend_from_slice(values);
+        dispatch(&args.into_iter().map(String::from).collect::<Vec<_>>())
+    };
+    assert!(invoke("read", "7200", &[]).is_err());
+    for bad in [
+        "",
+        "NaN",
+        "inf",
+        "-inf",
+        "-0.01",
+        "7200.00001",
+        "1\nextra=2",
+    ] {
+        assert!(invoke("restore", "7200", &[bad]).is_err(), "{bad}");
+        assert!(!std::path::Path::new(&path).exists());
+        fs::write(&path, bad).unwrap();
+        assert!(invoke("read", "7200", &[]).is_err());
+        fs::remove_file(&path).unwrap();
+    }
+    for value in ["7200.0", "0.0", "-0.0", "250.12500000000003", "5e-324"] {
+        assert_eq!(invoke("restore", "7200", &[value]).unwrap(), "");
+        assert_eq!(fs::read_to_string(&path).unwrap(), value);
+        assert_eq!(invoke("read", "7200", &[]).unwrap(), format!("{value}\n"));
+        assert!(invoke("restore", "7200", &["1"]).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), value);
+        let owner = fs::File::open(&path).unwrap();
+        owner.try_lock().unwrap();
+        assert!(invoke("read", "7200", &[]).is_err());
+        drop(owner);
+        fs::remove_file(&path).unwrap();
+    }
+    assert!(invoke("restore", "119", &["120"]).is_err());
+    assert!(invoke("restore", "-1", &["0"]).is_err());
+
+    let ready = std::sync::Barrier::new(2);
+    let contenders = ["7099.3125", "7123.15625"];
+    let chosen = std::thread::scope(|scope| {
+        let handles = contenders.map(|value| {
+            let barrier = &ready;
+            let call = &invoke;
+            scope.spawn(move || {
+                barrier.wait();
+                (value, call("restore", "7200", &[value]).is_ok())
+            })
+        });
+        handles.map(|thread| thread.join().unwrap())
+    });
+    let winners: Vec<_> = chosen.iter().filter(|(_, success)| *success).collect();
+    assert_eq!(winners.len(), 1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), winners[0].0);
 }
