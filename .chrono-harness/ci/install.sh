@@ -28,7 +28,7 @@ platform)
     stage=$(mktemp -d "$RUNNER_TEMP/ci-mise.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
     manager=$stage/mise
-    curl --fail --silent --show-error --location "https://github.com/jdx/mise/releases/download/v2026.11.12/mise-v2026.11.12-$asset" --output "$manager"
+    curl --fail --silent --show-error --location "https://github.com/jdx/mise/releases/download/v2026.11.12/mise-v2026.11.12-$asset?request=${stage##*/}" --output "$manager"
     (cd "$stage" && echo "$digest  mise" | shasum -a 256 -c -)
     chmod 700 "$manager"
     ;;
@@ -38,15 +38,30 @@ unavailable)
     ;;
 esac
 
-if [ "${GITHUB_ACTIONS:-}" = true ]; then
-    export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+mise_dir=$PWD
+if [ "$hosted" = 1 ]; then
+    if [ -z "${stage:-}" ]; then
+        stage=$(mktemp -d "$RUNNER_TEMP/ci-mise.XXXXXXXX")
+        trap 'rm -rf -- "$stage"' EXIT
+    fi
+    mise_dir=$stage
+    # Request fresh GitHub asset redirects while verifying the tracked checksums.
+    request=${stage##*/}
+    sed "s|url = \"\(https://github\.com/chrono-harness/[^\"]*/releases/download/[^?\"#]*\)\"|url = \"\1?request=$request\"|" \
+        .config/mise/conf.d/chrono-harness.toml > "$mise_dir/mise.toml"
+    export MISE_TRUSTED_CONFIG_PATHS="$PWD:$mise_dir"
 fi
+
+mise_tools() {
+    (cd "$mise_dir" && "$manager" "$@")
+}
+
 set -- chrono-harness chrono-worktree chrono-diagnostics chrono-ci chrono-judge-ci chrono-judge-routes chrono-judge-registration chrono-judge-projects chrono-judge-filemap chrono-host-bootstrap verus
 mkdir -p .chrono-harness/bin
 for tool do
-    if ! executable=$("$manager" which "$tool" 2>/dev/null); then
-        "$manager" install "http:$tool"
-        executable=$("$manager" which "$tool")
+    if ! executable=$(mise_tools which "$tool" 2>/dev/null); then
+        mise_tools install "http:$tool"
+        executable=$(mise_tools which "$tool")
     fi
     ln -sfn "$executable" ".chrono-harness/bin/$tool"
     if [ -n "${GITHUB_PATH:-}" ]; then
