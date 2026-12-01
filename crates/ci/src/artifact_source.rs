@@ -344,7 +344,7 @@ mod native {
         let response = json!({"path":stage.path(),"archives":accepted,"transferred":transferred})
             .to_string()
             + "\n";
-        stage.keep();
+        let _ = stage.keep();
         Ok(response)
     }
 }
