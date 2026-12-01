@@ -64,6 +64,18 @@ fn budget_boundaries(cap: u64)
     assert(exhausted && negative_zero && exact && !over && !infinity && !nan && !negative);
 }
 
+fn charge_boundaries(limit_bits: u64, limit: u32)
+    requires limit_bits < 0x7ff0_0000_0000_0000u64, limit > 0,
+{
+    use policy::budget::admitted_charge;
+    let exact = admitted_charge(limit_bits, limit_bits, limit, limit);
+    let over = admitted_charge(limit_bits+1, limit_bits, limit, limit);
+    let empty = admitted_charge(0, limit_bits, 0, limit);
+    let excess_limit = admitted_charge(0, limit_bits, limit, limit-1);
+    let negative_zero = admitted_charge(0x8000_0000_0000_0000u64, limit_bits, limit, limit);
+    assert(exact && negative_zero && !over && !empty && !excess_limit);
+}
+
 fn preparation_and_cli_boundaries(current: &str, alternate: &str, code: u8) {
     use policy::{cli_completion::diagnostic_exit,retained_descriptors::transfer_marker,
         initial_profile::inventory_header,profile_selection::selected_profile,session_completion::complete_line};
@@ -876,6 +888,55 @@ fn native_job_receipts_reject_missing_duplicate_failed_and_replayed_observations
     let mut job = observe(&first);
     job["result"] = json!("failure");
     assert!(!run(json!({"first":job,"second":observe(&second)})));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn completed_job_reports_only_whole_seconds_within_its_allocation() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let balance = dir.path().join("balance");
+    let allocation = dir.path().join("assigned");
+    let charge = |seconds: &str, limit: &str, cap: &str| {
+        fs::write(&balance, seconds).unwrap();
+        fs::write(&allocation, limit).unwrap();
+        chrono_ci::dispatch(&[
+            "budget-seconds".into(),
+            "charge".into(),
+            balance.to_str().unwrap().into(),
+            cap.into(),
+            allocation.to_str().unwrap().into(),
+        ])
+    };
+    for (seconds, limit, cap, expected) in [
+        (" 5.9\n", "6", "7200", 5),
+        ("6.5", "6", "7200", 6),
+        ("7200.125", "7200", "7200", 7200),
+        ("-0.0", "1", "1", 0),
+        ("4294967295.75", "4294967295", "4294967295", u32::MAX),
+    ] {
+        let result: serde_json::Value =
+            serde_json::from_str(&charge(seconds, limit, cap).unwrap()).unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({"remaining": expected, "limit": limit.parse::<u32>().unwrap()})
+        );
+    }
+    for (seconds, limit, cap) in [
+        ("7", "6", "7200"),
+        ("-0.01", "6", "7200"),
+        ("NaN", "6", "7200"),
+        ("inf", "6", "7200"),
+        ("0", "0", "7200"),
+        ("0", "7201", "7200"),
+        ("1", "six", "7200"),
+        ("4294967296", "4294967295", "4294967295"),
+    ] {
+        assert!(
+            charge(seconds, limit, cap).is_err(),
+            "{seconds} / {limit} / {cap}"
+        );
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
