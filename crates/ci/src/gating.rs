@@ -234,6 +234,7 @@ pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
         }
     }
     for (job, action) in &g.component_actions {
+        let action = action.strip_prefix("$/").unwrap_or(action);
         relative_path(action)?;
         if !matches!(job.as_str(), "detect" | "aggregate")
             && !c.units.keys().any(|unit| job_id(unit) == *job)
@@ -288,6 +289,10 @@ fn install_components(g: &Config, job: &str, body: String) -> Result<String, Str
     let Some(action) = g.component_actions.get(job) else {
         return Ok(body);
     };
+    let action = match action.strip_prefix("$/") {
+        Some(path) => format!("$/{path}"),
+        None => format!("./{action}"),
+    };
     let checkout = "          persist-credentials: true\n";
     if body.matches(checkout).count() != 1 {
         return Err(format!(
@@ -295,8 +300,7 @@ fn install_components(g: &Config, job: &str, body: String) -> Result<String, Str
         ));
     }
     let step = format!(
-        "{checkout}      - name: Install registered Chrono components\n        uses: ./{}\n",
-        action,
+        "{checkout}      - name: Install registered Chrono components\n        uses: {action}\n",
     );
     Ok(body.replacen(checkout, &step, 1))
 }

@@ -692,6 +692,20 @@ fn component_actions_run_after_checkout_for_registered_jobs() {
     config
         .job_gating
         .component_actions
+        .insert("detect".into(), format!("$/{path}"));
+    let rendered = render_from(&config, ".chrono-harness/ci/units.json", |_| {
+        Ok(include_bytes!("../../../.github/workflows/actions.lock").to_vec())
+    })
+    .unwrap();
+    let workflow = &rendered[&config.collection.workflow_path];
+    let (_, detector) = workflow.split_once("\n  detect:\n").unwrap();
+    let (detector, _) = detector.split_once(&format!("\n  {unit}:\n")).unwrap();
+    assert!(detector.contains(&format!("uses: $/{path}")));
+    assert!(workflow.contains(&format!("uses: ./{path}")));
+
+    config
+        .job_gating
+        .component_actions
         .insert("detec".into(), path.into());
     assert!(
         validate(&config)
@@ -702,21 +716,23 @@ fn component_actions_run_after_checkout_for_registered_jobs() {
     config
         .job_gating
         .component_actions
-        .insert("detect".into(), ".github/actions/absent".into());
+        .insert("detect".into(), "$/.github/actions/absent".into());
     assert!(
         validate(&config)
             .unwrap_err()
             .contains("checkout does not include component action")
     );
-    config
-        .job_gating
-        .component_actions
-        .insert("detect".into(), "../foreign".into());
-    assert!(
-        validate(&config)
-            .unwrap_err()
-            .contains("invalid relative path")
-    );
+    for invalid in ["../foreign", "$/../foreign", "$/", "$//foreign"] {
+        config
+            .job_gating
+            .component_actions
+            .insert("detect".into(), invalid.into());
+        assert!(
+            validate(&config)
+                .unwrap_err()
+                .contains("invalid relative path")
+        );
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]

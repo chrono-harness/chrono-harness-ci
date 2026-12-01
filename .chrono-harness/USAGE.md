@@ -21,3 +21,5 @@
 宿主可以在 `.chrono-harness/ci/units.json` 顶层指定 `"actions_lock": ".github/workflows/actions.lock"`，并删除 `collection.checkout_action` 和 `collection.upload_artifact_action`。使用 GitHub 的 `gh actions-lock` 生成锁文件，将该文件与工作流一起提交。生成器读取该工作流在 v0.0.3 锁中的 GitHub.com checkout 和 upload-artifact 引用，并核对仓库身份及提交摘要。CI 检测器从事件固定提交读取同一个路径。直接指定这两个 Action 的完整提交 SHA 仍是可选配置。
 
 在 `job_gating.component_actions` 按作业 ID 登记检出内的复合 Action 目录，例如 `{"detect":".chrono-harness/ci/fixed-components"}`。生成的工作流在检出完成后调用该 Action，再执行已登记的 bootstrap。检测器的 `sparse_checkout` 必须包含这个目录。仓库在自己的 Dependabot 中把该目录加入 `github-actions` 的 `directories`。组件的上游安装 Action 用完整 Git SHA 固定，升级提交只需更新复合 Action 中的引用。
+
+启用了 GitHub 工作流依赖锁的宿主可以使用显式 `$/`，例如 `{"detect":"$/.chrono-harness/ci/fixed-components"}`。生成器输出同仓 Action 引用，`gh actions-lock` 会读取复合 Action 并登记其内部的远端依赖。修改组件引用后，用宿主的锁更新入口更新锁文件，然后运行同一个工作流生成和验证命令。
