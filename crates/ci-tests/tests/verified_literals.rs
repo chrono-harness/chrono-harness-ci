@@ -1095,30 +1095,36 @@ mod version_output {
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[test]
-fn allocate_batches_uses_ordered_costs_and_fails_before_writing() {
-    use serde_json::{Value, json};
+fn run_allocation(root: &std::path::Path, command: &str, body: &str) -> std::process::Output {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
+    let mut child = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+        .current_dir(root)
+        .arg(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn allocate_batches_uses_ordered_costs_and_fails_before_writing() {
+    use serde_json::{Value, json};
+
     let root = tempfile::tempdir().unwrap();
     let run = |waves: Value, seconds: u32| {
-        let mut child = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
-            .current_dir(root.path())
-            .arg("allocate-batches")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
         let body = json!({"minimum_batch_size": 8, "displaced_stage": 2, "seconds":seconds, "waves":waves});
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(body.to_string().as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
+        run_allocation(root.path(), "allocate-batches", &body.to_string())
     };
     let batch = |id, size, load, tail_weight| json!({"id":id,"size":size,"load":load,"stage":1,"tail_weight":tail_weight});
     let expected =
@@ -1174,5 +1180,51 @@ fn allocate_batches_uses_ordered_costs_and_fails_before_writing() {
         assert_eq!(result.status.code(), Some(1));
         assert!(result.stdout.is_empty());
         assert!(String::from_utf8_lossy(&result.stderr).contains(message));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn weighted_seconds_preserves_order_and_reports_the_first_unfunded_weight() {
+    use serde_json::{Value, json};
+
+    let root = tempfile::tempdir().unwrap();
+    let run = |body: &str| run_allocation(root.path(), "allocate-weighted-seconds", body);
+    for (seconds, weights, expected) in [
+        (7, json!([1, 2, 3]), json!([1, 2, 4])),
+        (7, json!([3, 2, 1]), json!([3, 2, 2])),
+        (8, json!([1, 1, 1]), json!([2, 3, 3])),
+        (0, json!([]), json!([])),
+        (19, json!([]), json!([])),
+        (
+            u32::MAX,
+            json!([u32::MAX, u32::MAX]),
+            json!([2147483647u32, 2147483648u32]),
+        ),
+    ] {
+        let result = run(&json!({"seconds":seconds,"weights":weights}).to_string());
+        assert_eq!(result.status.code(), Some(0), "{:?}", result.stderr);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+            expected
+        );
+    }
+    for (body, message) in [
+        (r#"{"seconds":2,"weights":[2,1,1]}"#, "index 1"),
+        (r#"{"seconds":0,"weights":[1]}"#, "index 0"),
+        (
+            r#"{"seconds":7,"weights":[1,0]}"#,
+            "weights must be positive",
+        ),
+        (r#"{"seconds":1,"weights":[1],"stage":0}"#, "unknown field"),
+        (r#"{"seconds":2,"weights":[1.5]}"#, "invalid type"),
+        ("[]?", ""),
+    ] {
+        let result = run(body);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(
+            !result.stderr.is_empty() && String::from_utf8_lossy(&result.stderr).contains(message)
+        );
     }
 }
