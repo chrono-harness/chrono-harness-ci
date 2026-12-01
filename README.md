@@ -59,6 +59,9 @@ Run `chrono-ci budget-seconds charge FILE MAX_SECONDS LIMIT_FILE` after a job to
 
 Run `chrono-ci allocate-batches` with a JSON request on stdin. Supply positive whole `seconds`, a `minimum_batch_size`, a `displaced_stage` and ordered `waves`. Each wave lists batches with a globally unique string `id`, a positive `size`, an additional `load`, a `stage` and a `tail_weight`. The response maps each ID to its whole seconds, stage and deferred flag. Input order determines ties and cumulative rounding.
 
+`chrono-ci allocate-weighted-seconds` redistributes a whole-second allowance in the supplied order. Pass `{"seconds":7,"weights":[1,2,3]}` on stdin to receive `[1,2,4]`. The command takes unsigned 32-bit seconds and positive unsigned 32-bit weights with a total that fits in 64 bits. Each share is the difference between adjacent rounded-down cumulative allocations. Every share must be positive. An empty list returns `[]`. An unfunded weight reports its zero-based index and exits before writing an allocation.
+
+
 In a wave with multiple batches, the first largest batch becomes the initial tail when its size exceeds both the minimum and the integer square root of the total size across waves. Another batch can take that slot with a tail weight strictly greater than the initial tail's size plus load. With no initial tail, the first maximum positive tail weight wins. Moving the initial tail raises its stage to at least the displaced stage. A deferred batch uses stage zero and its deferred flag selects it for last execution.
 
 Each batch receives a weight equal to its size plus the rounded-up mean batch size across waves. Add its load unless an initial tail kept the last slot. The command rounds down the allowance at each cumulative weight boundary and returns the difference between consecutive boundaries. A zero-second share or an invalid batch fails the whole request.

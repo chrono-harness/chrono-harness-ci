@@ -945,7 +945,10 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
     ) {
         return incremental_receipts::dispatch(args);
     }
-    if args.first().map(String::as_str) == Some("allocate-batches") {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("allocate-batches" | "allocate-weighted-seconds")
+    ) {
         return allocation::dispatch(args);
     }
     if args.first().map(String::as_str) == Some("budget-seconds") {

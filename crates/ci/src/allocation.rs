@@ -124,11 +124,63 @@ fn whole_seconds(prefixes: &[u64], seconds: u32) -> (shares: Vec<u32>)
     }
     shares
 }
+
+spec fn weight_sum(weights: Seq<u32>, count: nat) -> int
+    recommends count <= weights.len(),
+    decreases count,
+{
+    if count == 0 { 0 } else { weight_sum(weights, (count - 1) as nat) + weights[count - 1] as int }
+}
+
+spec fn exact_prefixes(weights: Seq<u32>, prefixes: Seq<u64>) -> bool
+    recommends prefixes.len() <= weights.len(),
+    decreases prefixes.len(),
+{
+    if prefixes.len() == 0 { true } else {
+        exact_prefixes(weights, prefixes.drop_last()) &&
+            weights[prefixes.len() - 1] > 0 &&
+            prefixes.last() as int == weight_sum(weights, prefixes.len())
+    }
+}
+
+/// Preserve the caller's order and record each exact prefix used by whole_seconds.
+fn weight_prefixes(weights: &[u32]) -> (result: Option<Vec<u64>>)
+    ensures match result {
+        Some(prefixes) => prefixes.len() == weights.len() && exact_prefixes(weights@, prefixes@),
+        None => exists|i: int| 0 <= i < weights.len() &&
+            (weights[i] == 0 || #[trigger] weight_sum(weights@, (i + 1) as nat) > u64::MAX),
+    },
+{
+    let mut prefixes = Vec::new();
+    let mut total = 0u64;
+    while prefixes.len() < weights.len()
+        invariant
+            prefixes.len() <= weights.len(),
+            total == weight_sum(weights@, prefixes.len() as nat),
+            exact_prefixes(weights@, prefixes@),
+        decreases weights.len() - prefixes.len(),
+    {
+        let i = prefixes.len();
+        let weight = weights[i];
+        assert(weight_sum(weights@, (i + 1) as nat) == total as int + weight as int);
+        if weight == 0 { return None; }
+        match total.checked_add(weight as u64) {
+            None => return None,
+            Some(next) => {
+                let ghost previous = prefixes@;
+                total = next;
+                prefixes.push(next);
+                assert(prefixes@.drop_last() =~= previous);
+            }
+        }
+    }
+    Some(prefixes)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{batch_terms, first_above, whole_seconds};
+    use super::{batch_terms, first_above, weight_prefixes, whole_seconds};
     use serde::{Deserialize, Serialize};
     use std::collections::BTreeMap;
 
@@ -231,6 +283,28 @@ mod native {
         Ok(output)
     }
 
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WeightedSeconds {
+        seconds: u32,
+        weights: Vec<u32>,
+    }
+
+    pub(super) fn weighted_seconds() -> Result<String, String> {
+        let request: WeightedSeconds =
+            serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
+        let prefixes = weight_prefixes(&request.weights)
+            .ok_or("weights must be positive and their sum must fit in u64")?;
+        let shares = whole_seconds(&prefixes, request.seconds);
+        if shares.len() != prefixes.len() {
+            return Err(format!(
+                "insufficient allowance for weight at index {}",
+                shares.len()
+            ));
+        }
+        serde_json::to_string(&shares).map_err(|e| e.to_string())
+    }
+
     pub(super) fn run() -> Result<String, String> {
         let request =
             serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
@@ -240,8 +314,10 @@ mod native {
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
-    if args.len() != 1 {
-        return Err("allocate-batches reads its request on stdin".into());
+    match args {
+        [command] if command == "allocate-weighted-seconds" => native::weighted_seconds(),
+        [command] if command == "allocate-batches" => native::run(),
+        [command, ..] => Err(format!("{command} reads its request on stdin")),
+        [] => Err("missing allocation command".into()),
     }
-    native::run()
 }
