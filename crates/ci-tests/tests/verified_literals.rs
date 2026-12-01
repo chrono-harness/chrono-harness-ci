@@ -654,6 +654,73 @@ fn aggregate_check_can_be_named_for_its_event() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn component_actions_run_after_checkout_for_registered_jobs() {
+    use chrono_ci::gating::job_id;
+    use chrono_ci::units::{Config, render_from, validate};
+
+    let mut config: Config =
+        serde_json::from_str(include_str!("../../../.chrono-harness/ci/units.json")).unwrap();
+    let path = ".chrono-harness/ci/fixed-components";
+    let unit = job_id(config.units.keys().next().unwrap());
+    for job in ["detect", unit.as_str()] {
+        config
+            .job_gating
+            .component_actions
+            .insert(job.into(), path.into());
+    }
+    let rendered = render_from(&config, ".chrono-harness/ci/units.json", |_| {
+        Ok(include_bytes!("../../../.github/workflows/actions.lock").to_vec())
+    })
+    .unwrap();
+    let workflow = &rendered[&config.collection.workflow_path];
+    let action = "          persist-credentials: true\n      - name: Install registered Chrono components\n        uses: ./.chrono-harness/ci/fixed-components\n";
+    assert_eq!(workflow.matches(action).count(), 2);
+    for job in ["detect", unit.as_str()] {
+        let marker = format!("\n  {job}:\n");
+        let (_, contents) = workflow.split_once(&marker).unwrap();
+        let job_body = contents.lines().take_while(|line| line.starts_with("    "));
+        let body = job_body.collect::<Vec<_>>().join("\n");
+        let after_checkout = body
+            .find(action)
+            .expect("component installation follows checkout");
+        let bootstrap = body.find("name: Bootstrap registered").unwrap();
+        assert!(after_checkout < bootstrap);
+    }
+    let (_, aggregate) = workflow.split_once("\n  aggregate:\n").unwrap();
+    assert!(!aggregate.contains("Install registered Chrono components"));
+
+    config
+        .job_gating
+        .component_actions
+        .insert("detec".into(), path.into());
+    assert!(
+        validate(&config)
+            .unwrap_err()
+            .contains("unregistered job detec")
+    );
+    config.job_gating.component_actions.remove("detec");
+    config
+        .job_gating
+        .component_actions
+        .insert("detect".into(), ".github/actions/absent".into());
+    assert!(
+        validate(&config)
+            .unwrap_err()
+            .contains("checkout does not include component action")
+    );
+    config
+        .job_gating
+        .component_actions
+        .insert("detect".into(), "../foreign".into());
+    assert!(
+        validate(&config)
+            .unwrap_err()
+            .contains("invalid relative path")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn aggregate_reads_detector_output_and_unit_results_in_order() {
     use chrono_ci::gating::{Detection, validate_statuses};
     use chrono_ci::units::Config;
