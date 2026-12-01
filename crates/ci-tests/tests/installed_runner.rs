@@ -103,6 +103,96 @@ fn pull_request_selection_uses_the_observed_first_parent() {
     }
 }
 
+fn version_command(root: &std::path::Path) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap());
+    command.current_dir(root).env_clear().arg("--version");
+    command
+}
+
+#[test]
+fn native_version_writes_complete_stdout() {
+    let root = tempfile::tempdir().unwrap();
+    let output = version_command(root.path()).output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        output.stdout,
+        chrono_ci::dispatch(&["--version".into()])
+            .unwrap()
+            .as_bytes()
+    );
+    assert!(output.stderr.is_empty());
+}
+
+fn version_with_closed_stdout(command: &mut std::process::Command) -> std::process::Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    command.stdout(writer).output().unwrap()
+}
+
+#[test]
+fn native_version_reports_closed_stdout() {
+    let root = tempfile::tempdir().unwrap();
+    let output = version_with_closed_stdout(&mut version_command(root.path()));
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with("E_CI: write stdout: Broken pipe (os error "),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn native_version_logs_and_waits_after_stdout_failure() {
+    use serde_json::{Value, json};
+    use std::{fs, os::unix::fs::symlink};
+
+    for diagnostics_exit in [1, 23] {
+        let root = tempfile::tempdir().unwrap();
+        let harness = root.path().join(".chrono-harness");
+        fs::create_dir_all(harness.join("bin")).unwrap();
+        fs::write(harness.join("logging.json"), b"{}").unwrap();
+        symlink(
+            env!("CARGO_BIN_EXE_mock-diagnostics"),
+            harness.join("bin/chrono-diagnostics"),
+        )
+        .unwrap();
+        let output = version_with_closed_stdout(
+            version_command(root.path()).env("MOCK_DIAGNOSTICS_EXIT", diagnostics_exit.to_string()),
+        );
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        let mut messages = stderr.lines();
+        let diagnostic = messages.next().unwrap();
+        assert!(
+            diagnostic.starts_with("E_CI: write stdout: Broken pipe (os error "),
+            "{stderr}"
+        );
+        if diagnostics_exit == 1 {
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+        } else {
+            // A mismatched child exit can only be reported after the child finishes.
+            assert_eq!(output.status.code(), Some(2), "{stderr}");
+            assert_eq!(
+                messages.next(),
+                Some(
+                    "E_RUNTIME_LOG: chrono-diagnostics cli-events-v1 exited exit status: 23 after 1"
+                )
+            );
+        }
+        assert_eq!(messages.next(), None, "{stderr}");
+        let events = fs::read_to_string(root.path().join("diagnostics-events.jsonl")).unwrap();
+        let events: Vec<Value> = events
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            events,
+            [json!({"diagnostic": diagnostic}), json!({"exit_code": 1})]
+        );
+    }
+}
+
 #[test]
 fn native_check_inputs_admits_paired_workflow_arguments_and_bounded_requests() {
     use std::io::{Seek, Write};

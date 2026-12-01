@@ -17,6 +17,11 @@ path = "tests/verified_download.rs"
 name = "installed_runner"
 path = "tests/installed_runner.rs"
 
+[[bin]]
+name = "mock-diagnostics"
+path = "tests/fixtures/mock_diagnostics.rs"
+test = false
+
 [dev-dependencies]
 serde_json = "1"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
