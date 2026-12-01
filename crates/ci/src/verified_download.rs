@@ -24,6 +24,9 @@ pub use crate::{
 };
 
 #[cfg(verus_keep_ghost)]
+#[path = "artifact_source.rs"]
+mod artifact_source;
+#[cfg(verus_keep_ghost)]
 #[path = "gather.rs"]
 mod gather;
 #[cfg(verus_keep_ghost)]
