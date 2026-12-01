@@ -23,3 +23,5 @@
 在 `job_gating.component_actions` 按作业 ID 登记检出内的复合 Action 目录，例如 `{"detect":".chrono-harness/ci/fixed-components"}`。生成的工作流在检出完成后调用该 Action，再执行已登记的 bootstrap。检测器的 `sparse_checkout` 必须包含这个目录。仓库在自己的 Dependabot 中把该目录加入 `github-actions` 的 `directories`。组件的上游安装 Action 用完整 Git SHA 固定，升级提交只需更新复合 Action 中的引用。
 
 启用了 GitHub 工作流依赖锁的宿主可以使用显式 `$/`，例如 `{"detect":"$/.chrono-harness/ci/fixed-components"}`。生成器输出同仓 Action 引用，`gh actions-lock` 会读取复合 Action 并登记其内部的远端依赖。修改组件引用后，用宿主的锁更新入口更新锁文件，然后运行同一个工作流生成和验证命令。
+
+本仓的检测器、原生验证单元和汇总在同一目录登记 `chrono-ci`、`chrono-host-bootstrap` 和 `chrono-harness`。各 Action 校验运行平台对应的发行摘要，安装脚本将其输出链接到各作业共用的工具入口。本地运行读取固定的 mise 配方。三个组件各有独立的 Dependabot 更新组。

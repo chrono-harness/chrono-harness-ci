@@ -40,12 +40,15 @@ esac
 
 mise_dir=$PWD
 if [ "$hosted" = 1 ]; then
+    : "${CHRONO_CI_EXECUTABLE:?missing fixed chrono-ci from the installation Action}"
+    : "${CHRONO_HOST_BOOTSTRAP_EXECUTABLE:?missing fixed chrono-host-bootstrap from the installation Action}"
+    : "${CHRONO_RUNNER_EXECUTABLE:?missing fixed chrono-harness from the installation Action}"
     if [ -z "${stage:-}" ]; then
         stage=$(mktemp -d "$RUNNER_TEMP/ci-mise.XXXXXXXX")
         trap 'rm -rf -- "$stage"' EXIT
     fi
     mise_dir=$stage
-    # Request fresh GitHub asset redirects while verifying the tracked checksums.
+    # Preserve the tracked checksums while requesting fresh GitHub asset redirects.
     request=${stage##*/}
     sed "s|url = \"\(https://github\.com/chrono-harness/[^\"]*/releases/download/[^?\"#]*\)\"|url = \"\1?request=$request\"|" \
         .config/mise/conf.d/chrono-harness.toml > "$mise_dir/mise.toml"
@@ -59,9 +62,20 @@ mise_tools() {
 set -- chrono-harness chrono-worktree chrono-diagnostics chrono-ci chrono-judge-ci chrono-judge-routes chrono-judge-registration chrono-judge-projects chrono-judge-filemap chrono-host-bootstrap verus
 mkdir -p .chrono-harness/bin
 for tool do
-    if ! executable=$(mise_tools which "$tool" 2>/dev/null); then
-        mise_tools install "http:$tool"
-        executable=$(mise_tools which "$tool")
+    case "$hosted:$tool" in
+        1:chrono-ci) executable=$CHRONO_CI_EXECUTABLE ;;
+        1:chrono-host-bootstrap) executable=$CHRONO_HOST_BOOTSTRAP_EXECUTABLE ;;
+        1:chrono-harness) executable=$CHRONO_RUNNER_EXECUTABLE ;;
+        *)
+            if ! executable=$(mise_tools which "$tool" 2>/dev/null); then
+                mise_tools install "http:$tool"
+                executable=$(mise_tools which "$tool")
+            fi
+            ;;
+    esac
+    if [ ! -x "$executable" ]; then
+        printf 'Executable for %s is not available at %s\n' "$tool" "$executable" >&2
+        exit 1
     fi
     ln -sfn "$executable" ".chrono-harness/bin/$tool"
     if [ -n "${GITHUB_PATH:-}" ]; then
