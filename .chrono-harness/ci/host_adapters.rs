@@ -88,9 +88,9 @@ pub fn deployed_roadmap() -> (&'static str, &'static str) {
 
 /// The native caller hashes the actual UTF-8 bytes embedded above.
 pub fn roadmap_matches(script: &String, workflow: &String) -> (accepted: bool)
-    ensures accepted == (script@ == "86e97ab0ed63be36d37d32e7d164da4e226c6f616685ad4ce1dd75f814095f8a"@ && workflow@ == "0a78b7782baa26f440590c3674a10a4908cf279759b150610b9bfc8533334e59"@),
+    ensures accepted == (script@ == "86e97ab0ed63be36d37d32e7d164da4e226c6f616685ad4ce1dd75f814095f8a"@ && workflow@ == "afaa050dd66dc4a451154e3871b1eed237e8bcbd3913ea3bb86bb56e2944a06b"@),
 {
-    *script == "86e97ab0ed63be36d37d32e7d164da4e226c6f616685ad4ce1dd75f814095f8a".to_string() && *workflow == "0a78b7782baa26f440590c3674a10a4908cf279759b150610b9bfc8533334e59".to_string()
+    *script == "86e97ab0ed63be36d37d32e7d164da4e226c6f616685ad4ce1dd75f814095f8a".to_string() && *workflow == "afaa050dd66dc4a451154e3871b1eed237e8bcbd3913ea3bb86bb56e2944a06b".to_string()
 }
 }
 
@@ -246,11 +246,62 @@ mod native {
             .collect()
     }
 
+    fn pinned_release_verifier(workflow: &str) -> Option<String> {
+        let prefix = "        uses: chrono-harness/chrono-harness-host-release@";
+        let mut used = None;
+        let mut projected = String::with_capacity(workflow.len());
+        for line in workflow.split_inclusive('\n') {
+            let Some(reference) = line.strip_prefix(prefix) else {
+                projected.push_str(line);
+                continue;
+            };
+            let sha = reference.strip_suffix('\n')?;
+            if sha.len() != 40
+                || !sha
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || sha.bytes().all(|b| b == b'0')
+                || used.is_some_and(|other| other != sha)
+            {
+                return None;
+            }
+            used = Some(sha);
+            projected.push_str(prefix);
+            projected.push_str("PINNED\n");
+        }
+        used.map(|_| projected)
+    }
+
+    #[test]
+    fn release_verifier_requires_one_pinned_revision() {
+        let (_, workflow) = deployed_roadmap();
+        let prefix = "        uses: chrono-harness/chrono-harness-host-release@";
+        let original = workflow
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap();
+        let alternative = if original.starts_with('a') {
+            "b".repeat(40)
+        } else {
+            "a".repeat(40)
+        };
+        let all = workflow.replace(original, &alternative);
+        assert_eq!(
+            pinned_release_verifier(workflow),
+            pinned_release_verifier(&all)
+        );
+        let one = workflow.replacen(original, &alternative, 1);
+        assert!(pinned_release_verifier(&one).is_none());
+        assert!(pinned_release_verifier(&workflow.replace(original, "stable")).is_none());
+    }
+
     #[test]
     fn deployed_roadmap_matches_the_selected_template() {
         let (script, workflow) = deployed_roadmap();
         let script_hash = roadmap_digest(script);
-        let workflow_hash = roadmap_digest(workflow);
+        let pinned = pinned_release_verifier(workflow)
+            .expect("expected one fixed chrono-host-release revision throughout the roadmap");
+        let workflow_hash = roadmap_digest(&pinned);
         assert!(
             roadmap_matches(&script_hash, &workflow_hash),
             "roadmap.cjs or issue-roadmap.yml differs from the selected template"
