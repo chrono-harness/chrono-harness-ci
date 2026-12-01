@@ -939,6 +939,12 @@ fn prepare_policy_fixed(
 }
 #[cfg(not(verus_keep_ghost))]
 pub fn dispatch(args: &[String]) -> Result<String, String> {
+    if args.first().map(String::as_str) == Some("check-result-partition") {
+        if args.len() != 1 {
+            return Err("check-result-partition reads its request on stdin".into());
+        }
+        return inventory::result_partition(std::io::stdin().lock());
+    }
     if matches!(
         args.first().map(String::as_str),
         Some("check-unit-receipts" | "record-unit" | "bind-units")

@@ -1095,7 +1095,7 @@ mod version_output {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn run_allocation(root: &std::path::Path, command: &str, body: &str) -> std::process::Output {
+fn run_stdin_command(root: &std::path::Path, command: &str, body: &str) -> std::process::Output {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -1124,7 +1124,7 @@ fn allocate_batches_uses_ordered_costs_and_fails_before_writing() {
     let root = tempfile::tempdir().unwrap();
     let run = |waves: Value, seconds: u32| {
         let body = json!({"minimum_batch_size": 8, "displaced_stage": 2, "seconds":seconds, "waves":waves});
-        run_allocation(root.path(), "allocate-batches", &body.to_string())
+        run_stdin_command(root.path(), "allocate-batches", &body.to_string())
     };
     let batch = |id, size, load, tail_weight| json!({"id":id,"size":size,"load":load,"stage":1,"tail_weight":tail_weight});
     let expected =
@@ -1189,7 +1189,7 @@ fn weighted_seconds_preserves_order_and_reports_the_first_unfunded_weight() {
     use serde_json::{Value, json};
 
     let root = tempfile::tempdir().unwrap();
-    let run = |body: &str| run_allocation(root.path(), "allocate-weighted-seconds", body);
+    let run = |body: &str| run_stdin_command(root.path(), "allocate-weighted-seconds", body);
     for (seconds, weights, expected) in [
         (7, json!([1, 2, 3]), json!([1, 2, 4])),
         (7, json!([3, 2, 1]), json!([3, 2, 2])),
@@ -1226,5 +1226,35 @@ fn weighted_seconds_preserves_order_and_reports_the_first_unfunded_weight() {
         assert!(
             !result.stderr.is_empty() && String::from_utf8_lossy(&result.stderr).contains(message)
         );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn check_result_partition_compares_complete_disjoint_sets_including_empty_groups() {
+    let root = tempfile::tempdir().unwrap();
+    for (input, expected_status) in [
+        (r#"{"members":[],"groups":{}}"#, 0),
+        (r#"{"members":[],"groups":{"idle":[]}}"#, 0),
+        (
+            r#"{"members":["a","b"],"groups":{"first":["b"],"idle":[],"last":["a"]}}"#,
+            0,
+        ),
+        (r#"{"members":["a","a"],"groups":{"first":["a","a"]}}"#, 0),
+        (r#"{"members":["a"],"groups":{"first":[]}}"#, 1),
+        (r#"{"members":[],"groups":{"first":["extra"]}}"#, 1),
+        (
+            r#"{"members":["a"],"groups":{"first":["a"],"second":["a"]}}"#,
+            1,
+        ),
+        (
+            r#"{"members":["a"],"groups":{"first":["a"],"first":[]}}"#,
+            1,
+        ),
+    ] {
+        let result = run_stdin_command(root.path(), "check-result-partition", input);
+        assert_eq!(result.status.code(), Some(expected_status), "{input}");
+        assert!(result.stdout.is_empty());
+        assert_eq!(result.stderr.is_empty(), expected_status == 0);
     }
 }
