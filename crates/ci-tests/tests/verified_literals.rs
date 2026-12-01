@@ -672,34 +672,22 @@ fn component_actions_run_after_checkout_for_registered_jobs() {
         Ok(include_bytes!("../../../.github/workflows/actions.lock").to_vec())
     })
     .unwrap();
-    let workflow: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(&rendered[&config.collection.workflow_path]).unwrap();
+    let workflow = &rendered[&config.collection.workflow_path];
+    let action = "          persist-credentials: true\n      - name: Install registered Chrono components\n        uses: ./.chrono-harness/ci/fixed-components\n";
+    assert_eq!(workflow.matches(action).count(), 2);
     for job in ["detect", unit.as_str()] {
-        let steps = workflow["jobs"][job]["steps"].as_sequence().unwrap();
-        assert!(
-            steps[0]["uses"]
-                .as_str()
-                .unwrap()
-                .starts_with("actions/checkout@")
-        );
-        assert_eq!(
-            steps[1]["uses"].as_str(),
-            Some("./.chrono-harness/ci/fixed-components")
-        );
-        assert!(steps.iter().skip(2).any(|step| {
-            step["name"]
-                .as_str()
-                .is_some_and(|name| name.starts_with("Bootstrap registered"))
-        }));
+        let marker = format!("\n  {job}:\n");
+        let (_, contents) = workflow.split_once(&marker).unwrap();
+        let job_body = contents.lines().take_while(|line| line.starts_with("    "));
+        let body = job_body.collect::<Vec<_>>().join("\n");
+        let after_checkout = body
+            .find(action)
+            .expect("component installation follows checkout");
+        let bootstrap = body.find("name: Bootstrap registered").unwrap();
+        assert!(after_checkout < bootstrap);
     }
-    let aggregate = workflow["jobs"]["aggregate"]["steps"]
-        .as_sequence()
-        .unwrap();
-    assert!(
-        !aggregate
-            .iter()
-            .any(|step| step["name"] == "Install registered Chrono components")
-    );
+    let (_, aggregate) = workflow.split_once("\n  aggregate:\n").unwrap();
+    assert!(!aggregate.contains("Install registered Chrono components"));
 
     config
         .job_gating
