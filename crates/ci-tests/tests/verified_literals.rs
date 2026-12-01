@@ -1095,13 +1095,13 @@ mod version_output {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn run_stdin_command(root: &std::path::Path, command: &str, body: &str) -> std::process::Output {
+fn run_stdin_command(root: &std::path::Path, command: &[&str], body: &str) -> std::process::Output {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
     let mut child = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
         .current_dir(root)
-        .arg(command)
+        .args(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1124,7 +1124,7 @@ fn allocate_batches_uses_ordered_costs_and_fails_before_writing() {
     let root = tempfile::tempdir().unwrap();
     let run = |waves: Value, seconds: u32| {
         let body = json!({"minimum_batch_size": 8, "displaced_stage": 2, "seconds":seconds, "waves":waves});
-        run_stdin_command(root.path(), "allocate-batches", &body.to_string())
+        run_stdin_command(root.path(), &["allocate-batches"], &body.to_string())
     };
     let batch = |id, size, load, tail_weight| json!({"id":id,"size":size,"load":load,"stage":1,"tail_weight":tail_weight});
     let expected =
@@ -1189,7 +1189,7 @@ fn weighted_seconds_preserves_order_and_reports_the_first_unfunded_weight() {
     use serde_json::{Value, json};
 
     let root = tempfile::tempdir().unwrap();
-    let run = |body: &str| run_stdin_command(root.path(), "allocate-weighted-seconds", body);
+    let run = |body: &str| run_stdin_command(root.path(), &["allocate-weighted-seconds"], body);
     for (seconds, weights, expected) in [
         (7, json!([1, 2, 3]), json!([1, 2, 4])),
         (7, json!([3, 2, 1]), json!([3, 2, 2])),
@@ -1252,9 +1252,78 @@ fn check_result_partition_compares_complete_disjoint_sets_including_empty_groups
             1,
         ),
     ] {
-        let result = run_stdin_command(root.path(), "check-result-partition", input);
+        let result = run_stdin_command(root.path(), &["check-result-partition"], input);
         assert_eq!(result.status.code(), Some(expected_status), "{input}");
         assert!(result.stdout.is_empty());
         assert_eq!(result.stderr.is_empty(), expected_status == 0);
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn named_path_unit_uses_shared_includes_and_its_own_exclusions() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let paths = root.path().join("changes");
+    let run = |unit: &str, rules: &[&str], changed: &[u8]| {
+        std::fs::write(&paths, changed).unwrap();
+        run_stdin_command(
+            root.path(),
+            &["select-path-unit", unit, "changes"],
+            &json!(rules).to_string(),
+        )
+    };
+    let rules = [
+        "[*]",
+        "common",
+        "[build]",
+        "src/*.rs",
+        "!src/generated/*",
+        "docs/?.md",
+        "[report]",
+        "docs/*",
+    ];
+    for (unit, changed, expected) in [
+        ("build", "src/nested/a.rs\0", "true"),
+        ("build", "src/generated/a.rs\0docs/数字.md\0", "false"),
+        ("report", "src/nested/a.rs\0", "false"),
+        ("report", "common\0", "true"),
+        ("build", "docs/数.md\0", "true"),
+        ("build", "src/a\nb.rs\0", "true"),
+        ("build", "", "false"),
+    ] {
+        let output = run(unit, &rules, changed.as_bytes());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
+    for separator in [
+        "\r", "\r\n", "\u{b}", "\u{c}", "\u{1c}", "\u{1d}", "\u{1e}", "\u{85}", "\u{2028}",
+        "\u{2029}",
+    ] {
+        let text = format!("[build]{separator}D5/*.lean\u{1f}");
+        assert_eq!(run("build", &[&text], b"D5/a.lean\0").stdout, b"true");
+    }
+    for changed in [
+        b"bad".as_slice(),
+        b"/absolute\0",
+        b"x/../y\0",
+        b"x//y\0",
+        &[0xff, 0],
+    ] {
+        assert!(!run("build", &rules, changed).status.success());
+    }
+    for invalid in [
+        vec!["[*]", "!shared", "[build]", "*"],
+        vec!["[build]", "*", "[build]", "*"],
+        vec!["[build]", "!x"],
+        vec!["[build]", "[invalid"],
+        vec!["[build]", "a{b}"],
+    ] {
+        assert!(!run("build", &invalid, b"x\0").status.success());
+    }
+    assert!(!run("unknown", &rules, b"x\0").status.success());
 }
