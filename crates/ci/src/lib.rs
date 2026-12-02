@@ -990,7 +990,10 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
         };
         return worktree_manifest::write_worktree_paths(Path::new("."), base, Path::new(output));
     }
-    if args.first().map(String::as_str) == Some("select-path-unit") {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("select-path-unit" | "select-path-units")
+    ) {
         return path_units::dispatch(args);
     }
     if args.first().map(String::as_str) == Some("check-result-partition") {
