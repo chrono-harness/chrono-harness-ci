@@ -315,6 +315,34 @@ pub(crate) fn context_input(bytes: &[u8]) -> Result<Value, String> {
     }
     Ok(ctx)
 }
+/// Match the supplied full context to the fixed native event being prepared.
+#[cfg(not(verus_keep_ghost))]
+pub fn automatic_context(
+    raw: &[u8],
+    event: &str,
+    payload: &Value,
+    endpoints: &Value,
+) -> Result<Value, String> {
+    let ctx = context_input(raw)?;
+    if ctx["base"] != endpoints["base"]
+        || ctx["dev_tip"] != endpoints["base"]
+        || ctx["candidate"] != endpoints["candidate"]
+        || endpoints["initial"] == true
+    {
+        return Err("exact full context disagrees with automatic event endpoints".into());
+    }
+    if event == "pull_request" {
+        let branch = payload["pull_request"]["head"]["ref"]
+            .as_str()
+            .filter(|branch| !branch.is_empty())
+            .ok_or("automatic pull request event has no source branch")?;
+        if ctx["branch_ref"].as_str() != Some(branch) {
+            return Err("exact full context disagrees with pull request source branch".into());
+        }
+    }
+    Ok(ctx)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn executable_pins(root: &Path, config: &str, runner: &str) -> Result<Value, String> {
     let cfg = crate::runtime_session::Session::selected_config(root, runner, config)?;

@@ -677,13 +677,7 @@ fn prepare_scope(
         };
         let raw = fs::read(no_symlink_parents(root, path)?)
             .map_err(|e| format!("missing registered exact full context {path}: {e}"))?;
-        let ctx = super::full::context_input(&raw)?;
-        if ctx["base"] != context["base"]
-            || ctx["candidate"] != context["candidate"]
-            || context["initial"] == true
-        {
-            return Err("exact full context disagrees with automatic event endpoints".into());
-        }
+        let ctx = super::full::automatic_context(&raw, event, payload, &context)?;
         context["full_context"] = json!({"path":path,"sha256":crate::files::sha256(&raw),"semantic_digest":crate::value_digest(&ctx)?});
     }
     Ok(context)
