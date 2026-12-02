@@ -936,6 +936,38 @@ fn aggregate_reads_detector_output_and_unit_results_in_order() {
         validate_statuses(&config, &detection, &needs).unwrap_err(),
         "unit ci: required=false, native_result=failure"
     );
+
+    let mut full = serde_json::to_value(&config).unwrap();
+    full["full_contexts"] = json!({
+        "collection":".chrono-harness/state/collection/full.json",
+        "units":{"ci":".chrono-harness/state/ci/full.json"},
+        "worktree_origin":{"retained_inputs":".chrono-harness/state/inputs/pair.json"}
+    });
+    full["job_gating"]["detector"]["evidence_directory"] = json!(".chrono-harness/state/detect/");
+    let full: Config = serde_json::from_value(full).unwrap();
+    needs["unit_ci"]["result"] = json!("skipped");
+    assert!(
+        validate_statuses(&full, &detection, &needs)
+            .unwrap_err()
+            .contains("detector original binding")
+    );
+    detection.input_original = serde_json::from_value(json!({
+        "path":".chrono-harness/state/detect/native-inputs/manifest.json",
+        "sha256":"b".repeat(64)
+    }))
+    .unwrap();
+    assert!(validate_statuses(&full, &detection, &needs).is_err());
+    needs["detect"]["outputs"]["detection"] = json!(serde_json::to_string(&detection).unwrap());
+    assert!(validate_statuses(&full, &detection, &needs).is_ok());
+    assert!(validate_statuses(&config, &detection, &needs).is_err());
+    detection
+        .input_original
+        .as_mut()
+        .unwrap()
+        .path
+        .push_str(".other");
+    needs["detect"]["outputs"]["detection"] = json!(serde_json::to_string(&detection).unwrap());
+    assert!(validate_statuses(&full, &detection, &needs).is_err());
 }
 
 #[cfg(not(verus_keep_ghost))]

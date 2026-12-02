@@ -542,6 +542,8 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
 pub struct Detection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_observation: Option<crate::full::OriginObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_original: Option<crate::preparation::Original>,
     pub schema: String,
     pub repository: String,
     pub run_id: u64,
@@ -691,6 +693,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     }
     let mut detection = Detection {
         worktree_observation: None,
+        input_original: None,
         schema: "chrono-ci-detection/v2".into(),
         repository: env("GITHUB_REPOSITORY")?,
         run_id: number("GITHUB_RUN_ID")?,
@@ -723,6 +726,10 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         detection.worktree_observation = Some(crate::gather::worktree_observation(
             root, &c, &facts, &detection, &payload,
         )?);
+    }
+    if needs_detector_inputs(&c, &detection) {
+        detection.input_original =
+            Some(crate::native_inputs::capture_detector(root, &c, &context)?);
     }
     let raw = serde_json::to_string(&detection).map_err(|e| e.to_string())?;
     use std::io::Write;
@@ -799,7 +806,39 @@ pub(crate) fn native_detection(
     {
         return Err("invalid detector endpoints".into());
     }
+    detector_input_original(c, &d)?;
     Ok(serde_json::to_value(d).map_err(|e| e.to_string())?)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn needs_detector_inputs(c: &units::Config, d: &Detection) -> bool {
+    crate::native_inputs::detector_captures_inputs(
+        crate::native_inputs::registered_output(c).is_some(),
+        d.required_units.len(),
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn detector_input_original<'a>(
+    c: &units::Config,
+    d: &'a Detection,
+) -> Result<Option<&'a crate::preparation::Original>, String> {
+    match (needs_detector_inputs(c, d), &d.input_original) {
+        (false, None) => Ok(None),
+        (true, Some(original))
+            if c.job_gating
+                .detector
+                .evidence_directory
+                .as_deref()
+                .is_some_and(|directory| {
+                    original.path == crate::native_inputs::detector_manifest_path(directory)
+                })
+                && crate::codec::is_digest(&original.sha256) =>
+        {
+            Ok(Some(original))
+        }
+        _ => Err("E_NATIVE_INPUTS: missing or invalid detector original binding".into()),
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -903,6 +942,7 @@ pub fn validate_statuses(c: &units::Config, d: &Detection, needs: &Value) -> Res
     if observed != *d {
         return Err("aggregate detector outputs disagree with fixed detection".into());
     }
+    detector_input_original(c, d)?;
     for unit in c.units.keys() {
         let required = d.required_units.contains(unit);
         let job = job_id(unit);

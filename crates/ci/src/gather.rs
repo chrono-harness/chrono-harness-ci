@@ -819,16 +819,15 @@ fn parent_units(
     c: &units::Config,
     repository: &str,
     context: &Value,
+    d: &super::gating::Detection,
     transport: &mut Transport<'_>,
 ) -> Result<BTreeMap<String, Value>, String> {
-    let d: super::gating::Detection = serde_json::from_value(context["detection"].clone())
-        .map_err(|e| format!("fixed detection missing: {e}"))?;
     let needs: Value = decode(
         std::env::var(super::gating::NEEDS_ENV)
             .map_err(|_| "aggregate needs missing")?
             .as_bytes(),
     )?;
-    super::gating::validate_statuses(c, &d, &needs)?;
+    super::gating::validate_statuses(c, d, &needs)?;
     if d.repository != repository {
         return Err("detection repository mismatch".into());
     }
@@ -857,7 +856,7 @@ fn parent_units(
         &format!("repos/{repository}/actions/runs/{}", d.run_id),
         false,
     )?;
-    parent_run(&run, repository, &d, c, native.run_attempt)?;
+    parent_run(&run, repository, d, c, native.run_attempt)?;
     let pages = transport.api(
         &format!(
             "repos/{repository}/actions/runs/{}/jobs?filter=all&per_page=100",
@@ -954,6 +953,59 @@ fn parent_units(
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn detector_inputs(
+    c: &units::Config,
+    d: &super::gating::Detection,
+    original: &crate::preparation::Original,
+    download_prefix: &str,
+    limit: u64,
+    transport: &mut Transport<'_>,
+) -> Result<Value, String> {
+    let directory = c
+        .job_gating
+        .detector
+        .evidence_directory
+        .as_deref()
+        .ok_or("detector evidence directory missing")?;
+    let member = original
+        .path
+        .strip_prefix(directory)
+        .ok_or("detector original outside upload directory")?;
+    let (id, attempt, repository) = (d.run_id, d.run_attempt, &d.repository);
+    // A carried detector can appear in a later jobs listing. Its output identifies the upload.
+    let artifact = format!("chrono-detector-evidence-{id}-{attempt}");
+    transport.begin_artifact()?;
+    let pages = transport.api(
+        &format!("repos/{repository}/actions/runs/{id}/artifacts?per_page=100"),
+        true,
+    )?;
+    Transport::artifact_metadata(&pages, id, repository, &artifact, &d.event_head)?;
+    let destination = transport.download(
+        id,
+        repository,
+        &artifact,
+        &format!("{download_prefix}detect/{id}/{attempt}"),
+    )?;
+    let manifest: String = transport.storage.call(json!({
+        "operation":"read-bounded-text", "path":format!("{destination}/{member}"), "limit":limit
+    }))?;
+    let source = super::native_inputs::detector_composition_source(
+        original,
+        &manifest,
+        &json!({
+            "source_directory":directory,"directory":format!("{destination}/")
+        }),
+    )?;
+    transport
+        .acquisition
+        .as_ref()
+        .ok_or("artifact budget missing")?
+        .remaining()?;
+    transport.acquisition = None;
+    Ok(source)
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn inner(
     root: &Path,
     path: &str,
@@ -1004,7 +1056,10 @@ fn inner(
     } else {
         false
     };
-    let completed = parent_units(root, c, repository, &context, transport)?;
+    let d: super::gating::Detection = serde_json::from_value(context["detection"].clone())
+        .map_err(|e| format!("fixed detection missing: {e}"))?;
+    let completed = parent_units(root, c, repository, &context, &d, transport)?;
+    let detector_original = super::gating::detector_input_original(c, &d)?;
     let retained_inputs = super::native_inputs::registered_output(c);
     let report_limit = if retained_inputs.is_some() {
         crate::runtime_session::Session::selected_config(
@@ -1038,6 +1093,16 @@ fn inner(
         transport.downloads = adopted.then(|| path.clone());
         format!("{path}/")
     };
+    if let Some(original) = detector_original {
+        sources.push(detector_inputs(
+            c,
+            &d,
+            original,
+            &download_prefix,
+            report_limit,
+            transport,
+        )?);
+    }
     // Parent jobs share a completed artifact inventory and immutable workflow
     // revision. Reuse those observations only within this one acquisition.
     let mut parent_artifacts = None;
@@ -1220,8 +1285,6 @@ fn inner(
         identities.push(json!({"unit":unit,"run":id,"attempt":attempt,"conclusion":run["conclusion"],"job_id":run["unit_job_id"],"workflow_source_revision":revision,"workflow_sha256":sha256(&source)}));
     }
     if !identities.is_empty() {
-        let d: super::gating::Detection =
-            serde_json::from_value(context["detection"].clone()).map_err(|e| e.to_string())?;
         let fresh = transport.api(
             &format!("repos/{repository}/actions/runs/{}", d.run_id),
             false,
