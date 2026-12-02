@@ -191,8 +191,13 @@ pub fn run_budget(args: &[std::ffi::OsString]) -> Result<u8, String> {
     };
     save(0.0).map_err(|e| e.to_string())?;
     let started = Instant::now();
+    let timer = if cfg!(target_os = "macos") {
+        "gtimeout"
+    } else {
+        "timeout"
+    };
     let status = child_status(
-        Command::new("timeout")
+        Command::new(timer)
             .arg("--kill-after=5s")
             .arg(format!("{remaining}s"))
             .arg(program)
