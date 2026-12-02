@@ -331,14 +331,13 @@ pub fn automatic_context(
     {
         return Err("exact full context disagrees with automatic event endpoints".into());
     }
-    if event == "pull_request" {
-        let branch = payload["pull_request"]["head"]["ref"]
-            .as_str()
-            .filter(|branch| !branch.is_empty())
-            .ok_or("automatic pull request event has no source branch")?;
-        if ctx["branch_ref"].as_str() != Some(branch) {
-            return Err("exact full context disagrees with pull request source branch".into());
-        }
+    if event == "pull_request"
+        && !crate::verified_literals::pull_source_matches(
+            payload["pull_request"]["head"]["ref"].as_str(),
+            ctx["branch_ref"].as_str(),
+        )
+    {
+        return Err("exact full context disagrees with pull request source branch".into());
     }
     Ok(ctx)
 }

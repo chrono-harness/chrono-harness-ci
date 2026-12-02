@@ -50,6 +50,14 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn native_pull_source_identity() {
+    let same = policy::pull_source_matches(Some("integration/source"), Some("integration/source"));
+    let other = policy::pull_source_matches(Some("integration/source"), Some("integration/other"));
+    let missing = policy::pull_source_matches(None, None);
+    let empty = policy::pull_source_matches(Some(""), Some(""));
+    assert(same && !other && !missing && !empty);
+}
+
 fn budget_boundaries(cap: u64)
     requires cap < 0x7ff0_0000_0000_0000u64,
 {
@@ -1889,4 +1897,50 @@ fn sibling_files_follow_registered_patterns_and_deduplicate_projects() {
     );
     assert_eq!(rejected.status.code(), Some(2));
     assert!(rejected.stdout.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn automatic_full_context_uses_the_event_source_branch_and_range() {
+    use chrono_ci::full::automatic_context;
+    use serde_json::json;
+
+    let base = "2".repeat(40);
+    let candidate = "4".repeat(40);
+    let endpoints = json!({"base":base, "candidate":candidate, "initial":false});
+    let pull = json!({"pull_request":{"head":{"ref":"integration/135-source"}}});
+    let mut context = json!({
+        "schema_version":2, "run_kind":"integration", "base":base,
+        "candidate":candidate, "dev_tip":base, "branch_ref":"integration/135-source"
+    });
+    let check = |event: &str,
+                 payload: &serde_json::Value,
+                 endpoints: &serde_json::Value,
+                 context: &serde_json::Value| {
+        automatic_context(
+            &serde_json::to_vec(context).unwrap(),
+            event,
+            payload,
+            endpoints,
+        )
+    };
+    assert_eq!(
+        check("pull_request", &pull, &endpoints, &context).unwrap(),
+        context
+    );
+    context["branch_ref"] = json!("integration/elsewhere");
+    assert!(check("pull_request", &pull, &endpoints, &context).is_err());
+    assert!(check("pull_request", &json!({}), &endpoints, &context).is_err());
+
+    // A landed push names the target, while the check context names its source.
+    let push = json!({"ref":"refs/heads/dev"});
+    assert_eq!(check("push", &push, &endpoints, &context).unwrap(), context);
+    for key in ["base", "dev_tip", "candidate"] {
+        let mut mismatched = context.clone();
+        mismatched[key] = json!("9".repeat(40));
+        assert!(check("push", &push, &endpoints, &mismatched).is_err());
+    }
+    let mut initial = endpoints.clone();
+    initial["initial"] = json!(true);
+    assert!(check("push", &push, &initial, &context).is_err());
 }
