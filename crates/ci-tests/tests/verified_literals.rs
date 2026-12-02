@@ -64,12 +64,20 @@ fn native_pull_source_identity() {
 }
 
 fn worktree_history_admission() {
-    proof { reveal_strlit("ahead"); reveal_strlit("identical"); reveal_strlit("diverged"); reveal_strlit("base"); reveal_strlit("other"); }
+    proof {
+        reveal_strlit("ahead"); reveal_strlit("identical"); reveal_strlit("diverged");
+        reveal_strlit("base"); reveal_strlit("other");
+        assert("base"@[0] != "other"@[0]);
+        assert("diverged"@[0] != "ahead"@[0] && "diverged"@[0] != "identical"@[0]);
+    }
     let ahead = policy::worktree_ancestor("base",Some("base"),Some("base"),Some("ahead"));
     let same = policy::worktree_ancestor("base",Some("base"),Some("base"),Some("identical"));
     let other = policy::worktree_ancestor("base",Some("base"),Some("other"),Some("ahead"));
     let diverged = policy::worktree_ancestor("base",Some("base"),Some("base"),Some("diverged"));
-    assert(ahead && same && !other && !diverged);
+    assert(ahead);
+    assert(same);
+    assert(!other);
+    assert(!diverged);
 }
 
 fn budget_boundaries(cap: u64)
