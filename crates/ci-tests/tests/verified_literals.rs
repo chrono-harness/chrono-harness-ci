@@ -212,6 +212,16 @@ fn a_different_checkout_cannot_enter_the_selected_job(expected: &str, actual: &s
 }
 
 #[cfg(verus_keep_ghost)]
+fn source_replay_cannot_replace_a_pin_or_a_required_current_profile(historical: bool) {
+    let pinned = policy::selected_checkout::source_tool_pinned(true, historical);
+    let required = policy::selected_checkout::source_tool_pinned(false, false);
+    let replay = policy::selected_checkout::source_tool_pinned(false, true);
+    assert(pinned == Some(true));
+    assert(required.is_none());
+    assert(replay == Some(false));
+}
+
+#[cfg(verus_keep_ghost)]
 fn skipped_selected_job_rejects_the_aggregate(rows: &[(Option<bool>, u8, bool)], index: usize)
     requires index < rows.len(), rows@[index as int].0 == Some(true), rows@[index as int].1 == 2,
 {
@@ -1527,6 +1537,75 @@ fn shared_allowance_reserves_before_start_and_keeps_child_status() {
         assert!(run("exit 0").is_err());
         assert_eq!(fs::read_to_string(&budget).unwrap(), invalid);
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn source_tool_route_uses_the_selected_checkout_and_declared_replay() {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("pin.toml");
+    let head = "1".repeat(40);
+    let older = "2".repeat(40);
+    let mock = root.path().join("git");
+    fs::write(
+        &mock,
+        r#"#!/bin/sh
+case "$*" in
+    "rev-parse --verify HEAD^{commit}") echo "$OBSERVED_HEAD" ;;
+    "--literal-pathspecs ls-tree -z --full-tree --format=%(objectmode) $OBSERVED_HEAD -- pin.toml")
+        case "$ENTRY" in
+            error) exit 1 ;;
+            absent) ;;
+            *) printf '%s\0' "$ENTRY" ;;
+        esac ;;
+    *) exit 70 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut search = vec![root.path().to_owned()];
+    search.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let path = std::env::join_paths(search).unwrap();
+    let call = |mode: &str, value: &str, entry: &str, status: i32, expected: &str| {
+        let result = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.path())
+            .args(["source-tool-route", "pin.toml", mode, value])
+            .env("PATH", &path)
+            .env("OBSERVED_HEAD", &head)
+            .env("ENTRY", entry)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(status),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.stdout, expected.as_bytes());
+    };
+
+    call("--controller", &head, "absent", 2, "");
+    call("--controller", &older, "absent", 0, "route=historical\n");
+    call("--exact", "true", "absent", 0, "route=historical\n");
+    call("--exact", "false", "absent", 2, "");
+    call("--exact", "true", "100644", 2, "");
+    call("--exact", "true", "error", 2, "");
+    call("--exact", "yes", "absent", 2, "");
+    call("--controller", "invalid", "absent", 2, "");
+
+    fs::write(&profile, "").unwrap();
+    call("--controller", &head, "100644", 0, "route=pinned\n");
+    call("--controller", &older, "100755", 0, "route=pinned\n");
+    call("--exact", "true", "absent", 2, "");
+    call("--exact", "false", "040000", 2, "");
+    fs::remove_file(&profile).unwrap();
+    std::os::unix::fs::symlink("missing", &profile).unwrap();
+    call("--exact", "true", "absent", 2, "");
 }
 
 #[cfg(not(verus_keep_ghost))]

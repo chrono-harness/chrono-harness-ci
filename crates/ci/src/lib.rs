@@ -990,6 +990,9 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
         }
         return artifact_source::run(parent);
     }
+    if args.first().is_some_and(|arg| arg == "source-tool-route") {
+        return selected_checkout::source_tool(args);
+    }
     if matches!(
         args.first().map(String::as_str),
         Some(

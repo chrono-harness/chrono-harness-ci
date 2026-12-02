@@ -68,6 +68,7 @@ fn work(
                     arg.to_str(),
                     Some(
                         "sibling-files"
+                            | "source-tool-route"
                             | "worktree-paths"
                             | "isolate-required-job"
                             | "isolate-detected-job"

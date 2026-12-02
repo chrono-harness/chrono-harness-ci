@@ -35,6 +35,16 @@ pub fn agrees_with_detected_push(before: &str, expected: &str) -> (ok: bool)
         && (<&str>::exec_eq(before, expected) || <&str>::exec_eq(before, "0000000000000000000000000000000000000000"))
 }
 
+/// A missing pin can delegate to the source command only on an eligible replay.
+pub fn source_tool_pinned(present: bool, historical: bool) -> (route: Option<bool>)
+    ensures
+        (route == Some(true)) == present,
+        (route == Some(false)) == (!present && historical),
+        route.is_none() == (!present && !historical),
+{
+    if present { Some(true) } else if historical { Some(false) } else { None }
+}
+
 /// A publication probe with no comparable base must take the conservative route.
 pub fn optional_hit(observation: Option<bool>) -> (hit: bool)
     ensures hit == (observation != Some(false)),
@@ -45,7 +55,7 @@ pub fn optional_hit(observation: Option<bool>) -> (hit: bool)
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::dispatch;
+pub(crate) use native::{dispatch, source_tool};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use std::fs;
@@ -55,6 +65,7 @@ mod native {
 
     use super::{
         agrees_with_detected_push, github_checkout_matches, github_push_before, optional_hit,
+        source_tool_pinned,
     };
     use crate::event_git::{git_text as git, pull_request_base};
     use crate::path_units::{PathScope, selects_path};
@@ -276,6 +287,55 @@ done
             git(root, &["update-ref", "--no-deref", "-d", reference])?;
         }
         Ok(format!("hit={hit}\nbase={base}\n"))
+    }
+
+    pub(crate) fn source_tool(args: &[String]) -> Result<String, String> {
+        let [_, profile, mode, value] = args else {
+            return Err(
+                "usage: source-tool-route PROFILE --controller SHA | --exact true|false".into(),
+            );
+        };
+        let root = Path::new(".");
+        let path = crate::files::no_symlink_parents(root, profile)?;
+        let head = git(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        let head = head.trim_end();
+        if !crate::verified_literals::full_oid(head) {
+            return Err("expected a full checkout commit".into());
+        }
+        let historical = match (mode.as_str(), value.as_str()) {
+            ("--controller", sha) if crate::verified_literals::full_oid(sha) => head != sha,
+            ("--exact", "true") => true,
+            ("--exact", "false") => false,
+            _ => return Err("expected --controller SHA or --exact true|false".into()),
+        };
+        let mode = git(
+            root,
+            &[
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                "--format=%(objectmode)",
+                head,
+                "--",
+                profile,
+            ],
+        )?;
+        let present = match fs::metadata(&path) {
+            Ok(info) if info.is_file() && matches!(mode.as_str(), "100644\0" | "100755\0") => true,
+            Err(error) if error.kind() == ErrorKind::NotFound && mode.is_empty() => false,
+            Err(error) => return Err(format!("read source profile {profile}: {error}")),
+            Ok(_) => {
+                return Err(format!(
+                    "expected a tracked regular source profile: {profile}"
+                ));
+            }
+        };
+        match source_tool_pinned(present, historical) {
+            Some(true) => Ok("route=pinned\n".into()),
+            Some(false) => Ok("route=historical\n".into()),
+            None => Err(format!("source requires missing tool profile: {profile}")),
+        }
     }
 
     pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
