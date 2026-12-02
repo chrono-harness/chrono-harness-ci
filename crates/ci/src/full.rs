@@ -315,6 +315,126 @@ pub(crate) fn context_input(bytes: &[u8]) -> Result<Value, String> {
     }
     Ok(ctx)
 }
+/// Portable branch facts produced by a checked local worktree. A CI attempt owns
+/// its endpoints, clock, retained files and integration evidence independently.
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeOrigin {
+    pub branch_ref: String,
+    pub branch_started_at: String,
+    pub fork_point: String,
+    pub source_head: String,
+    pub run_kind: String,
+    pub source_context_sha256: String,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl WorktreeOrigin {
+    fn validate(&self) -> Result<(), String> {
+        if !full_oid(&self.fork_point)
+            || !full_oid(&self.source_head)
+            || !matches!(self.run_kind.as_str(), "integration" | "delivery")
+            || self.branch_ref.is_empty()
+            || self.branch_started_at.is_empty()
+            || self.branch_ref.chars().any(char::is_control)
+            || self.branch_started_at.chars().any(char::is_control)
+            || !crate::codec::is_digest(&self.source_context_sha256)
+        {
+            return Err("invalid portable worktree origin".into());
+        }
+        Ok(())
+    }
+
+    const PREFIX: &'static str = "<!-- chrono-ci-worktree-origin/v1 ";
+
+    pub fn pull_request_line(&self) -> Result<String, String> {
+        self.validate()?;
+        let encoded = serde_json::to_string(self)
+            .map_err(|error| error.to_string())?
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e");
+        Ok(format!("{}{encoded} -->", Self::PREFIX))
+    }
+
+    pub fn from_pull_request(body: &str) -> Result<Self, String> {
+        // The first unquoted line is the machine header. An example inside a
+        // Markdown fence or quotation cannot become the source of a CI round.
+        let mut lines = body.lines();
+        let value = lines
+            .next()
+            .and_then(|line| line.strip_prefix(Self::PREFIX))
+            .ok_or("pull request lacks a leading worktree origin")?;
+        if lines
+            .next()
+            .is_some_and(|line| line.starts_with(Self::PREFIX))
+        {
+            return Err("pull request contains multiple worktree origin headers".into());
+        }
+        let raw = value
+            .strip_suffix(" -->")
+            .ok_or("truncated pull request origin")?;
+        let origin: Self = decode(raw.as_bytes())?;
+        origin.validate()?;
+        Ok(origin)
+    }
+
+    pub fn from_context(raw: &[u8]) -> Result<Self, String> {
+        let ctx = context_input(raw)?;
+        let field = |name: &str| {
+            ctx[name]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("local worktree context lacks {name}"))
+        };
+        let origin = Self {
+            branch_ref: field("branch_ref")?,
+            branch_started_at: field("branch_started_at")?,
+            fork_point: field("fork_point")?,
+            source_head: field("candidate")?,
+            run_kind: field("run_kind")?,
+            source_context_sha256: sha256(raw),
+        };
+        origin.validate()?;
+        Ok(origin)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginObservation {
+    pub origin: WorktreeOrigin,
+    pub observed_at: String,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl OriginObservation {
+    pub fn context(
+        &self,
+        base: &str,
+        candidate: &str,
+        inputs: &units::NativeOriginInputs,
+    ) -> Result<Value, String> {
+        self.origin.validate()?;
+        if !full_oid(base) || !full_oid(candidate) || self.observed_at.is_empty() {
+            return Err(
+                "automatic worktree context requires fixed endpoints and observation".into(),
+            );
+        }
+        if self.origin.run_kind == "delivery" && inputs.integration_evidence.is_none() {
+            return Err("delivery requires registered integration evidence".into());
+        }
+        Ok(json!({
+            "schema_version":2, "base":base, "candidate":candidate, "dev_tip":base,
+            "branch_ref":self.origin.branch_ref, "fork_point":self.origin.fork_point,
+            "branch_started_at":self.origin.branch_started_at, "observed_at":self.observed_at,
+            "run_kind":self.origin.run_kind, "operation":"validate.delta",
+            "retained_inputs":inputs.retained_inputs, "integration_evidence":inputs.integration_evidence
+        }))
+    }
+}
+
 /// Match the supplied full context to the fixed native event being prepared.
 #[cfg(not(verus_keep_ghost))]
 pub fn automatic_context(

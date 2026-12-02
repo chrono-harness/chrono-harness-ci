@@ -18,6 +18,8 @@
 
 需要在 detector 的启动步骤读取 Actions 原始产物时，宿主可登记 `job_gating.detector.bootstrap_github_token: true`。生成的步骤通过 `GH_TOKEN` 接收该工作流已有的只读凭据，默认不传递。
 
+完整判官宿主可在 `full_contexts.worktree_origin` 登记 `retained_inputs` 和交付时使用的 `integration_evidence` 路径，同时在 `job_gating.detector.evidence_directory` 登记上传目录。在带有实际本地工作树上下文的分支上，`chrono-ci worktree-origin --context .chrono-harness/state/local/context.json` 输出可放到 PR 正文首行的来源记录。它保留工作树分支、起点、出生时间、角色和来源摘要。各 GitHub 作业从本次 detector 取得统一观察时间，读取自己登记的输入路径。普通合并推送从原 PR 检查的 detector 产物恢复来源。两父关系不符、产物已过期或来源冲突时，报错和 GitHub 命令回执写在 detector 的上传目录。
+
 ## 共享计算预算
 
 `chrono-ci run-budget FILE MAX_SECONDS ACTIVE_ENV [--shell-status] -- PROGRAM [ARG...]` 在持有余额文件锁期间执行命令，以单调时钟扣减秒数。子进程继承标准输入、输出和错误流。它的环境变量 `ACTIVE_ENV` 取值为 `1`，嵌套调用由外层计时。GNU Coreutils 负责按时终止进程组。Linux 使用 `timeout`，macOS 使用 `brew install coreutils` 提供的 `gtimeout`。需要按 shell 状态分类时传入 `--shell-status`。例如，子进程被 SIGTERM 终止时返回 143。默认模式保留原始进程返回值的低八位，同一信号返回 241。
