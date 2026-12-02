@@ -30,7 +30,7 @@ coverage_failure() {
 # Read the exact library selected by Cargo in the build of the tested executable.
 stem=$(chrono-host-bootstrap select-native-cargo-library "$(pwd -P)/$product" "$scratch/build.jsonl") ||
   coverage_failure "native library was not identified"
-chrono-host-bootstrap check-compiler-sources native "$stem" src/actions_lock.rs src/units.rs src/migrate.rs src/check_inputs.rs src/codec.rs src/files.rs src/verified_literals.rs src/cache.rs src/downloads.rs src/gating.rs \
+chrono-host-bootstrap check-compiler-sources native "$stem" src/actions_lock.rs src/units.rs src/migrate.rs src/check_inputs.rs src/native_inputs.rs src/codec.rs src/files.rs src/verified_literals.rs src/cache.rs src/downloads.rs src/gating.rs \
   src/branch_creation.rs src/allocation.rs src/path_units.rs src/budget.rs src/incremental_receipts.rs src/scoped.rs src/selected_checkout.rs src/selected_jobs.rs src/input_siblings.rs src/worktree_manifest.rs src/release.rs src/lib.rs src/startup.rs src/verified_download.rs \
   src/verified_inventory.rs src/inventory.rs src/full.rs src/cache_action.rs src/artifact_source.rs src/gather.rs src/observed.rs src/requirements.rs src/runtime_session.rs src/storage.rs src/initial.rs src/preparation.rs src/event_git.rs ||
   coverage_failure "native library differs from required sources"

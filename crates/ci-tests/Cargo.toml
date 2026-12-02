@@ -47,3 +47,8 @@ path = "tests/actions_lock.rs"
 [[test]]
 name = "verified_literals"
 path = "tests/verified_literals.rs"
+
+[[test]]
+name = "native_inputs"
+path = "tests/native_inputs.rs"
+harness = false

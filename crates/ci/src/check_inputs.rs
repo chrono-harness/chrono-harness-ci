@@ -40,6 +40,18 @@ pub fn bounded_request(bytes: usize) -> (valid: bool)
     bytes <= REQUEST_LIMIT
 }
 
+pub fn native_collection_has_sources(selected: usize) -> (available: bool)
+    ensures available == (selected > 0),
+{
+    selected > 0
+}
+
+pub fn baseline_capture_scope(unit: &str, registered: bool) -> (scope: Option<&str>)
+    ensures scope == if registered { Some(unit) } else { None },
+{
+    if registered { Some(unit) } else { None }
+}
+
 // Only an absolute supplied path may be observed against the current directory.
 pub fn source_root<F>(absolute: bool, compare: F) -> (out: Result<bool, String>)
     where F: FnOnce() -> Result<bool, String>,
@@ -360,6 +372,19 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 &w.context_path,
                 &serde_json::to_vec_pretty(&evidence).map_err(|e| e.to_string())?,
             )?;
+            if crate::native_inputs::registered_output(&c).is_some() {
+                match &req.selection {
+                    Selection::Unit { unit } => {
+                        crate::native_inputs::capture_unit(root, &c, unit, &evidence)?;
+                    }
+                    Selection::Collect => {}
+                    Selection::All => {
+                        return Err(
+                            "native retained inputs require a unit or collection scope".into()
+                        );
+                    }
+                }
+            }
             if matches!(req.selection, Selection::Collect) {
                 let repository = named_env(&opts, "--repository-env")?;
                 let gathered = super::gather::gather(root, path, &c, &repository)?;
@@ -376,6 +401,13 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 retained_originals.verify(&o)?;
                 evidence["manifest"] = json!(o);
                 originals.push(o);
+                if let Some(composition) = gathered["result"].get("input_composition") {
+                    let o: prepared::Original =
+                        serde_json::from_value(composition.clone()).map_err(|e| e.to_string())?;
+                    retained_originals.verify(&o)?;
+                    evidence["input_composition"] = json!(o);
+                    originals.push(o);
+                }
             }
             let context_raw =
                 fs::read(no_symlink_parents(root, &w.context_path)?).map_err(|e| e.to_string())?;

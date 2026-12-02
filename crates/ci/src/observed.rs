@@ -76,6 +76,7 @@ pub(crate) struct Observation {
     pub sha256: String,
     pub environment_digest: String,
     pub exit_code: i32,
+    pub exit_signal: Option<i32>,
     pub failure: Option<String>,
     pub stdout_complete: bool,
     pub stderr_complete: bool,

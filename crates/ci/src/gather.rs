@@ -1005,6 +1005,19 @@ fn inner(
         false
     };
     let completed = parent_units(root, c, repository, &context, transport)?;
+    let retained_inputs = super::native_inputs::registered_output(c);
+    let report_limit = if retained_inputs.is_some() {
+        crate::runtime_session::Session::selected_config(
+            root,
+            &c.collection.runner,
+            &c.collection.check_config,
+        )?["execution_units"]["collection_limits"]["report_bytes"]
+            .as_u64()
+            .ok_or("full report bound missing")?
+    } else {
+        0
+    };
+    let mut sources = Vec::new();
     let mut reports = vec![];
     let mut identities = vec![];
     let download_prefix = {
@@ -1172,6 +1185,28 @@ fn inner(
             {
                 return Err("full unit context/seven-judge binding differs from collection".into());
             }
+            if let Some(pair_path) = retained_inputs {
+                let raw: String = transport.storage.call(json!({
+                    "operation":"read-bounded-text", "path":report_path, "limit":report_limit
+                }))?;
+                if !original_field(
+                    run["production"]["report_sha256"].as_str(),
+                    &sha256(raw.as_bytes()),
+                ) {
+                    return Err(format!(
+                        "unit {unit} report changed during input acquisition"
+                    ));
+                }
+                let report: Value = decode(raw.as_bytes())?;
+                sources.push(
+                    super::native_inputs::composition_source(
+                        pair_path,
+                        &report,
+                        &input["artifacts"],
+                    )
+                    .map_err(|error| format!("unit {unit}: {error}"))?,
+                );
+            }
         }
         if input["artifacts"].is_null() {
             input.as_object_mut().unwrap().remove("artifacts");
@@ -1213,6 +1248,9 @@ fn inner(
             json!(identities)
         ));
     }
+    let input_composition = retained_inputs
+        .map(|_| super::native_inputs::compose_collection(root, c, &context, sources))
+        .transpose()?;
     let manifest = json!({"schema":if c.schema==units::FULL_SCHEMA {"chrono-full-collection/v1"}else{"chrono-ci-collection/v1"},"reports":reports});
     let manifest_path = no_symlink_parents(root, &c.gather.manifest_path)?;
     write_file(
@@ -1227,9 +1265,11 @@ fn inner(
         &fs::read(&manifest_path).map_err(|e| e.to_string())?
     )?);
     retained.close()?;
-    Ok(
-        json!({"status":"gathered-unjudged","base":context["base"],"candidate":candidate,"units":identities,"manifest_path":c.gather.manifest_path,"manifest_sha256":file_identity(&manifest_path)?.0,"manifest_original":manifest_original}),
-    )
+    let mut result = json!({"status":"gathered-unjudged","base":context["base"],"candidate":candidate,"units":identities,"manifest_path":c.gather.manifest_path,"manifest_sha256":file_identity(&manifest_path)?.0,"manifest_original":manifest_original});
+    if let Some(composition) = input_composition {
+        result["input_composition"] = json!(composition);
+    }
+    Ok(result)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1275,7 +1315,9 @@ pub(super) fn gather(
     transport.storage.publication::<()>(
         json!({"kind":"settle","slot":c.gather.report_path,"path":gather_original}),
     )?;
-    result?;
+    if let Err(error) = result {
+        return Err(format!("{error}; original gather: {gather_original}"));
+    }
     storage_result?;
     Ok(serde_json::to_string(&report).map_err(|e| e.to_string())? + "\n")
 }

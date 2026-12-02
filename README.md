@@ -20,6 +20,10 @@
 
 完整判官宿主可在 `full_contexts.worktree_origin` 登记 `retained_inputs` 和交付时使用的 `integration_evidence` 路径，同时在 `job_gating.detector.evidence_directory` 登记上传目录。在带有实际本地工作树上下文的分支上，`chrono-ci worktree-origin --context .chrono-harness/state/local/context.json` 输出可放到 PR 正文首行的来源记录。它保留工作树分支、起点、出生时间、角色和来源摘要。各 GitHub 作业从本次 detector 取得统一观察时间，读取自己登记的输入路径。普通合并推送从原 PR 检查的 detector 产物恢复来源。两父关系不符、产物已过期或来源冲突时，报错和 GitHub 命令回执写在 detector 的上传目录。
 
+原生单元的 `check --unit` 用当前安装的 `chrono-inputs` 对固定候选执行带单元的 `capture`，在独立检出的固定基线采集原件，再用 `pair` 写入登记路径。基线已登记同名单元时沿用其范围。首次迁移没有同名单元时采集基线自身的声明。若当前安装无法满足基线的摘要或其他声明，采集返回原错误。首迁移的两个提交均须包含可读取的输入配置。用同一份登记引导安装当前工具，基线临时检出仅用于读取。
+
+`check --collect` 从同一次父运行的已核对单元原报告取 pair 和 blob 映射，调用 `chrono-inputs compose` 并保留来源清单与回执。集合和单元需要一致的业务环境。将 `CHRONO_CI_NEEDS`、`GITHUB_JOB` 和 attempt 等作业传输信息放在 `canonical_check.inputs.inherit_environment`，凭据仍按宿主保管声明传递。引导须把固定的 `chrono-inputs` 及其当前依赖放进 PATH。当前集成使用尚未采用输入保留策略的 runner 状态路径。没有选中单元时汇总会报告缺少端点原件。此类宿主需要另行登记提供两个端点原件的生产者。原子节、进程状态和传输地址位于作业上传目录。
+
 ## 共享计算预算
 
 `chrono-ci run-budget FILE MAX_SECONDS ACTIVE_ENV [--shell-status] -- PROGRAM [ARG...]` 在持有余额文件锁期间执行命令，以单调时钟扣减秒数。子进程继承标准输入、输出和错误流。它的环境变量 `ACTIVE_ENV` 取值为 `1`，嵌套调用由外层计时。GNU Coreutils 负责按时终止进程组。Linux 使用 `timeout`，macOS 使用 `brew install coreutils` 提供的 `gtimeout`。需要按 shell 状态分类时传入 `--shell-status`。例如，子进程被 SIGTERM 终止时返回 143。默认模式保留原始进程返回值的低八位，同一信号返回 241。
