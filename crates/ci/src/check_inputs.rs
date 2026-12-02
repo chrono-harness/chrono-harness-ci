@@ -40,18 +40,6 @@ pub fn bounded_request(bytes: usize) -> (valid: bool)
     bytes <= REQUEST_LIMIT
 }
 
-pub fn native_collection_has_sources(selected: usize) -> (available: bool)
-    ensures available == (selected > 0),
-{
-    selected > 0
-}
-
-pub fn baseline_capture_scope(unit: &str, registered: bool) -> (scope: Option<&str>)
-    ensures scope == if registered { Some(unit) } else { None },
-{
-    if registered { Some(unit) } else { None }
-}
-
 // Only an absolute supplied path may be observed against the current directory.
 pub fn source_root<F>(absolute: bool, compare: F) -> (out: Result<bool, String>)
     where F: FnOnce() -> Result<bool, String>,

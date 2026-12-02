@@ -1,4 +1,7 @@
 #[cfg(verus_keep_ghost)]
+mod native_inputs;
+
+#[cfg(verus_keep_ghost)]
 #[path = "fixtures/mock_diagnostics.rs"]
 mod mock_diagnostics;
 
@@ -49,15 +52,6 @@ use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 verus! {
-
-fn native_retained_inputs_scope() {
-    let registered = policy::check_inputs::baseline_capture_scope("setup", true);
-    let migration = policy::check_inputs::baseline_capture_scope("setup", false);
-    assert(registered.is_some() && migration.is_none());
-    let missing = policy::check_inputs::native_collection_has_sources(0);
-    let ready = policy::check_inputs::native_collection_has_sources(1);
-    assert(!missing && ready);
-}
 
 fn native_pull_source_identity() {
     proof {
