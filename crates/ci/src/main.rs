@@ -67,7 +67,8 @@ fn work(
                 matches!(
                     arg.to_str(),
                     Some(
-                        "worktree-paths"
+                        "sibling-files"
+                            | "worktree-paths"
                             | "isolate-required-job"
                             | "isolate-detected-job"
                             | "isolate-selected-job"
