@@ -193,3 +193,55 @@ fn native_check_inputs_admits_paired_workflow_arguments_and_bounded_requests() {
     padded.push(b' ');
     check(&args, &padded, "check input request exceeds bound");
 }
+
+#[test]
+fn selected_job_results_require_matching_outputs_and_exhaustive_selection() {
+    use serde_json::json;
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let policy = json!({"detector":"route","identity_output":"task","excluded":["separate"],
+        "prerequisites":{"prepare":{"unit":"build","outputs":{"ready":"yes","next":"true"}}}});
+    let needs = json!({"route":{"result":"success"},"separate":{"result":"failure"},
+        "prepare":{"result":"success","outputs":{"ready":"yes","next":"true"}},
+        "build":{"result":"success","outputs":{"task":"build"}}});
+    let check = |jobs: &str, selected: &str, code| {
+        let result = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(tmp.path())
+            .arg("check-selected-jobs")
+            .env("CHRONO_JOB_POLICY", policy.to_string())
+            .env("CHRONO_CI_NEEDS", jobs)
+            .env("CHRONO_UNIT_SELECTION", selected)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(code), "{result:?}");
+    };
+    let selected = r#"{"build":true}"#;
+    check(&needs.to_string(), selected, 0);
+    for (field, value) in [
+        ("/build/outputs/task", json!("wrong")),
+        ("/prepare/outputs/ready", json!(true)),
+        ("/prepare/outputs/next", json!(false)),
+        ("/build/result", json!("skipped")),
+        ("/prepare/result", json!("skipped")),
+    ] {
+        let mut wrong = needs.clone();
+        *wrong.pointer_mut(field).unwrap() = value;
+        check(&wrong.to_string(), selected, 1);
+    }
+    check(&needs.to_string(), r#"{"build":false}"#, 1);
+    let mut missed = needs.clone();
+    missed["build"] = json!({"result":"skipped"});
+    missed["prepare"] = json!({"result":"skipped"});
+    check(&missed.to_string(), r#"{"build":false}"#, 0);
+    missed.as_object_mut().unwrap().remove("build");
+    check(&missed.to_string(), r#"{"build":false}"#, 1);
+    check(&needs.to_string(), r#"{"extra":true}"#, 1);
+    check(&needs.to_string(), r#"{"build":"true"}"#, 2);
+    check(&needs.to_string(), r#"{"build":true,"build":false}"#, 2);
+    let mut red = needs.clone();
+    red["route"]["result"] = json!("failure");
+    check(&red.to_string(), "invalid after failed detection", 1);
+    red["build"]["result"] = json!("invalid");
+    check(&red.to_string(), selected, 2);
+}
