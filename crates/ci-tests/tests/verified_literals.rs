@@ -1451,6 +1451,7 @@ fn shared_allowance_reserves_before_start_and_keeps_child_status() {
     lock.try_lock().unwrap();
     assert!(run("exit 0").is_err());
     assert_eq!(fs::read_to_string(&budget).unwrap(), "10.25");
+    lock.unlock().unwrap();
     drop(lock);
     assert_eq!(
         run(r#"test "$CHRONO_CI_TEST_NESTED_OWNER" = 1 && test "$(cat "$1")" = 0 && exit 9"#)
