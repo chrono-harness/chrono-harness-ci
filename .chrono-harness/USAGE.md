@@ -25,3 +25,8 @@
 启用了 GitHub 工作流依赖锁的宿主可以使用显式 `$/`，例如 `{"detect":"$/.chrono-harness/ci/fixed-components"}`。生成器输出同仓 Action 引用，`gh actions-lock` 会读取复合 Action 并登记其内部的远端依赖。修改组件引用后，用宿主的锁更新入口更新锁文件，然后运行同一个工作流生成和验证命令。
 
 本仓的检测器、原生验证单元和汇总在同一目录登记 `chrono-ci`、`chrono-host-bootstrap` 和 `chrono-harness`。各 Action 校验运行平台对应的发行摘要，安装脚本将其输出链接到各作业共用的工具入口。本地运行读取固定的 mise 配方。三个组件各有独立的 Dependabot 更新组。
+
+
+## GitHub Actions 已选作业的检出
+
+在独占的一次性检出中执行 `chrono-ci isolate-selected-job EVENT CANDIDATE EVENT_REVISION`。参数依次为事件名、GitHub 的检出提交和事件修订。PR 传入触发它的 head，push 传入 before，其他事件传空字符串。命令核对 HEAD 和 PR 合并提交的两个父提交，移除所有 remote 及遗留的远端跟踪引用，然后向标准输出写入 GitHub 步骤输出 `hit` 和 `base`。PR 与第一父提交之间有文件变化时 `hit=true`，`base` 是第一父提交。push 和其他事件返回 `hit=true` 和空 `base`。事件身份、Git 或清理失败时退出 2，标准输出为空。
