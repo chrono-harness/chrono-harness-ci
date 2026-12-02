@@ -27,6 +27,7 @@ sha1 = "0.11"
 sha2 = "0.11"
 tempfile = "3"
 verus_builtin_macros = "=0.0.0-2026-04-20-1748"
+glob = "0.3"
 
 [profile.dev]
 opt-level = 1

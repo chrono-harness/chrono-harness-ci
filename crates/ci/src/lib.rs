@@ -86,6 +86,8 @@ mod codec;
 #[cfg(not(verus_keep_ghost))]
 mod incremental_receipts;
 #[cfg(not(verus_keep_ghost))]
+mod input_siblings;
+#[cfg(not(verus_keep_ghost))]
 mod path_units;
 #[cfg(not(verus_keep_ghost))]
 mod scoped;
@@ -983,6 +985,15 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
         )
     ) {
         return selected_checkout::dispatch(args);
+    }
+    if args.first().map(String::as_str) == Some("sibling-files") {
+        let [_, suffix] = args else {
+            return Err("expected sibling-files SUFFIX".into());
+        };
+        let patterns: Vec<String> =
+            serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
+        return serde_json::to_string(&input_siblings::native::select(suffix, &patterns)?)
+            .map_err(|e| e.to_string());
     }
     if args.first().map(String::as_str) == Some("worktree-paths") {
         let [_, base, output] = args else {

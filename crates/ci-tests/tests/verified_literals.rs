@@ -1837,3 +1837,56 @@ fn select_all_path_units_preserves_registration_order_and_checks_every_scope() {
     }
     assert!(!run(&rules, b"src/path").status.success());
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn sibling_files_follow_registered_patterns_and_deduplicate_projects() {
+    use std::fs;
+    let root = tempfile::tempdir().unwrap();
+    for dir in ["libraries/A", "libraries/B", "libraries/.private"] {
+        fs::create_dir_all(root.path().join(dir)).unwrap();
+        for name in ["lock.json", "app.csproj", ".test.csproj", "skip"] {
+            fs::write(root.path().join(dir).join(name), "content").unwrap();
+        }
+    }
+    let selected = run_stdin_command(
+        root.path(),
+        &["sibling-files", ".csproj"],
+        r#"["libraries/**/lock.json","libraries/[AB]/lock.*","missing","libraries/A/lock.json"]"#,
+    );
+    assert!(
+        selected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&selected.stderr)
+    );
+    let projects: Vec<String> = serde_json::from_slice(&selected.stdout).unwrap();
+    assert_eq!(
+        projects,
+        [
+            "libraries/A/.test.csproj",
+            "libraries/A/app.csproj",
+            "libraries/B/.test.csproj",
+            "libraries/B/app.csproj"
+        ]
+    );
+    let private = run_stdin_command(
+        root.path(),
+        &["sibling-files", ".csproj"],
+        r#"["libraries/.*/lock.json"]"#,
+    );
+    assert!(private.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Vec<String>>(&private.stdout).unwrap(),
+        [
+            "libraries/.private/.test.csproj",
+            "libraries/.private/app.csproj"
+        ]
+    );
+    let rejected = run_stdin_command(
+        root.path(),
+        &["sibling-files", ".csproj"],
+        r#"["../outside/lock.json"]"#,
+    );
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(rejected.stdout.is_empty());
+}
