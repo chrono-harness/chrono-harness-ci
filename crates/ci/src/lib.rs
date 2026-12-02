@@ -136,6 +136,9 @@ pub mod inventory;
 #[cfg(not(verus_keep_ghost))]
 pub mod migrate;
 #[cfg(not(verus_keep_ghost))]
+#[doc(hidden)]
+pub mod native_inputs;
+#[cfg(not(verus_keep_ghost))]
 mod observed;
 #[cfg(not(verus_keep_ghost))]
 mod preparation;

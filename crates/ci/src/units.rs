@@ -316,6 +316,20 @@ pub fn validate(c: &Config) -> Result<(), String> {
                 return Err("full context overlaps provider publication".into());
             }
         }
+        if let Some(origin) = &contexts.worktree_origin {
+            if outputs
+                .iter()
+                .copied()
+                .chain(std::iter::once(&contexts.collection))
+                .chain(contexts.units.values())
+                .chain(origin.integration_evidence.iter())
+                .any(|path| path_overlap(&origin.retained_inputs, path))
+            {
+                return Err(
+                    "native retained input path overlaps provider input or publication".into(),
+                );
+            }
+        }
         let mut roots = vec![&c.collection.artifact_directory];
         for unit in c.units.values() {
             if roots
@@ -494,7 +508,15 @@ pub(super) fn profile(root: &Path, c: &Config) -> Result<Profile, String> {
         return Err("collection report collides with provider outputs".into());
     }
     if let Some(contexts) = &c.full_contexts {
-        for input in std::iter::once(&contexts.collection).chain(contexts.units.values()) {
+        for input in std::iter::once(&contexts.collection)
+            .chain(contexts.units.values())
+            .chain(
+                contexts
+                    .worktree_origin
+                    .iter()
+                    .map(|origin| &origin.retained_inputs),
+            )
+        {
             if crate::units::path_overlap(input, &profile.report_path)
                 || units
                     .values()

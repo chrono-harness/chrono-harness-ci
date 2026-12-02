@@ -54,7 +54,15 @@ impl Session {
 
     pub(crate) fn selected_config(root: &Path, runner: &str, path: &str) -> Result<Value, String> {
         let program = crate::units::installed_runner_path(root, runner)?;
-        let mut child = crate::storage::command(&program)?
+        Self::selected_config_at(root, &program, path)
+    }
+
+    pub(crate) fn selected_config_at(
+        root: &Path,
+        program: &Path,
+        path: &str,
+    ) -> Result<Value, String> {
+        let mut child = crate::storage::command(program)?
             .arg("selected-host-config-v1")
             .current_dir(root)
             .stdin(Stdio::piped())

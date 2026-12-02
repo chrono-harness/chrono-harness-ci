@@ -1,4 +1,7 @@
 #[cfg(verus_keep_ghost)]
+mod native_inputs;
+
+#[cfg(verus_keep_ghost)]
 #[path = "fixtures/mock_diagnostics.rs"]
 mod mock_diagnostics;
 
