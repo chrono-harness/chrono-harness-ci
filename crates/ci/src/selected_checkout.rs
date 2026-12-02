@@ -26,6 +26,15 @@ pub fn github_checkout_matches(candidate: &str, head: &str) -> (ok: bool)
     candidate.len() == 40 && full_oid(candidate) && <&str>::exec_eq(candidate, head)
 }
 
+/// A normal push agrees with the detected base; a branch creation uses the detected base.
+pub fn agrees_with_detected_push(before: &str, expected: &str) -> (ok: bool)
+    ensures ok == (expected.spec_bytes().len() == 40 && object_id(expected.spec_bytes())
+        && (before@ == expected@ || before@ == "0000000000000000000000000000000000000000"@)),
+{
+    expected.len() == 40 && full_oid(expected)
+        && (<&str>::exec_eq(before, expected) || <&str>::exec_eq(before, "0000000000000000000000000000000000000000"))
+}
+
 /// A publication probe with no comparable base must take the conservative route.
 pub fn optional_hit(observation: Option<bool>) -> (hit: bool)
     ensures hit == (observation != Some(false)),
@@ -39,11 +48,15 @@ pub fn optional_hit(observation: Option<bool>) -> (hit: bool)
 pub(crate) use native::dispatch;
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use std::io::{Seek, Write};
+    use std::collections::HashSet;
+    use std::fs;
+    use std::io::{ErrorKind, Seek, Write};
     use std::path::Path;
     use std::process::Command;
 
-    use super::{github_checkout_matches, github_push_before, optional_hit};
+    use super::{
+        agrees_with_detected_push, github_checkout_matches, github_push_before, optional_hit,
+    };
     use crate::event_git::pull_request_base;
     use crate::path_units::{PathScope, selects_path};
 
@@ -139,13 +152,70 @@ done
         String::from_utf8(output.stdout).map_err(|error| error.to_string())
     }
 
+    enum Checkout<'a> {
+        Selected,
+        Optional(Scope),
+        Detected {
+            expected: &'a str,
+            manifest: &'a Path,
+        },
+    }
+
+    fn fetch_base(root: &Path, base: &str) -> Result<(), String> {
+        if git(root, &["cat-file", "-e", &format!("{base}^{{commit}}")]).is_err() {
+            git(
+                root,
+                &["fetch", "--quiet", "--no-tags", "--depth=1", "origin", base],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn changed_manifest(root: &Path, base: &str, head: &str) -> Result<String, String> {
+        let changes = git(
+            root,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-status",
+                "-z",
+                "--find-renames",
+                base,
+                head,
+                "--",
+            ],
+        )?;
+        let mut fields = changes.split_terminator('\0');
+        let mut seen = HashSet::new();
+        let mut manifest = String::new();
+        while let Some(status) = fields.next() {
+            let count = if status.starts_with(['R', 'C']) { 2 } else { 1 };
+            for _ in 0..count {
+                let path = fields.next().ok_or("incomplete Git name-status record")?;
+                if seen.insert(path) {
+                    manifest.push_str(path);
+                    manifest.push('\0');
+                }
+            }
+        }
+        Ok(manifest)
+    }
+
     fn isolate(
         root: &Path,
         event: &str,
         candidate: &str,
         revision: &str,
-        scope: Option<Scope>,
+        mode: Checkout,
     ) -> Result<String, String> {
+        if let Checkout::Detected { manifest, .. } = &mode {
+            match fs::remove_file(manifest) {
+                Ok(()) => (),
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(e) => return Err(format!("clear {}: {e}", manifest.display())),
+            }
+        }
         let head = git(root, &["rev-parse", "--verify", "HEAD"])?;
         if !github_checkout_matches(candidate, head.trim_end()) {
             return Err("checkout differs from the GitHub event commit".into());
@@ -164,51 +234,57 @@ done
                 if !github_push_before(revision) {
                     return Err("invalid push before commit".into());
                 }
-                if scope.is_some()
-                    && revision.bytes().any(|b| b != b'0')
-                    && (git(root, &["cat-file", "-e", &format!("{revision}^{{commit}}")]).is_ok()
-                        || git(
-                            root,
-                            &[
-                                "fetch",
-                                "--quiet",
-                                "--no-tags",
-                                "--depth=1",
-                                "origin",
-                                revision,
-                            ],
-                        )
-                        .is_ok())
-                {
-                    Some(revision.to_owned())
-                } else {
-                    None
+                match &mode {
+                    Checkout::Detected { expected, .. } => {
+                        if !agrees_with_detected_push(revision, expected) {
+                            return Err("push base differs from detection".into());
+                        }
+                        fetch_base(root, expected)?;
+                        Some((*expected).to_owned())
+                    }
+                    Checkout::Optional(_)
+                        if revision.bytes().any(|b| b != b'0')
+                            && fetch_base(root, revision).is_ok() =>
+                    {
+                        Some(revision.to_owned())
+                    }
+                    _ => None,
                 }
             }
             _ => None,
         };
-        let observation = if let Some(base) = &base {
-            // Collect the UTF-8 names of both endpoints of renames without quoting filenames.
-            let changes = git(
-                root,
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-renames",
-                    "--name-only",
-                    "-z",
-                    base,
-                    candidate,
-                    "--",
-                ],
-            )?;
-            Some(match scope {
-                Some(scope) => scope.selects(&changes)?,
-                None => !changes.is_empty(),
-            })
-        } else {
-            None
+        if matches!(&mode, Checkout::Detected { expected, .. } if base.as_deref().unwrap_or_default() != *expected)
+        {
+            return Err("candidate base differs from detection".into());
+        }
+        let observation = match (base.as_deref(), mode) {
+            (Some(base), Checkout::Detected { manifest, .. }) => {
+                let paths = changed_manifest(root, base, candidate)?;
+                fs::write(manifest, paths.as_bytes())
+                    .map_err(|e| format!("write {}: {e}", manifest.display()))?;
+                Some(!paths.is_empty())
+            }
+            (Some(base), mode) => {
+                let changes = git(
+                    root,
+                    &[
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--no-renames",
+                        "--name-only",
+                        "-z",
+                        base,
+                        candidate,
+                        "--",
+                    ],
+                )?;
+                Some(match mode {
+                    Checkout::Optional(scope) => scope.selects(&changes)?,
+                    _ => !changes.is_empty(),
+                })
+            }
+            (None, _) => None,
         };
         let hit = optional_hit(observation);
         let base = base.unwrap_or_default();
@@ -242,11 +318,14 @@ done
     pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         match args {
             [command, event, candidate, revision] if command == "isolate-selected-job" =>
-                isolate(Path::new("."), event, candidate, revision, None),
+                isolate(Path::new("."), event, candidate, revision, Checkout::Selected),
             [command, event, candidate, revision, rules] if command == "isolate-optional-job" => {
-                isolate(Path::new("."), event, candidate, revision, Some(Scope::new(rules)?))
+                isolate(Path::new("."), event, candidate, revision, Checkout::Optional(Scope::new(rules)?))
             }
-            _ => Err("expected isolate-selected-job EVENT CANDIDATE EVENT_REVISION or isolate-optional-job EVENT CANDIDATE EVENT_REVISION PATTERNS".into()),
+            [command, event, candidate, revision, expected, manifest] if command == "isolate-detected-job" => {
+                isolate(Path::new("."), event, candidate, revision, Checkout::Detected { expected, manifest: Path::new(manifest) })
+            }
+            _ => Err("expected isolate-detected-job EVENT CANDIDATE EVENT_REVISION EXPECTED_BASE CHANGED_PATHS, isolate-selected-job EVENT CANDIDATE EVENT_REVISION or isolate-optional-job EVENT CANDIDATE EVENT_REVISION PATTERNS".into()),
         }
     }
 }
