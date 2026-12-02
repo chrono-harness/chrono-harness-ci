@@ -56,7 +56,32 @@ mod native {
             .map_err(|e| e.to_string())
     }
 
-    fn unit_patterns(rules: &[String], unit: &str) -> Result<(RegexSet, RegexSet), String> {
+    pub(crate) struct PathScope {
+        includes: RegexSet,
+        excludes: RegexSet,
+    }
+
+    impl PathScope {
+        pub(crate) fn from_lines(lines: &[String]) -> Result<Self, String> {
+            if !lines.iter().any(|line| !line.starts_with('!')) {
+                return Err("path scope has no include".into());
+            }
+            Ok(Self {
+                includes: patterns(lines, false)?,
+                excludes: patterns(lines, true)?,
+            })
+        }
+
+        pub(crate) fn selects(&self, bytes: &[u8]) -> Result<bool, String> {
+            let observations: Vec<_> = changed_paths(bytes)?
+                .into_iter()
+                .map(|path| (self.includes.is_match(path), self.excludes.is_match(path)))
+                .collect();
+            Ok(super::selects_path(&observations))
+        }
+    }
+
+    fn unit_patterns(rules: &[String], unit: &str) -> Result<PathScope, String> {
         let mut sections = BTreeMap::new();
         let mut current = None;
         for line in rules
@@ -112,7 +137,7 @@ mod native {
             return Err(format!("unit {unit:?} has no include"));
         }
         let lines: Vec<_> = rules.into_iter().collect();
-        Ok((patterns(&lines, false)?, patterns(&lines, true)?))
+        PathScope::from_lines(&lines)
     }
 
     fn changed_paths(bytes: &[u8]) -> Result<Vec<&str>, String> {
@@ -138,15 +163,14 @@ mod native {
     pub(super) fn select(unit: &str, manifest: &str) -> Result<String, String> {
         let rules: Vec<String> =
             serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
-        let (includes, excludes) = unit_patterns(&rules, unit)?;
+        let scope = unit_patterns(&rules, unit)?;
         let bytes = std::fs::read(manifest).map_err(|e| e.to_string())?;
-        let observations: Vec<_> = changed_paths(&bytes)?
-            .into_iter()
-            .map(|path| (includes.is_match(path), excludes.is_match(path)))
-            .collect();
-        Ok(super::selects_path(&observations).to_string())
+        Ok(scope.selects(&bytes)?.to_string())
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::PathScope;
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {

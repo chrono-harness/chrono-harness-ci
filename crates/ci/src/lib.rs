@@ -967,7 +967,10 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
         }
         return artifact_source::run(parent);
     }
-    if args.first().map(String::as_str) == Some("isolate-selected-job") {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("isolate-selected-job" | "isolate-optional-job")
+    ) {
         return selected_checkout::dispatch(args);
     }
     if args.first().map(String::as_str) == Some("select-path-unit") {

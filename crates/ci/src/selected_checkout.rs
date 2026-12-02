@@ -1,4 +1,4 @@
-//! Finalize an already selected GitHub job's disposable checkout.
+//! Verify a disposable GitHub checkout and determine whether a job should run.
 #[cfg(verus_keep_ghost)]
 use super::{full_oid, hex_content, hex_digit, object_id};
 #[cfg(not(verus_keep_ghost))]
@@ -26,17 +26,102 @@ pub fn github_checkout_matches(candidate: &str, head: &str) -> (ok: bool)
     candidate.len() == 40 && full_oid(candidate) && <&str>::exec_eq(candidate, head)
 }
 
+/// A publication probe with no comparable base must take the conservative route.
+pub fn optional_hit(observation: Option<bool>) -> (hit: bool)
+    ensures hit == (observation != Some(false)),
+{
+    !matches!(observation, Some(false))
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::dispatch;
 #[cfg(not(verus_keep_ghost))]
 mod native {
+    use std::io::{Seek, Write};
     use std::path::Path;
     use std::process::Command;
 
-    use super::{github_checkout_matches, github_push_before};
+    use super::{github_checkout_matches, github_push_before, optional_hit};
     use crate::event_git::pull_request_base;
+    use crate::path_units::{PathScope, selects_path};
+
+    enum Scope {
+        Registered(PathScope),
+        ShellPatterns(Vec<String>),
+    }
+
+    impl Scope {
+        fn new(text: &str) -> Result<Self, String> {
+            let lines: Vec<String> = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(str::to_owned)
+                .collect();
+            if !lines.iter().any(|line| !line.starts_with('!')) {
+                return Err("path scope has no include".into());
+            }
+            Ok(match PathScope::from_lines(&lines) {
+                Ok(scope) => Self::Registered(scope),
+                Err(_) => Self::ShellPatterns(lines),
+            })
+        }
+
+        fn selects(&self, list: &str) -> Result<bool, String> {
+            let patterns = match self {
+                Self::Registered(scope) => return scope.selects(list.as_bytes()),
+                Self::ShellPatterns(patterns) => patterns,
+            };
+            // Legacy scopes can use the runner Bash dialect, including bracket classes and extglob.
+            // Pass patterns only as arguments and filenames only as NUL-delimited input.
+            let mut paths = tempfile::tempfile().map_err(|e| e.to_string())?;
+            paths
+                .write_all(list.as_bytes())
+                .and_then(|_| paths.rewind())
+                .map_err(|e| e.to_string())?;
+            let output = Command::new("bash")
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    r#"
+while IFS= read -r -d '' path; do
+    include=0 exclude=0
+    for rule do
+        if [[ $rule == '!'* ]]; then
+            [[ $path == ${rule:1} ]] && exclude=1
+        else
+            [[ $path == $rule ]] && include=1
+        fi
+    done
+    printf '%s%s' "$include" "$exclude" || exit 2
+done
+"#,
+                    "scope",
+                ])
+                .args(patterns)
+                .env_remove("BASH_ENV")
+                .stdin(paths)
+                .output()
+                .map_err(|e| e.to_string())?;
+            let count = list.as_bytes().iter().filter(|c| **c == 0).count();
+            if !output.status.success()
+                || output.stdout.len() / 2 != count
+                || output.stdout.len() % 2 != 0
+                || output.stdout.iter().any(|b| !matches!(b, b'0' | b'1'))
+            {
+                return Err("could not match the supplied Bash path patterns".into());
+            }
+            let observations: Vec<_> = output
+                .stdout
+                .chunks_exact(2)
+                .map(|m| (m[0] == b'1', m[1] == b'1'))
+                .collect();
+            Ok(selects_path(&observations))
+        }
+    }
 
     fn git(root: &Path, args: &[&str]) -> Result<String, String> {
         let output = Command::new("git")
@@ -59,12 +144,13 @@ mod native {
         event: &str,
         candidate: &str,
         revision: &str,
+        scope: Option<Scope>,
     ) -> Result<String, String> {
         let head = git(root, &["rev-parse", "--verify", "HEAD"])?;
         if !github_checkout_matches(candidate, head.trim_end()) {
             return Err("checkout differs from the GitHub event commit".into());
         }
-        let (hit, base) = match event {
+        let base = match event {
             "pull_request" => {
                 let parents = git(root, &["show", "-s", "--format=%P", candidate])?
                     .split_ascii_whitespace()
@@ -72,28 +158,60 @@ mod native {
                     .collect::<Vec<_>>();
                 let base = pull_request_base(&parents, revision)
                     .ok_or("candidate must have the triggering head as its second parent")?;
-                // Both endpoints of renames count. UTF-8 path decoding is required by the manifest consumer.
-                let changes = git(
-                    root,
-                    &[
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--no-renames",
-                        "--name-only",
-                        "-z",
-                        base,
-                        candidate,
-                        "--",
-                    ],
-                )?;
-                (!changes.is_empty(), base.to_owned())
+                Some(base.to_owned())
             }
-            "push" if !github_push_before(revision) => {
-                return Err("invalid push before commit".into());
+            "push" => {
+                if !github_push_before(revision) {
+                    return Err("invalid push before commit".into());
+                }
+                if scope.is_some()
+                    && revision.bytes().any(|b| b != b'0')
+                    && (git(root, &["cat-file", "-e", &format!("{revision}^{{commit}}")]).is_ok()
+                        || git(
+                            root,
+                            &[
+                                "fetch",
+                                "--quiet",
+                                "--no-tags",
+                                "--depth=1",
+                                "origin",
+                                revision,
+                            ],
+                        )
+                        .is_ok())
+                {
+                    Some(revision.to_owned())
+                } else {
+                    None
+                }
             }
-            _ => (true, String::new()),
+            _ => None,
         };
+        let observation = if let Some(base) = &base {
+            // Collect the UTF-8 names of both endpoints of renames without quoting filenames.
+            let changes = git(
+                root,
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--name-only",
+                    "-z",
+                    base,
+                    candidate,
+                    "--",
+                ],
+            )?;
+            Some(match scope {
+                Some(scope) => scope.selects(&changes)?,
+                None => !changes.is_empty(),
+            })
+        } else {
+            None
+        };
+        let hit = optional_hit(observation);
+        let base = base.unwrap_or_default();
 
         // Remote configuration belongs to the common repository, including all linked worktrees.
         let worktrees = git(root, &["worktree", "list", "--porcelain", "-z"])?;
@@ -122,9 +240,13 @@ mod native {
     }
 
     pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
-        let [_, event, candidate, revision] = args else {
-            return Err("usage: isolate-selected-job EVENT CANDIDATE EVENT_REVISION".into());
-        };
-        isolate(Path::new("."), event, candidate, revision)
+        match args {
+            [command, event, candidate, revision] if command == "isolate-selected-job" =>
+                isolate(Path::new("."), event, candidate, revision, None),
+            [command, event, candidate, revision, rules] if command == "isolate-optional-job" => {
+                isolate(Path::new("."), event, candidate, revision, Some(Scope::new(rules)?))
+            }
+            _ => Err("expected isolate-selected-job EVENT CANDIDATE EVENT_REVISION or isolate-optional-job EVENT CANDIDATE EVENT_REVISION PATTERNS".into()),
+        }
     }
 }
