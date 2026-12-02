@@ -30,3 +30,5 @@
 ## GitHub Actions 已选作业的检出
 
 在独占的一次性检出中执行 `chrono-ci isolate-selected-job EVENT CANDIDATE EVENT_REVISION`。参数依次为事件名、GitHub 的检出提交和事件修订。PR 传入触发它的 head，push 传入 before，其他事件传空字符串。命令核对 HEAD 和 PR 合并提交的两个父提交，移除所有 remote 及遗留的远端跟踪引用，然后向标准输出写入 GitHub 步骤输出 `hit` 和 `base`。PR 与第一父提交之间有文件变化时 `hit=true`，`base` 是第一父提交。push 和其他事件返回 `hit=true` 和空 `base`。事件身份、Git 或清理失败时退出 2，标准输出为空。
+
+发布验证可用 `chrono-ci isolate-optional-job EVENT CANDIDATE EVENT_REVISION PATTERNS`。PATTERNS 每行一个全路径模式，空行和以 # 开头的注释会被忽略，! 开头的模式排除匹配路径。可比较的 push 使用 before，并按需要从 origin 获取该固定提交。新分支和无法取得 before 的 push 返回 `hit=true` 和空 base。PR 使用已核对的第一父提交。可比较的范围内至少一条变化路径被包含且未被排除时返回 `hit=true`。常用模式由 Chrono 的路径选择器处理，扩展模式用运行器 Bash 的模式匹配规则。

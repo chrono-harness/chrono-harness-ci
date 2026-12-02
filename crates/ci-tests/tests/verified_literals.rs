@@ -164,6 +164,13 @@ fn a_different_checkout_cannot_enter_the_selected_job(expected: &str, actual: &s
 }
 
 #[cfg(verus_keep_ghost)]
+fn optional_probe_can_skip_only_a_compared_miss(matched: bool) {
+    let scoped = policy::selected_checkout::optional_hit(Some(matched));
+    let unavailable = policy::selected_checkout::optional_hit(None);
+    assert(scoped == matched && unavailable);
+}
+
+#[cfg(verus_keep_ghost)]
 fn wrong_ancestry_cannot_supply_a_delta_baseline(parents: &[String], head: &str)
     requires parents.len() != 2 || parents@[1]@ != head@,
 {
@@ -1498,6 +1505,17 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         assert!(result.stdout.is_empty());
         assert_eq!(git(&["remote"]), "origin");
     }
+    let probe = |before: &str, rules: &str| {
+        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.path())
+            .args(["isolate-optional-job", "push", &head, before, rules])
+            .output()
+            .unwrap()
+    };
+    let bad = probe(&base, "!*");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty());
+    assert_eq!(git(&["remote"]), "origin");
     let result = isolate("pull_request", &head, &tip);
     assert!(
         result.status.success(),
@@ -1508,6 +1526,27 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
     assert_eq!(git(&["remote"]), "");
     assert_eq!(git(&["for-each-ref", "refs/remotes"]), "");
     assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    for (before, rules, hit, expected_base) in [
+        (base.as_str(), "# notes\n a* ", true, base.as_str()),
+        (base.as_str(), "*\n!a*", false, base.as_str()),
+        (base.as_str(), "x*", false, base.as_str()),
+        (base.as_str(), "[ab]*", true, base.as_str()),
+        (base.as_str(), "*\n![ab]*", false, base.as_str()),
+        (head.as_str(), "*", false, head.as_str()),
+        ("0000000000000000000000000000000000000000", "x*", true, ""),
+        ("1111111111111111111111111111111111111111", "x*", true, ""),
+    ] {
+        let result = probe(before, rules);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            result.stdout,
+            format!("hit={hit}\nbase={expected_base}\n").as_bytes()
+        );
+    }
     for (event, revision) in [
         ("push", "0".repeat(40)),
         ("push", base),

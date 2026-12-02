@@ -47,7 +47,7 @@ fn work(
             event(json!({"diagnostic":message}))?;
             let scope_error = arguments
                 .get(1)
-                .is_some_and(|arg| arg == "isolate-selected-job");
+                .is_some_and(|arg| arg == "isolate-selected-job" || arg == "isolate-optional-job");
             Ok(if scope_error { 2 } else { 1 })
         }
     }
