@@ -88,6 +88,8 @@ mod path_units;
 #[cfg(not(verus_keep_ghost))]
 mod scoped;
 #[cfg(not(verus_keep_ghost))]
+mod selected_checkout;
+#[cfg(not(verus_keep_ghost))]
 pub use codec::value_digest;
 #[cfg(not(verus_keep_ghost))]
 mod files;
@@ -956,6 +958,9 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
             return Err("expected --stage-parent".into());
         }
         return artifact_source::run(parent);
+    }
+    if args.first().map(String::as_str) == Some("isolate-selected-job") {
+        return selected_checkout::dispatch(args);
     }
     if args.first().map(String::as_str) == Some("select-path-unit") {
         return path_units::dispatch(args);

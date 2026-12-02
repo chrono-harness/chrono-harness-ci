@@ -156,6 +156,14 @@ fn a_two_parent_event_selects_only_the_first_parent(parents: &[String], head: &s
 }
 
 #[cfg(verus_keep_ghost)]
+fn a_different_checkout_cannot_enter_the_selected_job(expected: &str, actual: &str)
+    requires expected@ != actual@,
+{
+    let ok = policy::selected_checkout::github_checkout_matches(expected, actual);
+    assert(!ok);
+}
+
+#[cfg(verus_keep_ghost)]
 fn wrong_ancestry_cannot_supply_a_delta_baseline(parents: &[String], head: &str)
     requires parents.len() != 2 || parents@[1]@ != head@,
 {
@@ -1430,5 +1438,83 @@ fn shared_allowance_reserves_before_start_and_keeps_child_status() {
         fs::write(&budget, invalid).unwrap();
         assert!(run("exit 0").is_err());
         assert_eq!(fs::read_to_string(&budget).unwrap(), invalid);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
+    use std::{fs, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root.path())
+            .args([
+                "-c",
+                "user.name=CI",
+                "-c",
+                "user.email=ci@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    };
+    let isolate = |event: &str, candidate: &str, revision: &str| {
+        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.path())
+            .args(["isolate-selected-job", event, candidate, revision])
+            .output()
+            .unwrap()
+    };
+    git(&["init", "-q", "-b", "base"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-qc", "topic"]);
+    fs::write(root.path().join("a\nb"), "change").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "topic"]);
+    let tip = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "base"]);
+    git(&["merge", "--no-ff", "-qm", "merge", "topic"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    git(&["remote", "add", "origin", "."]);
+    git(&["update-ref", "refs/remotes/orphan/old", &base]);
+    for (event, candidate, revision) in [
+        ("pull_request", &head, &base),
+        ("push", &base, &tip),
+        ("push", &head, &"g".repeat(40)),
+    ] {
+        let result = isolate(event, candidate, revision);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert_eq!(git(&["remote"]), "origin");
+    }
+    let result = isolate("pull_request", &head, &tip);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, format!("hit=true\nbase={base}\n").as_bytes());
+    assert_eq!(git(&["remote"]), "");
+    assert_eq!(git(&["for-each-ref", "refs/remotes"]), "");
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    for (event, revision) in [
+        ("push", "0".repeat(40)),
+        ("push", base),
+        ("workflow_dispatch", String::new()),
+    ] {
+        let result = isolate(event, &head, &revision);
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"hit=true\nbase=\n");
     }
 }

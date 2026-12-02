@@ -45,6 +45,9 @@ pub mod release_projection;
 #[path = "scoped.rs"]
 pub mod scoped;
 #[cfg(verus_keep_ghost)]
+#[path = "selected_checkout.rs"]
+pub mod selected_checkout;
+#[cfg(verus_keep_ghost)]
 #[path = "lib.rs"]
 pub mod single_projection;
 #[cfg(verus_keep_ghost)]

@@ -45,7 +45,10 @@ fn work(
             let message = format!("E_CI: {error}");
             eprintln!("{message}");
             event(json!({"diagnostic":message}))?;
-            Ok(1)
+            let scope_error = arguments
+                .get(1)
+                .is_some_and(|arg| arg == "isolate-selected-job");
+            Ok(if scope_error { 2 } else { 1 })
         }
     }
 }
