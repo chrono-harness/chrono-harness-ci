@@ -162,6 +162,20 @@ pub fn text_is(value: Option<&str>, expected: &str) -> (same: bool)
     match value { Some(value) => <&str>::exec_eq(value, expected), None => false }
 }
 
+/// The native PR source must be present, nonempty and equal to the context branch.
+pub fn pull_source_matches(source: Option<&str>, branch: Option<&str>) -> (matches: bool)
+    ensures matches == match source {
+        Some(name) => name@.len() > 0 && optional_text_is(branch, name),
+        None => false,
+    },
+{
+    match source {
+        Some(name) => !name.is_empty() && text_is(branch, name),
+        None => false,
+    }
+}
+
+
 pub open spec fn nonterminal(status: Option<&str>) -> bool {
     optional_text_is(status,"queued") || optional_text_is(status,"in_progress")
         || optional_text_is(status,"waiting") || optional_text_is(status,"pending")
