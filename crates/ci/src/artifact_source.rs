@@ -12,6 +12,14 @@ pub fn fits_artifact(size: u64, single: u64, used: u64, budget: u64) -> (ok: boo
     size > 0 && size <= single && used <= budget && size <= budget-used
 }
 
+pub fn reserve_artifact(size: u64, single: u64, reserved: u64, budget: u64) -> (next: Option<u64>)
+    ensures
+        next.is_some() == (0 < size <= single && reserved as int + size <= budget),
+        next matches Some(value) ==> value as int == reserved as int + size && value <= budget,
+{
+    if fits_artifact(size, single, reserved, budget) { Some(reserved + size) } else { None }
+}
+
 pub fn published_job(run: u64, attempt: u64, job_run: Option<u64>, job_attempt: Option<u64>,
                      same_commit: bool, selected: bool, completed: bool, uploaded: bool) -> (ok: bool)
     ensures ok == (job_run == Some(run) && job_attempt == Some(attempt) && same_commit
@@ -23,7 +31,7 @@ pub fn published_job(run: u64, attempt: u64, job_run: Option<u64>, job_attempt: 
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{fits_artifact, published_job};
+    use super::{fits_artifact, published_job, reserve_artifact};
     use crate::{files, observed};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
@@ -51,6 +59,12 @@ mod native {
         archive_bytes: u64,
         total_bytes: u64,
         max_candidates: usize,
+        #[serde(default = "one_worker")]
+        provenance_workers: usize,
+    }
+
+    fn one_worker() -> usize {
+        1
     }
 
     fn encode(value: &str) -> String {
@@ -92,6 +106,7 @@ mod native {
                 || !segment(repo)
                 || request.artifact.is_empty()
                 || request.request_timeout_ms == 0
+                || !(1..=4).contains(&request.provenance_workers)
                 || request.timeout_ms == 0
                 || !(1..=64 * 1024 * 1024).contains(&request.metadata_bytes)
                 || request.archive_bytes > 64 * 1024 * 1024
@@ -176,10 +191,7 @@ mod native {
             Ok(tip)
         }
 
-        fn origin(&mut self, src: &Source) -> Result<Option<Producer>> {
-            let Some(tip) = self.protected_tip(&src.head_branch)? else {
-                return Ok(None);
-            };
+        fn origin(&self, src: &Source, tip: &str) -> Result<Option<Producer>> {
             let id = src.id;
             let run = self.document(format!("actions/runs/{id}"))?;
             let matches = run["id"] == id
@@ -268,6 +280,57 @@ mod native {
         branch: String,
     }
 
+    impl Artifact {
+        fn eligible(&self, request: &Request) -> bool {
+            let src = &self.workflow_run;
+            self.name == request.artifact
+                && !self.expired
+                && request.branches.contains(&src.head_branch)
+                && src.repository_id == request.repository_id
+                && src.head_repository_id == request.repository_id
+                && hex(&src.head_sha, 40)
+                && self
+                    .digest
+                    .strip_prefix("sha256:")
+                    .is_some_and(|s| hex(s, 64))
+        }
+    }
+
+    fn verified_origins(
+        api: &mut Api<'_>,
+        batch: &[Artifact],
+    ) -> Result<Vec<std::result::Result<Option<Producer>, String>>> {
+        let tips = batch
+            .iter()
+            .map(|item| {
+                api.protected_tip(&item.workflow_run.head_branch)
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Vec<_>>();
+        let api = &*api;
+        std::thread::scope(|scope| {
+            let handles = batch
+                .iter()
+                .zip(tips)
+                .map(|(item, tip)| {
+                    scope.spawn(move || match tip? {
+                        Some(tip) => api
+                            .origin(&item.workflow_run, &tip)
+                            .map_err(|e| e.to_string()),
+                        None => Ok(None),
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| "artifact provenance worker failed".into())
+                })
+                .collect()
+        })
+    }
+
     pub(super) fn acquire(parent: &Path) -> Result<String> {
         let request: Request = serde_json::from_reader(io::stdin().lock())?;
         let mut api = Api::new(&request)?;
@@ -285,60 +348,74 @@ mod native {
         let mut candidates = 0;
         let mut transferred = 0;
         let mut accepted = Vec::new();
-        for row in rows.drain(..) {
-            if candidates == request.max_candidates {
-                break;
-            }
-            let Ok(item) = serde_json::from_value::<Artifact>(row) else {
-                continue;
-            };
-            let src = &item.workflow_run;
-            if item.name != request.artifact
-                || item.expired
-                || !request.branches.contains(&src.head_branch)
-                || src.repository_id != request.repository_id
-                || src.head_repository_id != request.repository_id
-                || !hex(&src.head_sha, 40)
-                || !item
-                    .digest
-                    .strip_prefix("sha256:")
-                    .is_some_and(|s| hex(s, 64))
-                || !fits_artifact(
+        let mut items = rows
+            .drain(..)
+            .filter_map(|row| serde_json::from_value::<Artifact>(row).ok())
+            .filter(|item| item.eligible(&request))
+            .peekable();
+        while candidates < request.max_candidates && Instant::now() < api.deadline {
+            // Reserve space for the whole batch so later candidates cannot displace
+            // an earlier archive. Only actual download attempts consume the budget.
+            let width = request
+                .provenance_workers
+                .min(request.max_candidates - candidates);
+            let mut reserved = transferred;
+            let mut batch = Vec::with_capacity(width);
+            while batch.len() < width {
+                let Some(item) = items.peek() else { break };
+                if !fits_artifact(
                     item.size_in_bytes,
                     request.archive_bytes,
                     transferred,
                     request.total_bytes,
-                )
-            {
-                continue;
-            }
-            candidates += 1;
-            let mut fetch = || -> Result<Option<(Producer, Vec<u8>)>> {
-                let Some(producer) = api.origin(src)? else {
-                    return Ok(None);
+                ) {
+                    items.next();
+                    continue;
+                }
+                let Some(next) = reserve_artifact(
+                    item.size_in_bytes,
+                    request.archive_bytes,
+                    reserved,
+                    request.total_bytes,
+                ) else {
+                    break;
                 };
-                transferred += item.size_in_bytes;
-                let bytes = api.read(
-                    format!("actions/artifacts/{}/zip", item.id),
-                    item.size_in_bytes as usize,
-                )?;
-                if bytes.len() as u64 != item.size_in_bytes
-                    || format!("sha256:{}", files::sha256(&bytes)) != item.digest
-                {
-                    return Err("GitHub artifact archive size or digest differs".into());
+                reserved = next;
+                batch.push(items.next().expect("peeked artifact"));
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let origins = verified_origins(&mut api, &batch)?;
+            for (item, origin) in batch.into_iter().zip(origins) {
+                candidates += 1;
+                let mut fetch = || -> Result<Option<(Producer, Vec<u8>)>> {
+                    let Some(producer) = origin? else {
+                        return Ok(None);
+                    };
+                    transferred += item.size_in_bytes;
+                    let bytes = api.read(
+                        format!("actions/artifacts/{}/zip", item.id),
+                        item.size_in_bytes as usize,
+                    )?;
+                    if bytes.len() as u64 != item.size_in_bytes
+                        || format!("sha256:{}", files::sha256(&bytes)) != item.digest
+                    {
+                        return Err("GitHub artifact archive size or digest differs".into());
+                    }
+                    Ok(Some((producer, bytes)))
+                };
+                match fetch() {
+                    Ok(Some((producer, bytes))) => {
+                        let name = format!("{}-{}.zip", candidates, item.id);
+                        let path = stage.path().join(&name);
+                        let mut dest = fs::File::create_new(path)?;
+                        io::Write::write_all(&mut dest, &bytes)?;
+                        accepted.push(json!({"id":item.id,"name":name,"producer":producer}));
+                    }
+                    Ok(None) => (),
+                    Err(e) => eprintln!("Skipped GitHub artifact {}: {e}", item.id),
                 }
-                Ok(Some((producer, bytes)))
-            };
-            match fetch() {
-                Ok(Some((producer, bytes))) => {
-                    let name = format!("{}-{}.zip", candidates, item.id);
-                    let path = stage.path().join(&name);
-                    let mut dest = fs::File::create_new(path)?;
-                    io::Write::write_all(&mut dest, &bytes)?;
-                    accepted.push(json!({"id":item.id,"name":name,"producer":producer}));
-                }
-                Ok(None) => (),
-                Err(e) => eprintln!("Skipped GitHub artifact {}: {e}", item.id),
             }
         }
         let response = json!({"path":stage.path(),"archives":accepted,"transferred":transferred})
