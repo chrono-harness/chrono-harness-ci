@@ -78,6 +78,8 @@ mod allocation;
 #[cfg(not(verus_keep_ghost))]
 mod budget;
 #[cfg(not(verus_keep_ghost))]
+pub use budget::run_budget;
+#[cfg(not(verus_keep_ghost))]
 mod codec;
 #[cfg(not(verus_keep_ghost))]
 mod incremental_receipts;

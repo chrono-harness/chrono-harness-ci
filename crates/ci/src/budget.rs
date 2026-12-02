@@ -25,6 +25,25 @@ pub fn admitted_charge(whole: u64, encoded_limit: u64, limit: u32, cap: u32) -> 
 {
     limit > 0 && limit <= cap && admitted_seconds(whole, encoded_limit)
 }
+/// The runner supplies a monotonic elapsed-time measurement. A timeout consumes
+/// the full allowance. Settlement can only keep or decrease the initial balance.
+pub fn settle_balance(initial: u64, measured: u64, child: i32) -> (balance: u64)
+    requires initial < 0x7ff0_0000_0000_0000u64,
+    ensures balance <= initial,
+        child == 124 || child == 137 ==> balance == 0,
+        child != 124 && child != 137 && measured <= initial ==> balance == measured,
+{
+    if child == 124 || child == 137 { 0 }
+    else if measured <= initial { measured }
+    else { initial }
+}
+
+pub fn settled_status(child: i32, remaining: u64) -> (status: i32)
+    ensures status == (if child == 0 && remaining == 0 { 124 } else { child }),
+{
+    if child == 0 && remaining == 0 { 124 } else { child }
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -106,4 +125,86 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 .into(),
         ),
     }
+}
+
+/// Run an inherited-stdio command on a shared allowance. GNU timeout owns the
+/// child process group and its termination grace period on the host.
+#[cfg(not(verus_keep_ghost))]
+pub fn run_budget(args: &[std::ffi::OsString]) -> Result<u8, String> {
+    use std::io::{Read, Seek, Write};
+    use std::os::unix::process::ExitStatusExt;
+    use std::{env, fs::OpenOptions, process::Command, time::Instant};
+
+    let [path, cap, marker, separator, program, command_args @ ..] = args else {
+        return Err("usage: run-budget FILE MAX_SECONDS ACTIVE_ENV -- PROGRAM [ARG...]".into());
+    };
+    if separator != "--"
+        || path.is_empty()
+        || marker.is_empty()
+        || marker.as_encoded_bytes().contains(&b'=')
+    {
+        return Err("invalid budget path, nesting variable or command separator".into());
+    }
+    let max_seconds: u32 = cap
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or("invalid maximum seconds")?;
+    let child_status = |command: &mut Command| -> Result<i32, String> {
+        let status = command.status().map_err(|e| e.to_string())?;
+        Ok(status
+            .code()
+            .unwrap_or_else(|| -status.signal().unwrap_or(1)))
+    };
+    if env::var_os(marker).as_deref() == Some("1".as_ref()) {
+        return Ok(child_status(Command::new(program).args(command_args))? as u8);
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    file.try_lock()
+        .map_err(|e| format!("cannot lock allowance: {e}"))?;
+    let mut seconds = String::new();
+    file.read_to_string(&mut seconds)
+        .map_err(|e| e.to_string())?;
+    let remaining: f64 = seconds
+        .trim()
+        .parse()
+        .map_err(|_| "invalid remaining seconds")?;
+    if !admitted_seconds(remaining.to_bits(), f64::from(max_seconds).to_bits()) {
+        return Err(format!(
+            "remaining seconds must be finite and in [0, {max_seconds}]"
+        ));
+    }
+    if remaining == 0.0 {
+        eprintln!("CI_COMPUTE_BUDGET_EXHAUSTED");
+        return Ok(124);
+    }
+    // The file stays locked through settlement. Invalidate the old balance
+    // before starting work so an interrupted owner cannot spend it again.
+    let mut save = |value: f64| -> std::io::Result<()> {
+        file.rewind()?;
+        file.set_len(0)?;
+        write!(file, "{value}")?;
+        file.flush()
+    };
+    save(0.0).map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    let status = child_status(
+        Command::new("timeout")
+            .arg("--kill-after=5s")
+            .arg(format!("{remaining}s"))
+            .arg(program)
+            .args(command_args)
+            .env(marker, "1"),
+    )?;
+    let elapsed = started.elapsed().as_secs_f64();
+    let measured = (remaining - elapsed).max(0.0);
+    let balance = settle_balance(remaining.to_bits(), measured.to_bits(), status);
+    let left = f64::from_bits(balance);
+    save(left).map_err(|e| e.to_string())?;
+    let code = settled_status(status, balance);
+    eprintln!("CI_COMPUTE elapsed_seconds={elapsed:.3} remaining_seconds={left:.3} exit={code}");
+    Ok(code as u8)
 }

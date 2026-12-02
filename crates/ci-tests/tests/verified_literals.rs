@@ -64,6 +64,17 @@ fn budget_boundaries(cap: u64)
     assert(exhausted && negative_zero && exact && !over && !infinity && !nan && !negative);
 }
 
+fn shared_balance_boundaries(initial: u64, elapsed_balance: u64, child: i32)
+    requires initial < 0x7ff0_0000_0000_0000u64,
+{
+    use policy::budget::{settle_balance, settled_status};
+    let balance = settle_balance(initial, elapsed_balance, child);
+    assert(balance <= initial);
+    assert(child == 124 || child == 137 ==> balance == 0);
+    assert(settled_status(0, 0) == 124);
+    assert(child != 0 ==> settled_status(child, balance) == child);
+}
+
 fn charge_boundaries(limit_bits: u64, limit: u32)
     requires limit_bits < 0x7ff0_0000_0000_0000u64, limit > 0,
 {
@@ -1371,5 +1382,51 @@ fn scheduled_batch_inputs_preserve_declared_order_and_peer_boundaries() {
         let result = run(selected, request);
         assert_eq!(result.status.code(), Some(1));
         assert!(result.stdout.is_empty());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn shared_allowance_reserves_before_start_and_keeps_child_status() {
+    use std::{ffi::OsString, fs};
+    let temp = tempfile::tempdir().unwrap();
+    let budget = temp.path().join("remaining");
+    let run = |script: &str| {
+        chrono_ci::run_budget(&[
+            budget.clone().into_os_string(),
+            "30".into(),
+            "CHRONO_CI_TEST_NESTED_OWNER".into(),
+            "--".into(),
+            "sh".into(),
+            "-c".into(),
+            script.into(),
+            "subject".into(),
+            OsString::from(&budget),
+        ])
+    };
+    assert!(run("exit 0").is_err());
+    fs::write(&budget, "10.25").unwrap();
+    let lock = fs::File::open(&budget).unwrap();
+    lock.try_lock().unwrap();
+    assert!(run("exit 0").is_err());
+    assert_eq!(fs::read_to_string(&budget).unwrap(), "10.25");
+    drop(lock);
+    assert_eq!(
+        run(r#"test "$CHRONO_CI_TEST_NESTED_OWNER" = 1 && test "$(cat "$1")" = 0 && exit 9"#)
+            .unwrap(),
+        9
+    );
+    let left: f64 = fs::read_to_string(&budget).unwrap().parse().unwrap();
+    assert!(left > 0.0 && left < 10.25);
+    assert_eq!(run("exit 137").unwrap(), 137);
+    assert_eq!(fs::read_to_string(&budget).unwrap(), "0");
+    assert_eq!(run("exit 17").unwrap(), 124);
+    fs::write(&budget, "0.02").unwrap();
+    assert_eq!(run("exec sleep 10").unwrap(), 124);
+    assert_eq!(fs::read_to_string(&budget).unwrap(), "0");
+    for invalid in ["31", "-1", "NaN", "inf"] {
+        fs::write(&budget, invalid).unwrap();
+        assert!(run("exit 0").is_err());
+        assert_eq!(fs::read_to_string(&budget).unwrap(), invalid);
     }
 }
