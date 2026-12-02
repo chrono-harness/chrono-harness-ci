@@ -34,3 +34,5 @@
 发布验证可用 `chrono-ci isolate-optional-job EVENT CANDIDATE EVENT_REVISION PATTERNS`。PATTERNS 每行一个全路径模式，空行和以 # 开头的注释会被忽略，! 开头的模式排除匹配路径。可比较的 push 使用 before，并按需要从 origin 获取该固定提交。新分支和无法取得 before 的 push 返回 `hit=true` 和空 base。PR 使用已核对的第一父提交。可比较的范围内至少一条变化路径被包含且未被排除时返回 `hit=true`。常用模式由 Chrono 的路径选择器处理，扩展模式用运行器 Bash 的模式匹配规则。
 
 后续作业通过 `chrono-ci isolate-detected-job EVENT CANDIDATE EVENT_REVISION EXPECTED_BASE CHANGED_PATHS` 复验检测基准。PR 的第一父提交、普通 push 的 before 必须与 EXPECTED_BASE 相同。新分支 push 使用检测器已验证的 EXPECTED_BASE。命令在给定文件中写出 Git 顺序的 NUL 分隔 UTF-8 路径，保留改名两端及首次出现的位置。空 diff 产生空文件和 `hit=false`。重试先清除旧清单，基准不符或无法取得时退出 2。
+
+检测作业使用 `chrono-ci isolate-required-job EVENT CANDIDATE EVENT_REVISION CHANGED_PATHS` 生成比较基准和路径清单。普通 push 使用 before，PR 使用已核验的第一父提交。新分支 push 读取运行器提供的 GITHUB_EVENT_PATH、GITHUB_REF、GITHUB_SERVER_URL 和 GITHUB_REPOSITORY，核对创建事件与提交清单，并按比较链接选择基准。多提交比较使用已认证的 gh 逐页核对固定端点。清单有重复、达到推送载荷上限、与比较结果不符或基准无法取得时退出 2。

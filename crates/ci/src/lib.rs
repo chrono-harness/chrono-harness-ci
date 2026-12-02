@@ -80,6 +80,8 @@ mod budget;
 #[cfg(not(verus_keep_ghost))]
 pub use budget::run_budget;
 #[cfg(not(verus_keep_ghost))]
+mod branch_creation;
+#[cfg(not(verus_keep_ghost))]
 mod codec;
 #[cfg(not(verus_keep_ghost))]
 mod incremental_receipts;
@@ -969,7 +971,12 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("isolate-detected-job" | "isolate-selected-job" | "isolate-optional-job")
+        Some(
+            "isolate-required-job"
+                | "isolate-detected-job"
+                | "isolate-selected-job"
+                | "isolate-optional-job"
+        )
     ) {
         return selected_checkout::dispatch(args);
     }

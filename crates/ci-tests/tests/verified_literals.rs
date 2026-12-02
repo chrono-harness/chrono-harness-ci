@@ -164,6 +164,14 @@ fn a_different_checkout_cannot_enter_the_selected_job(expected: &str, actual: &s
 }
 
 #[cfg(verus_keep_ghost)]
+fn truncated_push_lists_cannot_define_a_comparison(count: usize, size: Option<u64>, distinct: Option<u64>)
+    requires count >= 2048 || (size is Some && size.unwrap() as int != count),
+{
+    let accepted = policy::branch_creation::complete_push_count(count, size, distinct);
+    assert(!accepted);
+}
+
+#[cfg(verus_keep_ghost)]
 fn a_nonzero_push_cannot_substitute_another_detected_base(before: &str, expected: &str)
     requires before@ != "0000000000000000000000000000000000000000"@, before@ != expected@,
 {
@@ -1566,6 +1574,37 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         assert_eq!(result.stdout, format!("hit=true\nbase={base}\n").as_bytes());
         assert_eq!(fs::read(&manifest).unwrap(), b"a\nb\0");
     }
+    let payload = manifest_dir.path().join("payload.json");
+    let required = |revision: &str| {
+        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.path())
+            .args(["isolate-required-job", "push", &head, revision])
+            .arg(&manifest)
+            .env("GITHUB_EVENT_PATH", &payload)
+            .env("GITHUB_REF", "refs/heads/test")
+            .env("GITHUB_SERVER_URL", "https://github.com")
+            .env("GITHUB_REPOSITORY", "example/test")
+            .output()
+            .unwrap()
+    };
+    let zero = "0".repeat(40);
+    let mut event = serde_json::json!({"created":true,"deleted":false,"ref":"refs/heads/test","before":zero,
+        "after":head,"compare":format!("https://github.com/example/test/commit/{head}"),"commits":[{"id":head}]});
+    fs::write(&payload, event.to_string()).unwrap();
+    let result = required(&zero);
+    assert_eq!(result.stdout, format!("hit=true\nbase={base}\n").as_bytes());
+    assert_eq!(fs::read(&manifest).unwrap(), b"a\nb\0");
+    event["commits"] = serde_json::json!([]);
+    fs::write(&payload, event.to_string()).unwrap();
+    let empty = required(&zero);
+    assert_eq!(empty.stdout, format!("hit=false\nbase={head}\n").as_bytes());
+    assert!(fs::read(&manifest).unwrap().is_empty());
+    event["size"] = serde_json::json!(1);
+    fs::write(&payload, event.to_string()).unwrap();
+    let rejected = required(&zero);
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(rejected.stdout.is_empty());
+    assert!(!manifest.exists());
     for (before, rules, hit, expected_base) in [
         (base.as_str(), "# notes\n a* ", true, base.as_str()),
         (base.as_str(), "*\n!a*", false, base.as_str()),
