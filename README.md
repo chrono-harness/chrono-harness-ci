@@ -20,7 +20,7 @@
 
 ## 共享计算预算
 
-`chrono-ci run-budget FILE MAX_SECONDS ACTIVE_ENV -- PROGRAM [ARG...]` 在持有余额文件锁期间执行命令，以单调时钟扣减秒数。子进程继承标准输入、输出和错误流。它的环境变量 `ACTIVE_ENV` 取值为 `1`，嵌套调用由外层计时。GNU Coreutils 负责按时终止进程组。Linux 使用 `timeout`，macOS 使用 `brew install coreutils` 提供的 `gtimeout`。
+`chrono-ci run-budget FILE MAX_SECONDS ACTIVE_ENV [--shell-status] -- PROGRAM [ARG...]` 在持有余额文件锁期间执行命令，以单调时钟扣减秒数。子进程继承标准输入、输出和错误流。它的环境变量 `ACTIVE_ENV` 取值为 `1`，嵌套调用由外层计时。GNU Coreutils 负责按时终止进程组。Linux 使用 `timeout`，macOS 使用 `brew install coreutils` 提供的 `gtimeout`。需要按 shell 状态分类时传入 `--shell-status`。例如，子进程被 SIGTERM 终止时返回 143。默认模式保留原始进程返回值的低八位，同一信号返回 241。
 
 ## 工作流判定的证明
 

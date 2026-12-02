@@ -44,6 +44,20 @@ pub fn settled_status(child: i32, remaining: u64) -> (status: i32)
     if child == 0 && remaining == 0 { 124 } else { child }
 }
 
+/// Unix process status is either an exit byte or the negated terminating signal.
+pub fn budget_exit_code(raw: i32, shell_status: bool) -> (code: u8)
+    ensures
+        !shell_status && -127 <= raw < 0 ==> code as int == 256 + raw as int,
+        0 <= raw <= 255 ==> code as int == raw as int,
+        shell_status && -127 <= raw < 0 ==> code as int == 128 - raw as int,
+{
+    if -127 <= raw && raw < 0 {
+        if shell_status { (128 - raw) as u8 } else { (256 + raw) as u8 }
+    } else {
+        raw as u8
+    }
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -149,8 +163,14 @@ pub fn run_budget(args: &[std::ffi::OsString]) -> Result<u8, String> {
     use std::os::unix::process::ExitStatusExt;
     use std::{env, fs::OpenOptions, process::Command, time::Instant};
 
-    let [path, cap, marker, separator, program, command_args @ ..] = args else {
-        return Err("usage: run-budget FILE MAX_SECONDS ACTIVE_ENV -- PROGRAM [ARG...]".into());
+    let usage =
+        "usage: run-budget FILE MAX_SECONDS ACTIVE_ENV [--shell-status] -- PROGRAM [ARG...]";
+    let [path, cap, marker, tail @ ..] = args else {
+        return Err(usage.into());
+    };
+    let shell_status = tail.first().is_some_and(|a| a == "--shell-status");
+    let [separator, program, command_args @ ..] = &tail[usize::from(shell_status)..] else {
+        return Err(usage.into());
     };
     if separator != "--"
         || path.is_empty()
@@ -170,7 +190,8 @@ pub fn run_budget(args: &[std::ffi::OsString]) -> Result<u8, String> {
             .unwrap_or_else(|| -status.signal().unwrap_or(1)))
     };
     if env::var_os(marker).as_deref() == Some("1".as_ref()) {
-        return Ok(child_status(Command::new(program).args(command_args))? as u8);
+        let raw = child_status(Command::new(program).args(command_args))?;
+        return Ok(budget_exit_code(raw, shell_status));
     }
     let file = OpenOptions::new()
         .read(true)
@@ -226,6 +247,6 @@ pub fn run_budget(args: &[std::ffi::OsString]) -> Result<u8, String> {
         eprintln!(
             "CI_COMPUTE elapsed_seconds={elapsed:.3} remaining_seconds={left:.3} exit={code}"
         );
-        Ok(code as u8)
+        Ok(budget_exit_code(code, shell_status))
     })
 }
