@@ -47,7 +47,7 @@ pub fn selected_jobs_pass(rows: &[(Option<bool>, u8, bool)]) -> (ok: bool)
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use native::check;
+pub use native::{check, evaluate};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -104,7 +104,19 @@ mod native {
                     .into(),
             );
         }
-        let policy: Policy = codec::decode(env("CHRONO_JOB_POLICY")?.as_bytes())?;
+        evaluate(
+            &env("CHRONO_JOB_POLICY")?,
+            &env("CHRONO_CI_NEEDS")?,
+            std::env::var("CHRONO_UNIT_SELECTION").ok().as_deref(),
+        )
+    }
+
+    pub fn evaluate(
+        policy: &str,
+        needs: &str,
+        selection: Option<&str>,
+    ) -> Result<(u8, String), String> {
+        let policy: Policy = codec::decode(policy.as_bytes())?;
         if policy.detector.is_empty()
             || policy.identity_output.is_empty()
             || policy.excluded.contains(&policy.detector)
@@ -126,7 +138,7 @@ mod native {
                 ));
             }
         }
-        let needs: BTreeMap<String, Value> = codec::decode(env("CHRONO_CI_NEEDS")?.as_bytes())?;
+        let needs: BTreeMap<String, Value> = codec::decode(needs.as_bytes())?;
         let mut jobs = BTreeMap::new();
         for (name, value) in &needs {
             if !policy.excluded.contains(name) {
@@ -145,7 +157,11 @@ mod native {
                 ),
             ));
         }
-        let hits: BTreeMap<String, bool> = codec::decode(env("CHRONO_UNIT_SELECTION")?.as_bytes())?;
+        let hits: BTreeMap<String, bool> = codec::decode(
+            selection
+                .ok_or("CHRONO_UNIT_SELECTION must be set to JSON")?
+                .as_bytes(),
+        )?;
         if hits.is_empty() {
             return Err("empty unit selection".into());
         }
