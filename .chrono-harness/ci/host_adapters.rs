@@ -76,9 +76,9 @@ pub fn deployed_ci_installer() -> (source: &'static str) {
 }
 
 pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
-    ensures accepted == (digest@ == "0a79a172801d92e96212034f0accaf3b4af3e4ec0f056cb3250e267bd64ecc5e"@),
+    ensures accepted == (digest@ == "dc72e63072c61954a0391b65d7b4ba19f229827a429a43bb7feca174b2367ce3"@),
 {
-    *digest == "0a79a172801d92e96212034f0accaf3b4af3e4ec0f056cb3250e267bd64ecc5e".to_string()
+    *digest == "dc72e63072c61954a0391b65d7b4ba19f229827a429a43bb7feca174b2367ce3".to_string()
 }
 
 /// Both deployed files are inputs to this proof compilation and its native test.
