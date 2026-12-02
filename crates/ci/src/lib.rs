@@ -160,6 +160,8 @@ pub struct Config {
     pub workflow_path: String,
     pub name: String,
     pub runs_on: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workflow_call_only: bool,
     pub push_branches: Vec<String>,
     pub pull_request_branches: Vec<String>,
     pub branch_creation_base_ref: String,
@@ -448,6 +450,12 @@ fn render_header(
     read_actions: bool,
     marker: &str,
 ) -> String {
+    if c.workflow_call_only {
+        return format!(
+            "{marker}name: {}\non:\n  workflow_call:\npermissions:\n  contents: read\n",
+            scalar(&c.name)
+        );
+    }
     let manual_dispatch = if matches!(scope, Some(crate::units::Scope::Collect { .. })) {
         ""
     } else {

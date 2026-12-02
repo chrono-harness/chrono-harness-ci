@@ -51,6 +51,26 @@ mod projection {
     }
 
     #[test]
+    fn reusable_check_runs_once_under_its_caller_and_keeps_the_same_job() {
+        let config = host(false);
+        let ordinary = chrono_ci::render(&config.collection, SOURCE).unwrap();
+        let mut json = serde_json::to_value(config).unwrap();
+        json["collection"]["workflow_call_only"] = true.into();
+        let reusable: Config = serde_json::from_value(json).unwrap();
+        let rendered = chrono_ci::render(&reusable.collection, SOURCE).unwrap();
+        let (header, jobs) = rendered.split_once("jobs:\n").unwrap();
+        assert!(header.contains("on:\n  workflow_call:\npermissions:\n  contents: read\n"));
+        assert!(!header.contains("  push:") && !header.contains("  pull_request:"));
+        assert!(!header.contains("workflow_dispatch:"));
+        assert_eq!(jobs, ordinary.split_once("jobs:\n").unwrap().1);
+        assert!(
+            render(&reusable, SOURCE)
+                .unwrap_err()
+                .contains("workflow_call_only")
+        );
+    }
+
+    #[test]
     fn official_lock_changes_only_action_references_and_requires_its_single_source() {
         let pins = render_from(&host(false), SOURCE, |_| panic!("direct SHA read a lock")).unwrap();
         let config = host(true);

@@ -229,6 +229,9 @@ impl Config {
 
 #[cfg(not(verus_keep_ghost))]
 pub fn validate(c: &Config) -> Result<(), String> {
+    if c.collection.workflow_call_only {
+        return Err("workflow_call_only requires a single check workflow".into());
+    }
     if let Some(cache) = &c.persistent_cache {
         let mut jobs: BTreeSet<_> = c.units.keys().map(|id| super::gating::job_id(id)).collect();
         jobs.insert("aggregate".into());
