@@ -6,6 +6,9 @@ pub mod actions_lock;
 #[path = "allocation.rs"]
 pub mod allocation;
 #[cfg(verus_keep_ghost)]
+#[path = "branch_creation.rs"]
+pub mod branch_creation;
+#[cfg(verus_keep_ghost)]
 #[path = "budget.rs"]
 pub mod budget;
 #[cfg(verus_keep_ghost)]

@@ -155,8 +155,8 @@ done
     enum Checkout<'a> {
         Selected,
         Optional(Scope),
-        Detected {
-            expected: &'a str,
+        Required {
+            expected: Option<&'a str>,
             manifest: &'a Path,
         },
     }
@@ -209,7 +209,7 @@ done
         revision: &str,
         mode: Checkout,
     ) -> Result<String, String> {
-        if let Checkout::Detected { manifest, .. } = &mode {
+        if let Checkout::Required { manifest, .. } = &mode {
             match fs::remove_file(manifest) {
                 Ok(()) => (),
                 Err(e) if e.kind() == ErrorKind::NotFound => (),
@@ -235,12 +235,24 @@ done
                     return Err("invalid push before commit".into());
                 }
                 match &mode {
-                    Checkout::Detected { expected, .. } => {
+                    Checkout::Required {
+                        expected: Some(expected),
+                        ..
+                    } => {
                         if !agrees_with_detected_push(revision, expected) {
                             return Err("push base differs from detection".into());
                         }
                         fetch_base(root, expected)?;
                         Some((*expected).to_owned())
+                    }
+                    Checkout::Required { expected: None, .. } => {
+                        let base = if revision.bytes().all(|b| b == b'0') {
+                            crate::branch_creation::new_branch_base(root, candidate)?
+                        } else {
+                            revision.to_owned()
+                        };
+                        fetch_base(root, &base)?;
+                        Some(base)
                     }
                     Checkout::Optional(_)
                         if revision.bytes().any(|b| b != b'0')
@@ -253,12 +265,12 @@ done
             }
             _ => None,
         };
-        if matches!(&mode, Checkout::Detected { expected, .. } if base.as_deref().unwrap_or_default() != *expected)
+        if matches!(&mode, Checkout::Required { expected: Some(expected), .. } if base.as_deref().unwrap_or_default() != *expected)
         {
             return Err("candidate base differs from detection".into());
         }
         let observation = match (base.as_deref(), mode) {
-            (Some(base), Checkout::Detected { manifest, .. }) => {
+            (Some(base), Checkout::Required { manifest, .. }) => {
                 let paths = changed_manifest(root, base, candidate)?;
                 fs::write(manifest, paths.as_bytes())
                     .map_err(|e| format!("write {}: {e}", manifest.display()))?;
@@ -323,9 +335,12 @@ done
                 isolate(Path::new("."), event, candidate, revision, Checkout::Optional(Scope::new(rules)?))
             }
             [command, event, candidate, revision, expected, manifest] if command == "isolate-detected-job" => {
-                isolate(Path::new("."), event, candidate, revision, Checkout::Detected { expected, manifest: Path::new(manifest) })
+                isolate(Path::new("."), event, candidate, revision, Checkout::Required { expected: Some(expected), manifest: Path::new(manifest) })
             }
-            _ => Err("expected isolate-detected-job EVENT CANDIDATE EVENT_REVISION EXPECTED_BASE CHANGED_PATHS, isolate-selected-job EVENT CANDIDATE EVENT_REVISION or isolate-optional-job EVENT CANDIDATE EVENT_REVISION PATTERNS".into()),
+            [command, event, candidate, revision, manifest] if command == "isolate-required-job" => {
+                isolate(Path::new("."), event, candidate, revision, Checkout::Required { expected: None, manifest: Path::new(manifest) })
+            }
+            _ => Err("expected isolate-required-job EVENT CANDIDATE EVENT_REVISION CHANGED_PATHS, isolate-detected-job EVENT CANDIDATE EVENT_REVISION EXPECTED_BASE CHANGED_PATHS, isolate-selected-job EVENT CANDIDATE EVENT_REVISION or isolate-optional-job EVENT CANDIDATE EVENT_REVISION PATTERNS".into()),
         }
     }
 }
