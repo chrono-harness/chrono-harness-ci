@@ -47,16 +47,30 @@ pub fn settled_status(child: i32, remaining: u64) -> (status: i32)
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn with_locked_allowance<T>(
+    mut file: std::fs::File,
+    operation: impl FnOnce(&mut std::fs::File) -> Result<T, String>,
+) -> Result<T, String> {
+    file.try_lock()
+        .map_err(|e| format!("cannot lock allowance: {e}"))?;
+    let result = operation(&mut file);
+    // A concurrent fork can temporarily retain this open file description.
+    file.unlock()
+        .map_err(|e| format!("cannot unlock allowance: {e}"))?;
+    result
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn read_balance(path: &std::path::Path) -> Result<String, String> {
     use std::io::Read;
 
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    file.try_lock()
-        .map_err(|e| format!("cannot lock allowance: {e}"))?;
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)
-        .map_err(|e| e.to_string())?;
-    Ok(contents)
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    with_locked_allowance(file, |file| {
+        let mut contents = String::new();
+        file.read_to_string(&mut contents)
+            .map_err(|e| e.to_string())?;
+        Ok(contents)
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -158,58 +172,60 @@ pub fn run_budget(args: &[std::ffi::OsString]) -> Result<u8, String> {
     if env::var_os(marker).as_deref() == Some("1".as_ref()) {
         return Ok(child_status(Command::new(program).args(command_args))? as u8);
     }
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(path)
         .map_err(|e| e.to_string())?;
-    file.try_lock()
-        .map_err(|e| format!("cannot lock allowance: {e}"))?;
-    let mut seconds = String::new();
-    file.read_to_string(&mut seconds)
-        .map_err(|e| e.to_string())?;
-    let remaining: f64 = seconds
-        .trim()
-        .parse()
-        .map_err(|_| "invalid remaining seconds")?;
-    if !admitted_seconds(remaining.to_bits(), f64::from(max_seconds).to_bits()) {
-        return Err(format!(
-            "remaining seconds must be finite and in [0, {max_seconds}]"
-        ));
-    }
-    if remaining == 0.0 {
-        eprintln!("CI_COMPUTE_BUDGET_EXHAUSTED");
-        return Ok(124);
-    }
-    // The file stays locked through settlement. Invalidate the old balance
-    // before starting work so an interrupted owner cannot spend it again.
-    let mut save = |value: f64| -> std::io::Result<()> {
-        file.rewind()?;
-        file.set_len(0)?;
-        write!(file, "{value}")?;
-        file.flush()
-    };
-    save(0.0).map_err(|e| e.to_string())?;
-    let started = Instant::now();
-    let timer = if cfg!(target_os = "macos") {
-        "gtimeout"
-    } else {
-        "timeout"
-    };
-    let status = child_status(
-        Command::new(timer)
-            .arg("--kill-after=5s")
-            .arg(format!("{remaining}s"))
-            .arg(program)
-            .args(command_args)
-            .env(marker, "1"),
-    )?;
-    let elapsed = started.elapsed().as_secs_f64();
-    let measured = (remaining - elapsed).max(0.0);
-    let balance = settle_balance(remaining.to_bits(), measured.to_bits(), status);
-    let left = f64::from_bits(balance);
-    save(left).map_err(|e| e.to_string())?;
-    let code = settled_status(status, balance);
-    eprintln!("CI_COMPUTE elapsed_seconds={elapsed:.3} remaining_seconds={left:.3} exit={code}");
-    Ok(code as u8)
+    with_locked_allowance(file, |file| {
+        let mut seconds = String::new();
+        file.read_to_string(&mut seconds)
+            .map_err(|e| e.to_string())?;
+        let remaining: f64 = seconds
+            .trim()
+            .parse()
+            .map_err(|_| "invalid remaining seconds")?;
+        if !admitted_seconds(remaining.to_bits(), f64::from(max_seconds).to_bits()) {
+            return Err(format!(
+                "remaining seconds must be finite and in [0, {max_seconds}]"
+            ));
+        }
+        if remaining == 0.0 {
+            eprintln!("CI_COMPUTE_BUDGET_EXHAUSTED");
+            return Ok(124);
+        }
+        // The file stays locked through settlement. Invalidate the old balance
+        // before starting work so an interrupted owner cannot spend it again.
+        let mut save = |value: f64| -> std::io::Result<()> {
+            file.rewind()?;
+            file.set_len(0)?;
+            write!(file, "{value}")?;
+            file.flush()
+        };
+        save(0.0).map_err(|e| e.to_string())?;
+        let started = Instant::now();
+        let timer = if cfg!(target_os = "macos") {
+            "gtimeout"
+        } else {
+            "timeout"
+        };
+        let status = child_status(
+            Command::new(timer)
+                .arg("--kill-after=5s")
+                .arg(format!("{remaining}s"))
+                .arg(program)
+                .args(command_args)
+                .env(marker, "1"),
+        )?;
+        let elapsed = started.elapsed().as_secs_f64();
+        let measured = (remaining - elapsed).max(0.0);
+        let balance = settle_balance(remaining.to_bits(), measured.to_bits(), status);
+        let left = f64::from_bits(balance);
+        save(left).map_err(|e| e.to_string())?;
+        let code = settled_status(status, balance);
+        eprintln!(
+            "CI_COMPUTE elapsed_seconds={elapsed:.3} remaining_seconds={left:.3} exit={code}"
+        );
+        Ok(code as u8)
+    })
 }
