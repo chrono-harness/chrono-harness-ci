@@ -51,6 +51,11 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 
 fn native_pull_source_identity() {
+    proof {
+        reveal_strlit("integration/source");
+        reveal_strlit("integration/other");
+        reveal_strlit("");
+    }
     let same = policy::pull_source_matches(Some("integration/source"), Some("integration/source"));
     let other = policy::pull_source_matches(Some("integration/source"), Some("integration/other"));
     let missing = policy::pull_source_matches(None, None);
