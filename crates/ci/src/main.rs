@@ -49,7 +49,8 @@ fn work(
                 matches!(
                     arg.to_str(),
                     Some(
-                        "isolate-required-job"
+                        "worktree-paths"
+                            | "isolate-required-job"
                             | "isolate-detected-job"
                             | "isolate-selected-job"
                             | "isolate-optional-job"

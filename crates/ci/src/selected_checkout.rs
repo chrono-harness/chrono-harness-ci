@@ -48,7 +48,6 @@ pub fn optional_hit(observation: Option<bool>) -> (hit: bool)
 pub(crate) use native::dispatch;
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use std::collections::HashSet;
     use std::fs;
     use std::io::{ErrorKind, Seek, Write};
     use std::path::Path;
@@ -57,7 +56,7 @@ mod native {
     use super::{
         agrees_with_detected_push, github_checkout_matches, github_push_before, optional_hit,
     };
-    use crate::event_git::pull_request_base;
+    use crate::event_git::{git_text as git, pull_request_base};
     use crate::path_units::{PathScope, selects_path};
 
     enum Scope {
@@ -136,22 +135,6 @@ done
         }
     }
 
-    fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-        let output = Command::new("git")
-            .current_dir(root)
-            .args(args)
-            .output()
-            .map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(format!(
-                "git {}: {}",
-                args[0],
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        String::from_utf8(output.stdout).map_err(|error| error.to_string())
-    }
-
     enum Checkout<'a> {
         Selected,
         Optional(Scope),
@@ -169,37 +152,6 @@ done
             )?;
         }
         Ok(())
-    }
-
-    fn changed_manifest(root: &Path, base: &str, head: &str) -> Result<String, String> {
-        let changes = git(
-            root,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--name-status",
-                "-z",
-                "--find-renames",
-                base,
-                head,
-                "--",
-            ],
-        )?;
-        let mut fields = changes.split_terminator('\0');
-        let mut seen = HashSet::new();
-        let mut manifest = String::new();
-        while let Some(status) = fields.next() {
-            let count = if status.starts_with(['R', 'C']) { 2 } else { 1 };
-            for _ in 0..count {
-                let path = fields.next().ok_or("incomplete Git name-status record")?;
-                if seen.insert(path) {
-                    manifest.push_str(path);
-                    manifest.push('\0');
-                }
-            }
-        }
-        Ok(manifest)
     }
 
     fn isolate(
@@ -271,9 +223,8 @@ done
         }
         let observation = match (base.as_deref(), mode) {
             (Some(base), Checkout::Required { manifest, .. }) => {
-                let paths = changed_manifest(root, base, candidate)?;
-                fs::write(manifest, paths.as_bytes())
-                    .map_err(|e| format!("write {}: {e}", manifest.display()))?;
+                let paths = crate::worktree_manifest::changed_paths(root, base, Some(candidate))?;
+                crate::worktree_manifest::write_manifest(manifest, &paths)?;
                 Some(!paths.is_empty())
             }
             (Some(base), mode) => {

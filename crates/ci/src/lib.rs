@@ -92,6 +92,8 @@ mod scoped;
 #[cfg(not(verus_keep_ghost))]
 mod selected_checkout;
 #[cfg(not(verus_keep_ghost))]
+mod worktree_manifest;
+#[cfg(not(verus_keep_ghost))]
 pub use codec::value_digest;
 #[cfg(not(verus_keep_ghost))]
 mod files;
@@ -979,6 +981,12 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
         )
     ) {
         return selected_checkout::dispatch(args);
+    }
+    if args.first().map(String::as_str) == Some("worktree-paths") {
+        let [_, base, output] = args else {
+            return Err("expected worktree-paths BASE OUTPUT".into());
+        };
+        return worktree_manifest::write_worktree_paths(Path::new("."), base, Path::new(output));
     }
     if args.first().map(String::as_str) == Some("select-path-unit") {
         return path_units::dispatch(args);
