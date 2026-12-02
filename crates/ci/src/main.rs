@@ -13,6 +13,17 @@ fn work(
     arguments: &[OsString],
     mut event: impl FnMut(Value) -> Result<(), String>,
 ) -> Result<u8, String> {
+    if arguments.get(1).is_some_and(|arg| arg == "run-budget") {
+        return match chrono_ci::run_budget(&arguments[2..]) {
+            Ok(code) => Ok(code),
+            Err(error) => {
+                let message = format!("CI_COMPUTE_ERROR {error}");
+                eprintln!("{message}");
+                event(json!({"diagnostic":message}))?;
+                Ok(2)
+            }
+        };
+    }
     let mut decoded = Vec::new();
     for (index, raw) in arguments.iter().enumerate() {
         let Some(value) = raw.to_str() else {
@@ -42,7 +53,7 @@ fn work(
 #[cfg(not(verus_keep_ghost))]
 fn logged(root: &Path, arguments: &[OsString]) -> Result<u8, String> {
     let operation = arguments.get(1).and_then(|a| a.to_str()).unwrap_or("");
-    let invalid = arguments.iter().any(|a| a.to_str().is_none());
+    let invalid = operation != "run-budget" && arguments.iter().any(|a| a.to_str().is_none());
     match root.join(".chrono-harness/logging.json").symlink_metadata() {
         Err(error) if error.kind() == io::ErrorKind::NotFound && !invalid => {
             return work(arguments, |_| Ok(()));
@@ -100,9 +111,12 @@ fn logged(root: &Path, arguments: &[OsString]) -> Result<u8, String> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().collect();
-    let root = arguments
-        .get(1..)
-        .unwrap_or_default()
+    let options = if arguments.get(1).is_some_and(|arg| arg == "run-budget") {
+        &[][..]
+    } else {
+        arguments.get(1..).unwrap_or_default()
+    };
+    let root = options
         .windows(2)
         .find(|p| p[0] == "--host-root")
         .map(|pair| Ok(PathBuf::from(&pair[1])))

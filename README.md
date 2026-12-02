@@ -16,6 +16,10 @@
 
 需要在 detector 的启动步骤读取 Actions 原始产物时，宿主可登记 `job_gating.detector.bootstrap_github_token: true`。生成的步骤通过 `GH_TOKEN` 接收该工作流已有的只读凭据，默认不传递。
 
+## 共享计算预算
+
+`chrono-ci run-budget FILE MAX_SECONDS ACTIVE_ENV -- PROGRAM [ARG...]` 在持有余额文件锁期间执行命令，以单调时钟扣减秒数。子进程继承标准输入、输出和错误流。它的环境变量 `ACTIVE_ENV` 取值为 `1`，嵌套调用由外层计时。GNU Coreutils 负责按时终止进程组。Linux 使用 `timeout`，macOS 使用 `brew install coreutils` 提供的 `gtimeout`。
+
 ## 工作流判定的证明
 
 在本仓运行 `mise exec -- ./check.sh`。构建实际库和运行原生测试后，该入口按生产根与测试根分别执行固定的 Verus，再核对每个操作的实际参数、进程输出与编译器依赖清单。

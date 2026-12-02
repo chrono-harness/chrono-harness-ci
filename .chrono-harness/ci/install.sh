@@ -53,6 +53,10 @@ unavailable)
     ;;
 esac
 
+if [ "${RUNNER_OS:-}/${GITHUB_JOB:-}" = macOS/unit_ci ] && ! command -v gtimeout >/dev/null 2>&1; then
+    brew install coreutils
+fi
+
 set -- chrono-harness chrono-worktree chrono-diagnostics chrono-ci chrono-judge-ci chrono-judge-routes chrono-judge-registration chrono-judge-projects chrono-judge-filemap chrono-host-bootstrap verus
 mkdir -p .chrono-harness/bin
 for tool do
