@@ -164,6 +164,14 @@ fn a_different_checkout_cannot_enter_the_selected_job(expected: &str, actual: &s
 }
 
 #[cfg(verus_keep_ghost)]
+fn a_nonzero_push_cannot_substitute_another_detected_base(before: &str, expected: &str)
+    requires before@ != "0000000000000000000000000000000000000000"@, before@ != expected@,
+{
+    let accepted = policy::selected_checkout::agrees_with_detected_push(before, expected);
+    assert(!accepted);
+}
+
+#[cfg(verus_keep_ghost)]
 fn optional_probe_can_skip_only_a_compared_miss(matched: bool) {
     let scoped = policy::selected_checkout::optional_hit(Some(matched));
     let unavailable = policy::selected_checkout::optional_hit(None);
@@ -1516,6 +1524,24 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
     assert_eq!(bad.status.code(), Some(2));
     assert!(bad.stdout.is_empty());
     assert_eq!(git(&["remote"]), "origin");
+    let manifest_dir = tempfile::tempdir().unwrap();
+    let manifest = manifest_dir.path().join("changed");
+    let detected = |event: &str, revision: &str, expected: &str| {
+        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.path())
+            .args(["isolate-detected-job", event, &head, revision, expected])
+            .arg(&manifest)
+            .output()
+            .unwrap()
+    };
+    for (event, revision, expected) in [("pull_request", &tip, &tip), ("push", &base, &tip)] {
+        fs::write(&manifest, "stale").unwrap();
+        let rejected = detected(event, revision, expected);
+        assert_eq!(rejected.status.code(), Some(2));
+        assert!(rejected.stdout.is_empty());
+        assert!(!manifest.exists());
+        assert_eq!(git(&["remote"]), "origin");
+    }
     let result = isolate("pull_request", &head, &tip);
     assert!(
         result.status.success(),
@@ -1526,6 +1552,20 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
     assert_eq!(git(&["remote"]), "");
     assert_eq!(git(&["for-each-ref", "refs/remotes"]), "");
     assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    for (event, revision) in [
+        ("pull_request", tip.as_str()),
+        ("push", &"0".repeat(40)),
+        ("push", base.as_str()),
+    ] {
+        let result = detected(event, revision, &base);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.stdout, format!("hit=true\nbase={base}\n").as_bytes());
+        assert_eq!(fs::read(&manifest).unwrap(), b"a\nb\0");
+    }
     for (before, rules, hit, expected_base) in [
         (base.as_str(), "# notes\n a* ", true, base.as_str()),
         (base.as_str(), "*\n!a*", false, base.as_str()),

@@ -969,7 +969,7 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("isolate-selected-job" | "isolate-optional-job")
+        Some("isolate-detected-job" | "isolate-selected-job" | "isolate-optional-job")
     ) {
         return selected_checkout::dispatch(args);
     }
