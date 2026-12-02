@@ -176,6 +176,14 @@ pub fn pull_source_matches(source: Option<&str>, branch: Option<&str>) -> (match
 }
 
 
+/// GitHub compares fixed commits. The reported common ancestor must be the requested base.
+pub fn worktree_ancestor(ancestor: &str, base: Option<&str>, merge_base: Option<&str>, status: Option<&str>) -> (valid: bool)
+    ensures valid == (optional_text_is(base, ancestor) && optional_text_is(merge_base, ancestor)
+        && (optional_text_is(status,"ahead") || optional_text_is(status,"identical"))),
+{
+    text_is(base, ancestor) && text_is(merge_base, ancestor) && (text_is(status,"ahead") || text_is(status,"identical"))
+}
+
 pub open spec fn nonterminal(status: Option<&str>) -> bool {
     optional_text_is(status,"queued") || optional_text_is(status,"in_progress")
         || optional_text_is(status,"waiting") || optional_text_is(status,"pending")

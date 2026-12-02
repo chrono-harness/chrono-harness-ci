@@ -63,6 +63,23 @@ fn native_pull_source_identity() {
     assert(same && !other && !missing && !empty);
 }
 
+fn worktree_history_admission() {
+    proof {
+        reveal_strlit("ahead"); reveal_strlit("identical"); reveal_strlit("diverged");
+        reveal_strlit("base"); reveal_strlit("other");
+        assert("base"@[0] != "other"@[0]);
+        assert("diverged"@[0] != "ahead"@[0] && "diverged"@[0] != "identical"@[0]);
+    }
+    let ahead = policy::worktree_ancestor("base",Some("base"),Some("base"),Some("ahead"));
+    let same = policy::worktree_ancestor("base",Some("base"),Some("base"),Some("identical"));
+    let other = policy::worktree_ancestor("base",Some("base"),Some("other"),Some("ahead"));
+    let diverged = policy::worktree_ancestor("base",Some("base"),Some("base"),Some("diverged"));
+    assert(ahead);
+    assert(same);
+    assert(!other);
+    assert(!diverged);
+}
+
 fn budget_boundaries(cap: u64)
     requires cap < 0x7ff0_0000_0000_0000u64,
 {
@@ -1948,4 +1965,54 @@ fn automatic_full_context_uses_the_event_source_branch_and_range() {
     let mut initial = endpoints.clone();
     initial["initial"] = json!(true);
     assert!(check("push", &push, &initial, &context).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn portable_worktree_origin_preserves_birth_and_rebinds_runner_inputs() {
+    use chrono_ci::full::{OriginObservation, WorktreeOrigin};
+    use chrono_ci::units::NativeOriginInputs;
+    use serde_json::json;
+
+    let fork = "2".repeat(40);
+    let source = "4".repeat(40);
+    let base = "6".repeat(40);
+    let merge = "7".repeat(40);
+    let context = json!({
+        "schema_version":2, "run_kind":"integration", "base":fork, "dev_tip":fork,
+        "candidate":source, "fork_point":fork, "branch_ref":"integration/135",
+        "branch_started_at":"2026-12-02T10:11:12Z", "observed_at":"2026-12-02T11:00:00Z",
+        "retained_inputs":"/private/local-machine/pair.json", "secret":"local-only"
+    });
+    let raw = serde_json::to_vec(&context).unwrap();
+    let origin = WorktreeOrigin::from_context(&raw).unwrap();
+    let line = origin.pull_request_line().unwrap();
+    assert!(!line.contains("local-only") && !line.contains("local-machine"));
+    let body = format!("{line}\r\n\r\nReview this change.\r\n");
+    assert_eq!(WorktreeOrigin::from_pull_request(&body).unwrap(), origin);
+    assert!(WorktreeOrigin::from_pull_request(&format!("{line}\n{line}")).is_err());
+    assert!(WorktreeOrigin::from_pull_request(&format!("```text\n{line}\n``` ")).is_err());
+    assert!(WorktreeOrigin::from_pull_request("no origin").is_err());
+    assert!(WorktreeOrigin::from_pull_request(line.trim_end_matches(" -->")).is_err());
+
+    let obs = OriginObservation {
+        origin,
+        observed_at: "2026-12-02T12:13:14Z".into(),
+    };
+    let inputs = NativeOriginInputs {
+        retained_inputs: ".chrono-harness/state/ci/pair.json".into(),
+        integration_evidence: None,
+    };
+    let round = obs.context(&base, &merge, &inputs).unwrap();
+    assert_eq!(round["candidate"], merge);
+    assert_eq!(round["base"], base);
+    assert_eq!(round["dev_tip"], base);
+    assert_eq!(round["fork_point"], fork);
+    assert_eq!(round["branch_ref"], context["branch_ref"]);
+    assert_eq!(round["branch_started_at"], context["branch_started_at"]);
+    assert_eq!(round["retained_inputs"], inputs.retained_inputs);
+    assert_eq!(round["observed_at"], obs.observed_at);
+    let mut delivery = obs;
+    delivery.origin.run_kind = "delivery".into();
+    assert!(delivery.context(&base, &merge, &inputs).is_err());
 }

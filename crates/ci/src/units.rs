@@ -114,8 +114,18 @@ pub fn installed_runner_sha256(root: &Path, runner: &str) -> Result<String, Stri
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FullContexts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_origin: Option<NativeOriginInputs>,
     pub collection: String,
     pub units: BTreeMap<String, String>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeOriginInputs {
+    pub retained_inputs: String,
+    pub integration_evidence: Option<String>,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -249,6 +259,26 @@ pub fn validate(c: &Config) -> Result<(), String> {
         (Some(contexts), FULL_SCHEMA)
             if contexts.units.keys().collect::<Vec<_>>() == c.units.keys().collect::<Vec<_>>() =>
         {
+            if let Some(origin) = &contexts.worktree_origin {
+                artifact_path(&origin.retained_inputs)?;
+                if let Some(path) = &origin.integration_evidence {
+                    artifact_path(path)?;
+                }
+                if c.job_gating.detector.evidence_directory.is_none()
+                    || !c
+                        .gather
+                        .credential_environment
+                        .iter()
+                        .any(|name| name == "GH_TOKEN")
+                    || !c
+                        .gather
+                        .inherit_environment
+                        .iter()
+                        .any(|name| name == "GH_TOKEN")
+                {
+                    return Err("automatic worktree origin requires detector evidence and its registered GH_TOKEN transport".into());
+                }
+            }
             let mut inputs = vec![(&contexts.collection, c.workflow(None)?)];
             for (id, path) in &contexts.units {
                 inputs.push((path, c.workflow(Some(id))?));
@@ -675,6 +705,19 @@ fn prepare_scope(
             Some(unit) => &contexts.units[unit],
             None => &contexts.collection,
         };
+        if let Some(inputs) = &contexts.worktree_origin {
+            let observation: super::full::OriginObservation =
+                serde_json::from_value(context["detection"]["worktree_observation"].clone())
+                    .map_err(|error| {
+                        format!("missing checked native worktree observation: {error}")
+                    })?;
+            let base = context["base"]
+                .as_str()
+                .ok_or("full automatic round requires a base")?;
+            let round = observation.context(base, candidate, inputs)?;
+            let raw = serde_json::to_vec(&round).map_err(|error| error.to_string())?;
+            write_file(root, path, &raw)?;
+        }
         let raw = fs::read(no_symlink_parents(root, path)?)
             .map_err(|e| format!("missing registered exact full context {path}: {e}"))?;
         let ctx = super::full::automatic_context(&raw, event, payload, &context)?;

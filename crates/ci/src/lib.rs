@@ -963,6 +963,18 @@ fn prepare_policy_fixed(
 }
 #[cfg(not(verus_keep_ghost))]
 pub fn dispatch(args: &[String]) -> Result<String, String> {
+    if args.first().is_some_and(|name| name == "worktree-origin") {
+        let [_, flag, path] = args else {
+            return Err("expected worktree-origin --context PATH".into());
+        };
+        if flag != "--context" {
+            return Err("expected worktree-origin --context PATH".into());
+        }
+        let bytes =
+            fs::read(path).map_err(|error| format!("read local worktree context: {error}"))?;
+        let origin = full::WorktreeOrigin::from_context(&bytes)?;
+        return Ok(format!("{}\n", origin.pull_request_line()?));
+    }
     if args
         .first()
         .is_some_and(|name| name == "protected-artifacts")

@@ -463,6 +463,15 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
     } else {
         ""
     };
+    let origin_environment = if c
+        .full_contexts
+        .as_ref()
+        .is_some_and(|contexts| contexts.worktree_origin.is_some())
+    {
+        "          GH_TOKEN: ${{ github.token }}\n"
+    } else {
+        ""
+    };
     let mut text = format!(
         r#"{prefix}jobs:
   detect:
@@ -488,7 +497,7 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
         id: detect
         shell: bash
         env:
-          CHRONO_WORKFLOW_REVISION: ${{{{ github.workflow_sha }}}}
+{origin_environment}          CHRONO_WORKFLOW_REVISION: ${{{{ github.workflow_sha }}}}
         run: |
           {generator} detect --host-root . --config {config} --github-output "$GITHUB_OUTPUT"
 "#,
@@ -531,6 +540,8 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Detection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_observation: Option<crate::full::OriginObservation>,
     pub schema: String,
     pub repository: String,
     pub run_id: u64,
@@ -678,7 +689,8 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     if required.iter().any(|u| !c.units.contains_key(u)) {
         return Err("detector selection not registered by provider".into());
     }
-    let detection = Detection {
+    let mut detection = Detection {
+        worktree_observation: None,
         schema: "chrono-ci-detection/v2".into(),
         repository: env("GITHUB_REPOSITORY")?,
         run_id: number("GITHUB_RUN_ID")?,
@@ -704,6 +716,14 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         required_units: required,
         selection_sha256: crate::value_digest(&selected["global_selected"])?,
     };
+    if c.full_contexts
+        .as_ref()
+        .is_some_and(|contexts| contexts.worktree_origin.is_some())
+    {
+        detection.worktree_observation = Some(crate::gather::worktree_observation(
+            root, &c, &facts, &detection, &payload,
+        )?);
+    }
     let raw = serde_json::to_string(&detection).map_err(|e| e.to_string())?;
     use std::io::Write;
     let mut f = fs::OpenOptions::new()
@@ -750,6 +770,10 @@ pub(crate) fn native_detection(
         event_head
     };
     if d.schema != "chrono-ci-detection/v2"
+        || d.worktree_observation.is_some()
+            != c.full_contexts
+                .as_ref()
+                .is_some_and(|contexts| contexts.worktree_origin.is_some())
         || d.repository != env("GITHUB_REPOSITORY")?
         || d.run_id != number("GITHUB_RUN_ID")?
         || d.run_attempt == 0
