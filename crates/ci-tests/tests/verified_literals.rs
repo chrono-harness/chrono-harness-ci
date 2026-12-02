@@ -1775,3 +1775,50 @@ fn selected_job_results_require_matching_outputs_and_exhaustive_selection() {
     red["build"]["result"] = json!("invalid");
     check(&red.to_string(), selected, 2);
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn select_all_path_units_preserves_registration_order_and_checks_every_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let run = |rules: &[&str], changed: &[u8]| {
+        std::fs::write(root.path().join("changes"), changed).unwrap();
+        run_stdin_command(
+            root.path(),
+            &["select-path-units", "changes"],
+            &serde_json::json!(rules).to_string(),
+        )
+    };
+    let rules = [
+        "[z]",
+        "!common",
+        "src/?",
+        "[*]",
+        "common",
+        "[a]",
+        "reports/*",
+    ];
+    for (paths, expected) in [
+        ("common\0", r#"{"z":false,"a":true}"#),
+        ("src/数\0common\0", r#"{"z":true,"a":true}"#),
+        ("", r#"{"z":false,"a":false}"#),
+    ] {
+        let result = run(&rules, paths.as_bytes());
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.stdout, expected.as_bytes());
+    }
+    for invalid in [
+        vec!["[*]", "common"],
+        vec!["[first]", "*", "[other]", "!only-exclusion"],
+        vec!["[first]", "*", "[other]", "invalid[pattern]"],
+        vec!["[first]", "*", "[first]", "again"],
+    ] {
+        let output = run(&invalid, b"");
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+    assert!(!run(&rules, b"src/path").status.success());
+}

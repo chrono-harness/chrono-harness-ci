@@ -1,4 +1,4 @@
-//! Select one named job from its registered whole-path include and exclude patterns.
+//! Select registered jobs from their whole-path include and exclude patterns.
 #![allow(unexpected_cfgs)]
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
@@ -26,7 +26,8 @@ pub fn selects_path(matches: &[(bool, bool)]) -> (hit: bool)
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use regex::{RegexSet, RegexSetBuilder};
-    use std::collections::{BTreeMap, BTreeSet};
+    use serde::Serializer;
+    use std::collections::BTreeSet;
     fn patterns(lines: &[String], exclude: bool) -> Result<RegexSet, String> {
         let mut expressions = Vec::new();
         for line in lines.iter().filter(|line| line.starts_with('!') == exclude) {
@@ -73,17 +74,26 @@ mod native {
         }
 
         pub(crate) fn selects(&self, bytes: &[u8]) -> Result<bool, String> {
-            let observations: Vec<_> = changed_paths(bytes)?
-                .into_iter()
+            Ok(self.selects_paths(&changed_paths(bytes)?))
+        }
+
+        fn selects_paths(&self, paths: &[&str]) -> bool {
+            let observations: Vec<_> = paths
+                .iter()
                 .map(|path| (self.includes.is_match(path), self.excludes.is_match(path)))
                 .collect();
-            Ok(super::selects_path(&observations))
+            super::selects_path(&observations)
         }
     }
 
-    fn unit_patterns(rules: &[String], unit: &str) -> Result<PathScope, String> {
-        let mut sections = BTreeMap::new();
-        let mut current = None;
+    struct Registration<'a> {
+        shared: BTreeSet<String>,
+        units: Vec<(&'a str, BTreeSet<String>)>,
+    }
+
+    fn registration(rules: &[String]) -> Result<Registration<'_>, String> {
+        let mut sections = Vec::new();
+        let mut names = BTreeSet::new();
         for line in rules
             .iter()
             // Each JSON string may contain several section or pattern lines.
@@ -113,30 +123,40 @@ mod native {
                 {
                     return Err(format!("invalid section {line:?}").into());
                 }
-                if sections.insert(name, BTreeSet::new()).is_some() {
+                if !names.insert(name) {
                     return Err(format!("duplicate section {name}").into());
                 }
-                current = Some(name);
-            } else if !sections
-                .get_mut(current.ok_or("pattern before section")?)
-                .unwrap()
-                .insert(line.to_owned())
-            {
-                return Err(format!("duplicate pattern {line:?}").into());
+                sections.push((name, BTreeSet::new()));
+            } else {
+                let (_, patterns) = sections.last_mut().ok_or("pattern before section")?;
+                if !patterns.insert(line.to_owned()) {
+                    return Err(format!("duplicate pattern {line:?}"));
+                }
             }
         }
-        let shared = sections.remove("*").unwrap_or_default();
+        let shared = sections
+            .iter()
+            .position(|(name, _)| *name == "*")
+            .map(|i| sections.remove(i).1)
+            .unwrap_or_default();
         if shared.iter().any(|line| line.starts_with('!')) {
             return Err("shared exclusions are unsupported".into());
         }
-        let mut rules = sections
-            .remove(unit)
-            .ok_or_else(|| format!("unknown path unit {unit:?}"))?;
-        rules.extend(shared);
-        if !rules.iter().any(|line| !line.starts_with('!')) {
-            return Err(format!("unit {unit:?} has no include"));
+        if sections.is_empty() {
+            return Err("no registered path unit".into());
         }
-        let lines: Vec<_> = rules.into_iter().collect();
+        Ok(Registration {
+            shared,
+            units: sections,
+        })
+    }
+
+    fn scope(
+        shared: &BTreeSet<String>,
+        mut patterns: BTreeSet<String>,
+    ) -> Result<PathScope, String> {
+        patterns.extend(shared.iter().cloned());
+        let lines: Vec<_> = patterns.into_iter().collect();
         PathScope::from_lines(&lines)
     }
 
@@ -160,12 +180,33 @@ mod native {
         Ok(paths)
     }
 
-    pub(super) fn select(unit: &str, manifest: &str) -> Result<String, String> {
+    pub(super) fn select(unit: Option<&str>, manifest: &str) -> Result<String, String> {
         let rules: Vec<String> =
             serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
-        let scope = unit_patterns(&rules, unit)?;
+        let registered = registration(&rules)?;
         let bytes = std::fs::read(manifest).map_err(|e| e.to_string())?;
-        Ok(scope.selects(&bytes)?.to_string())
+        let paths = changed_paths(&bytes)?;
+        if let Some(unit) = unit {
+            let (_, patterns) = registered
+                .units
+                .into_iter()
+                .find(|(name, _)| *name == unit)
+                .ok_or_else(|| format!("unknown path unit {unit:?}"))?;
+            return Ok(scope(&registered.shared, patterns)?
+                .selects_paths(&paths)
+                .to_string());
+        }
+
+        let mut hits = Vec::with_capacity(registered.units.len());
+        for (name, patterns) in registered.units {
+            let selected = scope(&registered.shared, patterns)?.selects_paths(&paths);
+            hits.push((name, selected));
+        }
+        let mut output = Vec::new();
+        serde_json::Serializer::new(&mut output)
+            .collect_map(hits)
+            .map_err(|e| e.to_string())?;
+        String::from_utf8(output).map_err(|e| e.to_string())
     }
 }
 
@@ -174,11 +215,9 @@ pub(crate) use native::PathScope;
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
-    let [_, unit, manifest] = args else {
-        return Err(
-            "usage: select-path-unit UNIT CHANGED_PATHS (read pattern lines as JSON on stdin)"
-                .into(),
-        );
-    };
-    native::select(unit, manifest)
+    match args {
+        [op, unit, manifest] if op == "select-path-unit" => native::select(Some(unit), manifest),
+        [op, manifest] if op == "select-path-units" => native::select(None, manifest),
+        _ => Err("usage: select-path-unit UNIT CHANGED_PATHS or select-path-units CHANGED_PATHS (read pattern lines as JSON on stdin)".into()),
+    }
 }
