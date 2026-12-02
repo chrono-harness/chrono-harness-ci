@@ -12,6 +12,10 @@ fn native_retained_inputs_scope() {
     let missing = super::policy::native_inputs::native_collection_has_sources(0);
     let ready = super::policy::native_inputs::native_collection_has_sources(1);
     assert(!missing && ready);
+    let detector = super::policy::native_inputs::detector_captures_inputs(true, 0);
+    let units = super::policy::native_inputs::detector_captures_inputs(true, 1);
+    let unregistered = super::policy::native_inputs::detector_captures_inputs(false, 0);
+    assert(detector && !units && !unregistered);
 }
 
 }
@@ -23,7 +27,10 @@ fn main() {
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use chrono_ci::native_inputs::{capture_unit, compose_collection, composition_source};
+    use chrono_ci::native_inputs::{
+        capture_detector, capture_unit, compose_collection, composition_source,
+        detector_composition_source,
+    };
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::{
@@ -39,6 +46,16 @@ mod native {
     const PAIR: &str = ".chrono-harness/state/inputs/pair.json";
     const UNIT_OUT: &str = ".chrono-harness/state/ci/preparation";
     const AGGREGATE_OUT: &str = ".chrono-harness/state/collection/preparation";
+    const DETECTOR: &str = ".chrono-harness/state/detector/";
+    const BLOB: &[u8] = b"same installed judge at both endpoints";
+
+    fn snapshot(commit: &str) -> Value {
+        let sha = digest(BLOB);
+        json!({"commit":commit,"files":{
+            "judge":{"blob":format!(".chrono-harness/state/inputs/blobs/{sha}"),"sha256":sha,"length":BLOB.len()},
+            "optional":{"absent":true}
+        }})
+    }
 
     fn digest(bytes: &[u8]) -> String {
         Sha256::digest(bytes)
@@ -77,6 +94,10 @@ mod native {
             (0, b"process-output\n".as_slice(), b"".as_slice());
         match args[0].as_str() {
             "capture" => {
+                assert!(
+                    !script.starts_with("detector"),
+                    "detector must use DELTA capture"
+                );
                 let scoped = args.iter().any(|arg| arg == "--unit");
                 let commit = get("--commit");
                 assert!(matches!(commit, BASE | CANDIDATE));
@@ -90,6 +111,33 @@ mod native {
                         (2, b"original output\n", b"missing registered input\n");
                 } else {
                     publish(Path::new(get("--output")), commit.as_bytes());
+                }
+            }
+            "capture-delta" => {
+                assert!(script.starts_with("detector"));
+                assert!(env.get("BASE_SECRET").is_none());
+                assert_eq!(get("--base"), BASE);
+                assert_eq!(get("--candidate"), CANDIDATE);
+                assert_eq!(get("--config"), ".chrono-harness/ci/check.json");
+                assert_eq!(get("--host-root"), ".");
+                assert!(args.iter().all(|arg| arg != "--unit"));
+                let commit = get("--commit");
+                assert_eq!(
+                    commit,
+                    if std::env::current_dir().unwrap().ends_with("checkout") {
+                        BASE
+                    } else {
+                        CANDIDATE
+                    }
+                );
+                if script == "detector-install-mismatch" && commit == BASE {
+                    (exit, stdout, stderr) =
+                        (2, b"base original output\n", b"installed digest differs\n");
+                } else {
+                    publish(
+                        Path::new(get("--output")),
+                        &serde_json::to_vec(&snapshot(commit)).unwrap(),
+                    );
                 }
             }
             "-c" => {
@@ -108,12 +156,43 @@ mod native {
             }
             "pair" => {
                 let base = Path::new(get("--base-root")).join(get("--base-snapshot"));
-                assert_eq!(fs::read_to_string(base).unwrap(), BASE);
-                assert_eq!(
-                    fs::read_to_string(get("--candidate-snapshot")).unwrap(),
-                    CANDIDATE
-                );
-                publish(Path::new(get("--output")), b"unit pair");
+                if script.starts_with("detector") {
+                    for (path, commit) in [
+                        (base, BASE),
+                        (Path::new(get("--candidate-snapshot")).into(), CANDIDATE),
+                    ] {
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
+                            snapshot(commit)
+                        );
+                    }
+                    let path = snapshot(BASE)["files"]["judge"]["blob"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    publish(
+                        Path::new(&path),
+                        if script == "detector-corrupt" {
+                            b"wrong bytes"
+                        } else {
+                            BLOB
+                        },
+                    );
+                    publish(
+                        Path::new(get("--output")),
+                        &serde_json::to_vec(
+                            &json!({"base":snapshot(BASE),"candidate":snapshot(CANDIDATE)}),
+                        )
+                        .unwrap(),
+                    );
+                } else {
+                    assert_eq!(fs::read_to_string(base).unwrap(), BASE);
+                    assert_eq!(
+                        fs::read_to_string(get("--candidate-snapshot")).unwrap(),
+                        CANDIDATE
+                    );
+                    publish(Path::new(get("--output")), b"unit pair");
+                }
             }
             "worktree" => {
                 assert_eq!(&args[..3], ["worktree", "remove", "--force"]);
@@ -181,9 +260,55 @@ mod native {
             serde_json::from_str(include_str!("../../../.chrono-harness/ci/units.json")).unwrap();
         config["full_contexts"] = json!({"worktree_origin":{"retained_inputs":PAIR},
         "collection":".chrono-harness/state/collection/full.json","units":{"ci":".chrono-harness/state/ci/full.json"}});
+        config["job_gating"]["detector"]["evidence_directory"] = json!(DETECTOR);
         let config = serde_json::from_value(config).unwrap();
         let context = json!({"base": BASE, "candidate": CANDIDATE});
         let path = root.join(PAIR);
+        if case.starts_with("detector") {
+            let original = capture_detector(Path::new("."), &config, &context);
+            let manifest_path = root.join(DETECTOR).join("native-inputs/manifest.json");
+            if case != "detector" {
+                let error = original.unwrap_err();
+                assert!(!manifest_path.exists());
+                if case == "detector-install-mismatch" {
+                    assert!(error.contains("exited 2: installed digest differs"));
+                    assert_eq!(
+                        fs::read(
+                            root.join(DETECTOR)
+                                .join("preparation/capture-base-inputs.stdout")
+                        )
+                        .unwrap(),
+                        b"base original output\n"
+                    );
+                } else {
+                    assert!(error.contains("detector blob differs from pair"));
+                }
+                return;
+            }
+            let original = original.unwrap();
+            let manifest = fs::read_to_string(manifest_path).unwrap();
+            let transport = json!({"source_directory":DETECTOR,"directory":".chrono-harness/state/collection/downloads/detect/41/2/"});
+            assert!(detector_composition_source(&original, "", &transport).is_err());
+            let source = detector_composition_source(&original, &manifest, &transport).unwrap();
+            let artifacts = source["artifacts"].as_object().unwrap();
+            assert_eq!(artifacts.len(), 2);
+            assert_eq!(
+                source["pair"]["path"],
+                format!("{DETECTOR}native-inputs/pair.json")
+            );
+            assert_eq!(source["transport"], transport);
+            let blob_path = format!("{DETECTOR}native-inputs/blobs/{}", digest(BLOB));
+            assert_eq!(fs::read(root.join(&blob_path)).unwrap(), BLOB);
+            assert_eq!(
+                artifacts
+                    .values()
+                    .filter(|value| value["storage"] == blob_path)
+                    .count(),
+                1
+            );
+            assert!(!path.exists());
+            return;
+        }
         if matches!(case, "migration" | "ordinary" | "capture-failure") {
             let result = capture_unit(&root, &config, "ci", &context);
             if case == "capture-failure" {
@@ -209,7 +334,7 @@ mod native {
         assert!(
             compose_collection(&root, &config, &context, vec![])
                 .unwrap_err()
-                .contains("no selected unit")
+                .contains("no original sources")
         );
         let result = compose_collection(&root, &config, &context, vec![source]);
         if case == "compose-failure" {
@@ -244,7 +369,11 @@ mod native {
                         serde_json::from_str::<Value>(&request).unwrap()["operation"],
                         "credential-environment"
                     );
-                    println!(r#"{{"Ok":["OTHER_SECRET"]}}"#);
+                    if env::current_dir().unwrap().ends_with("checkout") {
+                        println!(r#"{{"Ok":["OTHER_SECRET","BASE_SECRET"]}}"#);
+                    } else {
+                        println!(r#"{{"Ok":["OTHER_SECRET"]}}"#);
+                    }
                 }
                 "observed-command-v1" => mock_observed(),
                 other => panic!("unexpected runner operation {other}"),
@@ -256,6 +385,9 @@ mod native {
                     "migration",
                     "ordinary",
                     "capture-failure",
+                    "detector",
+                    "detector-corrupt",
+                    "detector-install-mismatch",
                     "compose",
                     "compose-failure",
                 ] {
@@ -274,6 +406,7 @@ mod native {
                         .env("GH_TOKEN", "do-not-capture")
                         .env("GITHUB_TOKEN", "do-not-capture")
                         .env("OTHER_SECRET", "do-not-capture")
+                        .env("BASE_SECRET", "do-not-capture")
                         .args(["case", case])
                         .status()
                         .unwrap();

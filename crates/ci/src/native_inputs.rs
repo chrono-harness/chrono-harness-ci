@@ -1,4 +1,4 @@
-//! Produce native inputs in a unit and compose the original unit inputs in collection.
+//! Produce fixed endpoint originals in native jobs and compose them in collection.
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -12,6 +12,12 @@ pub fn native_collection_has_sources(selected: usize) -> (available: bool)
     selected > 0
 }
 
+pub fn detector_captures_inputs(registered: bool, selected: usize) -> (capture: bool)
+    ensures capture == (registered && selected == 0),
+{
+    registered && selected == 0
+}
+
 pub fn baseline_capture_scope(unit: &str, registered: bool) -> (scope: Option<&str>)
     ensures scope == if registered { Some(unit) } else { None },
 {
@@ -21,9 +27,12 @@ pub fn baseline_capture_scope(unit: &str, registered: bool) -> (scope: Option<&s
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::registered_output;
+pub use native::{
+    capture_detector, capture_unit, compose_collection, composition_source,
+    detector_composition_source,
+};
 #[cfg(not(verus_keep_ghost))]
-pub use native::{capture_unit, compose_collection, composition_source};
+pub(crate) use native::{detector_manifest_path, registered_output};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use crate::{
@@ -44,6 +53,10 @@ mod native {
     };
 
     const SNAPSHOT: &str = ".chrono-harness/state/ci-base-inputs.json";
+
+    pub(crate) fn detector_manifest_path(directory: &str) -> String {
+        format!("{directory}native-inputs/manifest.json")
+    }
 
     pub(crate) fn registered_output(c: &Config) -> Option<&str> {
         Some(
@@ -69,11 +82,11 @@ mod native {
         fn new(
             root: &'a Path,
             c: &Config,
-            unit: Option<&str>,
             cfg: &Value,
+            timeout_minutes: u32,
+            evidence: String,
         ) -> Result<Self, String> {
-            let workflow = c.workflow(unit)?;
-            let runner = units::installed_runner_path(root, &workflow.runner)?;
+            let runner = units::installed_runner_path(root, &c.collection.runner)?;
             let credentials = credentials(root, &runner, cfg)?;
             let env = std::env::vars()
                 .filter(|(name, _)| {
@@ -82,8 +95,7 @@ mod native {
                         && !matches!(name.as_str(), "GH_TOKEN" | "GITHUB_TOKEN")
                 })
                 .collect();
-            let timeout = Duration::from_secs(u64::from(workflow.timeout_minutes) * 60);
-            let evidence = format!("{}preparation/", workflow.artifact_directory);
+            let timeout = Duration::from_secs(u64::from(timeout_minutes) * 60);
             Ok(Self {
                 root,
                 runner,
@@ -218,11 +230,17 @@ mod native {
             .map_err(|e| e.to_string())
     }
 
+    #[derive(Clone, Copy)]
+    enum Capture<'a> {
+        Unit(Option<&'a str>),
+        Delta { base: &'a str, candidate: &'a str },
+    }
+
     fn capture_args<'a>(
         config: &'a str,
         endpoint: &'a str,
         output: &'a str,
-        unit: Option<&'a str>,
+        scope: Capture<'a>,
     ) -> Vec<&'a str> {
         let mut args = vec![
             "capture",
@@ -235,8 +253,13 @@ mod native {
             "--output",
             output,
         ];
-        if let Some(unit) = unit {
-            args.extend(["--unit", unit]);
+        match scope {
+            Capture::Unit(Some(unit)) => args.extend(["--unit", unit]),
+            Capture::Unit(None) => {}
+            Capture::Delta { base, candidate } => {
+                args[0] = "capture-delta";
+                args.extend(["--base", base, "--candidate", candidate]);
+            }
         }
         args
     }
@@ -273,11 +296,121 @@ mod native {
         let Some(output) = registered_output(c) else {
             return Ok(());
         };
+        capture_pair(root, c, Some(unit), context, output)
+    }
+
+    pub fn capture_detector(root: &Path, c: &Config, context: &Value) -> Result<Original, String> {
+        let directory = detector_directory(c)?;
+        let output = format!("{directory}native-inputs/pair.json");
+        capture_pair(root, c, None, context, &output)?;
+        let (base, candidate) = endpoints(context)?;
+        let pair_bytes = fs::read(no_symlink_parents(root, &output)?).map_err(|e| e.to_string())?;
+        let pair: Value = decode(&pair_bytes)?;
+        let mut artifacts = BTreeMap::new();
+        for (key, commit) in [("base", base), ("candidate", candidate)] {
+            let snapshot = &pair[key];
+            if snapshot["commit"] != commit {
+                return Err(format!(
+                    "E_NATIVE_INPUTS: detector pair has a different {key}"
+                ));
+            }
+            for input in snapshot["files"]
+                .as_object()
+                .ok_or("E_NATIVE_INPUTS: detector pair files missing")?
+                .values()
+            {
+                if input["absent"] == true {
+                    continue;
+                }
+                let digest = input["sha256"]
+                    .as_str()
+                    .filter(|digest| crate::codec::is_digest(digest))
+                    .ok_or("E_NATIVE_INPUTS: invalid detector blob digest")?;
+                let blob = input["blob"]
+                    .as_str()
+                    .ok_or("E_NATIVE_INPUTS: detector blob missing")?;
+                let length = input["length"]
+                    .as_u64()
+                    .ok_or("E_NATIVE_INPUTS: invalid detector blob length")?;
+                units::artifact_path(blob)?;
+                let storage = format!("{directory}native-inputs/blobs/{digest}");
+                let fact = retained_blob(&storage, digest, length);
+                if let Some(prior) = artifacts.get(blob) {
+                    if prior != &fact {
+                        return Err(format!("E_NATIVE_INPUTS: conflicting detector blob {blob}"));
+                    }
+                    continue;
+                }
+                let source = no_symlink_parents(root, blob)?;
+                if file_identity(&source)? != (digest.into(), length) {
+                    return Err(format!(
+                        "E_NATIVE_INPUTS: detector blob differs from pair: {blob}"
+                    ));
+                }
+                output_parent(root, &storage)?;
+                let dest = no_symlink_parents(root, &storage)?;
+                if let Err(e) = fs::hard_link(source, &dest) {
+                    if e.kind() != std::io::ErrorKind::AlreadyExists
+                        || file_identity(&dest)? != (digest.into(), length)
+                    {
+                        return Err(format!("E_NATIVE_INPUTS: stage detector blob {blob}: {e}"));
+                    }
+                }
+                artifacts.insert(blob.to_owned(), fact);
+            }
+        }
+        let digest = crate::files::sha256(&pair_bytes);
+        artifacts.insert(
+            output.clone(),
+            retained_blob(&output, &digest, pair_bytes.len() as u64),
+        );
+        let path = detector_manifest_path(directory);
+        let bytes = serde_json::to_vec(&json!({"pair":output,"artifacts":artifacts}))
+            .map_err(|e| e.to_string())?;
+        write_file(root, &path, &bytes)?;
+        Ok(Original {
+            path,
+            sha256: crate::files::sha256(&bytes),
+        })
+    }
+
+    fn detector_directory(c: &Config) -> Result<&str, String> {
+        c.job_gating
+            .detector
+            .evidence_directory
+            .as_deref()
+            .ok_or_else(|| "E_NATIVE_INPUTS: detector evidence directory missing".into())
+    }
+
+    fn retained_blob(storage: &str, digest: &str, length: u64) -> Value {
+        json!({"schema":"chrono-retained-blob/v1","storage":storage,"sha256":digest,"length":length})
+    }
+
+    fn capture_pair(
+        root: &Path,
+        c: &Config,
+        unit: Option<&str>,
+        context: &Value,
+        output: &str,
+    ) -> Result<(), String> {
+        let root = &fs::canonicalize(root).map_err(|e| e.to_string())?;
         let (base, candidate) = endpoints(context)?;
         let profile = &c.collection.check_config;
         let runner = &c.collection.runner;
         let cfg = Session::selected_config(root, runner, profile)?;
-        let mut commands = Commands::new(root, c, Some(unit), &cfg)?;
+        let (timeout, evidence) = if let Some(unit) = unit {
+            let workflow = c.workflow(Some(unit))?;
+            (
+                workflow.timeout_minutes,
+                format!("{}preparation/", workflow.artifact_directory),
+            )
+        } else {
+            (
+                c.job_gating.detector.timeout_minutes,
+                format!("{}preparation/", detector_directory(c)?),
+            )
+        };
+        let mut commands = Commands::new(root, c, &cfg, timeout, evidence)?;
         let inputs = commands.program("chrono-inputs")?;
         let git_id = cfg["facts_git"]["tool"]
             .as_str()
@@ -293,12 +426,19 @@ mod native {
         output_parent(root, output)?;
         let candidate_snapshot = format!("{}native-candidate-inputs.json", commands.evidence);
         output_parent(root, &candidate_snapshot)?;
-        commands.run(
-            root,
-            &inputs,
-            &capture_args(profile, candidate, &candidate_snapshot, Some(unit)),
-            "capture-candidate-inputs",
-        )?;
+        if let Some(unit) = unit {
+            commands.run(
+                root,
+                &inputs,
+                &capture_args(
+                    profile,
+                    candidate,
+                    &candidate_snapshot,
+                    Capture::Unit(Some(unit)),
+                ),
+                "capture-candidate-inputs",
+            )?;
+        }
 
         let scratch = tempfile::Builder::new()
             .prefix("ci-base-")
@@ -328,14 +468,25 @@ mod native {
         for key in credentials(&base_root, &commands.runner, &baseline)? {
             commands.env.remove(&key);
         }
-        let base_unit = super::baseline_capture_scope(
-            unit,
-            baseline["execution_units"]["units"].get(unit).is_some(),
-        );
+        let base_scope = if let Some(unit) = unit {
+            Capture::Unit(super::baseline_capture_scope(
+                unit,
+                baseline["execution_units"]["units"].get(unit).is_some(),
+            ))
+        } else {
+            let scope = Capture::Delta { base, candidate };
+            commands.run(
+                root,
+                &inputs,
+                &capture_args(profile, candidate, &candidate_snapshot, scope),
+                "capture-candidate-inputs",
+            )?;
+            scope
+        };
         commands.run(
             &base_root,
             &inputs,
-            &capture_args(profile, base, SNAPSHOT, base_unit),
+            &capture_args(profile, base, SNAPSHOT, base_scope),
             "capture-base-inputs",
         )?;
         let base_snapshot =
@@ -382,14 +533,18 @@ mod native {
     ) -> Result<Original, String> {
         let output = registered_output(c).ok_or("native inputs not registered")?;
         if !super::native_collection_has_sources(sources.len()) {
-            return Err(
-                "E_NATIVE_INPUTS: no selected unit produced originals for collection".into(),
-            );
+            return Err("E_NATIVE_INPUTS: no original sources for collection".into());
         }
         let (base, candidate) = endpoints(context)?;
         let profile = &c.collection.check_config;
         let cfg = Session::selected_config(root, &c.collection.runner, profile)?;
-        let commands = Commands::new(root, c, None, &cfg)?;
+        let commands = Commands::new(
+            root,
+            c,
+            &cfg,
+            c.collection.timeout_minutes,
+            format!("{}preparation/", c.collection.artifact_directory),
+        )?;
         let inputs = commands.program("chrono-inputs")?;
         let manifest = format!("{}native-input-sources.json", commands.evidence);
         let receipt = format!("{}native-input-composition.json", commands.evidence);
@@ -454,5 +609,20 @@ mod native {
         Ok(
             json!({"pair":{"path": path, "sha256": digest}, "transport": transport, "artifacts": artifacts}),
         )
+    }
+
+    pub fn detector_composition_source(
+        original: &Original,
+        manifest: &str,
+        transport: &Value,
+    ) -> Result<Value, String> {
+        if crate::files::sha256(manifest.as_bytes()) != original.sha256 {
+            return Err("E_NATIVE_INPUTS: detector manifest differs from original output".into());
+        }
+        let report: Value = decode(manifest.as_bytes())?;
+        let path = report["pair"]
+            .as_str()
+            .ok_or("E_NATIVE_INPUTS: detector pair reference missing")?;
+        composition_source(path, &report, transport)
     }
 }
