@@ -181,3 +181,21 @@ pub fn pull_request_base<'a>(parents: &'a [String], head: &str) -> (base: Option
 
 
 }
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn git_text(root: &std::path::Path, args: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new("git")
+        .current_dir(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(args)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {}: {}",
+            args[0],
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|error| error.to_string())
+}

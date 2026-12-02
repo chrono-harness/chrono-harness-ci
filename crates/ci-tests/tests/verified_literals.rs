@@ -164,6 +164,14 @@ fn a_different_checkout_cannot_enter_the_selected_job(expected: &str, actual: &s
 }
 
 #[cfg(verus_keep_ghost)]
+fn restored_content_only_matches_with_the_same_git_mode(mode: u32, old_mode: u32, id: &str)
+    requires mode != old_mode,
+{
+    let changed = policy::worktree_manifest::entry_changed(Some((old_mode, id)), Some((mode, id)));
+    assert(changed);
+}
+
+#[cfg(verus_keep_ghost)]
 fn truncated_push_lists_cannot_define_a_comparison(count: usize, size: Option<u64>, distinct: Option<u64>)
     requires count >= 2048 || (size is Some && size.unwrap() as int != count),
 {
@@ -1635,4 +1643,78 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         assert!(result.status.success());
         assert_eq!(result.stdout, b"hit=true\nbase=\n");
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn local_manifest_uses_actual_worktree_bytes_and_keeps_the_index() {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+        process::Command,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=CI",
+                "-c",
+                "user.email=ci@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    git(&["init", "-q"]);
+    for file in ["kept", "gone", "mode", "ignored", "renamed"] {
+        fs::write(repo.join(file), file).unwrap();
+    }
+    symlink("kept", repo.join("link")).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    let base = String::from_utf8(git(&["rev-parse", "HEAD"])).unwrap();
+    git(&["rm", "--cached", "-q", "kept", "ignored", "link", "mode"]);
+    git(&["mv", "renamed", "name\nnew"]);
+    fs::write(repo.join(".git/info/exclude"), "ignored\n").unwrap();
+    fs::remove_file(repo.join("gone")).unwrap();
+    fs::set_permissions(repo.join("mode"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(repo.join("link")).unwrap();
+    symlink("else", repo.join("link")).unwrap();
+    fs::write(repo.join("fresh\tentry"), "new").unwrap();
+    let before = fs::read(repo.join(".git/index")).unwrap();
+    let out = tmp.path().join("manifest");
+    let run = |rev: &str| {
+        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .args(["worktree-paths", rev])
+            .arg(&out)
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+    };
+    let result = run(base.trim_end());
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        fs::read(&out).unwrap(),
+        b"gone\0ignored\0link\0mode\0renamed\0name\nnew\0fresh\tentry\0"
+    );
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), before);
+    fs::write(&out, "previous").unwrap();
+    assert_eq!(run("missing-revision").status.code(), Some(2));
+    assert_eq!(fs::read(&out).unwrap(), b"previous");
 }

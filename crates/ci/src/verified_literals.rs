@@ -59,6 +59,9 @@ pub mod startup;
 #[cfg(verus_keep_ghost)]
 #[path = "units.rs"]
 pub mod units;
+#[cfg(verus_keep_ghost)]
+#[path = "worktree_manifest.rs"]
+pub mod worktree_manifest;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]

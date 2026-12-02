@@ -35,4 +35,6 @@
 
 后续作业通过 `chrono-ci isolate-detected-job EVENT CANDIDATE EVENT_REVISION EXPECTED_BASE CHANGED_PATHS` 复验检测基准。PR 的第一父提交、普通 push 的 before 必须与 EXPECTED_BASE 相同。新分支 push 使用检测器已验证的 EXPECTED_BASE。命令在给定文件中写出 Git 顺序的 NUL 分隔 UTF-8 路径，保留改名两端及首次出现的位置。空 diff 产生空文件和 `hit=false`。重试先清除旧清单，基准不符或无法取得时退出 2。
 
+本地验证通过 `chrono-ci worktree-paths BASE OUTPUT` 将比较提交与当前工作树的差异写为 NUL 分隔的 UTF-8 路径。清单保留重命名两端、索引外的普通文件以及文件模式和符号链接变化。Git 或文件读取失败时返回 2。
+
 检测作业使用 `chrono-ci isolate-required-job EVENT CANDIDATE EVENT_REVISION CHANGED_PATHS` 生成比较基准和路径清单。普通 push 使用 before，PR 使用已核验的第一父提交。新分支 push 读取运行器提供的 GITHUB_EVENT_PATH、GITHUB_REF、GITHUB_SERVER_URL 和 GITHUB_REPOSITORY，核对创建事件与提交清单，并按比较链接选择基准。多提交比较使用已认证的 gh 逐页核对固定端点。清单有重复、达到推送载荷上限、与比较结果不符或基准无法取得时退出 2。
