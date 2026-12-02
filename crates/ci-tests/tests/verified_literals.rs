@@ -77,6 +77,21 @@ fn shared_balance_boundaries(initial: u64, elapsed_balance: u64, child: i32)
     assert(child != 0 ==> actual == child);
 }
 
+fn budget_process_status_boundaries(signal: i32, normal: i32)
+    requires 1 <= signal <= 127, 0 <= normal <= 255,
+{
+    use policy::budget::budget_exit_code;
+    let raw = budget_exit_code(-signal, false);
+    let shell = budget_exit_code(-signal, true);
+    let exit = budget_exit_code(normal, true);
+    let term = budget_exit_code(-15, true);
+    let original = budget_exit_code(-15, false);
+    assert(raw as int == 256 - signal as int);
+    assert(shell as int == 128 + signal as int);
+    assert(exit as int == normal as int);
+    assert(term == 143 && original == 241);
+}
+
 fn charge_boundaries(limit_bits: u64, limit: u32)
     requires limit_bits < 0x7ff0_0000_0000_0000u64, limit > 0,
 {
