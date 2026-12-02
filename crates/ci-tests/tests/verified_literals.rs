@@ -71,8 +71,10 @@ fn shared_balance_boundaries(initial: u64, elapsed_balance: u64, child: i32)
     let balance = settle_balance(initial, elapsed_balance, child);
     assert(balance <= initial);
     assert(child == 124 || child == 137 ==> balance == 0);
-    assert(settled_status(0, 0) == 124);
-    assert(child != 0 ==> settled_status(child, balance) == child);
+    let exhausted = settled_status(0, 0);
+    let actual = settled_status(child, balance);
+    assert(exhausted == 124);
+    assert(child != 0 ==> actual == child);
 }
 
 fn charge_boundaries(limit_bits: u64, limit: u32)
