@@ -51,6 +51,9 @@ pub mod scoped;
 #[path = "selected_checkout.rs"]
 pub mod selected_checkout;
 #[cfg(verus_keep_ghost)]
+#[path = "selected_jobs.rs"]
+pub mod selected_jobs;
+#[cfg(verus_keep_ghost)]
 #[path = "lib.rs"]
 pub mod single_projection;
 #[cfg(verus_keep_ghost)]

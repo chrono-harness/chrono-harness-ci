@@ -32,6 +32,24 @@ fn work(
         };
         decoded.push(value.to_string());
     }
+    if decoded.get(1).is_some_and(|op| op == "check-selected-jobs") {
+        return match chrono_ci::selected_jobs::check(&decoded[2..]) {
+            Ok((code, output)) => {
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(output.as_bytes())
+                    .and_then(|()| stdout.flush())
+                    .map_err(|e| e.to_string())?;
+                Ok(code)
+            }
+            Err(error) => {
+                let message = format!("CI_REQUIRED_ERROR {error}");
+                eprintln!("{message}");
+                event(json!({"diagnostic":message}))?;
+                Ok(2)
+            }
+        };
+    }
     let result = chrono_ci::dispatch(decoded.get(1..).unwrap_or_default()).and_then(|output| {
         let mut stdout = io::stdout().lock();
         stdout

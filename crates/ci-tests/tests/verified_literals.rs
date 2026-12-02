@@ -164,6 +164,14 @@ fn a_different_checkout_cannot_enter_the_selected_job(expected: &str, actual: &s
 }
 
 #[cfg(verus_keep_ghost)]
+fn skipped_selected_job_rejects_the_aggregate(rows: &[(Option<bool>, u8, bool)], index: usize)
+    requires index < rows.len(), rows@[index as int].0 == Some(true), rows@[index as int].1 == 2,
+{
+    let ok = policy::selected_jobs::selected_jobs_pass(rows);
+    assert(!ok);
+}
+
+#[cfg(verus_keep_ghost)]
 fn restored_content_only_matches_with_the_same_git_mode(mode: u32, old_mode: u32, id: &str)
     requires mode != old_mode,
 {
@@ -1718,4 +1726,52 @@ fn local_manifest_uses_actual_worktree_bytes_and_keeps_the_index() {
     fs::write(&out, "previous").unwrap();
     assert_eq!(run("missing-revision").status.code(), Some(2));
     assert_eq!(fs::read(&out).unwrap(), b"previous");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn selected_job_results_require_matching_outputs_and_exhaustive_selection() {
+    use serde_json::json;
+
+    let policy = json!({"detector":"route","identity_output":"task","excluded":["separate"],
+        "prerequisites":{"prepare":{"unit":"build","outputs":{"ready":"yes","next":"true"}}}});
+    let needs = json!({"route":{"result":"success"},"separate":{"result":"failure"},
+        "prepare":{"result":"success","outputs":{"ready":"yes","next":"true"}},
+        "build":{"result":"success","outputs":{"task":"build"}}});
+    let check = |jobs: &str, selected: &str, code| {
+        let result = chrono_ci::selected_jobs::evaluate(&policy.to_string(), jobs, Some(selected));
+        assert_eq!(
+            result.as_ref().map_or(2, |(code, _)| *code),
+            code,
+            "{result:?}"
+        );
+    };
+    let selected = r#"{"build":true}"#;
+    check(&needs.to_string(), selected, 0);
+    for (field, value) in [
+        ("/build/outputs/task", json!("wrong")),
+        ("/prepare/outputs/ready", json!(true)),
+        ("/prepare/outputs/next", json!(false)),
+        ("/build/result", json!("skipped")),
+        ("/prepare/result", json!("skipped")),
+    ] {
+        let mut wrong = needs.clone();
+        *wrong.pointer_mut(field).unwrap() = value;
+        check(&wrong.to_string(), selected, 1);
+    }
+    check(&needs.to_string(), r#"{"build":false}"#, 1);
+    let mut missed = needs.clone();
+    missed["build"] = json!({"result":"skipped"});
+    missed["prepare"] = json!({"result":"skipped"});
+    check(&missed.to_string(), r#"{"build":false}"#, 0);
+    missed.as_object_mut().unwrap().remove("build");
+    check(&missed.to_string(), r#"{"build":false}"#, 1);
+    check(&needs.to_string(), r#"{"extra":true}"#, 1);
+    check(&needs.to_string(), r#"{"build":"true"}"#, 2);
+    check(&needs.to_string(), r#"{"build":true,"build":false}"#, 2);
+    let mut red = needs.clone();
+    red["route"]["result"] = json!("failure");
+    check(&red.to_string(), "invalid after failed detection", 1);
+    red["build"]["result"] = json!("invalid");
+    check(&red.to_string(), selected, 2);
 }

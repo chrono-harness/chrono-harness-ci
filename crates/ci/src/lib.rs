@@ -92,6 +92,8 @@ mod scoped;
 #[cfg(not(verus_keep_ghost))]
 mod selected_checkout;
 #[cfg(not(verus_keep_ghost))]
+pub mod selected_jobs;
+#[cfg(not(verus_keep_ghost))]
 mod worktree_manifest;
 #[cfg(not(verus_keep_ghost))]
 pub use codec::value_digest;
