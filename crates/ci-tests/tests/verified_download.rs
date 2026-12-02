@@ -401,7 +401,7 @@ case "$2" in
   repos/example/project/actions/runs/7) cat run ;;
   repos/example/project/compare/*) cat history ;;
   repos/example/project/actions/runs/7/attempts/2/jobs\?per_page=100) cat jobs ;;
-  repos/example/project/actions/artifacts/12/zip) cat archive ;;
+  repos/example/project/actions/artifacts/1[123]/zip) cat archive ;;
   *) exit 2 ;;
 esac
 "#,
@@ -415,54 +415,60 @@ esac
     let mut paths = vec![root.to_path_buf()];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let path = std::env::join_paths(paths).unwrap();
-    let check = |protected: bool, comparison: &str, job: Value, item: Value| {
-        fs::write(root.join("list"), json!({"artifacts":[item]}).to_string()).unwrap();
-        fs::write(
-            root.join("branch"),
-            json!({"name":"dev","protected":protected,
+    let check_rows =
+        |protected: bool, comparison: &str, job: Value, items: Vec<Value>, request: &Value| {
+            fs::write(root.join("list"), json!({"artifacts":items}).to_string()).unwrap();
+            fs::write(
+                root.join("branch"),
+                json!({"name":"dev","protected":protected,
             "commit":{"sha":"b".repeat(40)}})
-            .to_string(),
-        )
-        .unwrap();
-        fs::write(
-            root.join("history"),
-            json!({"status":comparison}).to_string(),
-        )
-        .unwrap();
-        fs::write(root.join("jobs"), json!({"jobs":[job]}).to_string()).unwrap();
-        let mut child = Command::new(&program)
-            .current_dir(root)
-            .env("PATH", &path)
-            .arg("protected-artifacts")
-            .arg("--stage-parent")
-            .arg(&out)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+                .to_string(),
+            )
             .unwrap();
-        serde_json::to_writer(child.stdin.take().unwrap(), &req).unwrap();
-        let result = child.wait_with_output().unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
-        let staged = std::path::Path::new(receipt["path"].as_str().unwrap());
-        let archives = receipt["archives"].as_array().unwrap();
-        if let Some(entry) = archives.first() {
-            assert_eq!(
-                entry["producer"],
-                json!({"repository_id":4,"run_id":7,"attempt":2,"sha":sha,"branch":"dev"})
+            fs::write(
+                root.join("history"),
+                json!({"status":comparison}).to_string(),
+            )
+            .unwrap();
+            fs::write(root.join("jobs"), json!({"jobs":[job]}).to_string()).unwrap();
+            let mut child = Command::new(&program)
+                .current_dir(root)
+                .env("PATH", &path)
+                .arg("protected-artifacts")
+                .arg("--stage-parent")
+                .arg(&out)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            serde_json::to_writer(child.stdin.take().unwrap(), request).unwrap();
+            let result = child.wait_with_output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
             );
-            assert_eq!(
-                fs::read(staged.join(entry["name"].as_str().unwrap())).unwrap(),
-                data
-            );
-        }
-        fs::remove_dir_all(staged).unwrap();
-        (archives.len(), receipt["transferred"].as_u64().unwrap())
+            let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+            let staged = std::path::Path::new(receipt["path"].as_str().unwrap());
+            let archives = receipt["archives"].as_array().unwrap();
+            if let Some(entry) = archives.first() {
+                assert_eq!(
+                    entry["producer"],
+                    json!({"repository_id":4,"run_id":7,"attempt":2,"sha":sha,"branch":"dev"})
+                );
+                assert_eq!(
+                    fs::read(staged.join(entry["name"].as_str().unwrap())).unwrap(),
+                    data
+                );
+            }
+            fs::remove_dir_all(staged).unwrap();
+            let ids: Vec<u64> = archives.iter().map(|a| a["id"].as_u64().unwrap()).collect();
+            (ids, receipt["transferred"].as_u64().unwrap())
+        };
+    let check = |protected, comparison, job, item| {
+        let (ids, bytes) = check_rows(protected, comparison, job, vec![item], &req);
+        (ids.len(), bytes)
     };
     assert_eq!(
         check(true, "ahead", job.clone(), artifact.clone()),
@@ -476,6 +482,28 @@ esac
     let mut stale = job.clone();
     stale["run_attempt"] = json!(1);
     assert_eq!(check(true, "ahead", stale, artifact.clone()), (0, 0));
+    let mut earlier = artifact.clone();
+    earlier["id"] = json!(11);
+    let mut newest = artifact.clone();
+    newest["id"] = json!(13);
+    let mut parallel = req.clone();
+    parallel["provenance_workers"] = json!(4);
+    parallel["max_candidates"] = json!(3);
+    let archive_size = data.len() as u64;
+    parallel["total_bytes"] = json!(2 * archive_size);
+    let items = vec![earlier.clone(), artifact.clone(), newest.clone()];
+    assert_eq!(
+        check_rows(true, "ahead", job.clone(), items, &parallel),
+        (vec![13, 12], 2 * archive_size)
+    );
+
+    // A rejected producer releases the batch reservation for the next archive.
+    newest["workflow_run"]["id"] = json!(8);
+    let items = vec![earlier, artifact.clone(), newest];
+    assert_eq!(
+        check_rows(true, "ahead", job.clone(), items, &parallel),
+        (vec![12, 11], 2 * archive_size)
+    );
     let mut bad = artifact;
     bad["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
     assert_eq!(check(true, "ahead", job, bad), (0, data.len() as u64));
