@@ -1,4 +1,4 @@
-//! GitHub transports fixed unit artifacts; the scoped judge decides their acceptance.
+//! GitHub transports fixed unit artifacts. The scoped judge decides their acceptance.
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 use vstd::contrib::exec_spec::ExecSpecEq;

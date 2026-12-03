@@ -24,7 +24,9 @@
 
 启用了 GitHub 工作流依赖锁的宿主可以使用显式 `$/`，例如 `{"detect":"$/.chrono-harness/ci/fixed-components"}`。生成器输出同仓 Action 引用，`gh actions-lock` 会读取复合 Action 并登记其内部的远端依赖。修改组件引用后，用宿主的锁更新入口更新锁文件，然后运行同一个工作流生成和验证命令。
 
-本仓的检测器、原生验证单元和汇总在同一目录登记 `chrono-ci`、`chrono-host-bootstrap` 和 `chrono-harness`。各 Action 校验运行平台对应的发行摘要，安装脚本将其输出链接到各作业共用的工具入口。本地运行读取固定的 mise 配方。三个组件各有独立的 Dependabot 更新组。
+本仓的检测器、原生验证单元和汇总共用 [.chrono-harness/ci/fixed-components/action.yml](ci/fixed-components/action.yml) 和 [安装脚本](ci/install.sh)。复合 Action 按提交固定可用的组件安装器，脚本从本仓的 mise 配方安装其余检查工具。两种安装均校验平台发行摘要。
+
+在本地工作树通过 `mise exec -- ./check.sh` 后，运行 `mise exec -- chrono-ci worktree-origin --context .chrono-harness/state/local/context.json`，把输出放在 PR 正文第一行。后续更新分支时使用当前提交对应的记录。托管作业使用该记录核对分支、起点和本次 PR 的 head。
 
 
 ## GitHub Actions 已选作业的检出

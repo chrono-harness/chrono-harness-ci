@@ -257,7 +257,7 @@ mod native {
     fn run_case(case: &str) {
         let root = env::current_dir().unwrap();
         let mut config: Value =
-            serde_json::from_str(include_str!("../../../.chrono-harness/ci/units.json")).unwrap();
+            serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
         config["full_contexts"] = json!({"worktree_origin":{"retained_inputs":PAIR},
         "collection":".chrono-harness/state/collection/full.json","units":{"ci":".chrono-harness/state/ci/full.json"}});
         config["job_gating"]["detector"]["evidence_directory"] = json!(DETECTOR);

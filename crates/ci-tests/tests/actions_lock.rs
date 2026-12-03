@@ -33,7 +33,7 @@ fn required_workflow_action_owners(owner: u64, repository: u64) {
 mod projection {
     use chrono_ci::units::{Config, render, render_from};
 
-    const HOST: &str = include_str!("../../../.chrono-harness/ci/units.json");
+    const V1_UNITS: &str = include_str!("fixtures/github-units-v1.json");
     const SOURCE: &str = ".chrono-harness/ci/units.json";
     const WORKFLOW: &str = ".github/workflows/check.yml";
     const LOCK_PATH: &str = ".github/workflows/actions.lock";
@@ -42,7 +42,7 @@ mod projection {
     const UPLOAD: &str = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02";
 
     fn host(locked: bool) -> Config {
-        let mut config: Config = serde_json::from_str(HOST).unwrap();
+        let mut config: Config = serde_json::from_str(V1_UNITS).unwrap();
         config.collection.workflow_path = WORKFLOW.into();
         config.actions_lock = locked.then(|| LOCK_PATH.into());
         config.collection.checkout_action = if locked { "" } else { CHECKOUT }.into();
