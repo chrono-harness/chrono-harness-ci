@@ -14,6 +14,8 @@
 
 已有 PR 和发布汇总的宿主可在单作业配置设置 `workflow_call_only: true`。生成器将文件检查登记为 GitHub 可复用工作流。父作业用 `uses: ./.github/workflows/file-checks.yml` 调用，再用 `needs` 把结果纳入发布条件。父工作流负责订阅 PR 和 push，生成的作业使用调用方事件和原有固定提交检查。
 
+可复用的单元工作流在 `collection.workflow_call_only` 设置 `true`，并在顶层登记 `reusable_caller`，例如 `{"workflow":".github/workflows/verify-files.yml","job":"files"}`。其中 `job` 是调用作业在 GitHub 上显示的名称。调用方授予 `contents: read` 和 `actions: read`。汇总按调用方工作流和完整作业名称收取原始执行记录。
+
 完整单元宿主可在 `chrono-github-units/v2` 顶层填写 `standalone_profile`，指向已有的 `chrono-ci-check/v3` 检查配方。生成工作流在创建分支或手工运行时执行裸 `chrono-harness check`。首次提交盘点候选树。创建有历史的分支时使用登记的基线，手工运行接受完整的 `base` 和 `candidate`，或 `initial=true` 与无父的 `candidate`。普通 PR 和落地推送执行登记的完整单元与汇总。Runner 需要支持按该字段选择裸检查配方。
 
 宿主可设置 `job_gating.aggregate_name_by_event: true`，让汇总作业报告 `<collection.name> / pull_request` 或 `<collection.name> / push`。同一分支接收两类事件时，分支保护可指定 PR 名称，分支 push 继续运行已登记的检查。

@@ -139,6 +139,8 @@ fn full_contexts_present<'de, D: serde::Deserializer<'de>>(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reusable_caller: Option<ReusableCaller>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -219,7 +221,28 @@ pub struct Gather {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReusableCaller {
+    pub workflow: String,
+    pub job: String,
+}
+
+#[cfg(not(verus_keep_ghost))]
 impl Config {
+    pub fn run_workflow(&self) -> &str {
+        self.reusable_caller
+            .as_ref()
+            .map_or(&self.collection.workflow_path, |caller| &caller.workflow)
+    }
+
+    pub fn run_job_name(&self, name: &str) -> String {
+        match &self.reusable_caller {
+            Some(caller) => format!("{} / {name}", caller.job),
+            None => name.to_owned(),
+        }
+    }
+
     pub fn workflow(&self, unit: Option<&str>) -> Result<super::Config, String> {
         let mut c = self.collection.clone();
         if let Some(unit) = unit {
@@ -257,8 +280,28 @@ pub fn validate(c: &Config) -> Result<(), String> {
             );
         }
     }
-    if c.collection.workflow_call_only {
-        return Err("workflow_call_only requires a single check workflow".into());
+    if c.collection.workflow_call_only != c.reusable_caller.is_some() {
+        return Err(
+            "unit workflow_call_only and reusable_caller must be configured together".into(),
+        );
+    }
+    if let Some(caller) = &c.reusable_caller {
+        relative_path(&caller.workflow)?;
+        let file = Path::new(&caller.workflow);
+        if file.parent() != Some(Path::new(".github/workflows"))
+            || !matches!(
+                file.extension().and_then(|ext| ext.to_str()),
+                Some("yml" | "yaml")
+            )
+            || caller.workflow == c.collection.workflow_path
+            || caller.job.trim().is_empty()
+            || caller.job.chars().any(char::is_control)
+        {
+            return Err(
+                "reusable_caller requires a distinct workflow path and its displayed job name"
+                    .into(),
+            );
+        }
     }
     if let Some(cache) = &c.persistent_cache {
         let mut jobs: BTreeSet<_> = c.units.keys().map(|id| super::gating::job_id(id)).collect();
