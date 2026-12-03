@@ -175,6 +175,13 @@ pub struct Config {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workflow {
+    /// Fixed host configuration selected by a unit running on a different platform.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::string_present"
+    )]
+    pub judge_config: Option<String>,
     pub name: String,
     pub runs_on: String,
     pub timeout_minutes: u32,
@@ -415,6 +422,12 @@ pub fn validate(c: &Config) -> Result<(), String> {
     let mut contexts = BTreeSet::from([c.collection.context_path.clone()]);
     for (id, unit) in &c.units {
         crate::units::id(id)?;
+        if let Some(config) = &unit.judge_config {
+            if c.schema != FULL_SCHEMA {
+                return Err("unit judge_config requires full contexts".into());
+            }
+            relative_path(config)?;
+        }
         super::validate_policy(&c.workflow(Some(id))?, c.schema == FULL_SCHEMA)?;
         if !names.insert(unit.name.clone()) || !contexts.insert(unit.context_path.clone()) {
             return Err("unit job name/context collision".into());
