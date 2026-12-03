@@ -83,6 +83,7 @@ mod projection {
             Some(chrono_ci::units::NativeOriginInputs {
                 retained_inputs: ".chrono-harness/state/inputs/retained.json".into(),
                 integration_evidence: None,
+                promotions: Default::default(),
             });
         config.job_gating.detector.evidence_directory =
             Some(".chrono-harness/state/detection/".into());
@@ -96,6 +97,177 @@ mod projection {
         let branch = " || (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/integration/')))";
         assert!(header.contains(&format!("&& !({event}{branch})")));
         assert!(standalone.contains(&format!("&& ({event}{branch})")));
+        config.collection.push_branches = vec!["dev".into(), "main".into()];
+        config.collection.pull_request_branches = vec!["dev".into(), "main".into()];
+        let promotions = &mut config
+            .full_contexts
+            .as_mut()
+            .unwrap()
+            .worktree_origin
+            .as_mut()
+            .unwrap()
+            .promotions;
+        promotions.insert("main".into(), "dev".into());
+        let generated = render(&config, SOURCE).unwrap();
+        let (gated, standalone) = generated[WORKFLOW].split_once("  standalone:\n").unwrap();
+        assert!(gated.contains("promotion: ${{ steps.detect.outputs.promotion }}"));
+        assert!(gated.contains("needs.detect.outputs.promotion == ''"));
+        assert!(
+            standalone.contains(
+                "needs.detect.result == 'success' && needs.detect.outputs.promotion != ''"
+            )
+        );
+        assert!(standalone.contains("CHRONO_CI_DETECTION: ${{ needs.detect.outputs.promotion }}"));
+        assert!(standalone.contains("Install registered Chrono components"));
+        assert!(!standalone.contains("GH_TOKEN:"));
+        config
+            .full_contexts
+            .as_mut()
+            .unwrap()
+            .worktree_origin
+            .as_mut()
+            .unwrap()
+            .promotions
+            .insert("dev".into(), "dev".into());
+        assert!(render(&config, SOURCE).is_err());
+    }
+
+    #[test]
+    fn promotion_checks_complete_ranges_and_keeps_regular_delivery_receipts() {
+        use serde_json::{Value, json};
+        let repo = "example/host";
+        let base = "a".repeat(40);
+        let dev_head = "b".repeat(40);
+        let after = "c".repeat(40);
+        let parent = "d".repeat(40);
+        let branch = |name: &str| json!({"repo":{"full_name":repo},"ref":name});
+        let mut config = host(false);
+        config.full_contexts = Some(chrono_ci::units::FullContexts {
+            collection: ".chrono-harness/state/collection/full.json".into(),
+            units: Default::default(),
+            worktree_origin: Some(chrono_ci::units::NativeOriginInputs {
+                retained_inputs: ".chrono-harness/state/inputs/retained.json".into(),
+                integration_evidence: None,
+                promotions: [("main".into(), "dev".into())].into(),
+            }),
+        });
+        let push = json!({"repository":{"full_name":repo},"ref":"refs/heads/main","created":false,"deleted":false});
+        let mut pr = json!({"head":branch("dev"),"base":branch("main"),"number":8});
+        pr["head"]["sha"] = json!(dev_head);
+        let event = |pull: &Value| json!({"repository":{"full_name":repo},"pull_request":pull});
+        let runs = |head: &str| {
+            format!(
+                "repos/{repo}/actions/workflows/check.yml/runs?branch=dev&event=push&head_sha={head}&status=success&per_page=1"
+            )
+        };
+        let jobs = format!("repos/{repo}/actions/runs/38/jobs?filter=all&per_page=100");
+        let pulls = format!("repos/{repo}/commits/{after}/pulls?per_page=100");
+        let successful_run = |head: &str| {
+            json!({"id":38,"run_attempt":1,"repository":{"full_name":repo},"head_repository":{"full_name":repo},
+            "head_sha":head,"head_branch":"dev","path":WORKFLOW,"event":"push","status":"completed","conclusion":"success"})
+        };
+        let success_job = |head: &str| json!({"id":302,"name":config.collection.name,"run_id":38,"run_attempt":1,"head_sha":head,"status":"completed","conclusion":"success"});
+        let empty = json!({"total_count":0,"workflow_runs":[]});
+        let page = |run: Value| json!({"total_count":1,"workflow_runs":[run]});
+        let job_page = |row: Value| json!([{"jobs":[row]}]);
+        let decide = |event: &str,
+                      payload: &Value,
+                      parents: &[String],
+                      answers: Vec<(String, bool, Value)>| {
+            let mut answers = answers.into_iter();
+            let result = config.promotion_source(
+                event,
+                payload,
+                repo,
+                &base,
+                &after,
+                parents,
+                |endpoint, paginate| {
+                    let (expected, pages, response) =
+                        answers.next().expect("unexpected GitHub request");
+                    assert_eq!((endpoint, paginate), (expected.as_str(), pages));
+                    Ok(response)
+                },
+            );
+            assert!(answers.next().is_none());
+            result
+        };
+        let accepted = |head: &str| {
+            vec![
+                (runs(head), false, page(successful_run(head))),
+                (jobs.clone(), true, job_page(success_job(head))),
+            ]
+        };
+        let parents = [base.clone(), dev_head.clone()];
+        let different_parents = [parent.clone(), dev_head.clone()];
+        let range = decide("push", &push, &different_parents, accepted(&after))
+            .unwrap()
+            .unwrap();
+        assert_eq!(range["kind"], "fast_forward");
+        assert_eq!(range["development"]["head"], after);
+        assert_eq!(range["development"]["aggregate_job"], 302);
+        let pull = decide("pull_request", &event(&pr), &parents, accepted(&dev_head))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pull["kind"], "pull_request");
+        assert!(decide("pull_request", &event(&pr), &different_parents, vec![]).is_err());
+        assert!(
+            decide(
+                "push",
+                &push,
+                &different_parents,
+                vec![(runs(&after), false, empty.clone())]
+            )
+            .is_err()
+        );
+        let mut merged = pr.clone();
+        merged["merged_at"] = json!("2026-12-03T01:00:00Z");
+        merged["merge_commit_sha"] = json!(after);
+        let merge_query = |pull: &Value| {
+            vec![
+                (runs(&after), false, empty.clone()),
+                (pulls.clone(), true, json!([[], [pull]])),
+            ]
+        };
+        let mut merge = merge_query(&merged);
+        merge.extend(accepted(&dev_head));
+        assert_eq!(
+            decide("push", &push, &parents, merge).unwrap().unwrap()["kind"],
+            "delivery_merge"
+        );
+        merged["head"]["ref"] = json!("delivery/8");
+        assert_eq!(
+            decide("push", &push, &parents, merge_query(&merged)).unwrap(),
+            None
+        );
+        let mut foreign = pr.clone();
+        foreign["head"]["repo"]["full_name"] = json!("another/host");
+        assert!(decide("pull_request", &event(&foreign), &parents, vec![]).is_err());
+        let mut forged = successful_run(&after);
+        forged["head_repository"]["full_name"] = json!("another/host");
+        assert!(
+            decide(
+                "push",
+                &push,
+                &parents,
+                vec![(runs(&after), false, page(forged))]
+            )
+            .is_err()
+        );
+        let mut skipped = success_job(&after);
+        skipped["conclusion"] = json!("skipped");
+        assert!(
+            decide(
+                "push",
+                &push,
+                &parents,
+                vec![
+                    (runs(&after), false, page(successful_run(&after))),
+                    (jobs, true, job_page(skipped))
+                ]
+            )
+            .is_err()
+        );
     }
 
     #[test]

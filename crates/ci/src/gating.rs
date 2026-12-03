@@ -350,7 +350,11 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
             .chain(c.units.keys().map(|u| job_id(u)))
             .collect();
         let condition = if c.standalone_profile.is_some() {
-            "always() && needs.detect.result != 'skipped'"
+            if c.has_promotions() {
+                "always() && needs.detect.result != 'skipped' && needs.detect.outputs.promotion == ''"
+            } else {
+                "always() && needs.detect.result != 'skipped'"
+            }
         } else {
             "always()"
         };
@@ -492,6 +496,9 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
         .map(|s| format!("            {s}\n"))
         .collect::<String>();
     let mut outputs = "      detection: ${{ steps.detect.outputs.detection }}\n".to_string();
+    if c.has_promotions() {
+        outputs.push_str("      promotion: ${{ steps.detect.outputs.promotion }}\n");
+    }
     if g.startup.is_some() {
         outputs.push_str("      startup_binding: ${{ steps.chrono_startup.outputs.binding }}\n      startup_artifact: ${{ steps.chrono_startup_upload.outputs.artifact-id }}\n");
     }
@@ -580,13 +587,28 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
         let mut w = c.collection.clone();
         w.check_config = c.standalone_profile.clone().unwrap();
         let body = super::render_job(&w, path, None, "chrono-standalone", false)?;
-        let body = if development_pushes {
+        let body = if development_pushes || c.has_promotions() {
             install_components(g, "aggregate", body)?
         } else {
             body
         };
-        let condition =
-            format!("    if: ${{{{ github.event.deleted != true && ({standalone_event}) }}}}\n");
+        let (body, condition) = if c.has_promotions() {
+            let step = "          CHRONO_CHECK_SOURCE: ci\n";
+            let binding = format!(
+                "{step}          CHRONO_CI_DETECTION: ${{{{ needs.detect.outputs.promotion }}}}\n"
+            );
+            let condition = format!(
+                "    needs: detect\n    if: ${{{{ always() && github.event.deleted != true && (({standalone_event}) || (needs.detect.result == 'success' && needs.detect.outputs.promotion != '')) }}}}\n"
+            );
+            (body.replacen(step, &binding, 1), condition)
+        } else {
+            (
+                body,
+                format!(
+                    "    if: ${{{{ github.event.deleted != true && ({standalone_event}) }}}}\n"
+                ),
+            )
+        };
         text.push_str("  standalone:\n");
         text.push_str(&body.replacen(
             "    if: ${{ github.event.deleted != true }}\n",
@@ -625,11 +647,11 @@ pub struct Detection {
     pub selection_sha256: String,
 }
 #[cfg(not(verus_keep_ghost))]
-fn env(key: &str) -> Result<String, String> {
+pub(crate) fn env(key: &str) -> Result<String, String> {
     std::env::var(key).map_err(|_| format!("missing native job binding {key}"))
 }
 #[cfg(not(verus_keep_ghost))]
-fn number(key: &str) -> Result<u64, String> {
+pub(crate) fn number(key: &str) -> Result<u64, String> {
     env(key)?
         .parse::<u64>()
         .ok()
@@ -733,6 +755,36 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     if !crate::verified_literals::observed_field_equal(Some(source.as_bytes()), Some(&checkout)) {
         return Err("detector executed a different workflow source".into());
     }
+    let repository = env("GITHUB_REPOSITORY")?;
+    if let Some((target, development)) = c.promotion_branches(&event, &payload, &repository) {
+        let base = context["base"].as_str().ok_or("promotion base missing")?;
+        if let Some(source) = crate::gather::promotion(
+            root,
+            &c,
+            &facts,
+            &repository,
+            &event,
+            &payload,
+            target,
+            development,
+            base,
+            candidate,
+        )? {
+            let receipt = json!({"source":source, "repository":repository, "target":target,
+                "development":development, "event_sha256":crate::value_digest(&payload)?,
+                "base":base, "candidate":candidate, "workflow_source_revision":revision,
+                "run":number("GITHUB_RUN_ID")?, "attempt":number("GITHUB_RUN_ATTEMPT")?});
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(output)
+                .map_err(|e| e.to_string())?;
+            writeln!(file, "promotion={receipt}").map_err(|e| e.to_string())?;
+            facts.close()?;
+            return Ok(format!("{receipt}\n"));
+        }
+    }
     // Count complete immutable trees before obligation selection.
     // A rename contributes its deleted and added endpoint paths; nothing is truncated.
     let changed_paths = facts.changed_paths(context["base"].as_str(), candidate)?;
@@ -756,7 +808,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         worktree_observation: None,
         input_original: None,
         schema: "chrono-ci-detection/v2".into(),
-        repository: env("GITHUB_REPOSITORY")?,
+        repository,
         run_id: number("GITHUB_RUN_ID")?,
         run_attempt: number("GITHUB_RUN_ATTEMPT")?,
         event,

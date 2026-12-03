@@ -126,6 +126,9 @@ pub struct FullContexts {
 pub struct NativeOriginInputs {
     pub retained_inputs: String,
     pub integration_evidence: Option<String>,
+    /// Stable target -> development source for verified repository promotions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub promotions: BTreeMap<String, String>,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -237,6 +240,43 @@ pub struct ReusableCaller {
 
 #[cfg(not(verus_keep_ghost))]
 impl Config {
+    pub(crate) fn has_promotions(&self) -> bool {
+        self.full_contexts
+            .as_ref()
+            .and_then(|ctx| ctx.worktree_origin.as_ref())
+            .is_some_and(|origin| !origin.promotions.is_empty())
+    }
+    pub fn promotion_branches<'a>(
+        &'a self,
+        event: &str,
+        payload: &Value,
+        repository: &str,
+    ) -> Option<(&'a str, &'a str)> {
+        let branches = &self
+            .full_contexts
+            .as_ref()?
+            .worktree_origin
+            .as_ref()?
+            .promotions;
+        if payload["repository"]["full_name"] != repository {
+            return None;
+        }
+        let pr = &payload["pull_request"];
+        let target = match event {
+            "push" if payload["created"] == false && payload["deleted"] == false => {
+                payload["ref"].as_str()?.strip_prefix("refs/heads/")?
+            }
+            "pull_request"
+                if pr["base"]["repo"]["full_name"] == repository
+                    && pr["head"]["repo"]["full_name"] == repository =>
+            {
+                pr["base"]["ref"].as_str()?
+            }
+            _ => return None,
+        };
+        let (target, source) = branches.get_key_value(target)?;
+        (event == "push" || pr["head"]["ref"] == source.as_str()).then_some((target, source))
+    }
     pub fn run_workflow(&self) -> &str {
         self.reusable_caller
             .as_ref()
@@ -329,6 +369,34 @@ pub fn validate(c: &Config) -> Result<(), String> {
         {
             if let Some(origin) = &contexts.worktree_origin {
                 artifact_path(&origin.retained_inputs)?;
+                for (target, source) in &origin.promotions {
+                    let literal = |branch: &str| {
+                        !branch.starts_with('-')
+                            && !branch.contains("..")
+                            && !branch.ends_with('.')
+                            && branch.split('/').all(|part| {
+                                !part.is_empty()
+                                    && !part.starts_with('.')
+                                    && !part.ends_with(".lock")
+                            })
+                            && branch.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/')
+                            })
+                    };
+                    if c.standalone_profile.is_none()
+                        || target == source
+                        || !literal(target)
+                        || !literal(source)
+                        || !c.collection.push_branches.contains(target)
+                        || !c.collection.push_branches.contains(source)
+                        || !c.collection.pull_request_branches.contains(target)
+                        || c.collection.push_baselines.iter().any(|rule| {
+                            format!("refs/heads/{target}").starts_with(&rule.ref_prefix)
+                        })
+                    {
+                        return Err("promotion requires separate registered development and target branches and a standalone profile".into());
+                    }
+                }
                 if let Some(path) = &origin.integration_evidence {
                     artifact_path(path)?;
                 }

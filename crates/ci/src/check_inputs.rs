@@ -343,14 +343,38 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                         .iter()
                         .any(|rule| reference.starts_with(&rule.ref_prefix))
                 });
-            if !standalone_event(
+            let standalone = standalone_event(
                 &event,
                 payload["created"] == true,
                 zero_before,
                 configured_push,
-            ) {
-                return Err("standalone checks require a manual request, branch creation, or configured development push".into());
-            }
+            );
+            let promotion = if standalone {
+                None
+            } else {
+                let repository = named_env(&opts, "--repository-env")?;
+                let (target, development) = c.promotion_branches(&event, &payload, &repository)
+                    .ok_or("standalone checks require a manual request, branch creation, configured development push, or verified promotion")?;
+                let receipt: Value =
+                    decode(crate::gating::env(crate::gating::DETECTION_ENV)?.as_bytes())?;
+                let attempt = crate::gating::number("GITHUB_RUN_ATTEMPT")?;
+                if receipt["repository"] != repository
+                    || receipt["event_sha256"] != crate::value_digest(&payload)?
+                    || receipt["target"] != target
+                    || receipt["development"] != development
+                    || !receipt["source"].is_object()
+                    || receipt["workflow_source_revision"] != revision
+                    || receipt["run"] != crate::gating::number("GITHUB_RUN_ID")?
+                    || !receipt["attempt"]
+                        .as_u64()
+                        .is_some_and(|n| n > 0 && n <= attempt)
+                {
+                    return Err(
+                        "promotion receipt differs from the native event and workflow".into(),
+                    );
+                }
+                Some(receipt)
+            };
             units::generate(root, path, &c, true)?;
             let mut evidence = super::prepare_policy_fixed(
                 root, w, &event, &payload, &revision, true, None, true,
@@ -367,6 +391,16 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 return Err(
                     "standalone workflow or scoped profile differs from the fixed input".into(),
                 );
+            }
+            if let Some(receipt) = promotion {
+                if receipt["base"] != evidence["base"]
+                    || receipt["candidate"] != evidence["candidate"]
+                {
+                    return Err(
+                        "promotion receipt differs from the native before/after range".into(),
+                    );
+                }
+                evidence["promotion"] = receipt;
             }
             facts.close()?;
             let raw = serde_json::to_vec_pretty(&evidence).map_err(|e| e.to_string())?;
