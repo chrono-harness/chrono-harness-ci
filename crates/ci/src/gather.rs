@@ -481,6 +481,8 @@ struct PullOriginReceipt {
     run: u64,
     attempt: u64,
     origin: crate::full::WorktreeOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission_range: Option<crate::full::AdmissionRange>,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -516,7 +518,7 @@ impl Transport<'_> {
         head: &str,
         expected_pull: Option<u64>,
         directory: &str,
-    ) -> Result<crate::full::WorktreeOrigin, String> {
+    ) -> Result<PullOriginReceipt, String> {
         let workflow = config.run_workflow();
         let name = workflow.rsplit('/').next().ok_or("missing workflow name")?;
         let endpoint = format!(
@@ -580,7 +582,7 @@ impl Transport<'_> {
             }
             record_pull_number(&mut referenced_pull, receipt.pull_number)?;
             if selected.is_none() {
-                selected = Some(receipt.origin);
+                selected = Some(receipt);
             }
         }
         selected.ok_or_else(|| "no successful PR check for the landed worktree source".into())
@@ -898,7 +900,7 @@ fn observe_worktree(
         .filter(|s| !s.is_empty())
         .ok_or("native attempt start time missing")?
         .to_owned();
-    let (origin, head, receipt) = match detection.event.as_str() {
+    let (origin, head, receipt, pull_admission) = match detection.event.as_str() {
         "pull_request" => {
             let pr = &payload["pull_request"];
             let origin = crate::full::WorktreeOrigin::from_pull_request(
@@ -923,8 +925,13 @@ fn observe_worktree(
                 run,
                 attempt,
                 origin: origin.clone(),
+                admission_range: Some(crate::full::AdmissionRange {
+                    base: base.to_owned(),
+                    candidate: detection.candidate.clone(),
+                    observed_at: observed_at.clone(),
+                }),
             };
-            (origin, detection.event_head.clone(), Some(receipt))
+            (origin, detection.event_head.clone(), Some(receipt), None)
         }
         "push" => {
             let target = payload["ref"]
@@ -940,9 +947,30 @@ fn observe_worktree(
                 target,
                 |endpoint| access.api(endpoint, true),
             )?;
-            let origin =
+            let receipt =
                 access.merged_origin(repo, c, target, &head, pull, &c.gather.download_directory)?;
-            (origin, head, None)
+            let admission = if let Some(range) = receipt.admission_range {
+                if !crate::verified_literals::valid_admission_range(
+                    &range.base,
+                    &range.candidate,
+                    &range.observed_at,
+                ) {
+                    return Err("invalid original PR detector admission range".into());
+                }
+                access.shared_history(repo, &receipt.origin.fork_point, &range.base)?;
+                access.shared_history(repo, &range.base, base)?;
+                Some(crate::full::PullAdmission {
+                    range,
+                    pull_number: receipt.pull_number,
+                    head: receipt.head,
+                    target_ref: receipt.target_ref,
+                    run: receipt.run,
+                    attempt: receipt.attempt,
+                })
+            } else {
+                None
+            };
+            (receipt.origin, head, None, admission)
         }
         _ => return Err("unsupported event for automatic worktree origin".into()),
     };
@@ -956,6 +984,7 @@ fn observe_worktree(
     Ok(crate::full::OriginObservation {
         origin,
         observed_at,
+        pull_admission,
     })
 }
 
