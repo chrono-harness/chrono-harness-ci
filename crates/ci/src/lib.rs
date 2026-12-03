@@ -808,6 +808,7 @@ fn prepare_policy(
         workflow_revision,
         full_policy,
         None,
+        false,
     )
 }
 #[allow(clippy::too_many_arguments)]
@@ -820,6 +821,7 @@ fn prepare_policy_fixed(
     workflow_revision: &str,
     full_policy: bool,
     detection: Option<&Value>,
+    standalone_branch: bool,
 ) -> Result<Value, String> {
     validate_policy(c, full_policy)?;
     if !full_oid(workflow_revision) {
@@ -889,7 +891,9 @@ fn prepare_policy_fixed(
                         )
                     } else if creation {
                         let event_ref = event_ref.unwrap();
-                        if event_ref == c.branch_creation_base_ref {
+                        if event_ref == c.branch_creation_base_ref
+                            || (standalone_branch && facts.parents(&candidate)?.is_empty())
+                        {
                             (true, None, candidate, "baseline-creation-initial-inventory")
                         } else {
                             let base = facts.remote_baseline(&c.branch_creation_base_ref)?;

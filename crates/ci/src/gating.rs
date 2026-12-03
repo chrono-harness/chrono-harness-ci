@@ -349,8 +349,13 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
         let needs: Vec<_> = std::iter::once("detect".into())
             .chain(c.units.keys().map(|u| job_id(u)))
             .collect();
+        let condition = if c.standalone_profile.is_some() {
+            "always() && needs.detect.result != 'skipped'"
+        } else {
+            "always()"
+        };
         format!(
-            "    needs: {}\n    if: ${{{{ always() }}}}\n",
+            "    needs: {}\n    if: ${{{{ {condition} }}}}\n",
             serde_json::to_string(&needs).unwrap()
         )
     };
@@ -423,9 +428,24 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
     Ok(format!("  {key}:\n{body}"))
 }
 #[cfg(not(verus_keep_ghost))]
+const STANDALONE_EVENT: &str = "github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.event.created == true)";
+
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, String>, String> {
     let g = &c.job_gating;
-    let prefix = super::render_header(&c.collection, Some(&c.scope(None)), true, MARKER);
+    let aggregate_scope = c.scope(None);
+    let standalone = c.standalone_profile.is_some();
+    let prefix = super::render_header(
+        &c.collection,
+        (!standalone).then_some(&aggregate_scope),
+        true,
+        MARKER,
+    );
+    let detector_condition = if standalone {
+        format!("    if: ${{{{ github.event.deleted != true && !({STANDALONE_EVENT}) }}}}\n")
+    } else {
+        String::new()
+    };
     // Replace superseded PR work, while each push keeps its complete before/after
     // obligation. Grouping pushes by branch would discard queued DELTAs.
     let group = scalar(&format!(
@@ -475,7 +495,7 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
     let mut text = format!(
         r#"{prefix}jobs:
   detect:
-    name: Detect registered DELTA
+{detector_condition}    name: Detect registered DELTA
     runs-on: {runner}
     timeout-minutes: {timeout}
     outputs:
@@ -533,6 +553,19 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
         text.push_str(&job(c, path, Some(id))?);
     }
     text.push_str(&job(c, path, None)?);
+    if standalone {
+        let mut w = c.collection.clone();
+        w.check_config = c.standalone_profile.clone().unwrap();
+        let body = super::render_job(&w, path, None, "chrono-standalone", false)?;
+        let condition =
+            format!("    if: ${{{{ github.event.deleted != true && ({STANDALONE_EVENT}) }}}}\n");
+        text.push_str("  standalone:\n");
+        text.push_str(&body.replacen(
+            "    if: ${{ github.event.deleted != true }}\n",
+            &condition,
+            1,
+        ));
+    }
     Ok(BTreeMap::from([(c.collection.workflow_path.clone(), text)]))
 }
 
