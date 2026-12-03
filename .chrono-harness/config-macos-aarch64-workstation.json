@@ -247,6 +247,12 @@
         "sha256": "d41766d9ed6e9c7959eeb7678b9a6bb301f70948664cd39a8a0d2d83ad23d54e"
       },
       {
+        "id": "verus-launcher",
+        "location": ".chrono-harness/bin/verus",
+        "presence": "present",
+        "sha256": "f11f8a863103a3c8fcaf27e6189edfdba31081516591365b5e29b0a66f570451"
+      },
+      {
         "id": "chrono-host-bootstrap",
         "location": ".chrono-harness/bin/chrono-host-bootstrap",
         "presence": "present",
@@ -1104,7 +1110,8 @@
           "input:verus-builtin-rlib",
           "input:verus-builtin-macros",
           "input:verus-state-machine-macros",
-          "input:rust-librustc-driver-eea6b8737cd03a8e-dylib"
+          "input:rust-librustc-driver-eea6b8737cd03a8e-dylib",
+          "input:verus-launcher"
         ]
       },
       {
@@ -1124,7 +1131,8 @@
           "input:verus-builtin-rlib",
           "input:verus-builtin-macros",
           "input:verus-state-machine-macros",
-          "input:rust-librustc-driver-eea6b8737cd03a8e-dylib"
+          "input:rust-librustc-driver-eea6b8737cd03a8e-dylib",
+          "input:verus-launcher"
         ]
       },
       {

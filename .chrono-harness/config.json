@@ -1,6 +1,15 @@
 {
   "schema": "chrono-git-configs/v2",
   "platforms": {
+    "linux-x86_64": {
+      "program": "/usr/bin/git",
+      "configurations": [
+        {
+          "sha256": "08ca4d2ee4d8915e86f1faaa52603752507c57af1d16d451dec9992bc9b6d801",
+          "path": ".chrono-harness/config-linux-x86_64-ci.json"
+        }
+      ]
+    },
     "macos-aarch64": {
       "program": "/usr/bin/git",
       "configurations": [
