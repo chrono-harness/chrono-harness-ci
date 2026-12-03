@@ -37,6 +37,8 @@
 
 本地验证通过 `chrono-ci worktree-paths BASE OUTPUT` 将比较提交与当前工作树的差异写为 NUL 分隔的 UTF-8 路径。清单保留重命名两端、索引外的普通文件以及文件模式和符号链接变化。Git 或文件读取失败时返回 2。
 
+`chrono-ci worktree-tree sha1|sha256` 读取索引中存在的路径和未忽略的未跟踪文件，按磁盘内容、符号链接目标和可执行位计算候选树 ID。普通文件任一执行位置位时记录 100755，例如权限 0654；文件内容保留原始字节。路径与符号链接目标须为 UTF-8，缺失路径从树中略去，gitlink 目录会被拒绝。所选格式同时用于 blob 和 tree；计算仅在内存中进行，Git 或文件读取失败时返回 2。
+
 检测作业使用 `chrono-ci isolate-required-job EVENT CANDIDATE EVENT_REVISION CHANGED_PATHS` 生成比较基准和路径清单。普通 push 使用 before，PR 使用已核验的第一父提交。新分支 push 读取运行器提供的 GITHUB_EVENT_PATH、GITHUB_REF、GITHUB_SERVER_URL 和 GITHUB_REPOSITORY，核对创建事件与提交清单，并按比较链接选择基准。多提交比较使用已认证的 gh 逐页核对固定端点。清单有重复、达到推送载荷上限、与比较结果不符或基准无法取得时退出 2。
 
 `chrono-ci check-selected-jobs` 从 `CHRONO_CI_NEEDS` 读取 GitHub 的作业结果，从 `CHRONO_UNIT_SELECTION` 读取单元名到布尔值的选择表。宿主在 `CHRONO_JOB_POLICY` 指定检测作业、身份输出和前置作业。例如 `{"detector":"detect","identity_output":"unit","prerequisites":{"prepare":{"unit":"build","outputs":{"ready":"true"}}},"excluded":["comparison"]}` 要求 build 命中时 prepare 成功并输出指定字符串，build 成功并在 unit 输出中写入自身名称。build 未命中时两者均须跳过。宿主另行验证显式排除的作业。命令成功返回 0，调度或身份不符返回 1，格式错误返回 2。
