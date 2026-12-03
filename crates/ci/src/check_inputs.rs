@@ -34,10 +34,10 @@ pub fn config_argument<'a>(selected: Option<&'a str>) -> (path: Result<&'a str, 
     match selected { Some(path) => Ok(path), None => Err("input producer --config missing") }
 }
 
-pub fn standalone_event(event: &str, created: bool, zero_before: bool) -> (allowed: bool)
-    ensures allowed == (event@ == "workflow_dispatch"@ || (event@ == "push"@ && created && zero_before)),
+pub fn standalone_event(event: &str, created: bool, zero_before: bool, configured_push: bool) -> (allowed: bool)
+    ensures allowed == (event@ == "workflow_dispatch"@ || (event@ == "push"@ && ((created && zero_before) || (!created && !zero_before && configured_push)))),
 {
-    <&str>::exec_eq(event, "workflow_dispatch") || (<&str>::exec_eq(event, "push") && created && zero_before)
+    <&str>::exec_eq(event, "workflow_dispatch") || (<&str>::exec_eq(event, "push") && ((created && zero_before) || (!created && !zero_before && configured_push)))
 }
 
 pub fn bounded_request(bytes: usize) -> (valid: bool)
@@ -334,8 +334,22 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             let zero_before = payload["before"].as_str().is_some_and(|oid| {
                 matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte == b'0')
             });
-            if !standalone_event(&event, payload["created"] == true, zero_before) {
-                return Err("standalone checks require a branch creation or manual request".into());
+            let configured_push = c
+                .full_contexts
+                .as_ref()
+                .is_some_and(|ctx| ctx.worktree_origin.is_some())
+                && payload["ref"].as_str().is_some_and(|reference| {
+                    w.push_baselines
+                        .iter()
+                        .any(|rule| reference.starts_with(&rule.ref_prefix))
+                });
+            if !standalone_event(
+                &event,
+                payload["created"] == true,
+                zero_before,
+                configured_push,
+            ) {
+                return Err("standalone checks require a manual request, branch creation, or configured development push".into());
             }
             units::generate(root, path, &c, true)?;
             let mut evidence = super::prepare_policy_fixed(

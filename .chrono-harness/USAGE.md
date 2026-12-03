@@ -12,6 +12,8 @@
 
 用 `mise exec -- chrono-pr pr-reminders` 查看本地提醒，再运行 `mise exec -- chrono-pr pr-status --pr NUMBER --head-sha SHA` 查询 GitHub。
 
+启用完整工作树来源和独立检查配置的宿主，按已登记的 `collection.push_baselines[].ref_prefix` 对开发分支推送运行既有独立检查。它读取该规则的基线并运行选中的业务检查。普通 PR 和 dev/main 合并使用各单元和汇总的原始来源回执。独立作业使用登记给汇总作业的组件安装 Action。
+
 ## 本仓验证
 
 产品位于 [`crates/ci`](../crates/ci)。原生测试位于 [`crates/ci-tests`](../crates/ci-tests)。在仓库根目录运行 `mise exec -- ./check.sh` 按 Git 变更检查下载准入、库存和工作流生成的证明与原生消费者。汇总读取固定候选的单元原件。
