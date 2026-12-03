@@ -1,0 +1,70 @@
+name: Prepare ci 178 worktree evidence
+on:
+  push:
+    branches: [ci/178-worktree-origin]
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: 4905a519d1beba90a23e131e772831e36dfc1e18
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.chrono-harness/ci/fixed-components
+      - name: Install the registered tools in the owner checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          /bin/sh .chrono-harness/ci/install.sh
+      - name: Start the integration worktree at the upstream development commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/.chrono-harness/bin:$PATH"
+          git fetch --no-tags origin refs/heads/integration/178-landed-pr-admission
+          test "$(git rev-parse FETCH_HEAD)" = ab6f7d5824e408a59f0e2bd8d55d4ac97417bd27
+          chrono-worktree start --host-root "$PWD" --config .chrono-harness/worktree.json --kind integration --name 178-landed-pr-admission --path "$RUNNER_TEMP/ci-178"
+          cd "$RUNNER_TEMP/ci-178"
+          test "$(git rev-parse HEAD)" = 4905a519d1beba90a23e131e772831e36dfc1e18
+          git merge --ff-only ab6f7d5824e408a59f0e2bd8d55d4ac97417bd27
+      - name: Capture and check the canonical local candidate on the registered macOS runner
+        shell: bash
+        env:
+          CHRONO_CHECK_SOURCE: local
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-178"
+          set +e
+          ./check.sh
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ]; then
+            python3 - <<'PRINT'
+          import json, pathlib
+          for p in pathlib.Path('.chrono-harness/state').glob('run-*.json'):
+              d=json.loads(p.read_bytes())
+              for judge in d.get('judges',[]):
+                  if judge.get('id')=='projects':
+                      print(json.dumps(judge.get('response'), ensure_ascii=False)[-30000:])
+          PRINT
+          fi
+          exit "$code"
+      - name: Export the native worktree origin
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-178"
+          .chrono-harness/bin/chrono-ci worktree-origin --context .chrono-harness/state/local/context.json | tee "$RUNNER_TEMP/ci-178-origin.txt"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: ci-178-origin
+          path: ${{ runner.temp }}/ci-178-origin.txt
+          if-no-files-found: error
+          retention-days: 1
