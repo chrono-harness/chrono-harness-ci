@@ -2221,6 +2221,7 @@ fn portable_worktree_origin_preserves_birth_and_rebinds_runner_inputs() {
         observed_at: "2026-12-02T12:13:14Z".into(),
     };
     let inputs = NativeOriginInputs {
+        baseline_tool_recipe: None,
         retained_inputs: ".chrono-harness/state/ci/pair.json".into(),
         integration_evidence: None,
         promotions: Default::default(),

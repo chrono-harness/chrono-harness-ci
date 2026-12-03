@@ -87,6 +87,7 @@ mod projection {
         assert!(standalone.contains("'.chrono-harness/bin/chrono-harness' 'check'\n"));
         config.full_contexts.as_mut().unwrap().worktree_origin =
             Some(chrono_ci::units::NativeOriginInputs {
+                baseline_tool_recipe: None,
                 retained_inputs: ".chrono-harness/state/inputs/retained.json".into(),
                 integration_evidence: None,
                 promotions: Default::default(),
@@ -161,6 +162,7 @@ mod projection {
             collection: ".chrono-harness/state/collection/full.json".into(),
             units: Default::default(),
             worktree_origin: Some(chrono_ci::units::NativeOriginInputs {
+                baseline_tool_recipe: None,
                 retained_inputs: ".chrono-harness/state/inputs/retained.json".into(),
                 integration_evidence: None,
                 promotions: [("main".into(), "dev".into())].into(),

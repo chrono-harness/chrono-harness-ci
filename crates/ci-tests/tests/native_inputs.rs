@@ -47,6 +47,12 @@ mod native {
     const UNIT_OUT: &str = ".chrono-harness/state/ci/preparation";
     const AGGREGATE_OUT: &str = ".chrono-harness/state/collection/preparation";
     const DETECTOR: &str = ".chrono-harness/state/detector/";
+    const BASE_TOOL: &[u8] = b"old registered binary";
+    const NEW_TOOL: &[u8] = b"new registered binary";
+    const TOOL: &str = ".chrono-harness/bin/judge";
+    const RECIPE: &str = ".config/fixed-tools.toml";
+    const URL: &str = "https://example.invalid/releases/old/judge";
+
     const BLOB: &[u8] = b"same installed judge at both endpoints";
 
     fn snapshot(commit: &str) -> Value {
@@ -105,7 +111,19 @@ mod native {
                 if scoped {
                     assert_eq!(get("--unit"), "ci");
                 }
-                if script == "capture-failure" {
+                if script.starts_with("tool-") {
+                    let installed = fs::read(TOOL).unwrap();
+                    let expected = if commit == BASE && script != "tool-unchanged" {
+                        BASE_TOOL
+                    } else {
+                        NEW_TOOL
+                    };
+                    if installed != expected {
+                        (exit, stdout, stderr) = (2, b"", b"installed tool input digest differs");
+                    } else {
+                        publish(Path::new(get("--output")), commit.as_bytes());
+                    }
+                } else if script == "capture-failure" {
                     assert_eq!(commit, CANDIDATE);
                     (exit, stdout, stderr) =
                         (2, b"original output\n", b"missing registered input\n");
@@ -156,6 +174,31 @@ mod native {
                 );
                 assert_eq!(args[6], BASE);
                 fs::create_dir(&args[5]).unwrap();
+                if script.starts_with("tool-") && script != "tool-missing" {
+                    let hash = digest(if script == "tool-wrong-recipe" {
+                        NEW_TOOL
+                    } else {
+                        BASE_TOOL
+                    });
+                    let recipe = format!(
+                        "[tools.\"http:judge\"]\nbin = \"judge\"\n[tools.\"http:judge\".platforms]\nlinux-x64 = {{ url = \"{URL}\", checksum = \"sha256:{hash}\" }}\nmacos-arm64 = {{ url = \"{URL}\", checksum = \"sha256:{hash}\" }}\n"
+                    );
+                    publish(&Path::new(&args[5]).join(RECIPE), recipe.as_bytes());
+                }
+            }
+            "--disable" => {
+                assert!(matches!(script, "tool-upgrade" | "tool-corrupt"));
+                assert_eq!(args.last().unwrap(), URL);
+                assert!(command["program"].as_str().unwrap().ends_with("/curl"));
+                assert!(!env.contains_key("BASE_SECRET"));
+                publish(
+                    Path::new(get("--output")),
+                    if script == "tool-corrupt" {
+                        NEW_TOOL
+                    } else {
+                        BASE_TOOL
+                    },
+                );
             }
             "pair" => {
                 let base = Path::new(get("--base-root")).join(get("--base-snapshot"));
@@ -267,6 +310,20 @@ mod native {
         {
             cfg["execution_units"] = json!({"units":{"ci":{}}});
         }
+        let case = env::var("MOCK_CASE").unwrap();
+        if case.starts_with("tool-") {
+            let baseline = env::current_dir().unwrap().ends_with("checkout");
+            let sha = digest(if baseline && case != "tool-unchanged" {
+                BASE_TOOL
+            } else {
+                NEW_TOOL
+            });
+            cfg["tools"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":"registered-judge","program":TOOL}));
+            cfg["environment"] = json!({"inputs":[{"id":"judge-bytes","location":TOOL,"presence":"present","sha256":sha}]});
+        }
         println!("{cfg}");
     }
 
@@ -277,6 +334,10 @@ mod native {
         config["full_contexts"] = json!({"worktree_origin":{"retained_inputs":PAIR},
         "collection":".chrono-harness/state/collection/full.json","units":{"ci":".chrono-harness/state/ci/full.json"}});
         config["job_gating"]["detector"]["evidence_directory"] = json!(DETECTOR);
+        if case.starts_with("tool-") {
+            config["full_contexts"]["worktree_origin"]["baseline_tool_recipe"] = json!(RECIPE);
+            publish(Path::new(TOOL), NEW_TOOL);
+        }
         let config = serde_json::from_value(config).unwrap();
         let context =
             json!({"base": BASE, "candidate": CANDIDATE, "native_run": {"job":"aggregate"}});
@@ -335,6 +396,25 @@ mod native {
                 1
             );
             assert!(!path.exists());
+            return;
+        }
+        if case.starts_with("tool-") {
+            let result = capture_unit(&root, &config, "ci", &context);
+            match case {
+                "tool-upgrade" | "tool-unchanged" => {
+                    result.unwrap();
+                    assert_eq!(fs::read(path).unwrap(), b"unit pair");
+                }
+                _ => {
+                    let err = result.unwrap_err();
+                    assert!(
+                        err.contains("baseline tool") && err.contains("judge"),
+                        "{err}"
+                    );
+                    assert!(!path.exists());
+                }
+            }
+            assert_eq!(fs::read(TOOL).unwrap(), NEW_TOOL);
             return;
         }
         if matches!(case, "migration" | "ordinary" | "capture-failure") {
@@ -534,6 +614,11 @@ mod native {
                 cross_platform_judges();
                 let executable = env::current_exe().unwrap();
                 for case in [
+                    "tool-upgrade",
+                    "tool-unchanged",
+                    "tool-missing",
+                    "tool-corrupt",
+                    "tool-wrong-recipe",
                     "migration",
                     "ordinary",
                     "capture-failure",
@@ -550,7 +635,7 @@ mod native {
                     let path = root.path().join(".chrono-harness/bin");
                     fs::create_dir_all(&path).unwrap();
                     symlink(&executable, path.join("chrono-harness")).unwrap();
-                    for tool in ["git", "chrono-inputs"] {
+                    for tool in ["git", "chrono-inputs", "curl"] {
                         fs::write(path.join(tool), b"only observed by the mock runner").unwrap();
                     }
                     let status = Command::new(&executable)
