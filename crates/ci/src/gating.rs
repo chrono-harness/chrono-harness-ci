@@ -321,6 +321,11 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
         Some(&scope),
         &artifact,
         c.schema == units::FULL_SCHEMA,
+        if unit.is_none() && c.has_promotions() {
+            c.standalone_profile.as_deref()
+        } else {
+            None
+        },
     )?;
     if let Some(days) =
         unit_evidence_retention(c.job_gating.evidence_retention_days, unit.is_some())
@@ -350,11 +355,7 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
             .chain(c.units.keys().map(|u| job_id(u)))
             .collect();
         let condition = if c.standalone_profile.is_some() {
-            if c.has_promotions() {
-                "always() && needs.detect.result != 'skipped' && needs.detect.outputs.promotion == ''"
-            } else {
-                "always() && needs.detect.result != 'skipped'"
-            }
+            "always() && needs.detect.result != 'skipped'"
         } else {
             "always()"
         };
@@ -375,7 +376,12 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
     } else {
         ""
     };
-    body = body.replacen("          CHRONO_CHECK_SOURCE: ci\n", &format!("          CHRONO_CHECK_SOURCE: ci\n          CHRONO_CI_DETECTION: ${{{{ needs.detect.outputs.detection }}}}\n{extra}"), 1);
+    let detection = if unit.is_none() && c.has_promotions() {
+        "needs.detect.outputs.promotion || needs.detect.outputs.detection"
+    } else {
+        "needs.detect.outputs.detection"
+    };
+    body = body.replacen("          CHRONO_CHECK_SOURCE: ci\n", &format!("          CHRONO_CHECK_SOURCE: ci\n          CHRONO_CI_DETECTION: ${{{{ {detection} }}}}\n{extra}"), 1);
     if unit.is_some() {
         let command = format!(
             "{} production --host-root . --config {} --unit {} --github-output \"$GITHUB_OUTPUT\"",
@@ -586,29 +592,14 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
     if standalone {
         let mut w = c.collection.clone();
         w.check_config = c.standalone_profile.clone().unwrap();
-        let body = super::render_job(&w, path, None, "chrono-standalone", false)?;
+        let body = super::render_job(&w, path, None, "chrono-standalone", false, None)?;
         let body = if development_pushes || c.has_promotions() {
             install_components(g, "aggregate", body)?
         } else {
             body
         };
-        let (body, condition) = if c.has_promotions() {
-            let step = "          CHRONO_CHECK_SOURCE: ci\n";
-            let binding = format!(
-                "{step}          CHRONO_CI_DETECTION: ${{{{ needs.detect.outputs.promotion }}}}\n"
-            );
-            let condition = format!(
-                "    needs: detect\n    if: ${{{{ always() && github.event.deleted != true && (({standalone_event}) || (needs.detect.result == 'success' && needs.detect.outputs.promotion != '')) }}}}\n"
-            );
-            (body.replacen(step, &binding, 1), condition)
-        } else {
-            (
-                body,
-                format!(
-                    "    if: ${{{{ github.event.deleted != true && ({standalone_event}) }}}}\n"
-                ),
-            )
-        };
+        let condition =
+            format!("    if: ${{{{ github.event.deleted != true && ({standalone_event}) }}}}\n");
         text.push_str("  standalone:\n");
         text.push_str(&body.replacen(
             "    if: ${{ github.event.deleted != true }}\n",

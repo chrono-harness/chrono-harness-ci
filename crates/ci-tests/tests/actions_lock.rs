@@ -108,16 +108,25 @@ mod projection {
             .unwrap()
             .promotions;
         promotions.insert("main".into(), "dev".into());
+        config.collection.retention_delivery = true;
         let generated = render(&config, SOURCE).unwrap();
         let (gated, standalone) = generated[WORKFLOW].split_once("  standalone:\n").unwrap();
         assert!(gated.contains("promotion: ${{ steps.detect.outputs.promotion }}"));
-        assert!(gated.contains("needs.detect.outputs.promotion == ''"));
+        let aggregate = gated.split_once("  aggregate:\n").unwrap().1;
+        assert!(aggregate.contains("always() && needs.detect.result != 'skipped' }}"));
         assert!(
-            standalone.contains(
-                "needs.detect.result == 'success' && needs.detect.outputs.promotion != ''"
+            aggregate.contains(
+                "'check' ${{ needs.detect.outputs.promotion == '' && '--collect' || '' }}"
             )
         );
-        assert!(standalone.contains("CHRONO_CI_DETECTION: ${{ needs.detect.outputs.promotion }}"));
+        assert!(aggregate.contains("CHRONO_CI_DETECTION: ${{ needs.detect.outputs.promotion || needs.detect.outputs.detection }}"));
+        assert!(
+            aggregate.contains("--delivered-check '.chrono-harness/ci/check.json' --scope 'all'")
+        );
+        assert!(
+            aggregate.contains("--delivered-check '.chrono-harness/config.json' --scope 'collect'")
+        );
+        assert!(!standalone.contains("needs.detect.outputs.promotion"));
         assert!(standalone.contains("Install registered Chrono components"));
         assert!(!standalone.contains("GH_TOKEN:"));
         config

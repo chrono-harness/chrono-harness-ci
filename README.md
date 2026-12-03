@@ -24,7 +24,7 @@
 
 完整判官宿主可在 `full_contexts.worktree_origin` 登记 `retained_inputs` 和交付时使用的 `integration_evidence` 路径，同时在 `job_gating.detector.evidence_directory` 登记上传目录。在带有实际本地工作树上下文的分支上，`chrono-ci worktree-origin --context .chrono-harness/state/local/context.json` 输出可放到 PR 正文首行的来源记录。它保留工作树分支、起点、出生时间、角色和来源摘要。各 GitHub 作业从本次 detector 取得统一观察时间，读取自己登记的输入路径。普通合并推送从原 PR 检查的 detector 产物恢复来源。两父关系不符、产物已过期或来源冲突时，报错和 GitHub 命令回执写在 detector 的上传目录。
 
-对于从开发分支晋升到稳定分支的宿主，可在 `full_contexts.worktree_origin.promotions` 登记目标和来源，例如 `{"main":"dev"}`。检测器读取固定提交在来源分支的 push 工作流和已执行成功的汇总作业。快进使用实际 push 的 before 和 after，晋升 PR 校验合并提交的双亲；合并落地再核对原 PR。确认晋升后，独立作业使用已登记的 `standalone_profile` 验证完整范围。检测器的产物保留 GitHub 原始响应，独立作业的输入保留来源 run、attempt 和汇总 job。普通工作树交付 PR 继续由已登记的单元和汇总检查。
+对于从开发分支晋升到稳定分支的宿主，可在 `full_contexts.worktree_origin.promotions` 登记目标和来源，例如 `{"main":"dev"}`。检测器读取固定提交在来源分支的 push 工作流和已执行成功的汇总作业。快进使用实际 push 的 before 和 after，晋升 PR 校验合并提交的双亲；合并落地再核对原 PR。确认晋升后，分支保护所需的同一汇总作业使用已登记的 `standalone_profile` 验证完整范围。检测器的产物保留 GitHub 原始响应，汇总作业的输入保留来源 run、attempt 和汇总 job。普通工作树交付 PR 继续由已登记的单元和汇总检查。
 
 当原生单元与汇总作业运行在不同平台时，在 `units.<单元>.judge_config` 填写该单元在候选提交中登记的宿主配置路径。汇总使用同一候选提交的 Git 选择表、该配置和判官登记，核对单元实际使用的七个可执行文件及其摘要。各单元与汇总仍须使用同一份治理上下文。省略该字段时，单元的七项摘要须与汇总完全一致。
 
