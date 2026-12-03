@@ -315,6 +315,77 @@ pub(crate) fn context_input(bytes: &[u8]) -> Result<Value, String> {
     }
     Ok(ctx)
 }
+/// GitHub Actions publishes job times in UTC, with second precision.
+#[cfg(not(verus_keep_ghost))]
+fn job_time<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
+    let time = row[field].as_str()?;
+    let pattern = b"0000-00-00T00:00:00Z";
+    (time.len() == pattern.len()
+        && time.bytes().zip(pattern).all(|(b, p)| {
+            if *p == b'0' {
+                b.is_ascii_digit()
+            } else {
+                b == *p
+            }
+        }))
+    .then_some(time)
+}
+
+/// Select the upload belonging to the latest successful detector. GitHub can
+/// create a job row for a retry after the inherited execution already finished.
+#[cfg(not(verus_keep_ghost))]
+pub fn detector_upload_attempt(latest: &Value, jobs: &[&Value]) -> Result<u64, String> {
+    let attempt = latest["run_attempt"]
+        .as_u64()
+        .ok_or("missing detector attempt")?;
+    if attempt == 1 {
+        return Ok(attempt);
+    }
+    let (Some(created), Some(started), Some(finished)) = (
+        job_time(latest, "created_at"),
+        job_time(latest, "started_at"),
+        job_time(latest, "completed_at"),
+    ) else {
+        return Err("detector retry execution times missing or invalid".into());
+    };
+    if finished < started {
+        return Err("detector completed before starting".into());
+    }
+    if created <= started {
+        return Ok(attempt);
+    }
+    if created <= finished || latest["runner_id"].as_u64().is_none_or(|id| id == 0) {
+        return Err("detector retry does not identify a carried execution".into());
+    }
+    let mut originals = jobs.iter().copied().filter(|row| {
+        row["run_attempt"]
+            .as_u64()
+            .is_some_and(|n| n > 0 && n < attempt)
+            && row["id"]
+                .as_u64()
+                .is_some_and(|id| id > 0 && Some(id) != latest["id"].as_u64())
+            && job_time(row, "created_at").is_some_and(|t| t <= started)
+            && [
+                "run_id",
+                "head_sha",
+                "name",
+                "runner_id",
+                "status",
+                "conclusion",
+                "started_at",
+                "completed_at",
+                "steps",
+            ]
+            .iter()
+            .all(|&k| row[k] == latest[k])
+    });
+    match (originals.next(), originals.next()) {
+        (Some(original), None) => original["run_attempt"]
+            .as_u64()
+            .ok_or_else(|| "original detector attempt missing".into()),
+        _ => Err("carried detector execution has no unique original job".into()),
+    }
+}
 /// Portable branch facts produced by a checked local worktree. A CI attempt owns
 /// its endpoints, clock, retained files and integration evidence independently.
 /// Confirm the GitHub-managed PR head when Actions omits the associated PR list.
