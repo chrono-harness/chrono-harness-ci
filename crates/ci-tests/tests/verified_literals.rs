@@ -2222,6 +2222,7 @@ fn portable_worktree_origin_preserves_birth_and_rebinds_runner_inputs() {
         pull_admission: None,
     };
     let inputs = NativeOriginInputs {
+        source: None,
         baseline_tool_recipe: None,
         retained_inputs: ".chrono-harness/state/ci/pair.json".into(),
         integration_evidence: None,
@@ -2539,4 +2540,205 @@ fn squash_origin_uses_the_unique_merged_pr_for_the_pushed_commit() {
     for rejected in [json!([]), json!([[pr], [pr]]), json!([{}])] {
         assert!(landed_pull(&rejected, "o/books", "main", &landed, None).is_err());
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn publication_transport_checks_native_identity_and_cursor_boundaries() {
+    use chrono_ci::full::{WorktreeOrigin, github_pull_publication};
+    use serde_json::{Value, json};
+    let oid = |s: &str| s.repeat(40);
+    let birth = json!({"id":11,"activity_type":"branch_creation","ref":"refs/heads/feat/chapter",
+        "before":oid("0"),"after":oid("1"),"timestamp":"2026-12-03T08:23:23Z"});
+    let target = |id, at: &str| {
+        json!({"id":id,"activity_type":"push","ref":"refs/heads/main",
+        "before":oid("3"),"after":oid("2"),"timestamp":at})
+    };
+    let prior = target(10, "2026-12-03T08:01:09Z");
+    let later = target(12, "2026-12-03T08:26:41Z");
+    let older = target(9, "2026-12-03T07:01:09Z");
+    let pr = json!({"head":{"repo":{"full_name":"author/fork"},"ref":"feat/chapter","sha":oid("4")},
+        "base":{"repo":{"full_name":"owner/book"},"ref":"main"},"created_at":"2026-12-03T08:24:00Z","body":null});
+    let run = json!({"repository":{"full_name":"owner/book"},"head_repository":{"full_name":"author/fork"},
+        "head_branch":"feat/chapter","head_sha":oid("4"),"run_started_at":"2026-12-03T08:25:00Z"});
+    let raw = |x: Value| serde_json::to_vec(&x).unwrap();
+    let page = |next: bool, rows: Value| {
+        let link = if next {
+            "Link: <https://api.github.com/repositories/45/activity?ref=refs%2Fheads%2Fmain&after=opaque%2Bcursor>; rel=\"next\"\r\n"
+        } else {
+            ""
+        };
+        format!("HTTP/2.0 200 OK\r\n{link}\r\n{rows}").into_bytes()
+    };
+    let compare = format!(
+        "repos/owner/book/compare/{}...{}?per_page=1",
+        oid("2"),
+        oid("1")
+    );
+    let commands: [&[&str]; 4] = [
+        &[
+            "api",
+            "--method",
+            "GET",
+            "repos/author/fork/activity",
+            "-f",
+            "ref=refs/heads/feat/chapter",
+            "-f",
+            "direction=desc",
+            "-f",
+            "activity_type=branch_creation",
+            "-f",
+            "per_page=2",
+        ],
+        &[
+            "api",
+            "--method",
+            "GET",
+            "repos/owner/book/activity",
+            "-f",
+            "ref=refs/heads/main",
+            "-f",
+            "direction=desc",
+            "-f",
+            "per_page=100",
+            "--include",
+        ],
+        &[
+            "api",
+            "--method",
+            "GET",
+            "repos/owner/book/activity?after=opaque%2Bcursor",
+            "-f",
+            "ref=refs/heads/main",
+            "-f",
+            "direction=desc",
+            "-f",
+            "per_page=100",
+            "--include",
+        ],
+        &[
+            "api",
+            &compare,
+            "--jq",
+            "{base:.base_commit.sha,fork:.merge_base_commit.sha}",
+        ],
+    ];
+    let resolve = |pr: &Value, run: &Value, responses: Vec<Vec<u8>>| {
+        let mut steps = commands.iter().zip(responses);
+        let result = github_pull_publication("owner/book", pr, run, |args| {
+            let (expected, response) = steps.next().expect("unexpected transport invocation");
+            assert_eq!(args, *expected);
+            Ok(response)
+        });
+        assert!(steps.next().is_none(), "unconsumed mocked command");
+        result
+    };
+    let births = || raw(json!([birth]));
+    let first = || page(true, json!([later, prior]));
+    let second = || page(true, json!([older]));
+    let origin = resolve(
+        &pr,
+        &run,
+        vec![
+            births(),
+            first(),
+            second(),
+            raw(json!({"base":oid("2"),"fork":oid("3")})),
+        ],
+    )
+    .unwrap();
+    let publication = origin.publication.as_ref().unwrap();
+    assert_eq!(
+        (
+            publication.publication_activity,
+            publication.target_activity
+        ),
+        (11, 10)
+    );
+    assert_eq!(publication.target_commit, oid("2"));
+    assert_eq!(
+        (origin.source_head.as_str(), origin.fork_point.as_str()),
+        (oid("1").as_str(), oid("3").as_str())
+    );
+    assert!(origin.pull_request_line().is_err());
+    let header = format!(
+        "<!-- chrono-ci-worktree-origin/v1 {} -->",
+        serde_json::to_string(&origin).unwrap()
+    );
+    assert!(WorktreeOrigin::from_pull_request(&header).is_err());
+    let mut bad_pr = pr.clone();
+    for (path, value) in [
+        ("/head/sha", json!(oid("5"))),
+        ("/base/repo/full_name", json!("else/book")),
+        ("/head/repo/full_name", json!("else/fork")),
+        ("/body", json!(header)),
+        ("/created_at", json!("2026-12-03T08:26:00Z")),
+        ("/created_at", json!("invalid")),
+        ("/created_at", json!("2026-00-99T08:26:00Z")),
+    ] {
+        *bad_pr.pointer_mut(path).unwrap() = value;
+        assert!(resolve(&bad_pr, &run, vec![]).is_err());
+        bad_pr = pr.clone();
+    }
+    let mut bad_run = run.clone();
+    bad_run["run_started_at"] = json!("malformed");
+    assert!(resolve(&pr, &bad_run, vec![]).is_err());
+    let mut late = birth.clone();
+    late["timestamp"] = json!("2026-12-03T08:24:01Z");
+    let mut wrong_ref = birth.clone();
+    wrong_ref["ref"] = json!("refs/heads/other");
+    for source in [
+        json!([]),
+        json!([birth, birth]),
+        json!([late]),
+        json!([wrong_ref]),
+    ] {
+        assert!(resolve(&pr, &run, vec![raw(source)]).is_err());
+    }
+    let mut collision = prior.clone();
+    collision["id"] = json!(8);
+    assert!(
+        resolve(
+            &pr,
+            &run,
+            vec![births(), first(), page(false, json!([collision]))]
+        )
+        .is_err()
+    );
+    assert!(
+        resolve(
+            &pr,
+            &run,
+            vec![
+                births(),
+                page(false, json!([target(11, "2026-12-03T08:23:23Z")]))
+            ]
+        )
+        .is_err()
+    );
+    assert!(resolve(&pr, &run, vec![births(), page(false, json!([later]))]).is_err());
+    let mut deleted = prior.clone();
+    deleted["after"] = json!(oid("0"));
+    assert!(resolve(&pr, &run, vec![births(), page(false, json!([deleted]))]).is_err());
+    assert!(
+        resolve(
+            &pr,
+            &run,
+            vec![
+                births(),
+                first(),
+                second(),
+                raw(json!({"base":oid("7"),"fork":oid("3")}))
+            ]
+        )
+        .is_err()
+    );
+    assert!(
+        resolve(
+            &pr,
+            &run,
+            vec![births(), page(true, json!([later])), page(true, json!([]))]
+        )
+        .is_err()
+    );
 }

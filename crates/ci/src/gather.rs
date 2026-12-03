@@ -644,6 +644,14 @@ impl Transport<'_> {
             )?)
             .map_err(|e| e.to_string())?,
         )?;
+        if let Some(publication) = &receipt.origin.publication {
+            if publication.target_repository != repo
+                || publication.target_ref != receipt.target_ref
+                || source["head_repository"]["full_name"] != publication.repository
+            {
+                return Err("publication source differs from the native PR run".into());
+            }
+        }
         if receipt.repository != repo
             || receipt.pull_number == 0
             || receipt.head != head
@@ -903,9 +911,21 @@ fn observe_worktree(
     let (origin, head, receipt, pull_admission) = match detection.event.as_str() {
         "pull_request" => {
             let pr = &payload["pull_request"];
-            let origin = crate::full::WorktreeOrigin::from_pull_request(
-                pr["body"].as_str().ok_or("missing pull request body")?,
-            )?;
+            let selected = c
+                .full_contexts
+                .as_ref()
+                .and_then(|ctx| ctx.worktree_origin.as_ref())
+                .and_then(|input| input.source);
+            let origin = match selected {
+                Some(units::BranchSource::GithubBranchPublication) => {
+                    crate::full::github_pull_publication(repo, pr, &metadata, |args| {
+                        access.run(args)
+                    })?
+                }
+                None => crate::full::WorktreeOrigin::from_pull_request(
+                    pr["body"].as_str().ok_or("missing pull request body")?,
+                )?,
+            };
             if pr["head"]["ref"].as_str() != Some(origin.branch_ref.as_str())
                 || pr["head"]["sha"] != detection.event_head
             {
