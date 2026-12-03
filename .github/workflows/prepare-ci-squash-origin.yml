@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          ref: a6b5c8dece78185324654c43b8fe58df2531ac97
+          ref: 37dca1cd54bf395af1300c88acc8b85d347273bd
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.chrono-harness/ci/fixed-components
@@ -26,12 +26,12 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$PWD/.chrono-harness/bin:$PATH"
-          git fetch --no-tags origin refs/heads/integration/172-landed-squash-source
-          test "$(git rev-parse FETCH_HEAD)" = ea5ee4de8fbd13725c669234871da1cb92ce9ab7
-          chrono-worktree start --host-root "$PWD" --config .chrono-harness/worktree.json --kind integration --name 172-landed-squash-source --path "$RUNNER_TEMP/ci-172"
+          git fetch --no-tags origin refs/heads/integration/172-github-branch-publication
+          test "$(git rev-parse FETCH_HEAD)" = 74d623b4e925e664d30c49cea642b1611ee33efa
+          chrono-worktree start --host-root "$PWD" --config .chrono-harness/worktree.json --kind integration --name 172-github-branch-publication --path "$RUNNER_TEMP/ci-172"
           cd "$RUNNER_TEMP/ci-172"
-          test "$(git rev-parse HEAD)" = a6b5c8dece78185324654c43b8fe58df2531ac97
-          git merge --ff-only ea5ee4de8fbd13725c669234871da1cb92ce9ab7
+          test "$(git rev-parse HEAD)" = 37dca1cd54bf395af1300c88acc8b85d347273bd
+          git merge --ff-only 74d623b4e925e664d30c49cea642b1611ee33efa
       - name: Capture and check the canonical local candidate on the registered macOS runner
         shell: bash
         env:
