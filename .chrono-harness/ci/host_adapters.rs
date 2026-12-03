@@ -112,7 +112,7 @@ mod native {
     }
 
     #[test]
-    fn hosted_check_uses_fixed_chrono_actions_and_a_verified_mise_recipe_for_verus() {
+    fn hosted_check_uses_pinned_component_actions_and_mise_recipes() {
         let source = deployed_ci_installer();
         for (command, variable) in [
             ("chrono-ci", "CHRONO_CI_EXECUTABLE"),
@@ -120,11 +120,9 @@ mod native {
                 "chrono-host-bootstrap",
                 "CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE",
             ),
-            ("chrono-harness", "CHRONO_CI_HARNESS_EXECUTABLE"),
             ("chrono-worktree", "CHRONO_CI_WORKTREE_EXECUTABLE"),
             ("chrono-diagnostics", "CHRONO_CI_DIAGNOSTICS_EXECUTABLE"),
             ("chrono-judge-ci", "CHRONO_CI_JUDGE_CI_EXECUTABLE"),
-            ("chrono-judge-routes", "CHRONO_CI_JUDGE_ROUTES_EXECUTABLE"),
             (
                 "chrono-judge-registration",
                 "CHRONO_CI_JUDGE_REGISTRATION_EXECUTABLE",
@@ -141,7 +139,7 @@ mod native {
             source.contains(r#""$RUNNER_TEMP"/chrono-component.*/"$tool") test -x "$executable""#)
         );
         assert!(source.contains(r#""$stage/mise.toml""#));
-        assert!(source.contains("http:verus"));
+        assert!(source.contains("verus|chrono-inputs|chrono-harness|chrono-judge-routes|chrono-judge-cost|chrono-judge-mixed|chrono-judge-workflow"));
         assert!(source.contains("?request="));
     }
 
