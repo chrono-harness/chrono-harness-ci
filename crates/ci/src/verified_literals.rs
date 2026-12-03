@@ -156,7 +156,7 @@ pub fn full_oid(value: &str) -> (valid: bool)
 }
 
 pub fn valid_admission_range(base: &str, candidate: &str, observed_at: &str) -> (valid: bool)
-    ensures valid == (object_id(base.spec_bytes()) && object_id(candidate.spec_bytes()) && observed_at@.len() > 0),
+    ensures valid == (object_id(base.spec_bytes()) && object_id(candidate.spec_bytes()) && observed_at@ != ""@),
 {
     full_oid(base) && full_oid(candidate) && !<&str>::exec_eq(observed_at, "")
 }
