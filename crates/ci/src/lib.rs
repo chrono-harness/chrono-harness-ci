@@ -1034,6 +1034,12 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
         return serde_json::to_string(&input_siblings::native::select(suffix, &patterns)?)
             .map_err(|e| e.to_string());
     }
+    if args.first().map(String::as_str) == Some("worktree-inventory") {
+        if args.len() != 1 {
+            return Err("expected worktree-inventory".into());
+        }
+        return worktree_manifest::worktree_inventory(Path::new("."));
+    }
     if args.first().map(String::as_str) == Some("worktree-tree") {
         let [_, format] = args else {
             return Err("expected worktree-tree sha1|sha256".into());
