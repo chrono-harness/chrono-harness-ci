@@ -442,7 +442,7 @@ fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
 #[cfg(not(verus_keep_ghost))]
 pub fn render(c: &Config, config_path: &str) -> Result<String, String> {
     validate_action_pins(c)?;
-    let job = render_job(c, config_path, None, "chrono-check", false)?;
+    let job = render_job(c, config_path, None, "chrono-check", false, None)?;
     let job = if let Some(cache) = &c.persistent_cache {
         if !single_check_cache(cache.jobs.len()) {
             return Err("single check supports download-only caches".into());
@@ -517,6 +517,7 @@ fn render_job(
     scope: Option<&crate::units::Scope>,
     artifact_prefix: &str,
     full_policy: bool,
+    promotion_profile: Option<&str>,
 ) -> Result<String, String> {
     validate_policy(c, full_policy)?;
     relative_path(config_path)?;
@@ -537,6 +538,9 @@ fn render_job(
             None => String::new(),
             Some(crate::units::Scope::Unit { unit }) => {
                 format!(" '--unit' {}", shell(unit))
+            }
+            Some(crate::units::Scope::Collect { .. }) if promotion_profile.is_some() => {
+                " ${{ needs.detect.outputs.promotion == '' && '--collect' || '' }}".into()
             }
             Some(crate::units::Scope::Collect { .. }) => " '--collect'".into(),
         };
@@ -606,11 +610,24 @@ fn render_job(
             Some(crate::units::Scope::Collect { .. }) => "collect",
             None => "all",
         };
+        let delivery = |profile: &str, scope: &str| {
+            format!(
+                "{} retention --host-root . --delivered-check {} --scope {} --artifact-id-env CHRONO_DELIVERED_ARTIFACT --artifact-digest-env CHRONO_DELIVERED_DIGEST",
+                shell(&c.runner),
+                shell(profile),
+                shell(scope)
+            )
+        };
+        let ordinary = delivery(&c.check_config, selected);
+        let command = match promotion_profile {
+            Some(profile) => format!(
+                "if [[ '${{{{ needs.detect.outputs.promotion != '' }}}}' == true ]]; then\n            {}\n          else\n            {ordinary}\n          fi",
+                delivery(profile, "all")
+            ),
+            None => ordinary,
+        };
         format!(
-            "{rendered}      - name: Acknowledge delivered original evidence\n        if: ${{{{ always() && steps.chrono_evidence_upload.outcome == 'success' }}}}\n        shell: bash\n        env:\n          CHRONO_DELIVERED_ARTIFACT: ${{{{ steps.chrono_evidence_upload.outputs.artifact-id }}}}\n          CHRONO_DELIVERED_DIGEST: ${{{{ steps.chrono_evidence_upload.outputs.artifact-digest }}}}\n        run: |\n          {} retention --host-root . --delivered-check {} --scope {} --artifact-id-env CHRONO_DELIVERED_ARTIFACT --artifact-digest-env CHRONO_DELIVERED_DIGEST\n",
-            shell(&c.runner),
-            shell(&c.check_config),
-            shell(selected)
+            "{rendered}      - name: Acknowledge delivered original evidence\n        if: ${{{{ always() && steps.chrono_evidence_upload.outcome == 'success' }}}}\n        shell: bash\n        env:\n          CHRONO_DELIVERED_ARTIFACT: ${{{{ steps.chrono_evidence_upload.outputs.artifact-id }}}}\n          CHRONO_DELIVERED_DIGEST: ${{{{ steps.chrono_evidence_upload.outputs.artifact-digest }}}}\n        run: |\n          {command}\n",
         )
     } else {
         rendered.replace("        id: chrono_evidence_upload\n", "")

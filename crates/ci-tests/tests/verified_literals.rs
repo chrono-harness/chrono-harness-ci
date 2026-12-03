@@ -2139,6 +2139,7 @@ fn portable_worktree_origin_preserves_birth_and_rebinds_runner_inputs() {
     let inputs = NativeOriginInputs {
         retained_inputs: ".chrono-harness/state/ci/pair.json".into(),
         integration_evidence: None,
+        promotions: Default::default(),
     };
     let round = obs.context(&base, &merge, &inputs).unwrap();
     assert_eq!(round["candidate"], merge);
