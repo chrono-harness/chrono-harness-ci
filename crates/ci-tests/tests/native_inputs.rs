@@ -28,7 +28,7 @@ fn main() {
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use chrono_ci::native_inputs::{
-        capture_detector, capture_unit, compose_collection, composition_source,
+        capture_collection, capture_detector, capture_unit, compose_collection, composition_source,
         detector_composition_source,
     };
     use serde_json::{Value, json};
@@ -114,7 +114,10 @@ mod native {
                 }
             }
             "capture-delta" => {
-                assert!(script.starts_with("detector"));
+                assert!(script.starts_with("detector") || script == "collection");
+                if script == "collection" {
+                    assert_eq!(get("--scope"), "collection");
+                }
                 assert!(env.get("BASE_SECRET").is_none());
                 assert_eq!(get("--base"), BASE);
                 assert_eq!(get("--candidate"), CANDIDATE);
@@ -156,7 +159,7 @@ mod native {
             }
             "pair" => {
                 let base = Path::new(get("--base-root")).join(get("--base-snapshot"));
-                if script.starts_with("detector") {
+                if script.starts_with("detector") || script == "collection" {
                     for (path, commit) in [
                         (base, BASE),
                         (Path::new(get("--candidate-snapshot")).into(), CANDIDATE),
@@ -278,6 +281,17 @@ mod native {
         let context =
             json!({"base": BASE, "candidate": CANDIDATE, "native_run": {"job":"aggregate"}});
         let path = root.join(PAIR);
+        if case == "collection" {
+            let original = capture_collection(&root, &config, &context).unwrap();
+            let pair = fs::read(path).unwrap();
+            assert_eq!(original.sha256, digest(&pair));
+            assert!(
+                root.join(&original.path)
+                    .starts_with(root.join(AGGREGATE_OUT))
+            );
+            assert_eq!(fs::read(root.join(original.path)).unwrap(), pair);
+            return;
+        }
         if case.starts_with("detector") {
             let original = capture_detector(Path::new("."), &config, &context);
             let manifest_path = root.join(DETECTOR).join("native-inputs/manifest.json");
@@ -497,6 +511,21 @@ mod native {
                         println!(r#"{{"Ok":["OTHER_SECRET"]}}"#);
                     }
                 }
+                "retained-artifacts-v1" => {
+                    for line in std::io::stdin().lock().lines() {
+                        let q: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                        assert_eq!(q["operation"], "retain-original-text");
+                        let bytes = q["text"].as_str().unwrap().as_bytes();
+                        let sha = digest(bytes);
+                        let path = format!(
+                            "{}{}-{sha}.json",
+                            q["directory"].as_str().unwrap(),
+                            q["prefix"].as_str().unwrap()
+                        );
+                        publish(Path::new(&path), bytes);
+                        println!("{}", json!({"Ok":{"path":path,"sha256":sha}}));
+                    }
+                }
                 "observed-command-v1" => mock_observed(),
                 other => panic!("unexpected runner operation {other}"),
             },
@@ -511,6 +540,7 @@ mod native {
                     "detector",
                     "detector-corrupt",
                     "detector-install-mismatch",
+                    "collection",
                     "compose",
                     "compose-failure",
                     "compose-jobs",
