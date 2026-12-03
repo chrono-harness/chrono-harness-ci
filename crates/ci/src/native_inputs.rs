@@ -433,10 +433,7 @@ mod native {
         let (timeout, directory) = match producer {
             Producer::Unit(unit) => {
                 let workflow = c.workflow(Some(unit))?;
-                (
-                    workflow.timeout_minutes,
-                    workflow.artifact_directory.as_str(),
-                )
+                (workflow.timeout_minutes, workflow.artifact_directory)
             }
             Producer::Detector => (
                 c.job_gating.detector.timeout_minutes,
