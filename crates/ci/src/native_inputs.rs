@@ -440,11 +440,11 @@ mod native {
             }
             Producer::Detector => (
                 c.job_gating.detector.timeout_minutes,
-                detector_directory(c)?,
+                detector_directory(c)?.to_owned(),
             ),
             Producer::Collection => (
                 c.collection.timeout_minutes,
-                c.collection.artifact_directory.as_str(),
+                c.collection.artifact_directory.clone(),
             ),
         };
         let evidence = format!("{directory}preparation/");
