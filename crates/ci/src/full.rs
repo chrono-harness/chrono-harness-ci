@@ -538,6 +538,78 @@ pub fn verify_unit_judges(
     Ok(())
 }
 
+/// Verify transported inputs against each producing platform's fixed endpoint declarations.
+#[cfg(not(verus_keep_ghost))]
+pub fn verify_native_pair(
+    pair: &Value,
+    entry: &str,
+    native_facts: &Value,
+    base: &str,
+    candidate: &str,
+    mut blob: impl FnMut(&str, &str) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    let platform = native_facts["selection"]["platform"]
+        .as_str()
+        .ok_or("native platform missing")?;
+    let git = native_facts["binding"]["sha256"]
+        .as_str()
+        .filter(|sha| crate::codec::is_digest(sha))
+        .ok_or("native Git identity missing")?;
+    for (role, oid) in [("base", base), ("candidate", candidate)] {
+        let snapshot = &pair[role];
+        if snapshot["commit"] != oid || snapshot["config_path"] != entry {
+            return Err(format!(
+                "native {role} input pair differs from its fixed endpoint"
+            ));
+        }
+        let config: Value = decode(&blob(oid, entry)?)?;
+        let policy = if config["schema"] == "chrono-git-configs/v2" {
+            let selected = snapshot["effective_config_path"]
+                .as_str()
+                .ok_or("native input policy path missing")?;
+            relative_path(selected)?;
+            let selection = json!({"schema":"chrono-registry-selection/v1","path":entry,"platform":platform,"config_path":selected});
+            let rows = config["platforms"][platform]["configurations"]
+                .as_array()
+                .ok_or("native platform policies missing")?;
+            let registered = rows
+                .iter()
+                .filter(|row| row["sha256"] == git)
+                .collect::<Vec<_>>();
+            let admitted = match registered.as_slice() {
+                [row] => row["path"] == selected,
+                [] if role == "base" => {
+                    selected == native_facts["config_path"]
+                        && rows.iter().any(|row| row["path"] == selected)
+                }
+                _ => false,
+            };
+            if snapshot["selection"] != selection
+                || !admitted
+                || (role == "candidate" && native_facts["config_path"] != selected)
+            {
+                return Err(format!(
+                    "native {role} input selector differs from its platform"
+                ));
+            }
+            decode(&blob(oid, selected)?)?
+        } else if config.get("schema_version").is_some()
+            && snapshot.get("selection").is_none()
+            && snapshot.get("effective_config_path").is_none()
+        {
+            config
+        } else {
+            return Err(format!("unregistered native {role} input policy"));
+        };
+        if snapshot["config_digest"] != crate::codec::digest(&policy)? {
+            return Err(format!(
+                "native {role} input digest differs from its registered policy"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn judge_pins(raw: &Value) -> Result<Value, String> {
     let bindings = raw
