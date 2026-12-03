@@ -2199,6 +2199,14 @@ fn local_tree_matches_git_without_staging_or_writing_candidate_objects() {
             String::from_utf8(actual.stdout).unwrap().trim_end(),
             String::from_utf8(git(&["write-tree"])).unwrap().trim_end()
         );
+        // A group-only execute bit has the same local-gate mode as a user execute bit.
+        fs::set_permissions(repo.join("regular"), fs::Permissions::from_mode(0o654)).unwrap();
+        let group_exec = query(format);
+        assert!(group_exec.status.success());
+        fs::set_permissions(repo.join("regular"), fs::Permissions::from_mode(0o744)).unwrap();
+        assert_eq!(group_exec.stdout, query(format).stdout);
+        fs::set_permissions(repo.join("regular"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert_ne!(group_exec.stdout, query(format).stdout);
         assert_eq!(query("unknown").status.code(), Some(2));
     }
 }
