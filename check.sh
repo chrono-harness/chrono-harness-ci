@@ -19,9 +19,29 @@ export TMPDIR="$scratch"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$scratch/cargo}"
 cargo fmt --check --manifest-path crates/ci/Cargo.toml
 product=crates/ci/Cargo.toml
-RUSTC_LOG=rustc_codegen_ssa::back::link=info cargo build --locked --message-format=json-render-diagnostics --manifest-path "$product" > "$scratch/build.jsonl" 2>"$scratch/product-link.log"
 cargo fmt --check --manifest-path crates/ci-tests/Cargo.toml
-RUSTC_LOG=rustc_codegen_ssa::back::link=info CHRONO_TEST_CI="$CARGO_TARGET_DIR/debug/chrono-ci" cargo test --locked --manifest-path crates/ci-tests/Cargo.toml 2>"$scratch/tests-link.log"
+if [ "$(uname -s)" = Linux ]; then
+  cat > "$scratch/trace-cc" <<'LINKER'
+#!/bin/sh
+trace=$(mktemp "$TMPDIR/link-trace.XXXXXXXX")
+printf '%s\n' "$@" > "$trace.argv"
+/usr/bin/cc -Wl,--trace "$@" > "$trace"
+status=$?
+cat "$trace"
+exit "$status"
+LINKER
+  chmod 700 "$scratch/trace-cc"
+  export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C linker=$scratch/trace-cc"
+fi
+export RUSTC_LOG=rustc_codegen_ssa::back::link=info
+if cargo build --locked --message-format=json-render-diagnostics --manifest-path "$product" > "$scratch/build.jsonl" 2>"$scratch/product-link.log" &&
+   CHRONO_TEST_CI="$CARGO_TARGET_DIR/debug/chrono-ci" cargo test --locked --manifest-path crates/ci-tests/Cargo.toml 2>"$scratch/tests-link.log"; then
+  :
+else
+  status=$?
+  cat "$scratch/"*-link.log >&2
+  exit "$status"
+fi
 python3 - "$scratch/product-link.log" "$scratch/tests-link.log" <<'OBSERVE'
 import hashlib
 import json
@@ -58,12 +78,12 @@ def observe(path):
 
 paths = set()
 sysroot = Path(command("rustc", "--print", "sysroot"))
-sdk = Path(command("xcrun", "--show-sdk-path"))
+sdk = Path(command("xcrun", "--show-sdk-path")) if sys.platform == "darwin" else None
 system_libraries = set()
 link_commands = 0
 for log in sys.argv[1:]:
     for line in Path(log).read_text().splitlines():
-        if "rustc_codegen_ssa::back::link env " not in line:
+        if "rustc_codegen_ssa::back::link " not in line or "-o" not in line:
             continue
         argv = shlex.split(line)
         link_commands += 1
@@ -76,8 +96,23 @@ for log in sys.argv[1:]:
                 sdk = Path(argv[index + 1])
 print(json.dumps({"link_commands": link_commands, "sysroot": str(sysroot),
                   "sdk": str(sdk), "libraries": sorted(system_libraries)}))
-for tool in ("cc", "clang", "ld", "ar"):
-    paths.add(command("xcrun", "--find", tool))
+if sdk:
+    for tool in ("cc", "clang", "ld", "ar"):
+        paths.add(command("xcrun", "--find", tool))
+else:
+    trace_dir = Path(sys.argv[1]).parent
+    traces = list(trace_dir.glob("link-trace.*"))
+    print(json.dumps({"actual_link_driver_calls": sum(p.suffix == ".argv" for p in traces)}))
+    for trace in traces:
+        for line in trace.read_text().splitlines():
+            path = Path(line.strip().split("(", 1)[0])
+            if path.is_absolute() and path.is_file() and not str(path).startswith(str(Path(sys.argv[1]).parent) + "/"):
+                paths.add(os.path.normpath(path))
+    for name in ("cc", "ld", "as", "ar"):
+        path = shutil.which(name)
+        if path:
+            paths.add(path)
+    paths.add(command("/usr/bin/cc", "-print-prog-name=collect2"))
 for tool in ("cargo", "rustc", "rustfmt"):
     paths.add(command("rustup", "which", tool))
 for tool in ("git", "bash", "rustup", "cargo", "rustc", "mise", "cc", "ar", "verus", "chrono-host-bootstrap"):
@@ -87,7 +122,7 @@ for tool in ("git", "bash", "rustup", "cargo", "rustc", "mise", "cc", "ar", "ver
 paths.update(("/bin/bash", "/usr/bin/git"))
 # The same absolute Git program identifies both macOS host policies.
 print(json.dumps({"system_git_version": command("/usr/bin/git", "--version")}))
-for name in sorted(system_libraries):
+for name in sorted(system_libraries) if sdk else []:
     path = sdk / "usr/lib" / ("lib" + name + ".tbd")
     paths.add(str(path))
     if path.is_file():
