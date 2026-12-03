@@ -1111,6 +1111,8 @@ fn inner(
         0
     };
     let mut sources = Vec::new();
+    let mut native_pairs = Vec::new();
+    let mut cross_platform = false;
     let mut reports = vec![];
     let mut identities = vec![];
     let download_prefix = {
@@ -1322,6 +1324,34 @@ fn inner(
                 )
                 .map_err(|error| format!("unit {unit}: {error}"))?;
                 source["unit_job"] = json!({"unit": unit, "job": native.job});
+                if w.judge_config.is_some() {
+                    let selection = &unit_context["git_facts"]["selection"];
+                    if selection["platform"] != context["git_facts"]["selection"]["platform"] {
+                        cross_platform = true;
+                        let original: String = transport.storage.call(json!({
+                            "operation":"read-original", "original":source["pair"],
+                            "transport":source["transport"],"artifacts":source["artifacts"]
+                        }))?;
+                        if source["pair"]["sha256"] != sha256(original.as_bytes()) {
+                            return Err(format!("unit {unit} native input pair changed"));
+                        }
+                        let facts =
+                            super::event_git::EventGit::new(root, &c.collection, candidate)?;
+                        crate::full::verify_native_pair(
+                            &decode(original.as_bytes())?,
+                            &c.collection.check_config,
+                            &unit_context["git_facts"],
+                            d.base.as_deref().ok_or("native pair has no base")?,
+                            candidate,
+                            |endpoint, path| facts.blob(endpoint, path),
+                        )?;
+                        facts.close()?;
+                    }
+                }
+                native_pairs.push(json!({"unit":unit, "job":native.job,
+                    "report":{"path":report_path,"sha256":input["sha256"]},
+                    "pair":source["pair"], "transport":source["transport"],
+                    "selection":unit_context["git_facts"]["selection"]}));
                 sources.push(source);
             }
         }
@@ -1363,9 +1393,13 @@ fn inner(
             json!(identities)
         ));
     }
-    let input_composition = retained_inputs
-        .map(|_| super::native_inputs::compose_collection(root, c, &context, sources))
-        .transpose()?;
+    let input_composition = if cross_platform {
+        Some(super::native_inputs::capture_collection(root, c, &context)?)
+    } else {
+        retained_inputs
+            .map(|_| super::native_inputs::compose_collection(root, c, &context, sources))
+            .transpose()?
+    };
     let manifest = json!({"schema":if c.schema==units::FULL_SCHEMA {"chrono-full-collection/v1"}else{"chrono-ci-collection/v1"},"reports":reports});
     let manifest_path = no_symlink_parents(root, &c.gather.manifest_path)?;
     write_file(
@@ -1381,6 +1415,9 @@ fn inner(
     )?);
     retained.close()?;
     let mut result = json!({"status":"gathered-unjudged","base":context["base"],"candidate":candidate,"units":identities,"manifest_path":c.gather.manifest_path,"manifest_sha256":file_identity(&manifest_path)?.0,"manifest_original":manifest_original});
+    if cross_platform {
+        result["native_input_sources"] = json!(native_pairs);
+    }
     if let Some(composition) = input_composition {
         result["input_composition"] = json!(composition);
     }

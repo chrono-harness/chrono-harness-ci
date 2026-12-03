@@ -27,12 +27,12 @@ pub fn baseline_capture_scope(unit: &str, registered: bool) -> (scope: Option<&s
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(crate) use native::{capture_collection, detector_manifest_path, registered_output};
+#[cfg(not(verus_keep_ghost))]
 pub use native::{
     capture_detector, capture_unit, compose_collection, composition_source,
     detector_composition_source,
 };
-#[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{detector_manifest_path, registered_output};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use crate::{
@@ -233,7 +233,11 @@ mod native {
     #[derive(Clone, Copy)]
     enum Capture<'a> {
         Unit(Option<&'a str>),
-        Delta { base: &'a str, candidate: &'a str },
+        Delta {
+            base: &'a str,
+            candidate: &'a str,
+            collection: bool,
+        },
     }
 
     fn capture_args<'a>(
@@ -256,9 +260,16 @@ mod native {
         match scope {
             Capture::Unit(Some(unit)) => args.extend(["--unit", unit]),
             Capture::Unit(None) => {}
-            Capture::Delta { base, candidate } => {
+            Capture::Delta {
+                base,
+                candidate,
+                collection,
+            } => {
                 args[0] = "capture-delta";
                 args.extend(["--base", base, "--candidate", candidate]);
+                if collection {
+                    args.extend(["--scope", "collection"]);
+                }
             }
         }
         args
@@ -296,13 +307,13 @@ mod native {
         let Some(output) = registered_output(c) else {
             return Ok(());
         };
-        capture_pair(root, c, Some(unit), context, output)
+        capture_pair(root, c, Producer::Unit(unit), context, output)
     }
 
     pub fn capture_detector(root: &Path, c: &Config, context: &Value) -> Result<Original, String> {
         let directory = detector_directory(c)?;
         let output = format!("{directory}native-inputs/pair.json");
-        capture_pair(root, c, None, context, &output)?;
+        capture_pair(root, c, Producer::Detector, context, &output)?;
         let (base, candidate) = endpoints(context)?;
         let pair_bytes = fs::read(no_symlink_parents(root, &output)?).map_err(|e| e.to_string())?;
         let pair: Value = decode(&pair_bytes)?;
@@ -386,10 +397,31 @@ mod native {
         json!({"schema":"chrono-retained-blob/v1","storage":storage,"sha256":digest,"length":length})
     }
 
+    #[derive(Clone, Copy)]
+    enum Producer<'a> {
+        Unit(&'a str),
+        Detector,
+        Collection,
+    }
+
+    /// Capture this job's endpoint identities when transported unit pairs use another platform.
+    pub(crate) fn capture_collection(
+        root: &Path,
+        c: &Config,
+        context: &Value,
+    ) -> Result<Original, String> {
+        let output = registered_output(c).ok_or("native inputs not registered")?;
+        capture_pair(root, c, Producer::Collection, context, output)?;
+        Ok(Original {
+            path: output.into(),
+            sha256: file_identity(&no_symlink_parents(root, output)?)?.0,
+        })
+    }
+
     fn capture_pair(
         root: &Path,
         c: &Config,
-        unit: Option<&str>,
+        producer: Producer<'_>,
         context: &Value,
         output: &str,
     ) -> Result<(), String> {
@@ -398,17 +430,27 @@ mod native {
         let profile = &c.collection.check_config;
         let runner = &c.collection.runner;
         let cfg = Session::selected_config(root, runner, profile)?;
-        let (timeout, evidence) = if let Some(unit) = unit {
-            let workflow = c.workflow(Some(unit))?;
-            (
-                workflow.timeout_minutes,
-                format!("{}preparation/", workflow.artifact_directory),
-            )
-        } else {
-            (
+        let (timeout, directory) = match producer {
+            Producer::Unit(unit) => {
+                let workflow = c.workflow(Some(unit))?;
+                (
+                    workflow.timeout_minutes,
+                    workflow.artifact_directory.as_str(),
+                )
+            }
+            Producer::Detector => (
                 c.job_gating.detector.timeout_minutes,
-                format!("{}preparation/", detector_directory(c)?),
-            )
+                detector_directory(c)?,
+            ),
+            Producer::Collection => (
+                c.collection.timeout_minutes,
+                c.collection.artifact_directory.as_str(),
+            ),
+        };
+        let evidence = format!("{directory}preparation/");
+        let unit = match producer {
+            Producer::Unit(unit) => Some(unit),
+            _ => None,
         };
         let mut commands = Commands::new(root, c, &cfg, timeout, evidence)?;
         let inputs = commands.program("chrono-inputs")?;
@@ -474,7 +516,11 @@ mod native {
                 baseline["execution_units"]["units"].get(unit).is_some(),
             ))
         } else {
-            let scope = Capture::Delta { base, candidate };
+            let scope = Capture::Delta {
+                base,
+                candidate,
+                collection: matches!(producer, Producer::Collection),
+            };
             commands.run(
                 root,
                 &inputs,

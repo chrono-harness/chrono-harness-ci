@@ -443,6 +443,36 @@ mod native {
             *bad.pointer_mut(pointer).unwrap() = replacement;
             assert!(check(&bad, &mac, CONFIG, &linux).is_err(), "{pointer}");
         }
+        let old = json!({"schema_version":3});
+        let expected = json!({"schema":"chrono-registry-selection/v1","path":ROOT,"platform":"linux-x86_64","config_path":CONFIG});
+        let pair = json!({"base":{"commit":BASE,"config_path":ROOT,"config_digest":digest(&serde_jcs::to_vec(&old).unwrap())},
+            "candidate":{"commit":CANDIDATE,"config_path":ROOT,"effective_config_path":CONFIG,"selection":expected,"config_digest":digest(&serde_jcs::to_vec(&cfg).unwrap())}});
+        let validate = |pair: &Value| {
+            chrono_ci::full::verify_native_pair(
+                pair,
+                ROOT,
+                &ctx["git_facts"],
+                BASE,
+                CANDIDATE,
+                |oid, path| match (oid, path) {
+                    (BASE, ROOT) => Ok(bytes(&old)),
+                    (CANDIDATE, ROOT) => Ok(bytes(&selector)),
+                    (CANDIDATE, CONFIG) => Ok(bytes(&cfg)),
+                    _ => Err("unregistered endpoint path".into()),
+                },
+            )
+        };
+        validate(&pair).unwrap();
+        for (field, incorrect) in [
+            ("commit", json!(BASE)),
+            ("config_digest", json!(git)),
+            ("effective_config_path", json!(ROOT)),
+            ("selection", json!({"platform":"macos-aarch64"})),
+        ] {
+            let mut changed = pair.clone();
+            changed["candidate"][field] = incorrect;
+            assert!(validate(&changed).is_err(), "{field}");
+        }
         let mut duplicate = linux.clone();
         duplicate.as_array_mut().unwrap().push(linux[0].clone());
         assert!(check(&ctx, &duplicate, CONFIG, &linux).is_err());
