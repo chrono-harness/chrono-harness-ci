@@ -51,6 +51,37 @@ mod projection {
     }
 
     #[test]
+    fn branch_creation_and_dispatch_keep_a_bare_check_separate_from_delta_units() {
+        let mut config = host(false);
+        let ordinary = render(&config, SOURCE).unwrap();
+        assert!(!ordinary[WORKFLOW].contains("workflow_dispatch:"));
+        config.standalone_profile = Some(".chrono-harness/ci/check.json".into());
+        assert!(render(&config, SOURCE).is_err());
+        config.schema = "chrono-github-units/v2".into();
+        config.collection.check_config = ".chrono-harness/config.json".into();
+        config.full_contexts = Some(chrono_ci::units::FullContexts {
+            collection: ".chrono-harness/state/collection/full.json".into(),
+            units: config
+                .units
+                .iter()
+                .map(|(id, unit)| (id.clone(), format!("{}full.json", unit.artifact_directory)))
+                .collect(),
+            worktree_origin: None,
+        });
+        let rendered = render(&config, SOURCE).unwrap();
+        let (header, standalone) = rendered[WORKFLOW].split_once("  standalone:\n").unwrap();
+        for field in ["base", "candidate", "initial"] {
+            assert!(header.contains(&format!("      {field}:\n")));
+        }
+        let event = "github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.event.created == true)";
+        assert!(header.contains(&format!("&& !({event})")));
+        assert!(header.contains("always() && needs.detect.result != 'skipped'"));
+        assert!(standalone.contains(&format!("&& ({event})")));
+        assert!(standalone.contains("ref: ${{ inputs.candidate || github.sha }}"));
+        assert!(standalone.contains("'.chrono-harness/bin/chrono-harness' 'check'\n"));
+    }
+
+    #[test]
     fn reusable_check_runs_once_under_its_caller_and_keeps_the_same_job() {
         let config = host(false);
         let ordinary = chrono_ci::render(&config.collection, SOURCE).unwrap();

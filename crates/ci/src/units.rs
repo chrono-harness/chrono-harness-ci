@@ -147,6 +147,13 @@ pub struct Config {
     pub actions_lock: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requirements_program: Option<String>,
+    /// Scoped profile for a branch creation or a manually supplied commit range.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::string_present"
+    )]
+    pub standalone_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_cache: Option<super::cache::Config>,
     pub job_gating: super::gating::Config,
@@ -239,6 +246,17 @@ impl Config {
 
 #[cfg(not(verus_keep_ghost))]
 pub fn validate(c: &Config) -> Result<(), String> {
+    if let Some(path) = &c.standalone_profile {
+        relative_path(path)?;
+        if c.schema != FULL_SCHEMA
+            || !path.starts_with(".chrono-harness/ci/")
+            || path == &c.collection.check_config
+        {
+            return Err(
+                "standalone profile must name a separate scoped CI policy for full units".into(),
+            );
+        }
+    }
     if c.collection.workflow_call_only {
         return Err("workflow_call_only requires a single check workflow".into());
     }
@@ -451,6 +469,27 @@ pub(super) struct Profile {
 }
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn profile(root: &Path, c: &Config) -> Result<Profile, String> {
+    if let Some(path) = &c.standalone_profile {
+        let scoped: ScopedProfile = crate::runtime_session::Session::query(
+            root,
+            &c.collection.runner,
+            "retained-artifacts-v1",
+            json!({"operation":"scoped-check-profile","path":path}),
+        )?;
+        if scoped.schema != "chrono-ci-check/v3"
+            || scoped
+                .units
+                .as_object()
+                .is_none_or(|units| units.is_empty())
+            || !Path::new(&scoped.report_path).starts_with(&c.collection.artifact_directory)
+            || path_overlap(&scoped.report_path, &c.collection.context_path)
+        {
+            return Err(
+                "standalone branch inventory requires declared scoped units and an uploaded report"
+                    .into(),
+            );
+        }
+    }
     let profile = if c.schema == FULL_SCHEMA {
         let raw = crate::runtime_session::Session::selected_config(
             root,
@@ -681,6 +720,7 @@ fn prepare_scope(
         revision,
         c.schema == FULL_SCHEMA,
         Some(&detection),
+        false,
     )?;
     context["detection"] = detection;
     context["native_run"] =

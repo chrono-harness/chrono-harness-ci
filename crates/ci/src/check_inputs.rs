@@ -34,6 +34,12 @@ pub fn config_argument<'a>(selected: Option<&'a str>) -> (path: Result<&'a str, 
     match selected { Some(path) => Ok(path), None => Err("input producer --config missing") }
 }
 
+pub fn standalone_event(event: &str, created: bool, zero_before: bool) -> (allowed: bool)
+    ensures allowed == (event@ == "workflow_dispatch"@ || (event@ == "push"@ && created && zero_before)),
+{
+    <&str>::exec_eq(event, "workflow_dispatch") || (<&str>::exec_eq(event, "push") && created && zero_before)
+}
+
 pub fn bounded_request(bytes: usize) -> (valid: bool)
     ensures valid == (bytes <= 67108864),
 {
@@ -304,6 +310,57 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 semantic_digest: crate::value_digest(&decode::<Value>(bytes)?)?,
             };
             (evidence, Some(ctx), c.scope.clone())
+        } else if config["schema"] == units::FULL_SCHEMA
+            && config.get("standalone_profile").is_some()
+            && req.selection == Selection::All
+        {
+            let c: units::Config = decode(&config_bytes)?;
+            units::validate(&c)?;
+            let registered = c
+                .standalone_profile
+                .as_deref()
+                .ok_or("standalone profile missing")?;
+            let w = &c.collection;
+            if registered != req.profile
+                || w.facts_config.as_deref() != Some(&req.host_config)
+                || req.native_artifacts.as_ref().is_none_or(|a| {
+                    a.config_path != path
+                        || a.config_sha256 != sha256(&config_bytes)
+                        || a.directory != w.artifact_directory
+                })
+            {
+                return Err("standalone native profile/facts/upload binding mismatch".into());
+            }
+            let zero_before = payload["before"].as_str().is_some_and(|oid| {
+                matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte == b'0')
+            });
+            if !standalone_event(&event, payload["created"] == true, zero_before) {
+                return Err("standalone checks require a branch creation or manual request".into());
+            }
+            units::generate(root, path, &c, true)?;
+            let mut evidence = super::prepare_policy_fixed(
+                root, w, &event, &payload, &revision, true, None, true,
+            )?;
+            let candidate = evidence["candidate"]
+                .as_str()
+                .ok_or("missing standalone candidate")?;
+            let facts = event_git::EventGit::new(root, w, candidate)?;
+            if facts.blob(&revision, &w.workflow_path)?
+                != fs::read(no_symlink_parents(root, &w.workflow_path)?)
+                    .map_err(|e| e.to_string())?
+                || sha256(&facts.blob(candidate, registered)?) != req.profile_sha256
+            {
+                return Err(
+                    "standalone workflow or scoped profile differs from the fixed input".into(),
+                );
+            }
+            facts.close()?;
+            let raw = serde_json::to_vec_pretty(&evidence).map_err(|e| e.to_string())?;
+            publish(root, &w.context_path, &raw)?;
+            let o = retained_originals.retain(&dir, "native-context", &raw)?;
+            evidence["context_original"] = json!(o);
+            originals.push(o);
+            (evidence, None, None)
         } else if matches!(
             config["schema"].as_str(),
             Some(units::SCHEMA | units::FULL_SCHEMA)

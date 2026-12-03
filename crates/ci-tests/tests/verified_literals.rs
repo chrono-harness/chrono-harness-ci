@@ -184,6 +184,9 @@ fn required_check_input_admission(n: usize, flag: &str, seen: bool, value: Optio
         None => { assert(config is Err); }
         Some(path) => { assert(config is Ok && config.unwrap()@ == path@); }
     }
+    let routed = standalone_event(flag, seen, same);
+    assert(routed == if flag@ == "workflow_dispatch"@ { true }
+        else if flag@ == "push"@ { seen && same } else { false });
     let bound = bounded_request(n);
     assert(bound == (n < 67108865));
     let compare = || -> (result: Result<bool, String>)
