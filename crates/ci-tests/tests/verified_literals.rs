@@ -2113,6 +2113,63 @@ fn automatic_full_context_uses_the_event_source_branch_and_range() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn carried_detector_uses_its_published_execution() {
+    use chrono_ci::full::detector_upload_attempt;
+    use serde_json::json;
+    let mut original = json!({
+        "name":"detect","run_attempt":1,"run_id":11,"id":20,"head_sha":"abc",
+        "runner_id":4,"status":"completed","conclusion":"success",
+        "created_at":"2026-12-03T10:00:00Z","started_at":"2026-12-03T10:00:02Z",
+        "completed_at":"2026-12-03T10:00:09Z",
+        "steps":[{"name":"Preserve detector evidence","conclusion":"success",
+            "started_at":"2026-12-03T10:00:07Z","completed_at":"2026-12-03T10:00:08Z"}]
+    });
+    let mut carried = original.clone();
+    carried["id"] = json!(30);
+    carried["run_attempt"] = json!(2);
+    carried["created_at"] = json!("2026-12-03T10:15:02Z");
+    assert_eq!(
+        detector_upload_attempt(&carried, &[&carried, &original]).unwrap(),
+        1
+    );
+    assert!(detector_upload_attempt(&carried, &[&carried]).is_err());
+    assert!(detector_upload_attempt(&carried, &[&original, &original, &carried]).is_err());
+    let mut rerun = carried.clone();
+    rerun["started_at"] = json!("2026-12-03T10:15:10Z");
+    rerun["completed_at"] = json!("2026-12-03T10:15:16Z");
+    assert_eq!(
+        detector_upload_attempt(&rerun, &[&original, &rerun]).unwrap(),
+        2
+    );
+    let mut later = carried.clone();
+    later["run_attempt"] = json!(3);
+    later["created_at"] = json!("2026-12-03T10:20:01Z");
+    assert_eq!(
+        detector_upload_attempt(&later, &[&later, &original, &carried]).unwrap(),
+        1
+    );
+    for key in [
+        "runner_id",
+        "head_sha",
+        "run_id",
+        "name",
+        "steps",
+        "conclusion",
+        "completed_at",
+    ] {
+        let mut wrong = original.clone();
+        wrong[key] = json!(null);
+        assert!(
+            detector_upload_attempt(&carried, &[&wrong, &carried]).is_err(),
+            "{key}"
+        );
+    }
+    original["created_at"] = json!(null);
+    assert!(detector_upload_attempt(&carried, &[&original, &carried]).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn landed_source_requires_the_exact_native_pull_ref_and_commit() {
     use chrono_ci::full::verify_landed_pull_reference;
     use serde_json::json;

@@ -605,17 +605,16 @@ impl Transport<'_> {
             &format!("repos/{repo}/actions/runs/{run}/jobs?filter=all&per_page=100"),
             true,
         )?;
+        let rows = job_rows(&jobs)?;
         let detector = checked_job(
-            &job_rows(&jobs)?,
+            &rows,
             &config.run_job_name("Detect registered DELTA"),
             run,
             head,
             1,
             parent_attempt,
         )?;
-        let attempt = detector["run_attempt"]
-            .as_u64()
-            .ok_or("missing original detector attempt")?;
+        let attempt = crate::full::detector_upload_attempt(detector, &rows)?;
         if !detector["steps"].as_array().is_some_and(|steps| {
             steps.iter().any(|step| {
                 step["name"] == "Preserve detector evidence" && step["conclusion"] == "success"
