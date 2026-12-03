@@ -71,6 +71,7 @@ fn work(
                             | "source-tool-route"
                             | "worktree-paths"
                             | "worktree-tree"
+                            | "worktree-inventory"
                             | "isolate-required-job"
                             | "isolate-detected-job"
                             | "isolate-selected-job"

@@ -3,6 +3,19 @@
   "repository": "chrono-harness/chrono-harness-ci",
   "requirements": [
     {
+      "id": "ci/worktree-inventory",
+      "title": "读取 Git 索引及工作树的逐路径状态",
+      "behavior": "worktree-inventory 从当前工作树根读取阶段零索引及普通未忽略的未跟踪路径，按路径 UTF-16 码元序输出 JSON。索引模式和磁盘上的类型、有效模式及链接目标分别记录。",
+      "acceptance": [
+        "保留删除、普通文件和符号链接状态，以及含制表符或换行的 UTF-8 路径、任一执行位及原始链接目标。空清单输出空数组。",
+        "读取失败、无效 UTF-8、未合并或重复索引记录、不支持的条目和符号链接祖先使命令退出 2，标准输出为空。"
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/170"
+      ]
+    },
+    {
       "id": "ci/collect-original-reports",
       "title": "收集原字节报告及不可变引用",
       "behavior": "CI 通过 check --collect 取得与固定 run、attempt 和单元匹配的上传内容。下载后保留报告原字节；采用 retained-reference/v2 的宿主在发布时引用原件并保留失败的 native 与 transport 证据。",

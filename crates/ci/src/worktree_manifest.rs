@@ -1,4 +1,4 @@
-//! Compare a Git commit with the local candidate, including ordinary untracked paths.
+//! Read local candidate facts and compare the worktree with a Git commit.
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 use vstd::contrib::exec_spec::ExecSpecEq;
@@ -10,6 +10,14 @@ pub fn file_mode(symlink: bool, permissions: u32) -> (mode: u32)
     ensures mode == (if symlink { 0o120000u32 } else if permissions & 0o111u32 != 0 { 0o100755u32 } else { 0o100644u32 }),
 {
     if symlink { 0o120000 } else if permissions & 0o111 != 0 { 0o100755 } else { 0o100644 }
+}
+
+fn supported_index_entry(mode: &str, stage: &str) -> (supported: bool)
+    ensures supported == (stage@ == "0"@ && (mode@ == "100644"@ || mode@ == "100755"@ || mode@ == "120000"@)),
+{
+    <&str>::exec_eq(stage, "0")
+        && (<&str>::exec_eq(mode, "100644") || <&str>::exec_eq(mode, "100755")
+            || <&str>::exec_eq(mode, "120000"))
 }
 
 pub fn entry_changed(base: Option<(u32, &str)>, candidate: Option<(u32, &str)>) -> (changed: bool)
@@ -28,23 +36,159 @@ pub fn entry_changed(base: Option<(u32, &str)>, candidate: Option<(u32, &str)>) 
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{changed_paths, worktree_tree, write_manifest, write_worktree_paths};
+pub(crate) use native::{
+    changed_paths, worktree_inventory, worktree_tree, write_manifest, write_worktree_paths,
+};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{entry_changed, file_mode};
+    use super::{entry_changed, file_mode, supported_index_entry};
+    use serde::Serialize;
     use sha1::Sha1;
     use sha2::{Digest, Sha256};
     use std::{
         collections::{BTreeMap, HashMap, HashSet},
         fmt::Write,
-        fs,
+        fs::{self, Metadata},
         io::ErrorKind,
         os::unix::fs::PermissionsExt,
         path::Path,
     };
 
     use crate::event_git::git_text as git;
+
+    #[derive(Serialize)]
+    struct WorktreeEntry<'a> {
+        path: &'a str,
+        index_mode: Option<&'a str>,
+        kind: &'static str,
+        effective_mode: Option<String>,
+        link_target: Option<String>,
+    }
+
+    fn index_record(record: &str) -> Result<(&str, &str), String> {
+        let (tag, entry) = record.split_once(' ').ok_or("invalid Git index tag")?;
+        if !matches!(tag, "H" | "M" | "S") {
+            return Err(format!("unexpected Git index tag {tag:?}"));
+        }
+        let (metadata, path) = entry.split_once('\t').ok_or("invalid Git index record")?;
+        let mut fields = metadata.split(' ');
+        let (Some(mode), Some(oid), Some(stage), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(format!("invalid Git index metadata for {path:?}"));
+        };
+        if oid.is_empty() || !supported_index_entry(mode, stage) {
+            return Err(format!(
+                "unsupported Git index mode {mode:?} or stage {stage:?} for {path:?}"
+            ));
+        }
+        Ok((path, mode))
+    }
+
+    fn worktree_metadata<'a>(
+        root: &Path,
+        path: &'a str,
+        directories: &mut HashSet<&'a str>,
+    ) -> Result<Option<Metadata>, String> {
+        for (end, _) in path.match_indices('/') {
+            let parent = &path[..end];
+            if directories.contains(parent) {
+                continue;
+            }
+            match fs::symlink_metadata(root.join(parent)) {
+                Ok(stat) if stat.is_dir() => {
+                    directories.insert(parent);
+                }
+                Ok(stat) if stat.is_symlink() => {
+                    return Err(format!(
+                        "repository entry {path:?} has a symlink ancestor {parent:?}"
+                    ));
+                }
+                Ok(_) => return Ok(None),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("inspect {parent:?}: {e}")),
+            }
+        }
+        match fs::symlink_metadata(root.join(path)) {
+            Ok(stat) => Ok(Some(stat)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("inspect {path:?}: {e}")),
+        }
+    }
+
+    pub(crate) fn worktree_inventory(cwd: &Path) -> Result<String, String> {
+        let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
+        let root = Path::new(top.strip_suffix('\n').ok_or("invalid Git worktree root")?);
+        if !root.is_absolute() {
+            return Err("expected an absolute Git worktree root".into());
+        }
+        // Tagged records distinguish untracked names from index metadata even
+        // when the name itself contains tabs or starts with mode-like text.
+        let listing = git(
+            root,
+            &[
+                "ls-files",
+                "-t",
+                "--stage",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+        )?;
+        if !listing.is_empty() && !listing.ends_with('\0') {
+            return Err("unterminated Git worktree entry".into());
+        }
+        let mut paths = HashMap::new();
+        for record in listing.split_terminator('\0') {
+            let (path, index_mode) = match record.strip_prefix("? ") {
+                Some(path) => (path, None),
+                None => {
+                    let (path, mode) = index_record(record)?;
+                    (path, Some(mode))
+                }
+            };
+            if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+                return Err(format!("invalid Git worktree path {path:?}"));
+            }
+            if paths.insert(path, index_mode).is_some() {
+                return Err(format!("duplicate Git worktree entry {path:?}"));
+            }
+        }
+        let mut paths: Vec<_> = paths.into_iter().collect();
+        // Match .NET StringComparer.Ordinal, including supplementary characters.
+        paths.sort_unstable_by(|(left, _), (right, _)| {
+            left.encode_utf16().cmp(right.encode_utf16())
+        });
+        let mut directories = HashSet::new();
+        let mut entries = Vec::with_capacity(paths.len());
+        for (path, index_mode) in paths {
+            let (kind, effective_mode, link_target) =
+                match worktree_metadata(root, path, &mut directories)? {
+                    None => ("absent", None, None),
+                    Some(stat) => {
+                        let (kind, link_target) = if stat.is_symlink() {
+                            ("symlink", Some(read_link(&root.join(path))?))
+                        } else if stat.is_file() {
+                            ("regular", None)
+                        } else {
+                            return Err(format!("unsupported worktree entry {path:?}"));
+                        };
+                        let mode = file_mode(stat.is_symlink(), stat.permissions().mode());
+                        (kind, Some(format!("{mode:o}")), link_target)
+                    }
+                };
+            entries.push(WorktreeEntry {
+                path,
+                index_mode,
+                kind,
+                effective_mode,
+                link_target,
+            });
+        }
+        serde_json::to_string(&entries).map_err(|e| e.to_string())
+    }
 
     pub(crate) fn changed_paths(
         root: &Path,
@@ -95,27 +239,27 @@ mod native {
         hex
     }
 
+    fn read_link(path: &Path) -> Result<String, String> {
+        fs::read_link(path)
+            .map_err(|e| format!("read {}: {e}", path.display()))?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| format!("read {}: non-UTF-8 symlink target", path.display()))
+    }
+
     fn candidate_entry(path: &Path, hash: HashObject) -> Result<Option<(u32, Vec<u8>)>, String> {
         let stat = match fs::symlink_metadata(path) {
             Ok(stat) => stat,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("inspect {}: {e}", path.display())),
         };
-        let content = if stat.is_symlink() {
-            fs::read_link(path).and_then(|target| {
-                target
-                    .to_str()
-                    .map(|text| text.as_bytes().to_vec())
-                    .ok_or_else(|| {
-                        std::io::Error::new(ErrorKind::InvalidData, "non-UTF-8 symlink target")
-                    })
-            })
+        let bytes = if stat.is_symlink() {
+            read_link(path)?.into_bytes()
         } else if stat.is_file() {
-            fs::read(path)
+            fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?
         } else {
             return Err(format!("unsupported candidate entry: {}", path.display()));
         };
-        let bytes = content.map_err(|e| format!("read {}: {e}", path.display()))?;
         let mode = file_mode(stat.is_symlink(), stat.permissions().mode());
         Ok(Some((mode, hash("blob", &bytes))))
     }

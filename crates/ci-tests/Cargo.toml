@@ -27,6 +27,11 @@ name = "mock-timeout"
 path = "tests/fixtures/mock_timeout.rs"
 test = false
 
+[[bin]]
+name = "mock-worktree-git"
+path = "tests/fixtures/mock_worktree_git.rs"
+test = false
+
 [dev-dependencies]
 serde_json = "1"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }

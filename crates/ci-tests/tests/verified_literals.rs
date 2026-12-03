@@ -10,6 +10,10 @@ mod mock_diagnostics;
 mod mock_timeout;
 
 #[cfg(verus_keep_ghost)]
+#[path = "fixtures/mock_worktree_git.rs"]
+mod mock_worktree_git;
+
+#[cfg(verus_keep_ghost)]
 mod native_cache_action;
 
 #[cfg(verus_keep_ghost)]
@@ -242,6 +246,16 @@ fn restored_content_only_matches_with_the_same_git_mode(mode: u32, old_mode: u32
 {
     let changed = policy::worktree_manifest::entry_changed(Some((old_mode, id)), Some((mode, id)));
     assert(changed);
+}
+
+#[cfg(verus_keep_ghost)]
+fn worktree_mode_uses_disk_permissions_and_link_identity() {
+    let group = policy::worktree_manifest::file_mode(false, 0o654);
+    let other = policy::worktree_manifest::file_mode(false, 0o645);
+    let plain = policy::worktree_manifest::file_mode(false, 0o664);
+    let link = policy::worktree_manifest::file_mode(true, 0o664);
+    assert(0o654u32 & 0o111u32 != 0 && 0o645u32 & 0o111u32 != 0 && 0o664u32 & 0o111u32 == 0) by (bit_vector);
+    assert(group == 0o100755 && other == 0o100755 && plain == 0o100644 && link == 0o120000);
 }
 
 #[cfg(verus_keep_ghost)]
@@ -2243,4 +2257,140 @@ fn local_tree_matches_git_without_staging_or_writing_candidate_objects() {
         assert_ne!(group_exec.stdout, query(format).stdout);
         assert_eq!(query("unknown").status.code(), Some(2));
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn worktree_inventory_preserves_index_and_disk_facts() {
+    use serde_json::{Value, json};
+    use std::{
+        fs::{self, Permissions},
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{PermissionsExt, symlink},
+        },
+        process::Command,
+    };
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap().join("repo\n");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir(root.join("sub")).unwrap();
+    symlink(
+        env!("CARGO_BIN_EXE_mock-worktree-git"),
+        fixture.path().join("git"),
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.join("sub"))
+            .env("PATH", fixture.path())
+            .env("MOCK_WORKTREE_ROOT", &root)
+            .arg("worktree-inventory")
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let assert_error = |output: std::process::Output, message: &str| {
+        assert_eq!(output.status.code(), Some(2), "{:?}", output.stderr);
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+    };
+    let observation = root.join(".git/observation");
+    assert_error(run(&["extra"]), "expected worktree-inventory");
+    assert_error(run(&[]), "cannot read fixture index");
+    fs::write(&observation, "").unwrap();
+    let empty = run(&[]);
+    assert!(empty.status.success(), "{:?}", empty.stderr);
+    assert_eq!(empty.stdout, b"[]");
+
+    let untracked = "100644 fake 0\tuntracked\nname";
+    let tracked = "sub/plain\tname\n";
+    let target = "./dangling//路径\t\n";
+    let replacement = "replacement";
+    let oid = "a".repeat(40);
+    let staged = |mode: &str, stage: u8, path: &str| format!("H {mode} {oid} {stage}\t{path}\0");
+    for (path, permissions) in [
+        (tracked, 0o644),
+        (untracked, 0o645),
+        ("group-exec", 0o654),
+        ("link-to-file", 0o644),
+        ("ignored", 0o644),
+        ("\u{e000}", 0o644),
+        ("\u{10000}", 0o644),
+    ] {
+        fs::write(root.join(path), "contents").unwrap();
+        fs::set_permissions(root.join(path), Permissions::from_mode(permissions)).unwrap();
+    }
+    symlink(target, root.join(replacement)).unwrap();
+    let listing = format!(
+        "?\x20\u{e000}\0?\x20{untracked}\0?\x20\u{10000}\0{}{}{}{}{}",
+        staged("100644", 0, "gone"),
+        staged("100644", 0, "group-exec"),
+        staged("120000", 0, "link-to-file"),
+        staged("100644", 0, replacement),
+        staged("100755", 0, tracked),
+    );
+    fs::write(&observation, &listing).unwrap();
+    let actual = run(&[]);
+    assert!(actual.status.success(), "{:?}", actual.stderr);
+    let row = |path: &str,
+               index: Option<&str>,
+               kind: &str,
+               effective: Option<&str>,
+               link: Option<&str>| {
+        json!({"path":path, "index_mode":index, "kind":kind, "effective_mode":effective, "link_target":link})
+    };
+    assert_eq!(
+        serde_json::from_slice::<Value>(&actual.stdout).unwrap(),
+        json!([
+            row(untracked, None, "regular", Some("100755"), None),
+            row("gone", Some("100644"), "absent", None, None),
+            row(
+                "group-exec",
+                Some("100644"),
+                "regular",
+                Some("100755"),
+                None
+            ),
+            row(
+                "link-to-file",
+                Some("120000"),
+                "regular",
+                Some("100644"),
+                None
+            ),
+            row(
+                replacement,
+                Some("100644"),
+                "symlink",
+                Some("120000"),
+                Some(target)
+            ),
+            row(tracked, Some("100755"), "regular", Some("100644"), None),
+            row("\u{10000}", None, "regular", Some("100644"), None),
+            row("\u{e000}", None, "regular", Some("100644"), None),
+        ])
+    );
+    assert_eq!(fs::read(&observation).unwrap(), listing.as_bytes());
+
+    symlink("sub", root.join("alias")).unwrap();
+    symlink(std::ffi::OsStr::from_bytes(b"\xff"), root.join("bad-link")).unwrap();
+    for (invalid, error) in [
+        (staged("100644", 2, tracked), "stage \"2\""),
+        (staged("160000", 0, tracked), "mode \"160000\""),
+        (
+            format!("{listing}{}", staged("100644", 0, tracked)),
+            "duplicate",
+        ),
+        ("? partially read".into(), "unterminated"),
+        (staged("100644", 0, "alias/file"), "symlink ancestor"),
+        (staged("100644", 0, "sub"), "unsupported worktree entry"),
+        ("? bad-link\0".into(), "non-UTF-8 symlink target"),
+    ] {
+        fs::write(&observation, format!("{listing}{invalid}")).unwrap();
+        assert_error(run(&[]), error);
+    }
+    fs::write(&observation, b"? \xff\0").unwrap();
+    assert_error(run(&[]), "invalid utf-8");
 }
