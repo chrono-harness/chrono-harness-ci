@@ -2451,3 +2451,62 @@ fn worktree_inventory_preserves_index_and_disk_facts() {
     fs::write(&observation, b"? \xff\0").unwrap();
     assert_error(run(&[]), "invalid utf-8");
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn squash_origin_uses_the_unique_merged_pr_for_the_pushed_commit() {
+    use chrono_ci::full::{landed_pull, landed_worktree_head};
+    use serde_json::json;
+    let landed = "a".repeat(40);
+    let head = "b".repeat(40);
+    let pr = json!({"number":299,"merged_at":"2026-12-03T13:17:29Z","merge_commit_sha":landed,
+                    "base":{"repo":{"full_name":"o/books"},"ref":"main"},"head":{"sha":head}});
+    let pages = json!([[], [pr]]);
+    let base = "c".repeat(40);
+    let resolve = |parents: &[String], can_query: bool| {
+        landed_worktree_head(parents, &base, &landed, "o/books", "main", |endpoint| {
+            assert!(can_query);
+            assert_eq!(
+                endpoint,
+                format!("repos/o/books/commits/{landed}/pulls?per_page=100")
+            );
+            Ok(pages.clone())
+        })
+    };
+    assert_eq!(
+        resolve(std::slice::from_ref(&base), true).unwrap(),
+        (head.clone(), Some(299))
+    );
+    assert_eq!(
+        resolve(&[base.clone(), head.clone()], false).unwrap(),
+        (head.clone(), None)
+    );
+    assert!(resolve(std::slice::from_ref(&head), false).is_err());
+    assert!(resolve(&[head.clone(), base.clone()], false).is_err());
+    assert!(resolve(&[], false).is_err());
+    assert!(resolve(&[base.clone(), head.clone(), landed.clone()], false).is_err());
+    assert_eq!(
+        landed_pull(&pages, "o/books", "main", &landed, None).unwrap(),
+        &pr
+    );
+    assert_eq!(
+        landed_pull(&pages, "o/books", "main", &landed, Some(&head)).unwrap(),
+        &pr
+    );
+    assert!(landed_pull(&pages, "o/books", "main", &landed, Some(&landed)).is_err());
+    for (pointer, value) in [
+        ("/merged_at", json!(null)),
+        ("/merge_commit_sha", json!(head)),
+        ("/base/ref", json!("dev")),
+        ("/base/repo/full_name", json!("o/fork")),
+        ("/head/sha", json!(null)),
+        ("/number", json!(0)),
+    ] {
+        let mut other = pr.clone();
+        *other.pointer_mut(pointer).unwrap() = value;
+        assert!(landed_pull(&json!([[other]]), "o/books", "main", &landed, None).is_err());
+    }
+    for rejected in [json!([]), json!([[pr], [pr]]), json!([{}])] {
+        assert!(landed_pull(&rejected, "o/books", "main", &landed, None).is_err());
+    }
+}
