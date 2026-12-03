@@ -317,6 +317,23 @@ pub(crate) fn context_input(bytes: &[u8]) -> Result<Value, String> {
 }
 /// Portable branch facts produced by a checked local worktree. A CI attempt owns
 /// its endpoints, clock, retained files and integration evidence independently.
+/// Confirm the GitHub-managed PR head when Actions omits the associated PR list.
+#[cfg(not(verus_keep_ghost))]
+pub fn verify_landed_pull_reference(
+    pull: u64,
+    head: &str,
+    native: &serde_json::Value,
+) -> Result<(), String> {
+    if pull == 0
+        || native["ref"] != format!("refs/pull/{pull}/head")
+        || native["object"]["type"] != "commit"
+        || native["object"]["sha"] != head
+    {
+        return Err("worktree origin receipt disagrees with its native PR head".into());
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
