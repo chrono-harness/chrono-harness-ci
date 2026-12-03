@@ -605,7 +605,7 @@ impl Transport<'_> {
             &format!("repos/{repo}/actions/runs/{run}/jobs?filter=all&per_page=100"),
             true,
         )?;
-        let detector = checked_detector(
+        let detector = checked_job(
             &job_rows(&jobs)?,
             &config.run_job_name("Detect registered DELTA"),
             run,
@@ -696,6 +696,200 @@ pub(crate) fn worktree_observation(
         (Ok(_), Err(error)) | (Err(error), Ok(())) => Err(error),
         (Ok(value), Ok(())) => Ok(value),
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn promotion(
+    root: &Path,
+    config: &units::Config,
+    facts: &crate::event_git::EventGit,
+    repo: &str,
+    event: &str,
+    payload: &Value,
+    target: &str,
+    development: &str,
+    before: &str,
+    after: &str,
+) -> Result<Option<Value>, String> {
+    let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let mut access = Transport::new(&root, &config.collection.runner, &config.gather)?;
+    let result = (|| {
+        access.shared_history(repo, before, after)?;
+        let parents = facts.parents(after)?;
+        config.promotion_source(
+            event,
+            payload,
+            repo,
+            before,
+            after,
+            &parents,
+            |endpoint, paginate| access.api(endpoint, paginate),
+        )
+    })();
+    let dir = config
+        .job_gating
+        .detector
+        .evidence_directory
+        .as_deref()
+        .ok_or("promotion detector evidence directory missing")?;
+    let report = json!({"repository":repo,"base":before,"candidate":after,"development":development,"target":target,
+        "commands":access.observations,"source":result.as_ref().ok(),"error":result.as_ref().err()});
+    let saved = write_file(
+        &root,
+        &format!("{dir}promotion.json"),
+        &serde_json::to_vec(&report).map_err(|e| e.to_string())?,
+    );
+    let closed = access.storage.close();
+    match (result, saved.and(closed)) {
+        (Err(error), Err(retention)) => Err(format!("{error}; promotion evidence: {retention}")),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Ok(result), Ok(())) => Ok(result),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl units::Config {
+    /// Resolve the immutable event using registered branch names and the read-only GitHub API.
+    pub fn promotion_source(
+        &self,
+        event: &str,
+        payload: &Value,
+        repo: &str,
+        before: &str,
+        after: &str,
+        parents: &[String],
+        mut api: impl FnMut(&str, bool) -> Result<Value, String>,
+    ) -> Result<Option<Value>, String> {
+        let (target, development) = self
+            .promotion_branches(event, payload, repo)
+            .ok_or("unregistered promotion event")?;
+        if event == "pull_request" {
+            let pr = &payload["pull_request"];
+            let source = pr["head"]["sha"]
+                .as_str()
+                .ok_or("promotion PR head missing")?;
+            let number = pr["number"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or("promotion PR number missing")?;
+            if crate::event_git::pull_request_base(parents, source) != Some(before) {
+                return Err("promotion PR parents differ from the fixed range".into());
+            }
+            let run = development_check(self, repo, development, source, &mut api)?
+                .ok_or("promotion PR source has no successful development check")?;
+            return Ok(Some(
+                json!({"kind":"pull_request","pull":number,"development":run}),
+            ));
+        }
+        if let Some(run) = development_check(self, repo, development, after, &mut api)? {
+            return Ok(Some(json!({"kind":"fast_forward","development":run})));
+        }
+        let [first, source] = parents else {
+            return Err("promotion has no verified development source or delivery merge".into());
+        };
+        if first != before {
+            return Err("promotion range has no verified development source".into());
+        }
+        let pages = api(
+            &format!("repos/{repo}/commits/{after}/pulls?per_page=100"),
+            true,
+        )?;
+        let mut pulls = Vec::new();
+        for page in pages
+            .as_array()
+            .ok_or("delivery pull request inventory missing")?
+        {
+            pulls.extend(
+                page.as_array()
+                    .ok_or("invalid delivery pull request page")?
+                    .iter()
+                    .filter(|pr| {
+                        pr["merged_at"].is_string()
+                            && pr["merge_commit_sha"] == after
+                            && pr["head"]["sha"] == source.as_str()
+                            && pr["base"]["repo"]["full_name"] == repo
+                            && pr["base"]["ref"] == target
+                    }),
+            );
+        }
+        let [pr] = pulls.as_slice() else {
+            return Err("delivery merge needs one matching merged pull request".into());
+        };
+        if pr["head"]["repo"]["full_name"] != repo || pr["head"]["ref"] != development {
+            // A worktree delivery and its original receipt follow the ordinary detector.
+            return Ok(None);
+        }
+        let number = pr["number"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or("delivery PR number missing")?;
+        let run = development_check(self, repo, development, source, &mut api)?
+            .ok_or("delivery merge source has no successful development check")?;
+        Ok(Some(
+            json!({"kind":"delivery_merge","pull":number,"development":run}),
+        ))
+    }
+}
+#[cfg(not(verus_keep_ghost))]
+fn development_check(
+    config: &units::Config,
+    repo: &str,
+    development: &str,
+    head: &str,
+    api: &mut impl FnMut(&str, bool) -> Result<Value, String>,
+) -> Result<Option<Value>, String> {
+    let workflow = config.run_workflow();
+    let name = workflow
+        .rsplit('/')
+        .next()
+        .ok_or("promotion workflow name missing")?;
+    let endpoint = format!(
+        "repos/{repo}/actions/workflows/{name}/runs?branch={development}&event=push&head_sha={head}&status=success&per_page=1"
+    );
+    let page = api(&endpoint, false)?;
+    let runs = page["workflow_runs"]
+        .as_array()
+        .ok_or("promotion source workflow runs missing")?;
+    if page["total_count"] == 0 && runs.is_empty() {
+        return Ok(None);
+    }
+    let [run] = runs.as_slice() else {
+        return Err("incomplete promotion source workflow runs".into());
+    };
+    if !page["total_count"].as_u64().is_some_and(|count| count > 0)
+        || run["head_sha"] != head
+        || run["head_branch"] != development
+        || run["repository"]["full_name"] != repo
+        || run["head_repository"]["full_name"] != repo
+        || run["event"] != "push"
+        || run["path"] != workflow
+        || run["status"] != "completed"
+        || run["conclusion"] != "success"
+    {
+        return Err("accepted promotion source differs from declared development check".into());
+    }
+    let id = run["id"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or("development run ID missing")?;
+    let attempt = run["run_attempt"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or("development attempt missing")?;
+    let pages = api(
+        &format!("repos/{repo}/actions/runs/{id}/jobs?filter=all&per_page=100"),
+        true,
+    )?;
+    let name = if config.job_gating.aggregate_name_by_event {
+        format!("{} / push", config.collection.name)
+    } else {
+        config.collection.name.clone()
+    };
+    let jobs = job_rows(&pages)?;
+    let aggregate = checked_job(&jobs, &config.run_job_name(&name), id, head, 1, attempt)?;
+    Ok(Some(
+        json!({"branch":development,"head":head,"run":id,"attempt":attempt,"workflow":workflow,"aggregate_job":aggregate["id"]}),
+    ))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -813,7 +1007,7 @@ fn job_rows(pages: &Value) -> Result<Vec<&Value>, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn checked_detector<'a>(
+fn checked_job<'a>(
     jobs: &[&'a Value],
     name: &str,
     run: u64,
@@ -824,9 +1018,9 @@ fn checked_detector<'a>(
     let detector: Vec<_> = jobs.iter().filter(|j| j["name"] == name).collect();
     let attempts: Vec<_> = detector.iter().map(|j| j["run_attempt"].as_u64()).collect();
     let latest = match latest_attempt(&attempts) {
-        LatestAttempt::Missing => return Err("detector API execution missing".into()),
+        LatestAttempt::Missing => return Err("registered job API execution missing".into()),
         LatestAttempt::Ambiguous => {
-            return Err("latest detector execution did not uniquely succeed".into());
+            return Err("latest registered job execution did not uniquely succeed".into());
         }
         LatestAttempt::Selected(index) => detector[index],
     };
@@ -848,7 +1042,7 @@ fn checked_detector<'a>(
         ),
         crate::verified_literals::NativeJobState::Succeeded
     ) {
-        return Err("latest detector execution did not uniquely succeed".into());
+        return Err("latest registered job execution did not uniquely succeed".into());
     }
     Ok(latest)
 }
@@ -904,7 +1098,7 @@ fn parent_units(
         true,
     )?;
     let jobs = job_rows(&pages)?;
-    checked_detector(
+    checked_job(
         &jobs,
         &c.run_job_name("Detect registered DELTA"),
         d.run_id,
