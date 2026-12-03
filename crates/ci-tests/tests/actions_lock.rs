@@ -79,6 +79,22 @@ mod projection {
         assert!(standalone.contains(&format!("&& ({event})")));
         assert!(standalone.contains("ref: ${{ inputs.candidate || github.sha }}"));
         assert!(standalone.contains("'.chrono-harness/bin/chrono-harness' 'check'\n"));
+        config.full_contexts.as_mut().unwrap().worktree_origin = Some(chrono_ci::units::NativeOriginInputs {
+            retained_inputs: ".chrono-harness/state/inputs/retained.json".into(),
+            integration_evidence: None,
+        });
+        config.job_gating.detector.evidence_directory = Some(".chrono-harness/state/detection/".into());
+        config.collection.include_hidden_files = true;
+        config.collection.push_baselines = vec![chrono_ci::PushBaseline {
+            ref_prefix: "refs/heads/integration/".into(),
+            base_ref: "refs/heads/dev".into(),
+        }];
+        let generated = render(&config, SOURCE).unwrap();
+        let (header, standalone) = generated[WORKFLOW].split_once("  standalone:\n").unwrap();
+        let branch = " || (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/integration/')))";
+        assert!(header.contains(&format!("&& !({event}{branch})")));
+        assert!(standalone.contains(&format!("&& ({event}{branch})")));
+
     }
 
     #[test]

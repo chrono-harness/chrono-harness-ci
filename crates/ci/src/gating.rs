@@ -441,8 +441,17 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
         true,
         MARKER,
     );
+    let mut standalone_event = STANDALONE_EVENT.to_string();
+    if standalone && c.full_contexts.as_ref().is_some_and(|ctx| ctx.worktree_origin.is_some())
+        && !c.collection.push_baselines.is_empty()
+    {
+        let branches: Vec<_> = c.collection.push_baselines.iter().map(|rule| {
+            format!("startsWith(github.ref, '{}')", rule.ref_prefix.replace('\'', "''"))
+        }).collect();
+        standalone_event.push_str(&format!(" || (github.event_name == 'push' && ({}))", branches.join(" || ")));
+    }
     let detector_condition = if standalone {
-        format!("    if: ${{{{ github.event.deleted != true && !({STANDALONE_EVENT}) }}}}\n")
+        format!("    if: ${{{{ github.event.deleted != true && !({standalone_event}) }}}}\n")
     } else {
         String::new()
     };
@@ -557,8 +566,9 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
         let mut w = c.collection.clone();
         w.check_config = c.standalone_profile.clone().unwrap();
         let body = super::render_job(&w, path, None, "chrono-standalone", false)?;
+        let body = install_components(g, "aggregate", body)?;
         let condition =
-            format!("    if: ${{{{ github.event.deleted != true && ({STANDALONE_EVENT}) }}}}\n");
+            format!("    if: ${{{{ github.event.deleted != true && ({standalone_event}) }}}}\n");
         text.push_str("  standalone:\n");
         text.push_str(&body.replacen(
             "    if: ${{ github.event.deleted != true }}\n",
