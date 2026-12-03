@@ -320,15 +320,29 @@ pub(crate) fn context_input(bytes: &[u8]) -> Result<Value, String> {
 fn job_time<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
     let time = row[field].as_str()?;
     let pattern = b"0000-00-00T00:00:00Z";
-    (time.len() == pattern.len()
-        && time.bytes().zip(pattern).all(|(b, p)| {
+    if time.len() != pattern.len()
+        || !time.bytes().zip(pattern).all(|(b, p)| {
             if *p == b'0' {
                 b.is_ascii_digit()
             } else {
                 b == *p
             }
-        }))
-    .then_some(time)
+        })
+    {
+        return None;
+    }
+    let year: u16 = time[..4].parse().ok()?;
+    let month: u8 = time[5..7].parse().ok()?;
+    let day: u8 = time[8..10].parse().ok()?;
+    let last = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    (day > 0 && day <= last && &time[11..13] < "24" && &time[14..16] < "60" && &time[17..19] < "60")
+        .then_some(time)
 }
 
 /// Select the upload belonging to the latest successful detector. GitHub can
@@ -471,6 +485,9 @@ pub fn verify_landed_pull_reference(
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorktreeOrigin {
+    /// Present exclusively for an explicitly selected remote publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<GithubBranchPublication>,
     pub branch_ref: String,
     pub branch_started_at: String,
     pub fork_point: String,
@@ -493,6 +510,16 @@ impl WorktreeOrigin {
         {
             return Err("invalid portable worktree origin".into());
         }
+        if let Some(publication) = &self.publication {
+            if self.branch_ref != publication.source_ref
+                || self.source_head != publication.first_remote_commit
+                || self.branch_started_at != publication.published_at
+                || self.run_kind != "integration"
+                || crate::codec::digest(publication)? != self.source_context_sha256
+            {
+                return Err("origin fields disagree with the recorded GitHub publication".into());
+            }
+        }
         Ok(())
     }
 
@@ -500,6 +527,9 @@ impl WorktreeOrigin {
 
     pub fn pull_request_line(&self) -> Result<String, String> {
         self.validate()?;
+        if self.publication.is_some() {
+            return Err("remote publication cannot produce a local worktree header".into());
+        }
         let encoded = serde_json::to_string(self)
             .map_err(|error| error.to_string())?
             .replace('<', "\\u003c")
@@ -525,6 +555,9 @@ impl WorktreeOrigin {
             .strip_suffix(" -->")
             .ok_or("truncated pull request origin")?;
         let origin: Self = decode(raw.as_bytes())?;
+        if origin.publication.is_some() {
+            return Err("a PR body cannot certify a GitHub branch publication".into());
+        }
         origin.validate()?;
         Ok(origin)
     }
@@ -538,6 +571,7 @@ impl WorktreeOrigin {
                 .ok_or_else(|| format!("local worktree context lacks {name}"))
         };
         let origin = Self {
+            publication: None,
             branch_ref: field("branch_ref")?,
             branch_started_at: field("branch_started_at")?,
             fork_point: field("fork_point")?,
@@ -550,7 +584,246 @@ impl WorktreeOrigin {
     }
 }
 
-/// These values are observed by the original PR detector before its run completes.
+/// GitHub records publication on a remote branch independently of any local worktree.
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubBranchPublication {
+    pub repository: String,
+    pub target_repository: String,
+    pub source_ref: String,
+    pub target_ref: String,
+    pub publication_activity: u64,
+    pub first_remote_commit: String,
+    pub published_at: String,
+    pub target_activity: u64,
+    pub target_commit: String,
+}
+
+/// Resolve an ordinary PR from its native run and the repository activity API.
+/// The command callback is the registered transport, including its output and time budgets.
+#[cfg(not(verus_keep_ghost))]
+pub fn github_pull_publication(
+    repo: &str,
+    pr: &Value,
+    run: &Value,
+    mut request: impl FnMut(&[String]) -> Result<Vec<u8>, String>,
+) -> Result<WorktreeOrigin, String> {
+    let source = &pr["head"];
+    let target = &pr["base"];
+    let branch = |side: &Value| {
+        side["ref"]
+            .as_str()
+            .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+            .map(str::to_owned)
+            .ok_or("missing published branch")
+    };
+    let source_ref = branch(source)?;
+    let target_ref = branch(target)?;
+    let source_repo = source["repo"]["full_name"]
+        .as_str()
+        .ok_or("missing publication repository")?;
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !source_repo
+        .split_once('/')
+        .is_some_and(|(owner, r)| valid_part(owner) && valid_part(r))
+        || target["repo"]["full_name"] != repo
+        || run["repository"]["full_name"] != repo
+        || run["head_repository"]["full_name"] != source_repo
+        || run["head_branch"] != source_ref
+        || !source["sha"].as_str().is_some_and(full_oid)
+        || source["sha"] != run["head_sha"]
+    {
+        return Err("published PR repository, branch or head differs from the native run".into());
+    }
+    if pr["body"]
+        .as_str()
+        .and_then(|body| body.lines().next())
+        .is_some_and(|line| line.starts_with(WorktreeOrigin::PREFIX))
+    {
+        return Err(
+            "PR presents a local worktree header with the GitHub publication source".into(),
+        );
+    }
+    let opened = job_time(pr, "created_at").ok_or("invalid PR creation time")?;
+    let observed = job_time(run, "run_started_at").ok_or("invalid native observation time")?;
+    if opened > observed {
+        return Err("PR creation follows the native observation".into());
+    }
+
+    let activity = |repository: &str, branch: &str, cursor: Option<&str>| {
+        let mut path = format!("repos/{repository}/activity");
+        if let Some(cursor) = cursor {
+            path.push_str("?after=");
+            path.push_str(cursor);
+        }
+        vec![
+            "api".into(),
+            "--method".into(),
+            "GET".into(),
+            path,
+            "-f".into(),
+            format!("ref=refs/heads/{branch}"),
+            "-f".into(),
+            "direction=desc".into(),
+        ]
+    };
+    let mut args = activity(source_repo, &source_ref, None);
+    args.extend([
+        "-f".into(),
+        "activity_type=branch_creation".into(),
+        "-f".into(),
+        "per_page=2".into(),
+    ]);
+    let source_page = crate::codec::json(&request(&args)?)?;
+    let [birth] = source_page
+        .as_array()
+        .ok_or("missing source branch activity")?
+        .as_slice()
+    else {
+        return Err("missing or ambiguous GitHub branch creation".into());
+    };
+    let published_at = activity_time(birth, &source_ref)?;
+    if birth["activity_type"] != "branch_creation"
+        || published_at > opened
+        || !crate::verified_literals::published_branch_ids(
+            birth["before"].as_str().unwrap_or_default(),
+            birth["after"].as_str().unwrap_or_default(),
+        )
+    {
+        return Err("invalid GitHub branch creation or publication after PR creation".into());
+    }
+
+    // Read descending target events until the first older update is unambiguous.
+    // A second event at the same second may be the first row of the next page.
+    let mut cursor = None;
+    let mut used = std::collections::BTreeSet::new();
+    let mut previous = None;
+    let mut nearest: Option<Value> = None;
+    'pages: loop {
+        let mut args = activity(repo, &target_ref, cursor.as_deref());
+        args.extend(["-f".into(), "per_page=100".into(), "--include".into()]);
+        let bytes = request(&args)?;
+        let response = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+        let (headers, data) = response
+            .split_once("\r\n\r\n")
+            .or_else(|| response.split_once("\n\n"))
+            .ok_or("missing headers on GitHub activity page")?;
+        let rows: Vec<Value> = crate::codec::decode(data.as_bytes())?;
+        for row in rows {
+            let at = activity_time(&row, &target_ref)?;
+            if previous.as_deref().is_some_and(|last: &str| at > last) {
+                return Err("target activity is not in descending time order".into());
+            }
+            if at == published_at
+                || nearest
+                    .as_ref()
+                    .is_some_and(|prior| prior["timestamp"] == at)
+            {
+                return Err("target branch update time is ambiguous".into());
+            }
+            if nearest.is_some() {
+                break 'pages;
+            }
+            previous = Some(at.to_owned());
+            if at < published_at {
+                nearest = Some(row);
+            }
+        }
+        let link = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
+            .flat_map(|(_, value)| value.split(','))
+            .find(|link| {
+                link.split(';')
+                    .skip(1)
+                    .any(|param| param.trim() == "rel=\"next\"")
+            });
+        let Some(link) = link else { break };
+        // Keep the authenticated endpoint and both ref filters fixed; only pass
+        // through the opaque, URL-encoded cursor returned by GitHub.
+        let next = link
+            .trim()
+            .strip_prefix('<')
+            .and_then(|s| s.split_once('>'))
+            .and_then(|(url, _)| url.split_once('?'))
+            .and_then(|(_, query)| {
+                query
+                    .split('&')
+                    .find_map(|field| field.strip_prefix("after="))
+            })
+            .filter(|s| {
+                !s.is_empty()
+                    && s.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'%' | b'+' | b'-' | b'.' | b'_' | b'~' | b'=')
+                    })
+            })
+            .ok_or("missing or invalid GitHub activity cursor")?;
+        if !used.insert(next.to_owned()) {
+            return Err("repeated GitHub activity cursor".into());
+        }
+        cursor = Some(next.to_owned());
+    }
+    let prior = nearest.ok_or("no target branch update before publication")?;
+    let target_commit = prior["after"]
+        .as_str()
+        .filter(|s| full_oid(s))
+        .ok_or("target branch was absent or invalid at publication")?;
+    let first = birth["after"].as_str().unwrap();
+    let compare = format!("repos/{repo}/compare/{target_commit}...{first}?per_page=1");
+    let comparison = crate::codec::json(&request(&[
+        "api".into(),
+        compare,
+        "--jq".into(),
+        "{base:.base_commit.sha,fork:.merge_base_commit.sha}".into(),
+    ])?)?;
+    if comparison["base"] != target_commit {
+        return Err("publication comparison base mismatch".into());
+    }
+    let fork_point = comparison["fork"]
+        .as_str()
+        .filter(|s| full_oid(s))
+        .ok_or("missing common ancestor at branch publication")?
+        .to_owned();
+    let publication = GithubBranchPublication {
+        repository: source_repo.into(),
+        target_repository: repo.into(),
+        source_ref: source_ref.clone(),
+        target_ref,
+        publication_activity: birth["id"].as_u64().unwrap(),
+        first_remote_commit: first.into(),
+        published_at: published_at.into(),
+        target_activity: prior["id"].as_u64().unwrap(),
+        target_commit: target_commit.into(),
+    };
+    Ok(WorktreeOrigin {
+        source_context_sha256: crate::codec::digest(&publication)?,
+        branch_ref: source_ref,
+        branch_started_at: published_at.into(),
+        source_head: first.into(),
+        fork_point,
+        run_kind: "integration".into(),
+        publication: Some(publication),
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn activity_time<'a>(row: &'a Value, branch: &str) -> Result<&'a str, String> {
+    if row["ref"] != format!("refs/heads/{branch}") || !row["id"].as_u64().is_some_and(|id| id > 0)
+    {
+        return Err("GitHub branch activity identity mismatch".into());
+    }
+    job_time(row, "timestamp").ok_or_else(|| "invalid branch activity timestamp".into())
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -599,13 +872,20 @@ impl OriginObservation {
         if self.origin.run_kind == "delivery" && inputs.integration_evidence.is_none() {
             return Err("delivery requires registered integration evidence".into());
         }
-        Ok(json!({
+        if self.origin.publication.is_some() != inputs.source.is_some() {
+            return Err("branch origin differs from the registered source".into());
+        }
+        let mut ctx = json!({
             "schema_version":2, "base":base, "candidate":candidate, "dev_tip":base,
             "branch_ref":self.origin.branch_ref, "fork_point":self.origin.fork_point,
             "branch_started_at":self.origin.branch_started_at, "observed_at":self.observed_at,
             "run_kind":self.origin.run_kind, "operation":"validate.delta",
             "retained_inputs":inputs.retained_inputs, "integration_evidence":inputs.integration_evidence
-        }))
+        });
+        if let Some(publication) = &self.origin.publication {
+            ctx["github_branch_publication"] = json!(publication);
+        }
+        Ok(ctx)
     }
 }
 

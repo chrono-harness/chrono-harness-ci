@@ -155,6 +155,12 @@ pub fn full_oid(value: &str) -> (valid: bool)
     (bytes.len() == 40 || bytes.len() == 64) && matches!(hex_content(bytes), Some(true))
 }
 
+pub fn published_branch_ids(before: &str, after: &str) -> (valid: bool)
+    ensures valid == (before@ == "0000000000000000000000000000000000000000"@ && object_id(after.spec_bytes()))
+{
+    <&str>::exec_eq(before, "0000000000000000000000000000000000000000") && full_oid(after)
+}
+
 pub fn valid_admission_range(base: &str, candidate: &str, observed_at: &str) -> (valid: bool)
     ensures valid == (object_id(base.spec_bytes()) && object_id(candidate.spec_bytes()) && observed_at@ != ""@),
 {

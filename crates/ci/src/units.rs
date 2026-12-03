@@ -90,6 +90,13 @@ pub const SCHEMA: &str = "chrono-github-units/v1";
 #[cfg(not(verus_keep_ghost))]
 pub const FULL_SCHEMA: &str = "chrono-github-units/v2";
 
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BranchSource {
+    GithubBranchPublication,
+}
+
 /// Locate the configured runner, including a file linked to the host's package manager.
 /// Parent directories are part of the host checkout and must be real directories.
 #[cfg(not(verus_keep_ghost))]
@@ -124,6 +131,9 @@ pub struct FullContexts {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeOriginInputs {
+    /// Explicit host selection for the origin of GitHub integration rounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<BranchSource>,
     pub retained_inputs: String,
     /// Fixed baseline mise HTTP recipe for direct executable inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
