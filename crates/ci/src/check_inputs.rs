@@ -334,11 +334,21 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             let zero_before = payload["before"].as_str().is_some_and(|oid| {
                 matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte == b'0')
             });
-            let configured_push = c.full_contexts.as_ref().is_some_and(|ctx| ctx.worktree_origin.is_some())
+            let configured_push = c
+                .full_contexts
+                .as_ref()
+                .is_some_and(|ctx| ctx.worktree_origin.is_some())
                 && payload["ref"].as_str().is_some_and(|reference| {
-                    w.push_baselines.iter().any(|rule| reference.starts_with(&rule.ref_prefix))
+                    w.push_baselines
+                        .iter()
+                        .any(|rule| reference.starts_with(&rule.ref_prefix))
                 });
-            if !standalone_event(&event, payload["created"] == true, zero_before, configured_push) {
+            if !standalone_event(
+                &event,
+                payload["created"] == true,
+                zero_before,
+                configured_push,
+            ) {
                 return Err("standalone checks require a manual request, branch creation, or configured development push".into());
             }
             units::generate(root, path, &c, true)?;
