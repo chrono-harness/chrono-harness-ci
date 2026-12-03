@@ -386,6 +386,68 @@ pub fn detector_upload_attempt(latest: &Value, jobs: &[&Value]) -> Result<u64, S
         _ => Err("carried detector execution has no unique original job".into()),
     }
 }
+/// Recover the submitted head without treating a squash commit as its own source.
+#[cfg(not(verus_keep_ghost))]
+pub fn landed_worktree_head(
+    parents: &[String],
+    base: &str,
+    after: &str,
+    repo: &str,
+    target: &str,
+    pull_pages: impl FnOnce(&str) -> Result<Value, String>,
+) -> Result<(String, Option<u64>), String> {
+    match parents {
+        [first, head] if first == base && full_oid(head) => Ok((head.clone(), None)),
+        [first] if first == base => {
+            let pages = pull_pages(&format!("repos/{repo}/commits/{after}/pulls?per_page=100"))?;
+            let pr = landed_pull(&pages, repo, target, after, None)?;
+            let head = pr["head"]["sha"].as_str().ok_or("missing landed PR head")?;
+            Ok((head.to_owned(), pr["number"].as_u64()))
+        }
+        [_] | [_, _] => Err("landed worktree origin parent range mismatch".into()),
+        _ => Err("landed worktree origin requires an identified merge".into()),
+    }
+}
+
+/// Read the unique merged pull attached by GitHub to this exact landed commit.
+#[cfg(not(verus_keep_ghost))]
+pub fn landed_pull<'a>(
+    pages: &'a Value,
+    repo: &str,
+    target: &str,
+    after: &str,
+    expected_head: Option<&str>,
+) -> Result<&'a Value, String> {
+    let mut selected = None;
+    for page in pages
+        .as_array()
+        .ok_or("delivery pull request inventory missing")?
+    {
+        for pr in page
+            .as_array()
+            .ok_or("invalid delivery pull request page")?
+        {
+            if pr["merge_commit_sha"] != after
+                || pr["base"]["repo"]["full_name"] != repo
+                || pr["base"]["ref"] != target
+                || !pr["merged_at"].is_string()
+                || expected_head.is_some_and(|head| pr["head"]["sha"] != head)
+            {
+                continue;
+            }
+            if !pr["head"]["sha"].as_str().is_some_and(full_oid)
+                || !pr["number"].as_u64().is_some_and(|n| n > 0)
+            {
+                return Err("invalid landed pull request identity".into());
+            }
+            if selected.replace(pr).is_some() {
+                return Err("delivery merge needs one matching merged pull request".into());
+            }
+        }
+    }
+    selected.ok_or_else(|| "delivery merge needs one matching merged pull request".into())
+}
+
 /// Portable branch facts produced by a checked local worktree. A CI attempt owns
 /// its endpoints, clock, retained files and integration evidence independently.
 /// Confirm the GitHub-managed PR head when Actions omits the associated PR list.

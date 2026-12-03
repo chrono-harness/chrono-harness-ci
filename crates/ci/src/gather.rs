@@ -514,6 +514,7 @@ impl Transport<'_> {
         config: &units::Config,
         target: &str,
         head: &str,
+        expected_pull: Option<u64>,
         directory: &str,
     ) -> Result<crate::full::WorktreeOrigin, String> {
         let workflow = config.run_workflow();
@@ -528,7 +529,7 @@ impl Transport<'_> {
         if list["total_count"].as_u64() != Some(runs.len() as u64) {
             return Err("incomplete native PR run inventory for worktree origin".into());
         }
-        let mut referenced_pull = None;
+        let mut referenced_pull = expected_pull;
         let mut successful = Vec::new();
         for run in runs.iter().filter(|run| {
             run["repository"]["full_name"] == repo
@@ -793,27 +794,7 @@ impl units::Config {
             &format!("repos/{repo}/commits/{after}/pulls?per_page=100"),
             true,
         )?;
-        let mut pulls = Vec::new();
-        for page in pages
-            .as_array()
-            .ok_or("delivery pull request inventory missing")?
-        {
-            pulls.extend(
-                page.as_array()
-                    .ok_or("invalid delivery pull request page")?
-                    .iter()
-                    .filter(|pr| {
-                        pr["merged_at"].is_string()
-                            && pr["merge_commit_sha"] == after
-                            && pr["head"]["sha"] == source.as_str()
-                            && pr["base"]["repo"]["full_name"] == repo
-                            && pr["base"]["ref"] == target
-                    }),
-            );
-        }
-        let [pr] = pulls.as_slice() else {
-            return Err("delivery merge needs one matching merged pull request".into());
-        };
+        let pr = crate::full::landed_pull(&pages, repo, target, after, Some(source))?;
         if pr["head"]["repo"]["full_name"] != repo || pr["head"]["ref"] != development {
             // A worktree delivery and its original receipt follow the ordinary detector.
             return Ok(None);
@@ -951,15 +932,17 @@ fn observe_worktree(
                 .and_then(|s| s.strip_prefix("refs/heads/"))
                 .ok_or("missing landed target branch")?;
             let parents = facts.parents(&detection.candidate)?;
-            let [first, source] = parents.as_slice() else {
-                return Err("landed worktree origin requires an identified merge".into());
-            };
-            if first != base || !crate::verified_literals::full_oid(source) {
-                return Err("landed worktree origin parent range mismatch".into());
-            }
+            let (head, pull) = crate::full::landed_worktree_head(
+                &parents,
+                base,
+                &detection.candidate,
+                repo,
+                target,
+                |endpoint| access.api(endpoint, true),
+            )?;
             let origin =
-                access.merged_origin(repo, c, target, source, &c.gather.download_directory)?;
-            (origin, source.clone(), None)
+                access.merged_origin(repo, c, target, &head, pull, &c.gather.download_directory)?;
+            (origin, head, None)
         }
         _ => return Err("unsupported event for automatic worktree origin".into()),
     };
