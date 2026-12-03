@@ -115,7 +115,6 @@ mod native {
     fn hosted_check_uses_pinned_component_actions_and_mise_recipes() {
         let source = deployed_ci_installer();
         for (command, variable) in [
-            ("chrono-ci", "CHRONO_CI_EXECUTABLE"),
             (
                 "chrono-host-bootstrap",
                 "CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE",
@@ -139,7 +138,7 @@ mod native {
             source.contains(r#""$RUNNER_TEMP"/chrono-component.*/"$tool") test -x "$executable""#)
         );
         assert!(source.contains(r#""$stage/mise.toml""#));
-        assert!(source.contains("verus|chrono-inputs|chrono-harness|chrono-judge-routes|chrono-judge-cost|chrono-judge-mixed|chrono-judge-workflow"));
+        assert!(source.contains("verus|chrono-ci|chrono-inputs|chrono-harness|chrono-judge-routes|chrono-judge-cost|chrono-judge-mixed|chrono-judge-workflow"));
         assert!(source.contains("?request="));
     }
 
