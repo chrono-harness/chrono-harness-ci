@@ -27,12 +27,12 @@ pub fn baseline_capture_scope(unit: &str, registered: bool) -> (scope: Option<&s
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{capture_collection, detector_manifest_path, registered_output};
-#[cfg(not(verus_keep_ghost))]
 pub use native::{
-    capture_detector, capture_unit, compose_collection, composition_source,
+    capture_collection, capture_detector, capture_unit, compose_collection, composition_source,
     detector_composition_source,
 };
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::{detector_manifest_path, registered_output};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use crate::{
@@ -405,17 +405,23 @@ mod native {
     }
 
     /// Capture this job's endpoint identities when transported unit pairs use another platform.
-    pub(crate) fn capture_collection(
+    pub fn capture_collection(
         root: &Path,
         c: &Config,
         context: &Value,
     ) -> Result<Original, String> {
         let output = registered_output(c).ok_or("native inputs not registered")?;
         capture_pair(root, c, Producer::Collection, context, output)?;
-        Ok(Original {
-            path: output.into(),
-            sha256: file_identity(&no_symlink_parents(root, output)?)?.0,
-        })
+        let pair =
+            fs::read(no_symlink_parents(root, output)?).map_err(|error| error.to_string())?;
+        let mut originals = crate::preparation::Originals::open(root, &c.collection.runner)?;
+        let retained = originals.retain(
+            &format!("{}preparation/", c.collection.artifact_directory),
+            "native-collection-inputs",
+            &pair,
+        )?;
+        originals.close()?;
+        Ok(retained)
     }
 
     fn capture_pair(
