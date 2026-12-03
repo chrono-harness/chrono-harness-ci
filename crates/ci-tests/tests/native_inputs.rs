@@ -445,8 +445,8 @@ mod native {
         }
         let old = json!({"schema_version":3});
         let expected = json!({"schema":"chrono-registry-selection/v1","path":ROOT,"platform":"linux-x86_64","config_path":CONFIG});
-        let pair = json!({"base":{"commit":BASE,"config_path":ROOT,"config_digest":digest(&serde_jcs::to_vec(&old).unwrap())},
-            "candidate":{"commit":CANDIDATE,"config_path":ROOT,"effective_config_path":CONFIG,"selection":expected,"config_digest":digest(&serde_jcs::to_vec(&cfg).unwrap())}});
+        let pair = json!({"base":{"commit":BASE,"config_path":ROOT,"config_digest":digest(&bytes(&old))},
+            "candidate":{"commit":CANDIDATE,"config_path":ROOT,"effective_config_path":CONFIG,"selection":expected,"config_digest":digest(&bytes(&cfg))}});
         let validate = |pair: &Value| {
             chrono_ci::full::verify_native_pair(
                 pair,
