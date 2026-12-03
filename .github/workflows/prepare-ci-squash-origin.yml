@@ -1,0 +1,56 @@
+name: Prepare CI 172 worktree evidence
+on:
+  push:
+    branches: [ci/172-prepare-worktree]
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: a6b5c8dece78185324654c43b8fe58df2531ac97
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.chrono-harness/ci/fixed-components
+      - name: Install the registered tools in the owner checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          /bin/sh .chrono-harness/ci/install.sh
+      - name: Start the integration worktree at the upstream development commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/.chrono-harness/bin:$PATH"
+          git fetch --no-tags origin refs/heads/integration/172-landed-squash-source
+          test "$(git rev-parse FETCH_HEAD)" = ea5ee4de8fbd13725c669234871da1cb92ce9ab7
+          chrono-worktree start --host-root "$PWD" --config .chrono-harness/worktree.json --kind integration --name 172-landed-squash-source --path "$RUNNER_TEMP/ci-172"
+          cd "$RUNNER_TEMP/ci-172"
+          test "$(git rev-parse HEAD)" = a6b5c8dece78185324654c43b8fe58df2531ac97
+          git merge --ff-only ea5ee4de8fbd13725c669234871da1cb92ce9ab7
+      - name: Capture and check the canonical local candidate on the registered macOS runner
+        shell: bash
+        env:
+          CHRONO_CHECK_SOURCE: local
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-172"
+          ./check.sh
+      - name: Export the native worktree origin
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-172"
+          .chrono-harness/bin/chrono-ci worktree-origin --context .chrono-harness/state/local/context.json | tee "$RUNNER_TEMP/ci-172-origin.txt"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: ci-172-origin
+          path: ${{ runner.temp }}/ci-172-origin.txt
+          if-no-files-found: error
+          retention-days: 1
