@@ -76,9 +76,9 @@ pub fn deployed_ci_installer() -> (source: &'static str) {
 }
 
 pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
-    ensures accepted == (digest@ == "2a33bdcd2133a0f9ebd76f471065d05abdf38355eedf2cfffe066e9ac6d86e5b"@),
+    ensures accepted == (digest@ == "d20309083de95a1459bef0ed8b56a53d092ddb85669fc006337cde2d167530af"@),
 {
-    *digest == "2a33bdcd2133a0f9ebd76f471065d05abdf38355eedf2cfffe066e9ac6d86e5b".to_string()
+    *digest == "d20309083de95a1459bef0ed8b56a53d092ddb85669fc006337cde2d167530af".to_string()
 }
 
 /// Both deployed files are inputs to this proof compilation and its native test.
@@ -115,6 +115,7 @@ mod native {
     fn hosted_check_uses_pinned_component_actions_and_mise_recipes() {
         let source = deployed_ci_installer();
         for (command, variable) in [
+            ("chrono-ci", "CHRONO_CI_EXECUTABLE"),
             (
                 "chrono-host-bootstrap",
                 "CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE",
@@ -138,7 +139,7 @@ mod native {
             source.contains(r#""$RUNNER_TEMP"/chrono-component.*/"$tool") test -x "$executable""#)
         );
         assert!(source.contains(r#""$stage/mise.toml""#));
-        assert!(source.contains("verus|chrono-ci|chrono-inputs|chrono-harness|chrono-judge-routes|chrono-judge-cost|chrono-judge-mixed|chrono-judge-workflow"));
+        assert!(source.contains("verus|chrono-inputs|chrono-harness|chrono-judge-routes|chrono-judge-cost|chrono-judge-mixed|chrono-judge-workflow"));
         assert!(source.contains("?request="));
     }
 

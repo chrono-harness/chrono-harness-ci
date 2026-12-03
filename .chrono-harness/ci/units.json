@@ -89,6 +89,7 @@
       "ci": ".chrono-harness/state/ci/full-context.json"
     },
     "worktree_origin": {
+      "baseline_tool_recipe": ".config/mise/conf.d/chrono-harness.toml",
       "promotions": {
         "main": "dev"
       },
