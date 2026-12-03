@@ -528,7 +528,7 @@ impl Transport<'_> {
             return Err("incomplete native PR run inventory for worktree origin".into());
         }
         let mut referenced_pull = None;
-        let mut source = None;
+        let mut successful = Vec::new();
         for run in runs.iter().filter(|run| {
             run["repository"]["full_name"] == repo
                 && run["path"] == workflow
@@ -538,32 +538,59 @@ impl Transport<'_> {
             let prs = run["pull_requests"]
                 .as_array()
                 .ok_or("PR run has no associations")?;
+            let mut matched = None;
             for pr in prs
                 .iter()
                 .filter(|pr| pr["base"]["ref"] == target && pr["head"]["sha"] == head)
             {
                 let number = pr["number"]
                     .as_u64()
-                    .filter(|number| *number > 0)
+                    .filter(|n| *n > 0)
                     .ok_or("missing PR number")?;
-                if referenced_pull
-                    .replace(number)
-                    .is_some_and(|previous| previous != number)
-                {
-                    return Err(
-                        "multiple pull requests claim the landed worktree head and target".into(),
-                    );
-                }
-                if run["status"] == "completed"
-                    && run["conclusion"] == "success"
-                    && source
-                        .is_none_or(|previous: &Value| run["id"].as_u64() > previous["id"].as_u64())
-                {
-                    source = Some(run);
-                }
+                record_pull_number(&mut referenced_pull, number)?;
+                matched = Some(number);
+            }
+            if (prs.is_empty() || matched.is_some())
+                && run["status"] == "completed"
+                && run["conclusion"] == "success"
+            {
+                successful.push((run, matched));
             }
         }
-        let source = source.ok_or("no successful PR check for the landed worktree source")?;
+        successful.sort_by_key(|(run, _)| std::cmp::Reverse(run["id"].as_u64()));
+        let mut selected = None;
+        for (source, association) in successful {
+            if association.is_some() && selected.is_some() {
+                continue;
+            }
+            let receipt = self.pull_origin_receipt(repo, head, source, directory)?;
+            if let Some(number) = association {
+                if receipt.pull_number != number || receipt.target_ref != target {
+                    return Err("worktree origin receipt disagrees with its native PR".into());
+                }
+            } else {
+                if receipt.target_ref != target {
+                    continue;
+                }
+                let reference = format!("pull/{}/head", receipt.pull_number);
+                let native = self.api(&format!("repos/{repo}/git/ref/{reference}"), false)?;
+                crate::full::verify_landed_pull_reference(receipt.pull_number, head, &native)?;
+            }
+            record_pull_number(&mut referenced_pull, receipt.pull_number)?;
+            if selected.is_none() {
+                selected = Some(receipt.origin);
+            }
+        }
+        selected.ok_or_else(|| "no successful PR check for the landed worktree source".into())
+    }
+
+    fn pull_origin_receipt(
+        &mut self,
+        repo: &str,
+        head: &str,
+        source: &Value,
+        directory: &str,
+    ) -> Result<PullOriginReceipt, String> {
         let run = source["id"]
             .as_u64()
             .filter(|id| *id > 0)
@@ -607,8 +634,7 @@ impl Transport<'_> {
             .map_err(|e| e.to_string())?,
         )?;
         if receipt.repository != repo
-            || receipt.target_ref != target
-            || Some(receipt.pull_number) != referenced_pull
+            || receipt.pull_number == 0
             || receipt.head != head
             || receipt.run != run
             || receipt.attempt != attempt
@@ -616,8 +642,19 @@ impl Transport<'_> {
         {
             return Err("worktree origin receipt disagrees with its native PR".into());
         }
-        Ok(receipt.origin)
+        Ok(receipt)
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn record_pull_number(previous: &mut Option<u64>, current: u64) -> Result<(), String> {
+    if previous
+        .replace(current)
+        .is_some_and(|number| number != current)
+    {
+        return Err("multiple pull requests claim the landed worktree head and target".into());
+    }
+    Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]

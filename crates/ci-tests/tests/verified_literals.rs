@@ -2086,6 +2086,26 @@ fn automatic_full_context_uses_the_event_source_branch_and_range() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn landed_source_requires_the_exact_native_pull_ref_and_commit() {
+    use chrono_ci::full::verify_landed_pull_reference;
+    use serde_json::json;
+
+    let head = "a".repeat(40);
+    let valid = json!({"ref":"refs/pull/17/head","object":{"type":"commit","sha":head}});
+    assert!(verify_landed_pull_reference(17, &head, &valid).is_ok());
+    assert!(verify_landed_pull_reference(18, &head, &valid).is_err());
+    assert!(verify_landed_pull_reference(17, &"b".repeat(40), &valid).is_err());
+    for value in [
+        json!({"ref":"refs/pull/17/merge","object":valid["object"]}),
+        json!({"ref":"refs/pull/17/head","object":{"type":"tag","sha":head}}),
+        json!({}),
+    ] {
+        assert!(verify_landed_pull_reference(17, &head, &value).is_err());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn portable_worktree_origin_preserves_birth_and_rebinds_runner_inputs() {
     use chrono_ci::full::{OriginObservation, WorktreeOrigin};
     use chrono_ci::units::NativeOriginInputs;
