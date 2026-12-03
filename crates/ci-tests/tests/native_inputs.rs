@@ -213,6 +213,19 @@ mod native {
                     manifest["sources"][0]["artifacts"][PAIR]["sha256"],
                     digest(b"unit pair")
                 );
+                if script == "compose-jobs" {
+                    assert_eq!(manifest["collection_job"], "aggregate");
+                    assert_eq!(
+                        manifest["sources"][0]["unit_job"],
+                        json!({"unit":"ci","job":"unit_ci"})
+                    );
+                    assert_eq!(
+                        manifest["sources"][1]["unit_job"],
+                        json!({"unit":"consumer","job":"unit_consumer"})
+                    );
+                } else {
+                    assert!(manifest.get("collection_job").is_none());
+                }
                 if script == "compose-failure" {
                     (exit, stdout, stderr) =
                         (2, b"", b"E_COMPOSE_ORIGINAL: missing original blob\n");
@@ -262,7 +275,8 @@ mod native {
         "collection":".chrono-harness/state/collection/full.json","units":{"ci":".chrono-harness/state/ci/full.json"}});
         config["job_gating"]["detector"]["evidence_directory"] = json!(DETECTOR);
         let config = serde_json::from_value(config).unwrap();
-        let context = json!({"base": BASE, "candidate": CANDIDATE});
+        let context =
+            json!({"base": BASE, "candidate": CANDIDATE, "native_run": {"job":"aggregate"}});
         let path = root.join(PAIR);
         if case.starts_with("detector") {
             let original = capture_detector(Path::new("."), &config, &context);
@@ -336,7 +350,22 @@ mod native {
                 .unwrap_err()
                 .contains("no original sources")
         );
-        let result = compose_collection(&root, &config, &context, vec![source]);
+        let sources = if matches!(case, "compose-jobs" | "compose-missing-job") {
+            let mut first = source.clone();
+            first["unit_job"] = json!({"unit":"ci","job":"unit_ci"});
+            let mut second = source;
+            if case == "compose-jobs" {
+                second["unit_job"] = json!({"unit":"consumer","job":"unit_consumer"});
+            }
+            vec![first, second]
+        } else {
+            vec![source]
+        };
+        let result = compose_collection(&root, &config, &context, sources);
+        if case == "compose-missing-job" {
+            assert!(result.unwrap_err().contains("requires all source jobs"));
+            return;
+        }
         if case == "compose-failure" {
             assert!(
                 result
@@ -390,6 +419,8 @@ mod native {
                     "detector-install-mismatch",
                     "compose",
                     "compose-failure",
+                    "compose-jobs",
+                    "compose-missing-job",
                 ] {
                     let root = tempfile::tempdir().unwrap();
                     let path = root.path().join(".chrono-harness/bin");

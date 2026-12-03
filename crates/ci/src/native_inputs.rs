@@ -548,11 +548,29 @@ mod native {
         let inputs = commands.program("chrono-inputs")?;
         let manifest = format!("{}native-input-sources.json", commands.evidence);
         let receipt = format!("{}native-input-composition.json", commands.evidence);
+        let mut document = json!({"schema":"chrono-input-composition/v1","sources":sources});
+        if sources.len() > 1 {
+            let job = context["native_run"]["job"]
+                .as_str()
+                .filter(|job| !job.is_empty())
+                .ok_or("E_NATIVE_INPUTS: collection job identity missing")?;
+            if sources
+                .iter()
+                .any(|source| source.get("unit_job").is_none())
+            {
+                return Err(
+                    "E_NATIVE_INPUTS: multi-unit composition requires all source jobs".into(),
+                );
+            }
+            document["collection_job"] = json!(job);
+        } else if let Some(source) = document["sources"][0].as_object_mut() {
+            // A sole unit or detector already supplies an unambiguous endpoint environment.
+            source.remove("unit_job");
+        }
         write_file(
             root,
             &manifest,
-            &serde_json::to_vec(&json!({"schema":"chrono-input-composition/v1","sources":sources}))
-                .map_err(|e| e.to_string())?,
+            &serde_json::to_vec(&document).map_err(|e| e.to_string())?,
         )?;
         output_parent(root, output)?;
         commands.run(
