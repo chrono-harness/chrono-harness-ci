@@ -1,4 +1,4 @@
-_commit: v0.1.67
+_commit: v0.1.71
 _src_path: gh:chrono-harness/chrono-harness-copier
 check_landed_dependencies: false
 dependabot_auto_merge: true
@@ -81,9 +81,11 @@ features:
 - verus
 generate_check: false
 github_templates: true
+language: zh-CN
 local_check_retention: false
 manage_roadmap: true
 native_check_keep_seconds: 0
+portable_guides: false
 project_guide: ''
 publisher_workflow: Release chrono-ci
 release_plan: {}
@@ -94,3 +96,4 @@ strict_host_adapters:
     verus_macro_crate: verus_builtin_macros
 tool_install_channels: pinned
 tool_versions: {}
+

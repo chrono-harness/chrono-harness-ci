@@ -76,9 +76,9 @@ pub fn deployed_ci_installer() -> (source: &'static str) {
 }
 
 pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
-    ensures accepted == (digest@ == "dc72e63072c61954a0391b65d7b4ba19f229827a429a43bb7feca174b2367ce3"@),
+    ensures accepted == (digest@ == "d20309083de95a1459bef0ed8b56a53d092ddb85669fc006337cde2d167530af"@),
 {
-    *digest == "dc72e63072c61954a0391b65d7b4ba19f229827a429a43bb7feca174b2367ce3".to_string()
+    *digest == "d20309083de95a1459bef0ed8b56a53d092ddb85669fc006337cde2d167530af".to_string()
 }
 
 /// Both deployed files are inputs to this proof compilation and its native test.
@@ -88,9 +88,9 @@ pub fn deployed_roadmap() -> (&'static str, &'static str) {
 
 /// The native caller hashes the actual UTF-8 bytes embedded above.
 pub fn roadmap_matches(script: &String, workflow: &String) -> (accepted: bool)
-    ensures accepted == (script@ == "86e97ab0ed63be36d37d32e7d164da4e226c6f616685ad4ce1dd75f814095f8a"@ && workflow@ == "afaa050dd66dc4a451154e3871b1eed237e8bcbd3913ea3bb86bb56e2944a06b"@),
+    ensures accepted == (script@ == "e658d175ae45dd926038baeea0431ed0795d752c79d3413c1fd03dc0e9703ed0"@ && workflow@ == "afaa050dd66dc4a451154e3871b1eed237e8bcbd3913ea3bb86bb56e2944a06b"@),
 {
-    *script == "86e97ab0ed63be36d37d32e7d164da4e226c6f616685ad4ce1dd75f814095f8a".to_string() && *workflow == "afaa050dd66dc4a451154e3871b1eed237e8bcbd3913ea3bb86bb56e2944a06b".to_string()
+    *script == "e658d175ae45dd926038baeea0431ed0795d752c79d3413c1fd03dc0e9703ed0".to_string() && *workflow == "afaa050dd66dc4a451154e3871b1eed237e8bcbd3913ea3bb86bb56e2944a06b".to_string()
 }
 }
 
