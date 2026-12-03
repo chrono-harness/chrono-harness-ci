@@ -550,12 +550,36 @@ impl WorktreeOrigin {
     }
 }
 
+/// These values are observed by the original PR detector before its run completes.
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionRange {
+    pub base: String,
+    pub candidate: String,
+    pub observed_at: String,
+}
+
+/// Only the landed detector can bind the prior detector's range to a successful PR run.
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullAdmission {
+    pub range: AdmissionRange,
+    pub pull_number: u64,
+    pub head: String,
+    pub target_ref: String,
+    pub run: u64,
+    pub attempt: u64,
+}
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OriginObservation {
     pub origin: WorktreeOrigin,
     pub observed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_admission: Option<PullAdmission>,
 }
 
 #[cfg(not(verus_keep_ghost))]

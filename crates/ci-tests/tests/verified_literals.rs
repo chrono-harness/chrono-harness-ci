@@ -2219,6 +2219,7 @@ fn portable_worktree_origin_preserves_birth_and_rebinds_runner_inputs() {
     let obs = OriginObservation {
         origin,
         observed_at: "2026-12-02T12:13:14Z".into(),
+        pull_admission: None,
     };
     let inputs = NativeOriginInputs {
         baseline_tool_recipe: None,
@@ -2235,6 +2236,34 @@ fn portable_worktree_origin_preserves_birth_and_rebinds_runner_inputs() {
     assert_eq!(round["branch_started_at"], context["branch_started_at"]);
     assert_eq!(round["retained_inputs"], inputs.retained_inputs);
     assert_eq!(round["observed_at"], obs.observed_at);
+    let mut landed = obs.clone();
+    let range = chrono_ci::full::AdmissionRange {
+        base: fork.clone(),
+        candidate: source.clone(),
+        observed_at: "2026-12-02T11:01:00Z".into(),
+    };
+    landed.pull_admission = Some(chrono_ci::full::PullAdmission {
+        range,
+        pull_number: 17,
+        head: source.clone(),
+        target_ref: "dev".into(),
+        run: 89,
+        attempt: 2,
+    });
+    let wire = serde_json::to_value(&landed).unwrap();
+    assert_eq!(wire["pull_admission"]["range"]["base"], fork);
+    assert_eq!(wire["pull_admission"]["attempt"], 2);
+    assert_eq!(landed.context(&base, &merge, &inputs).unwrap(), round);
+    assert_eq!(
+        serde_json::from_value::<OriginObservation>(wire).unwrap(),
+        landed
+    );
+    assert!(
+        serde_json::to_value(&obs)
+            .unwrap()
+            .get("pull_admission")
+            .is_none()
+    );
     let mut delivery = obs;
     delivery.origin.run_kind = "delivery".into();
     assert!(delivery.context(&base, &merge, &inputs).is_err());

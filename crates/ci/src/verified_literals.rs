@@ -155,6 +155,12 @@ pub fn full_oid(value: &str) -> (valid: bool)
     (bytes.len() == 40 || bytes.len() == 64) && matches!(hex_content(bytes), Some(true))
 }
 
+pub fn valid_admission_range(base: &str, candidate: &str, observed_at: &str) -> (valid: bool)
+    ensures valid == (object_id(base.spec_bytes()) && object_id(candidate.spec_bytes()) && observed_at@.len() > 0),
+{
+    full_oid(base) && full_oid(candidate) && !<&str>::exec_eq(observed_at, "")
+}
+
 pub open spec fn optional_text_is(value: Option<&str>, expected: &str) -> bool {
     match value { Some(value) => value@ == expected@, None => false }
 }
