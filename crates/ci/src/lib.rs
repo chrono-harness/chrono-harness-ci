@@ -463,9 +463,14 @@ fn render_header(
     read_actions: bool,
     marker: &str,
 ) -> String {
+    let permissions = if read_actions {
+        "  actions: read\n"
+    } else {
+        ""
+    };
     if c.workflow_call_only {
         return format!(
-            "{marker}name: {}\non:\n  workflow_call:\npermissions:\n  contents: read\n",
+            "{marker}name: {}\non:\n  workflow_call:\npermissions:\n  contents: read\n{permissions}",
             scalar(&c.name)
         );
     }
@@ -488,11 +493,6 @@ fn render_header(
         default: false
         type: boolean
 "#
-    };
-    let permissions = if read_actions {
-        "  actions: read\n"
-    } else {
-        ""
     };
     format!(
         r#"{marker}name: {name}

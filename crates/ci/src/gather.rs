@@ -511,11 +511,12 @@ impl Transport<'_> {
     fn merged_origin(
         &mut self,
         repo: &str,
-        workflow: &str,
+        config: &units::Config,
         target: &str,
         head: &str,
         directory: &str,
     ) -> Result<crate::full::WorktreeOrigin, String> {
+        let workflow = config.run_workflow();
         let name = workflow.rsplit('/').next().ok_or("missing workflow name")?;
         let endpoint = format!(
             "repos/{repo}/actions/workflows/{name}/runs?event=pull_request&head_sha={head}&per_page=100"
@@ -563,7 +564,7 @@ impl Transport<'_> {
             if association.is_some() && selected.is_some() {
                 continue;
             }
-            let receipt = self.pull_origin_receipt(repo, head, source, directory)?;
+            let receipt = self.pull_origin_receipt(repo, head, source, directory, config)?;
             if let Some(number) = association {
                 if receipt.pull_number != number || receipt.target_ref != target {
                     return Err("worktree origin receipt disagrees with its native PR".into());
@@ -590,6 +591,7 @@ impl Transport<'_> {
         head: &str,
         source: &Value,
         directory: &str,
+        config: &units::Config,
     ) -> Result<PullOriginReceipt, String> {
         let run = source["id"]
             .as_u64()
@@ -603,7 +605,14 @@ impl Transport<'_> {
             &format!("repos/{repo}/actions/runs/{run}/jobs?filter=all&per_page=100"),
             true,
         )?;
-        let detector = checked_detector(&job_rows(&jobs)?, run, head, 1, parent_attempt)?;
+        let detector = checked_detector(
+            &job_rows(&jobs)?,
+            &config.run_job_name("Detect registered DELTA"),
+            run,
+            head,
+            1,
+            parent_attempt,
+        )?;
         let attempt = detector["run_attempt"]
             .as_u64()
             .ok_or("missing original detector attempt")?;
@@ -755,13 +764,8 @@ fn observe_worktree(
             if first != base || !crate::verified_literals::full_oid(source) {
                 return Err("landed worktree origin parent range mismatch".into());
             }
-            let origin = access.merged_origin(
-                repo,
-                &c.collection.workflow_path,
-                target,
-                source,
-                &c.gather.download_directory,
-            )?;
+            let origin =
+                access.merged_origin(repo, c, target, source, &c.gather.download_directory)?;
             (origin, source.clone(), None)
         }
         _ => return Err("unsupported event for automatic worktree origin".into()),
@@ -791,7 +795,7 @@ fn parent_run(
         || run["run_attempt"] != attempt
         || run["head_sha"] != d.event_head
         || run["event"] != d.event
-        || run["path"] != c.collection.workflow_path
+        || run["path"] != c.run_workflow()
         || run["repository"]["full_name"] != repository
     {
         return Err("parent run/repository/event/source/attempt mismatch".into());
@@ -811,15 +815,13 @@ fn job_rows(pages: &Value) -> Result<Vec<&Value>, String> {
 #[cfg(not(verus_keep_ghost))]
 fn checked_detector<'a>(
     jobs: &[&'a Value],
+    name: &str,
     run: u64,
     head: &str,
     earliest: u64,
     parent_attempt: u64,
 ) -> Result<&'a Value, String> {
-    let detector: Vec<_> = jobs
-        .iter()
-        .filter(|j| j["name"] == "Detect registered DELTA")
-        .collect();
+    let detector: Vec<_> = jobs.iter().filter(|j| j["name"] == name).collect();
     let attempts: Vec<_> = detector.iter().map(|j| j["run_attempt"].as_u64()).collect();
     let latest = match latest_attempt(&attempts) {
         LatestAttempt::Missing => return Err("detector API execution missing".into()),
@@ -904,6 +906,7 @@ fn parent_units(
     let jobs = job_rows(&pages)?;
     checked_detector(
         &jobs,
+        &c.run_job_name("Detect registered DELTA"),
         d.run_id,
         &d.event_head,
         d.run_attempt,
@@ -918,10 +921,8 @@ fn parent_units(
         }
         // Independent job retries keep successful prerequisites' original attempts.
         // Choose the last actual execution inside this exact parent run, never another run.
-        let relevant: Vec<_> = jobs
-            .iter()
-            .filter(|job| job["name"] == workflow.name)
-            .collect();
+        let job_name = c.run_job_name(&workflow.name);
+        let relevant: Vec<_> = jobs.iter().filter(|job| job["name"] == job_name).collect();
         let mut attempts = Vec::with_capacity(relevant.len());
         for job in &relevant {
             let attempt = job["run_attempt"].as_u64();

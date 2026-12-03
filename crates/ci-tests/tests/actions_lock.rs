@@ -87,7 +87,7 @@ mod projection {
         let ordinary = chrono_ci::render(&config.collection, SOURCE).unwrap();
         let mut json = serde_json::to_value(config).unwrap();
         json["collection"]["workflow_call_only"] = true.into();
-        let reusable: Config = serde_json::from_value(json).unwrap();
+        let reusable: Config = serde_json::from_value(json.clone()).unwrap();
         let rendered = chrono_ci::render(&reusable.collection, SOURCE).unwrap();
         let (header, jobs) = rendered.split_once("jobs:\n").unwrap();
         assert!(header.contains("on:\n  workflow_call:\npermissions:\n  contents: read\n"));
@@ -99,6 +99,29 @@ mod projection {
                 .unwrap_err()
                 .contains("workflow_call_only")
         );
+        json["reusable_caller"] = serde_json::json!({
+            "workflow": ".github/workflows/verify-files.yml", "job": "files"
+        });
+        let caller: Config = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(caller.run_workflow(), ".github/workflows/verify-files.yml");
+        assert_eq!(
+            caller.run_job_name("Detect registered DELTA"),
+            "files / Detect registered DELTA"
+        );
+        assert_eq!(host(false).run_job_name("Copier"), "Copier");
+        let nested = render(&caller, SOURCE).unwrap();
+        let direct = render(&host(false), SOURCE).unwrap();
+        let (header, jobs) = nested[WORKFLOW].split_once("jobs:\n").unwrap();
+        assert!(
+            header.contains(
+                "on:\n  workflow_call:\npermissions:\n  contents: read\n  actions: read\n"
+            )
+        );
+        assert!(!header.contains("  push:") && !header.contains("  pull_request:"));
+        assert_eq!(jobs, direct[WORKFLOW].split_once("jobs:\n").unwrap().1);
+        json["collection"]["workflow_call_only"] = false.into();
+        let direct_with_caller: Config = serde_json::from_value(json).unwrap();
+        assert!(render(&direct_with_caller, SOURCE).is_err());
     }
 
     #[test]
