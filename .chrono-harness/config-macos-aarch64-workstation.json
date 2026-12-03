@@ -1073,7 +1073,7 @@
       },
       {
         "id": "worktree-participation",
-        "consumer": "operation:worktree.check",
+        "consumer": "operation:validate.delta",
         "kind": "runtime-input",
         "inputs": [
           "tool:chrono-worktree",

@@ -2318,47 +2318,32 @@
     {
       "kind": "runtime-input",
       "from": "tool:chrono-worktree",
-      "to": "operation:worktree.check"
+      "to": "operation:validate.delta"
     },
     {
       "kind": "runtime-input",
       "from": "input:chrono-worktree",
-      "to": "operation:worktree.check"
+      "to": "operation:validate.delta"
     },
     {
       "kind": "runtime-input",
       "from": "tool:chrono-diagnostics",
-      "to": "operation:worktree.check"
+      "to": "operation:validate.delta"
     },
     {
       "kind": "runtime-input",
       "from": "input:chrono-diagnostics",
-      "to": "operation:worktree.check"
-    },
-    {
-      "kind": "runtime-input",
-      "from": "tool:git",
-      "to": "operation:worktree.check"
-    },
-    {
-      "kind": "runtime-input",
-      "from": "input:git-executable",
-      "to": "operation:worktree.check"
-    },
-    {
-      "kind": "runtime-input",
-      "from": "environment:PATH",
-      "to": "operation:worktree.check"
+      "to": "operation:validate.delta"
     },
     {
       "kind": "runtime-input",
       "from": "environment:HOME",
-      "to": "operation:worktree.check"
+      "to": "operation:validate.delta"
     },
     {
       "kind": "runtime-input",
       "from": "environment:SSH_AUTH_SOCK",
-      "to": "operation:worktree.check"
+      "to": "operation:validate.delta"
     },
     {
       "kind": "runtime-input",
