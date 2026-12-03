@@ -881,7 +881,7 @@ fn aggregate_reads_detector_output_and_unit_results_in_order() {
     use serde_json::json;
 
     let config: Config =
-        serde_json::from_str(include_str!("../../../.chrono-harness/ci/units.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
     let mut detection: Detection = serde_json::from_value(json!({
         "schema": "chrono-ci-detection/v1", "repository": "owner/repo", "run_id": 1,
         "run_attempt": 1, "event": "push", "event_sha256": "", "workflow_source_revision": "",

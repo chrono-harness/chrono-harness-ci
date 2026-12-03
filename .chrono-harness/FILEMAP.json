@@ -801,6 +801,22 @@
       }
     },
     {
+      "path": "crates/ci-tests/tests/fixtures/github-units-v1.json",
+      "owner": "ci-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:ci-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": "crates/ci-tests/tests/fixtures/mock_diagnostics.rs",
       "owner": "ci-tests",
       "surface": "test",
