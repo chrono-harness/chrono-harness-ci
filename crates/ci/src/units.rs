@@ -125,6 +125,9 @@ pub struct FullContexts {
 #[serde(deny_unknown_fields)]
 pub struct NativeOriginInputs {
     pub retained_inputs: String,
+    /// Fixed baseline mise HTTP recipe for direct executable inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_tool_recipe: Option<String>,
     pub integration_evidence: Option<String>,
     /// Stable target -> development source for verified repository promotions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -369,6 +372,9 @@ pub fn validate(c: &Config) -> Result<(), String> {
         {
             if let Some(origin) = &contexts.worktree_origin {
                 artifact_path(&origin.retained_inputs)?;
+                if let Some(recipe) = &origin.baseline_tool_recipe {
+                    crate::files::relative_path(recipe)?;
+                }
                 for (target, source) in &origin.promotions {
                     let literal = |branch: &str| {
                         !branch.starts_with('-')

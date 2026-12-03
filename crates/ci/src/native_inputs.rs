@@ -275,24 +275,126 @@ mod native {
         args
     }
 
-    // In the writable baseline checkout reuse the current bootstrap's explicit
-    // installed entry points. The capture owner checks if these bytes satisfy the
-    // fixed historical declarations and rejects missing or changed inputs.
-    fn install_current_links(root: &Path, base: &Path, cfg: &Value) -> Result<(), String> {
-        for tool in cfg["tools"]
+    fn installed_pin<'a>(cfg: &'a Value, program: &str) -> Option<&'a str> {
+        cfg["environment"]["inputs"]
+            .as_array()?
+            .iter()
+            .find(|input| input["location"] == program && input["presence"] == "present")?["sha256"]
+            .as_str()
+    }
+
+    // Read only the declared raw HTTP asset from the fixed checkout. The host recipe
+    // is data: none of its tasks, plugins, environment or historical tools execute.
+    fn baseline_asset(recipe: &Path, name: &str, digest: &str) -> Result<String, String> {
+        let text = fs::read_to_string(recipe).map_err(|e| format!("{}: {e}", recipe.display()))?;
+        let recipe: toml::Table = toml::from_str(&text).map_err(|e| e.to_string())?;
+        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => "linux-x64",
+            ("linux", "aarch64") => "linux-arm64",
+            ("macos", "aarch64") => "macos-arm64",
+            (os, arch) => return Err(format!("unsupported mise platform {os}/{arch}")),
+        };
+        let tool = recipe
+            .get("tools")
+            .and_then(|tools| tools.get(format!("http:{name}")))
+            .filter(|tool| tool.get("bin").and_then(toml::Value::as_str) == Some(name))
+            .ok_or_else(|| format!("missing raw HTTP recipe for {name}"))?;
+        let asset = tool
+            .get("platforms")
+            .and_then(|v| v.get(platform))
+            .ok_or_else(|| format!("missing {platform} recipe"))?;
+        let pin = asset
+            .get("checksum")
+            .and_then(toml::Value::as_str)
+            .and_then(|v| v.strip_prefix("sha256:"));
+        if !crate::codec::is_digest(digest) || pin != Some(digest) {
+            return Err(format!(
+                "recipe checksum differs from registered input {digest}"
+            ));
+        }
+        asset
+            .get("url")
+            .and_then(toml::Value::as_str)
+            .filter(|v| v.starts_with("https://") && !v.chars().any(char::is_control))
+            .map(str::to_owned)
+            .ok_or_else(|| "missing HTTPS asset URL".into())
+    }
+
+    fn download_baseline_tool(
+        commands: &Commands<'_>,
+        base: &Path,
+        recipe: &str,
+        directory: &Path,
+        name: &str,
+        digest: &str,
+    ) -> Result<PathBuf, String> {
+        let url = baseline_asset(&no_symlink_parents(base, recipe)?, name, digest)?;
+        let asset = directory.join(digest);
+        // Only files verified during this capture can already occupy this private directory.
+        if !asset.exists() {
+            let output = asset.to_str().ok_or("non-UTF8 baseline tool path")?;
+            commands.run(
+                commands.root,
+                &commands.program("curl")?,
+                &[
+                    "--disable",
+                    "--globoff",
+                    "--fail",
+                    "--silent",
+                    "--show-error",
+                    "--location",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--output",
+                    output,
+                    "--",
+                    &url,
+                ],
+                &format!("fetch-base-tool-{digest}"),
+            )?;
+        }
+        if file_identity(&asset)?.0 != digest {
+            return Err(format!("downloaded bytes differ from {digest}"));
+        }
+        Ok(asset)
+    }
+
+    fn install_baseline_links(
+        commands: &Commands<'_>,
+        base: &Path,
+        baseline: &Value,
+        candidate: &Value,
+        recipe: Option<&str>,
+        downloads: &Path,
+    ) -> Result<(), String> {
+        for tool in baseline["tools"]
             .as_array()
             .ok_or("native input tools missing")?
         {
             let program = tool["program"]
                 .as_str()
                 .ok_or("native input tool program missing")?;
-            if program.starts_with(".chrono-harness/bin/") {
-                let installed = units::installed_runner_path(root, program)?;
-                if installed.is_file() {
-                    output_parent(base, program)?;
-                    std::os::unix::fs::symlink(installed, base.join(program))
-                        .map_err(|e| format!("bind current installation {program}: {e}"))?;
+            let Some(name) = program.strip_prefix(".chrono-harness/bin/") else {
+                continue;
+            };
+            let mut installed = units::installed_runner_path(commands.root, program)?;
+            let present = installed.is_file();
+            if let (Some(recipe), Some(pin)) = (recipe, installed_pin(baseline, program)) {
+                let pin_changed = Some(pin) != installed_pin(candidate, program);
+                if !present || (pin_changed && file_identity(&installed)?.0 != pin) {
+                    installed =
+                        download_baseline_tool(commands, base, recipe, downloads, name, pin)
+                            .map_err(|e| {
+                                format!("E_NATIVE_INPUTS: baseline tool {program}: {e}")
+                            })?;
                 }
+            }
+            if installed.is_file() {
+                output_parent(base, program)?;
+                std::os::unix::fs::symlink(installed, base.join(program))
+                    .map_err(|e| format!("bind baseline input {program}: {e}"))?;
             }
         }
         Ok(())
@@ -508,11 +610,18 @@ mod native {
             ],
             "checkout-base-inputs",
         )?;
-        install_current_links(root, &base_root, &cfg)?;
         let baseline = Session::selected_config_at(&base_root, &commands.runner, profile)?;
         for key in credentials(&base_root, &commands.runner, &baseline)? {
             commands.env.remove(&key);
         }
+        let recipe = c
+            .full_contexts
+            .as_ref()
+            .and_then(|full| full.worktree_origin.as_ref())
+            .and_then(|origin| origin.baseline_tool_recipe.as_deref());
+        let downloads = scratch.join("tool-inputs");
+        fs::create_dir(&downloads).map_err(|e| e.to_string())?;
+        install_baseline_links(&commands, &base_root, &baseline, &cfg, recipe, &downloads)?;
         let base_scope = if let Some(unit) = unit {
             Capture::Unit(super::baseline_capture_scope(
                 unit,
@@ -569,6 +678,7 @@ mod native {
             &["worktree", "remove", "--force", checkout],
             "release-base-checkout",
         )?;
+        fs::remove_dir_all(downloads).map_err(|e| e.to_string())?;
         fs::remove_dir(scratch).map_err(|e| e.to_string())?;
         file_identity(&no_symlink_parents(root, output)?)?;
         Ok(())
