@@ -1301,14 +1301,14 @@ fn inner(
                     ));
                 }
                 let report: Value = decode(raw.as_bytes())?;
-                sources.push(
-                    super::native_inputs::composition_source(
-                        pair_path,
-                        &report,
-                        &input["artifacts"],
-                    )
-                    .map_err(|error| format!("unit {unit}: {error}"))?,
-                );
+                let mut source = super::native_inputs::composition_source(
+                    pair_path,
+                    &report,
+                    &input["artifacts"],
+                )
+                .map_err(|error| format!("unit {unit}: {error}"))?;
+                source["unit_job"] = json!({"unit": unit, "job": native.job});
+                sources.push(source);
             }
         }
         if input["artifacts"].is_null() {
