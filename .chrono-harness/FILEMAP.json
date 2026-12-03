@@ -1497,31 +1497,6 @@
       }
     },
     {
-      "path": "crates/ci/src/gather.rs",
-      "owner": "ci",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:ci-tests"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "crates/ci/src/verified_download.rs",
-            "operation": "verify.ci-downloads"
-          },
-          {
-            "path": "crates/ci-tests/tests/verified_download.rs",
-            "operation": "verify.ci-downloads-tests"
-          }
-        ]
-      }
-    },
-    {
       "path": "crates/ci/src/gating.rs",
       "owner": "ci",
       "surface": "product",
