@@ -2133,3 +2133,72 @@ fn portable_worktree_origin_preserves_birth_and_rebinds_runner_inputs() {
     delivery.origin.run_kind = "delivery".into();
     assert!(delivery.context(&base, &merge, &inputs).is_err());
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn local_tree_matches_git_without_staging_or_writing_candidate_objects() {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+        process::Command,
+    };
+    for format in ["sha1", "sha256"] {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        git(&["init", "-q", &format!("--object-format={format}")]);
+        let query = |fmt: &str| run_stdin_command(repo, &["worktree-tree", fmt], "");
+        let empty = query(format);
+        assert!(
+            empty.status.success(),
+            "{}",
+            String::from_utf8_lossy(&empty.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(empty.stdout).unwrap().trim_end(),
+            String::from_utf8(git(&["write-tree"])).unwrap().trim_end()
+        );
+        fs::write(repo.join(".gitignore"), "ignored\n").unwrap();
+        fs::write(repo.join("gone"), "old").unwrap();
+        fs::write(repo.join("regular"), "base").unwrap();
+        git(&["add", "."]);
+        fs::remove_file(repo.join("gone")).unwrap();
+        fs::write(repo.join("regular"), "dirty").unwrap();
+        fs::set_permissions(repo.join("regular"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(repo.join("ignored"), "ignored").unwrap();
+        fs::create_dir_all(repo.join("a/nested")).unwrap();
+        fs::write(repo.join("a/nested/new"), b"\0abc\n").unwrap();
+        fs::write(repo.join("a.file"), "sorts before directory a/").unwrap();
+        symlink("a/nested/new", repo.join("a0")).unwrap();
+        let index = fs::read(repo.join(".git/index")).unwrap();
+        let objects = git(&["count-objects", "-v"]);
+        let refs = git(&["for-each-ref"]);
+        let actual = query(format);
+        assert!(
+            actual.status.success(),
+            "{}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
+        assert_eq!(git(&["count-objects", "-v"]), objects);
+        assert_eq!(git(&["for-each-ref"]), refs);
+        git(&["add", "-A"]);
+        assert_eq!(
+            String::from_utf8(actual.stdout).unwrap().trim_end(),
+            String::from_utf8(git(&["write-tree"])).unwrap().trim_end()
+        );
+        assert_eq!(query("unknown").status.code(), Some(2));
+    }
+}

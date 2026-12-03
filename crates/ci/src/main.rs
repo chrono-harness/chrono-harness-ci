@@ -70,6 +70,7 @@ fn work(
                         "sibling-files"
                             | "source-tool-route"
                             | "worktree-paths"
+                            | "worktree-tree"
                             | "isolate-required-job"
                             | "isolate-detected-job"
                             | "isolate-selected-job"
