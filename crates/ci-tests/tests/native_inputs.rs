@@ -387,6 +387,69 @@ mod native {
         }
     }
 
+    fn cross_platform_judges() {
+        use chrono_ci::full::verify_unit_judges;
+        const ROOT: &str = ".chrono-harness/config.json";
+        const CONFIG: &str = ".chrono-harness/linux.json";
+        const JUDGES: &str = ".chrono-harness/linux-judges.json";
+        let ids = [
+            "registration",
+            "filemap",
+            "routes",
+            "projects",
+            "cost",
+            "mixed",
+            "workflow",
+        ];
+        let pins =
+            |platform: &str| {
+                json!(ids.map(
+                    |id| json!({"id":id,"sha256":digest(format!("{platform}/{id}").as_bytes())})
+                ))
+            };
+        let linux = pins("linux");
+        let mac = pins("mac");
+        let git = digest(b"linux-git");
+        let selector = json!({"schema":"chrono-git-configs/v2","platforms":{
+            "linux-x86_64":{"program":"/usr/bin/git","configurations":[{"sha256":git,"path":CONFIG}]}
+        }});
+        let cfg = json!({"registries":{"judges":JUDGES}});
+        let bytes = |v: &Value| serde_json::to_vec(v).unwrap();
+        let ctx = json!({"git_facts":{"selection":{"schema":"chrono-git-config-selection/v1",
+            "platform":"linux-x86_64","path":ROOT,"sha256":digest(&bytes(&selector)),"config_path":CONFIG},
+            "binding":{"program":"/usr/bin/git","sha256":git},"config_path":CONFIG,"config_sha256":digest(&bytes(&cfg))},
+            "executables":{"judges":linux,"judge_sha256":digest(&bytes(&linux))}});
+        let check = |context: &Value, collection: &Value, config_path: &str, registry: &Value| {
+            verify_unit_judges(config_path, ROOT, context, collection, |path| match path {
+                ROOT => Ok(bytes(&selector)),
+                CONFIG => Ok(bytes(&cfg)),
+                JUDGES => Ok(bytes(&json!({"judges":registry}))),
+                _ => Err(format!("unregistered candidate blob {path}")),
+            })
+        };
+        check(&ctx, &mac, CONFIG, &linux).unwrap();
+        assert!(check(&ctx, &mac, ".chrono-harness/workstation.json", &linux).is_err());
+        assert!(check(&ctx, &mac, CONFIG, &mac).is_err());
+        for (pointer, replacement) in [
+            ("/git_facts/selection/platform", json!("macos-aarch64")),
+            ("/git_facts/selection/sha256", json!(git)),
+            ("/git_facts/binding/sha256", json!(digest(b"wrong git"))),
+            ("/git_facts/binding/program", json!("/other/git")),
+            ("/git_facts/config_sha256", json!(git)),
+            ("/executables/judges/0/sha256", mac[0]["sha256"].clone()),
+            ("/executables/judge_sha256", json!(git)),
+        ] {
+            let mut bad = ctx.clone();
+            *bad.pointer_mut(pointer).unwrap() = replacement;
+            assert!(check(&bad, &mac, CONFIG, &linux).is_err(), "{pointer}");
+        }
+        let mut duplicate = linux.clone();
+        duplicate.as_array_mut().unwrap().push(linux[0].clone());
+        assert!(check(&ctx, &duplicate, CONFIG, &linux).is_err());
+        assert!(check(&ctx, &json!([]), CONFIG, &linux).is_err());
+        assert!(check(&ctx, &mac, CONFIG, &duplicate).is_err());
+    }
+
     pub fn run() {
         let args: Vec<String> = env::args().skip(1).collect();
         match args.first().map(String::as_str) {
@@ -409,6 +472,7 @@ mod native {
             },
             Some("case") => run_case(&args[1]),
             None => {
+                cross_platform_judges();
                 let executable = env::current_exe().unwrap();
                 for case in [
                     "migration",

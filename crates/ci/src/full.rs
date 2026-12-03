@@ -479,6 +479,101 @@ pub fn automatic_context(
     Ok(ctx)
 }
 
+/// Read a cross-platform unit's judge pins from the same fixed candidate as its native run.
+#[cfg(not(verus_keep_ghost))]
+pub fn verify_unit_judges(
+    config_path: &str,
+    selector_path: &str,
+    unit_context: &Value,
+    collection: &Value,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    let facts = &unit_context["git_facts"];
+    let selection = &facts["selection"];
+    let selector_bytes = read(selector_path)?;
+    let selector: Value = decode(&selector_bytes)?;
+    let platform = selection["platform"]
+        .as_str()
+        .ok_or("unit selection lacks platform")?;
+    let platform_row = &selector["platforms"][platform];
+    let binding = &facts["binding"];
+    let expected_git = binding["sha256"]
+        .as_str()
+        .filter(|v| crate::codec::is_digest(v))
+        .ok_or("unit Git executable digest missing")?;
+    let chosen = platform_row["configurations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["path"] == config_path && row["sha256"] == expected_git)
+        .count();
+    if selector["schema"] != "chrono-git-configs/v2"
+        || selection["schema"] != "chrono-git-config-selection/v1"
+        || selection["path"] != selector_path
+        || selection["sha256"] != sha256(&selector_bytes)
+        || selection["config_path"] != config_path
+        || facts["config_path"] != config_path
+        || binding["program"].as_str().is_none()
+        || binding["program"] != platform_row["program"]
+        || chosen != 1
+    {
+        return Err("native unit selection differs from its registered judge_config".into());
+    }
+    let config_bytes = read(config_path)?;
+    if facts["config_sha256"] != sha256(&config_bytes) {
+        return Err("native unit configuration digest differs from its fixed candidate".into());
+    }
+    let config: Value = decode(&config_bytes)?;
+    let judges_path = config["registries"]["judges"]
+        .as_str()
+        .ok_or("unit judges registry")?;
+    relative_path(judges_path)?;
+    let registry: Value = decode(&read(judges_path)?)?;
+    let pins = judge_pins(&registry["judges"])?;
+    let observed = &unit_context["executables"];
+    if observed["judges"] != pins || observed["judge_sha256"] != crate::codec::digest(&pins)? {
+        return Err("native unit judge pins differ from its fixed platform registry".into());
+    }
+    judge_pins(collection)?;
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn judge_pins(raw: &Value) -> Result<Value, String> {
+    let bindings = raw
+        .as_array()
+        .ok_or("full judge bindings must be an array")?;
+    let ids: std::collections::BTreeSet<_> = bindings
+        .iter()
+        .map(|binding| binding["id"].as_str().ok_or("full judge ID"))
+        .collect::<Result<_, _>>()?;
+    if ids.len() != bindings.len()
+        || ids
+            != [
+                "registration",
+                "filemap",
+                "routes",
+                "projects",
+                "cost",
+                "mixed",
+                "workflow",
+            ]
+            .into_iter()
+            .collect()
+    {
+        return Err("full provider requires all seven judge bindings".into());
+    }
+    let mut pins = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        let sha = binding["sha256"]
+            .as_str()
+            .filter(|v| crate::codec::is_digest(v))
+            .ok_or("full judge digest")?;
+        pins.push(json!({"id":binding["id"],"sha256":sha}));
+    }
+    Ok(Value::Array(pins))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn executable_pins(root: &Path, config: &str, runner: &str) -> Result<Value, String> {
     let cfg = crate::runtime_session::Session::selected_config(root, runner, config)?;
@@ -491,32 +586,9 @@ pub(crate) fn executable_pins(root: &Path, config: &str, runner: &str) -> Result
     let program = crate::units::installed_runner_path(root, runner)?;
     let mut session = crate::runtime_session::Session::open(root, &program, "judge-evidence-v1")?;
     session.call::<()>(json!({"operation":"validate-schedule","bindings":raw}))?;
-    let bindings = raw
-        .as_array()
-        .ok_or("full judge bindings must be an array")?;
-    let ids: std::collections::BTreeSet<_> = bindings
-        .iter()
-        .map(|binding| binding["id"].as_str().ok_or("full judge ID"))
-        .collect::<Result<_, _>>()?;
-    if ids
-        != [
-            "registration",
-            "filemap",
-            "routes",
-            "projects",
-            "cost",
-            "mixed",
-            "workflow",
-        ]
-        .into_iter()
-        .collect()
-    {
-        return Err("full provider requires all seven judge bindings".into());
-    }
-    let mut pins = Vec::with_capacity(bindings.len());
-    for binding in bindings {
+    let pins = judge_pins(raw)?;
+    for binding in raw.as_array().unwrap() {
         session.call::<String>(json!({"operation":"bound-judge-path","binding":binding}))?;
-        pins.push(json!({"id":binding["id"],"sha256":binding["sha256"]}));
     }
     session.close()?;
     Ok(

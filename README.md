@@ -24,6 +24,8 @@
 
 完整判官宿主可在 `full_contexts.worktree_origin` 登记 `retained_inputs` 和交付时使用的 `integration_evidence` 路径，同时在 `job_gating.detector.evidence_directory` 登记上传目录。在带有实际本地工作树上下文的分支上，`chrono-ci worktree-origin --context .chrono-harness/state/local/context.json` 输出可放到 PR 正文首行的来源记录。它保留工作树分支、起点、出生时间、角色和来源摘要。各 GitHub 作业从本次 detector 取得统一观察时间，读取自己登记的输入路径。普通合并推送从原 PR 检查的 detector 产物恢复来源。两父关系不符、产物已过期或来源冲突时，报错和 GitHub 命令回执写在 detector 的上传目录。
 
+当原生单元与汇总作业运行在不同平台时，在 `units.<单元>.judge_config` 填写该单元在候选提交中登记的宿主配置路径。汇总使用同一候选提交的 Git 选择表、该配置和判官登记，核对单元实际使用的七个可执行文件及其摘要。各单元与汇总仍须使用同一份治理上下文。省略该字段时，单元的七项摘要须与汇总完全一致。
+
 原生单元的 `check --unit` 用当前安装的 `chrono-inputs` 对固定候选执行带单元的 `capture`，在独立检出的固定基线采集原件，再用 `pair` 写入登记路径。基线已登记同名单元时沿用其范围。首次迁移没有同名单元时采集基线自身的声明。若当前安装无法满足基线的摘要或其他声明，采集返回原错误。首迁移的两个提交均须包含可读取的输入配置。用同一份登记引导安装当前工具，基线临时检出仅用于读取。
 
 启用 `retained_inputs` 后，零单元 DELTA 由 detector 对实际检出的两个固定端点分别执行 `chrono-inputs capture-delta`。所需文件由登记判官针对整个 DELTA 计算。detector 在已有 `evidence_directory` 中发布 pair、原件映射、每个摘要对应的一份 blob 和原命令回执。检测输出固定映射的路径、摘要及实际生产 attempt。引导须提供支持 `capture-delta` 的固定 `chrono-inputs` 和支持 `collection-inputs-v1` 投影的登记判官。detector 的检出须包含固定配置和采集所需的工作区文件。若当前安装不能满足基线声明，采集保留原错误。工具安装不同的端点可能需要各自保留的原件。

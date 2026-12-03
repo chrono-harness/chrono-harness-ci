@@ -1282,10 +1282,24 @@ fn inner(
             "runner_sha256":unit_context["executables"]["runner_sha256"],"judge_sha256":unit_context["executables"]["judge_sha256"],
             "artifacts":{"source_directory":w.artifact_directory,"directory":format!("{destination}/")}});
         if c.schema == units::FULL_SCHEMA {
+            let collection_pins = &context["executables"]["judges"];
+            let unit_pins = &unit_context["executables"]["judges"];
             if unit_context["full_context"]["semantic_digest"]
                 != context["full_context"]["semantic_digest"]
-                || unit_context["executables"]["judges"] != context["executables"]["judges"]
             {
+                return Err("full unit context differs from collection".into());
+            }
+            if let Some(config_path) = &w.judge_config {
+                let facts = super::event_git::EventGit::new(root, &c.collection, candidate)?;
+                crate::full::verify_unit_judges(
+                    config_path,
+                    &c.collection.check_config,
+                    &unit_context,
+                    collection_pins,
+                    |path| facts.blob(candidate, path),
+                )?;
+                facts.close()?;
+            } else if unit_pins != collection_pins {
                 return Err("full unit context/seven-judge binding differs from collection".into());
             }
             if let Some(pair_path) = retained_inputs {
