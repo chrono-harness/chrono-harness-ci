@@ -1432,6 +1432,50 @@ fn check_result_partition_compares_complete_disjoint_sets_including_empty_groups
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn read_changed_paths_preserves_manifest_records() {
+    use serde_json::{Value, json};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("changes");
+    let run = || run_stdin_command(root.path(), &["read-changed-paths", "changes"], "");
+    let read = || {
+        let output = run();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(read(), Value::Null);
+    std::fs::write(&path, b"").unwrap();
+    assert_eq!(read(), json!([]));
+    std::fs::write(&path, "文/件\0a\nb\0文/件\0").unwrap();
+    assert_eq!(read(), json!(["文/件", "a\nb", "文/件"]));
+    for bytes in [
+        b"x".as_slice(),
+        b"x\0\0",
+        b"\0",
+        b"./x\0",
+        b"x/../y\0",
+        b"/x\0",
+        b"x/\0",
+        b"x//y\0",
+        &[0xff, 0],
+    ] {
+        std::fs::write(&path, bytes).unwrap();
+        let result = run();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+    }
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let result = run();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn named_path_unit_uses_shared_includes_and_its_own_exclusions() {
     use serde_json::json;
     let root = tempfile::tempdir().unwrap();
