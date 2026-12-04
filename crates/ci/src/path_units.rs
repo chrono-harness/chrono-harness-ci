@@ -6,6 +6,16 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn valid_changed_component(part: &[u8]) -> (valid: bool)
+    ensures valid == (part@.len() > 0
+        && !(part@.len() == 1 && part@[0] == 46)
+        && !(part@.len() == 2 && part@[0] == 46 && part@[1] == 46)),
+{
+    !part.is_empty()
+        && !(part.len() == 1 && part[0] == 46)
+        && !(part.len() == 2 && part[0] == 46 && part[1] == 46)
+}
+
 pub fn selects_path(matches: &[(bool, bool)]) -> (hit: bool)
     ensures hit == (exists|i: int| 0 <= i < matches.len()
         && #[trigger] matches@[i].0 && !matches@[i].1),
@@ -171,13 +181,22 @@ mod native {
         )
         .map_err(|e| e.to_string())?;
         let paths: Vec<_> = list.split('\0').collect();
-        if paths
-            .iter()
-            .any(|path| path.split('/').any(|part| matches!(part, "" | "." | "..")))
-        {
+        if paths.iter().any(|path| {
+            !path
+                .split('/')
+                .all(|part| super::valid_changed_component(part.as_bytes()))
+        }) {
             return Err("invalid relative changed path".into());
         }
         Ok(paths)
+    }
+
+    pub(super) fn read_manifest(manifest: &str) -> Result<String, String> {
+        match std::fs::read(manifest) {
+            Ok(bytes) => serde_json::to_string(&changed_paths(&bytes)?).map_err(|e| e.to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("null".into()),
+            Err(error) => Err(format!("{manifest}: {error}")),
+        }
     }
 
     pub(super) fn select(unit: Option<&str>, manifest: &str) -> Result<String, String> {
@@ -216,6 +235,8 @@ pub(crate) use native::PathScope;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     match args {
+        [op, manifest] if op == "read-changed-paths" => native::read_manifest(manifest),
+        [op, ..] if op == "read-changed-paths" => Err("usage: read-changed-paths CHANGED_PATHS".into()),
         [op, unit, manifest] if op == "select-path-unit" => native::select(Some(unit), manifest),
         [op, manifest] if op == "select-path-units" => native::select(None, manifest),
         _ => Err("usage: select-path-unit UNIT CHANGED_PATHS or select-path-units CHANGED_PATHS (read pattern lines as JSON on stdin)".into()),

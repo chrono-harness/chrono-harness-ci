@@ -1054,7 +1054,7 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("select-path-unit" | "select-path-units")
+        Some("select-path-unit" | "select-path-units" | "read-changed-paths")
     ) {
         return path_units::dispatch(args);
     }
