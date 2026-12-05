@@ -84,6 +84,7 @@
       "title": "为 PR 和推送固定实际检查端点",
       "behavior": "scoped provider v4 从明确的 facts_config 取候选 Git 绑定并先核政策字节及检出身份。PR 固定同次运行 workflow merge commit 及第一父作为候选和基线，校验恰有两个父且第二父是事件 head。普通 push 固定 before/after，显式 push_baselines 可对匹配 integration 分支固定观察的目标基线。",
       "acceptance": [
+        "可复用独立作业检出原 workflow_dispatch 事件指定的 candidate；父工作流运行 ref 可与它不同。普通自动事件按各自的事件提交检出。",
         "各 job 使用 detector 给定的相同端点。PR 第二父错误、畸形探测或对象类型不符时保留原错误并停止。",
         "只在精确探测确认缺少所需 commit 时 fetch，fetch 后再次核 commit；准备失败保留原进程回执，成功 context 携带 git_facts。",
         "自动完整检查的 base、dev_tip 和 candidate 必须与事件端点相符。普通 PR 的 branch_ref 必须来自该事件的 head.ref。落地推送的 ref 表示目标分支。",

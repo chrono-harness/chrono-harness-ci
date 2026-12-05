@@ -365,12 +365,6 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
         )
     };
     let mut body = body.replacen(old_if, &condition, 1);
-    // The parent has automatic events only, so no manual candidate input exists.
-    body = body.replacen(
-        "          ref: ${{ inputs.candidate || github.sha }}\n",
-        "          ref: ${{ github.sha }}\n",
-        1,
-    );
     let extra = if unit.is_none() {
         "          CHRONO_CI_NEEDS: ${{ toJSON(needs) }}\n"
     } else {
