@@ -85,6 +85,19 @@ mod projection {
         assert!(standalone.contains(&format!("&& ({event})")));
         assert!(standalone.contains("ref: ${{ inputs.candidate || github.sha }}"));
         assert!(standalone.contains("'.chrono-harness/bin/chrono-harness' 'check'\n"));
+        let mut reusable = config.clone();
+        reusable.collection.workflow_call_only = true;
+        reusable.reusable_caller = Some(chrono_ci::units::ReusableCaller {
+            workflow: ".github/workflows/verify-files.yml".into(),
+            job: "files".into(),
+        });
+        let called = render(&reusable, SOURCE).unwrap();
+        let (automatic, called_standalone) =
+            called[WORKFLOW].split_once("  standalone:\n").unwrap();
+        let manual_candidate =
+            "github.event_name == 'workflow_dispatch' && github.event.inputs.candidate";
+        assert!(called_standalone.contains(manual_candidate));
+        assert!(!automatic.contains(manual_candidate));
         config.full_contexts.as_mut().unwrap().worktree_origin =
             Some(chrono_ci::units::NativeOriginInputs {
                 source: None,
@@ -301,7 +314,13 @@ mod projection {
         assert!(header.contains("on:\n  workflow_call:\npermissions:\n  contents: read\n"));
         assert!(!header.contains("  push:") && !header.contains("  pull_request:"));
         assert!(!header.contains("workflow_dispatch:"));
-        assert_eq!(jobs, ordinary.split_once("jobs:\n").unwrap().1);
+        assert_eq!(
+            jobs,
+            ordinary.split_once("jobs:\n").unwrap().1.replace(
+                "inputs.candidate || github.sha",
+                "github.event_name == 'workflow_dispatch' && github.event.inputs.candidate || github.sha"
+            )
+        );
         assert!(
             render(&reusable, SOURCE)
                 .unwrap_err()

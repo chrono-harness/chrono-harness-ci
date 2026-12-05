@@ -559,6 +559,13 @@ fn render_job(
     } else {
         String::new()
     };
+    let checkout_ref = if scope.is_some() {
+        "github.sha"
+    } else if c.workflow_call_only {
+        "github.event_name == 'workflow_dispatch' && github.event.inputs.candidate || github.sha"
+    } else {
+        "inputs.candidate || github.sha"
+    };
     let rendered = format!(
         r#"{job_name}    if: ${{{{ github.event.deleted != true }}}}
     runs-on: {runs_on}
@@ -567,7 +574,7 @@ fn render_job(
       - name: Check out exact candidate
         uses: {checkout}
         with:
-          ref: ${{{{ inputs.candidate || github.sha }}}}
+          ref: ${{{{ {checkout_ref} }}}}
           fetch-depth: 0
           persist-credentials: true
       - name: Bootstrap registered tools
