@@ -190,6 +190,9 @@ pub struct Config {
         deserialize_with = "super::string_present"
     )]
     pub standalone_profile: Option<String>,
+    /// Compare a generated GitHub root with the checked commit of its source template.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generated_template_baseline: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_cache: Option<super::cache::Config>,
     pub job_gating: super::gating::Config,
@@ -311,7 +314,7 @@ impl Config {
     }
 
     pub(crate) fn standalone_detection_output(&self) -> Option<&'static str> {
-        if self.initial_publication().is_some() {
+        if self.generated_template_baseline || self.initial_publication().is_some() {
             Some("standalone")
         } else {
             self.has_promotions().then_some("promotion")
@@ -388,6 +391,9 @@ impl Config {
 
 #[cfg(not(verus_keep_ghost))]
 pub fn validate(c: &Config) -> Result<(), String> {
+    if c.generated_template_baseline && c.standalone_profile.is_none() {
+        return Err("generated template comparison requires a standalone profile".into());
+    }
     if let Some(path) = &c.standalone_profile {
         relative_path(path)?;
         if c.schema != FULL_SCHEMA

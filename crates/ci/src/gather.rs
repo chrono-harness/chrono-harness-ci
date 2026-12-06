@@ -877,6 +877,265 @@ pub(crate) fn first_publication(
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(crate) fn generated_template(
+    root: &Path,
+    config: &units::Config,
+    repo: &str,
+    event: &Value,
+    candidate: &str,
+    facts: &crate::event_git::EventGit,
+) -> Result<Option<Value>, String> {
+    let mut access = Transport::new(root, &config.collection.runner, &config.gather)?;
+    let result = (|| {
+        let tree = crate::event_git::git_text(
+            root,
+            &["rev-parse", "--verify", &format!("{candidate}^{{tree}}")],
+        )?;
+        let Some(proof) =
+            config.generated_template_source(repo, event, candidate, tree.trim(), |args| {
+                access.run(args)
+            })?
+        else {
+            return Ok(None);
+        };
+        let base = proof["source_commit"]
+            .as_str()
+            .ok_or("missing template commit")?;
+        let source = proof["source_repository"]
+            .as_str()
+            .ok_or("missing template repository")?;
+        if !facts.available(base)? {
+            crate::event_git::git_text(
+                root,
+                &[
+                    "fetch",
+                    "--no-write-fetch-head",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--depth=1",
+                    &format!("https://github.com/{source}.git"),
+                    base,
+                ],
+            )?;
+        }
+        facts.require_commit(base)?;
+        let fetched = crate::event_git::git_text(
+            root,
+            &["rev-parse", "--verify", &format!("{base}^{{tree}}")],
+        )?;
+        if fetched.trim() != tree.trim() {
+            return Err("fetched template tree differs from the generated root".into());
+        }
+        Ok(Some(proof))
+    })();
+    let report = json!({"repository":repo, "candidate":candidate, "source":result.as_ref().ok(),
+        "error":result.as_ref().err(), "commands":access.observations});
+    let path = format!(
+        "{}generated-template.json",
+        config.collection.artifact_directory
+    );
+    let saved = write_file(
+        root,
+        &path,
+        &serde_json::to_vec(&report).map_err(|e| e.to_string())?,
+    );
+    let closed = access.storage.close();
+    match (result, saved.and(closed)) {
+        (Err(error), Err(retention)) => Err(format!("{error}; template evidence: {retention}")),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Ok(source), Ok(())) => Ok(source),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl units::Config {
+    /// Resolve only a checked source tree from the generating repository recorded by GitHub.
+    pub fn generated_template_source(
+        &self,
+        repository: &str,
+        event: &Value,
+        candidate: &str,
+        tree: &str,
+        mut request: impl FnMut(&[String]) -> Result<Vec<u8>, String>,
+    ) -> Result<Option<Value>, String> {
+        let id = event["repository"]["id"]
+            .as_u64()
+            .filter(|id| *id > 0)
+            .ok_or("missing destination repository ID")?;
+        let branch = event["repository"]["default_branch"]
+            .as_str()
+            .ok_or("missing destination default branch")?;
+        if !self.generated_template_baseline
+            || event["ref"] != format!("refs/heads/{branch}")
+            || event["repository"]["full_name"] != repository
+            || event["created"] != true
+            || event["deleted"] != false
+            || event["after"] != candidate
+            || !crate::verified_literals::published_branch_ids(
+                event["before"].as_str().unwrap_or_default(),
+                candidate,
+            )
+        {
+            return Ok(None);
+        }
+        let destination =
+            crate::codec::json(&request(&["api".into(), format!("repositories/{id}")])?)?;
+        if destination["id"] != id
+            || destination["full_name"] != repository
+            || destination["default_branch"] != branch
+        {
+            return Err("destination repository differs from branch creation".into());
+        }
+        let template = &destination["template_repository"];
+        if template.is_null() {
+            return Ok(None);
+        }
+        let source_id = template["id"]
+            .as_u64()
+            .filter(|i| *i > 0 && *i != id)
+            .ok_or("invalid generating repository ID")?;
+        let source = template["full_name"]
+            .as_str()
+            .ok_or("missing generating repository name")?;
+        if !source.split_once('/').is_some_and(|(owner, name)| {
+            units::valid_id(owner)
+                && units::valid_id(name)
+                && owner != "."
+                && owner != ".."
+                && name != "."
+                && name != ".."
+        }) {
+            return Err("invalid generating repository name".into());
+        }
+        let source_branch = template["default_branch"]
+            .as_str()
+            .ok_or("missing template default branch")?;
+        let created = crate::full::job_time(&destination, "created_at")
+            .ok_or("invalid destination creation time")?;
+        let workflow = self.run_workflow();
+        let workflow_file = workflow.rsplit('/').next().ok_or("missing workflow file")?;
+        let mut birth_request = crate::full::activity(repository, branch, None);
+        birth_request.extend([
+            "-f".into(),
+            "activity_type=branch_creation".into(),
+            "-f".into(),
+            "per_page=2".into(),
+        ]);
+        let births = crate::codec::json(&request(&birth_request)?)?;
+        let [birth] = births
+            .as_array()
+            .ok_or("missing destination branch history")?
+            .as_slice()
+        else {
+            return Ok(None);
+        };
+        let published = crate::full::activity_time(birth, branch)?;
+        if birth["activity_type"] != "branch_creation"
+            || birth["before"] != event["before"]
+            || birth["after"] != candidate
+            || published < created
+        {
+            return Ok(None);
+        }
+        let Some(tip) = crate::full::branch_tip_before(
+            source,
+            source_branch,
+            created,
+            published,
+            &mut request,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(sha) = tip["after"]
+            .as_str()
+            .filter(|s| crate::verified_literals::full_oid(s))
+        else {
+            return Ok(None);
+        };
+        let runs = crate::codec::json(&request(&[
+            "api".into(),
+            "--method".into(),
+            "GET".into(),
+            format!("repositories/{source_id}/actions/workflows/{workflow_file}/runs"),
+            "-f".into(),
+            "event=push".into(),
+            "-f".into(),
+            format!("branch={source_branch}"),
+            "-f".into(),
+            format!("head_sha={sha}"),
+            "-f".into(),
+            "per_page=1".into(),
+        ])?)?;
+        let rows = runs["workflow_runs"]
+            .as_array()
+            .ok_or("missing template workflow runs")?;
+        let [run] = rows.as_slice() else {
+            return Ok(None);
+        };
+        let run_id = run["id"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or("missing template run identity")?;
+        let attempt = run["run_attempt"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or("missing template attempt")?;
+        if run["repository"]["id"] != source_id
+            || run["head_repository"]["id"] != source_id
+            || run["event"] != "push"
+            || run["head_branch"] != source_branch
+            || run["path"] != workflow
+            || run["status"] != "completed"
+            || run["conclusion"] != "success"
+            || run["head_commit"]["id"] != sha
+            || run["head_sha"] != sha
+            || run["head_commit"]["tree_id"] != tree
+        {
+            return Ok(None);
+        }
+        let jobs = crate::codec::json(&request(&[
+            "api".into(),
+            format!(
+                "repositories/{source_id}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
+            ),
+            "--paginate".into(),
+            "--slurp".into(),
+        ])?)?;
+        let jobs = job_rows(&jobs)?;
+        let Ok(job) = checked_job(
+            &jobs,
+            &self.run_job_name(&self.collection.name),
+            run_id,
+            sha,
+            attempt,
+            attempt,
+        ) else {
+            return Ok(None);
+        };
+        let steps = job["steps"]
+            .as_array()
+            .ok_or("missing source check steps")?;
+        let mut checks = steps
+            .iter()
+            .filter(|step| step["name"] == "Canonical harness check");
+        if !checks
+            .next()
+            .is_some_and(|step| step["conclusion"] == "success" && step["status"] == "completed")
+            || checks.next().is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            json!({"repository_id":id, "created_at":created, "source_repository_id":source_id,
+            "source_repository":source, "source_branch":source_branch,"source_commit":sha,"tree":tree,
+            "workflow":workflow,"run":run_id,"attempt":attempt,"job":job["id"],
+            "publication":birth["id"],"source_activity":tip["id"]}),
+        ))
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn promotion(
     root: &Path,
     config: &units::Config,

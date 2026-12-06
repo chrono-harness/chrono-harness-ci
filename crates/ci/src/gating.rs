@@ -591,6 +591,14 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
         let mut w = c.collection.clone();
         w.check_config = c.standalone_profile.clone().unwrap();
         let body = super::render_job(&w, path, None, "chrono-standalone", false, None)?;
+        let body = if c.generated_template_baseline {
+            body.replace(
+                "          CHRONO_CHECK_SOURCE: ci\n",
+                "          CHRONO_CHECK_SOURCE: ci\n          GH_TOKEN: ${{ github.token }}\n",
+            )
+        } else {
+            body
+        };
         let body = install_components(g, "aggregate", body)?;
         let condition =
             format!("    if: ${{{{ github.event.deleted != true && ({standalone_event}) }}}}\n");
