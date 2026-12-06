@@ -51,6 +51,208 @@ mod projection {
     }
 
     #[test]
+    fn first_publication_requires_the_two_original_activities_and_registered_identities() {
+        use chrono_ci::units::{InitialPublication, NativeOriginInputs};
+        use serde_json::{Value, json};
+
+        let mut config = host(false);
+        let repo = "topics/example";
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let reference = "refs/heads/main";
+        let policy = InitialPublication {
+            registration_path: None,
+            owner_id: 5,
+            template_id: 8,
+            actor_id: 13,
+        };
+        config.collection.branch_creation_base_ref = reference.into();
+        config.full_contexts = Some(chrono_ci::units::FullContexts {
+            collection: "collection.json".into(),
+            units: Default::default(),
+            worktree_origin: Some(NativeOriginInputs {
+                source: None,
+                retained_inputs: "inputs.json".into(),
+                baseline_tool_recipe: None,
+                integration_evidence: None,
+                initial_publication: Some(policy.clone()),
+                promotions: Default::default(),
+            }),
+        });
+        let event = json!({"repository":{"id":21,"full_name":repo,"owner":{"id":5},"default_branch":"main"},"sender":{"id":13},
+            "ref":reference,"before":base,"after":head,"created":false,"deleted":false,"forced":false});
+        assert_eq!(
+            config.initial_publication_event("push", &event, repo),
+            Some(&policy)
+        );
+        assert!(
+            config
+                .initial_publication_event("pull_request", &event, repo)
+                .is_none()
+        );
+        for (path, bad) in [
+            ("/created", json!(true)),
+            ("/deleted", json!(true)),
+            ("/forced", json!(true)),
+            ("/repository/owner/id", json!(6)),
+            ("/sender/id", json!(14)),
+            ("/repository/id", Value::Null),
+            ("/repository/full_name", json!("elsewhere/example")),
+            ("/ref", json!("refs/heads/feature/example")),
+        ] {
+            let mut different = event.clone();
+            *different.pointer_mut(path).unwrap() = bad;
+            assert!(
+                config
+                    .initial_publication_event("push", &different, repo)
+                    .is_none(),
+                "{path}"
+            );
+        }
+
+        let metadata =
+            json!({"id":21,"owner":{"id":5},"template_repository":{"id":8},"full_name":repo});
+        let activities = json!([
+            {"activity_type":"branch_creation","ref":reference,"actor":{"id":13},"id":101,"before":"0".repeat(40),"after":base},
+            {"activity_type":"push","ref":reference,"actor":{"id":13},"id":102,"before":base,"after":head}]);
+        let root = json!({"sha":base,"parents":[]});
+        let commands = vec![
+            vec!["api".to_owned(), format!("repos/{repo}")],
+            [
+                "api",
+                "--method",
+                "GET",
+                "repos/topics/example/activity",
+                "-f",
+                "ref=refs/heads/main",
+                "-f",
+                "direction=asc",
+                "-f",
+                "per_page=2",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            vec!["api".to_owned(), format!("repos/{repo}/git/commits/{base}")],
+        ];
+        let resolve = |replies: Vec<Value>| {
+            let mut calls = commands.iter().zip(replies);
+            let verdict = policy.resolve(
+                repo,
+                &event,
+                &base,
+                &head,
+                || panic!("first publication has no registration lookup"),
+                |args| {
+                    let (expected, response) = calls.next().expect("unexpected transport call");
+                    assert_eq!(args, expected);
+                    Ok(serde_json::to_vec(&response).unwrap())
+                },
+            );
+            assert!(calls.next().is_none());
+            verdict
+        };
+        let accepted = resolve(vec![metadata.clone(), activities.clone(), root.clone()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted["creation_activity"], 101);
+        assert_eq!(accepted["publication_activity"], 102);
+        for (path, bad) in [
+            ("/template_repository/id", json!(9)),
+            ("/owner/id", json!(6)),
+            ("/id", json!(55)),
+        ] {
+            let mut other = metadata.clone();
+            *other.pointer_mut(path).unwrap() = bad;
+            assert_eq!(resolve(vec![other]).unwrap(), None, "{path}");
+        }
+        for (path, bad) in [
+            ("/0/activity_type", json!("push")),
+            ("/0/before", json!(head)),
+            ("/0/actor/id", json!(14)),
+            ("/1/actor/id", json!(14)),
+            ("/1/activity_type", json!("pr_merge")),
+            ("/1/ref", json!("refs/heads/other")),
+            ("/1/after", json!("d".repeat(40))),
+            ("/1/before", json!(head)),
+        ] {
+            let mut other = activities.clone();
+            *other.pointer_mut(path).unwrap() = bad;
+            assert_eq!(
+                resolve(vec![metadata.clone(), other]).unwrap(),
+                None,
+                "{path}"
+            );
+        }
+        let mut not_root = root.clone();
+        not_root["parents"] = json!([{"sha":"d".repeat(40)}]);
+        assert!(resolve(vec![metadata.clone(), activities.clone(), not_root]).is_err());
+        let registry = "lean/targets.json";
+        let next = "f".repeat(40);
+        let registration = json!({"activity_type":"push","ref":reference,"actor":{"id":13},"id":103,"before":head,"after":next});
+        let extended = InitialPublication {
+            registration_path: Some(registry.into()),
+            ..policy.clone()
+        };
+        let second_event = |row: Value, changed: &str, parent: &str| {
+            let mut response = activities.clone();
+            response.as_array_mut().unwrap().push(row);
+            extended.resolve(
+                repo,
+                &event,
+                &head,
+                &next,
+                || Ok(vec![changed.to_owned()]),
+                |args| {
+                    let value = if args == commands[0] {
+                        metadata.clone()
+                    } else if args.contains(&"per_page=3".to_owned()) {
+                        response.clone()
+                    } else if args == ["api", &format!("repos/{repo}/git/commits/{head}")] {
+                        json!({"sha":head,"parents":[{"sha":parent}]})
+                    } else {
+                        assert_eq!(args, commands[2]);
+                        root.clone()
+                    };
+                    Ok(serde_json::to_vec(&value).unwrap())
+                },
+            )
+        };
+        let receipt = second_event(registration.clone(), registry, &base)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt["registration_activity"], 103);
+        assert_eq!(receipt["registration_path"], registry);
+        assert!(
+            second_event(registration.clone(), "README.md", &base)
+                .unwrap()
+                .is_none()
+        );
+        assert!(second_event(registration.clone(), registry, &next).is_err());
+        for (path, other) in [
+            ("/activity_type", json!("pr_merge")),
+            ("/before", json!(base)),
+            ("/actor/id", json!(14)),
+            ("/after", json!("d".repeat(40))),
+        ] {
+            let mut mismatch = registration.clone();
+            *mismatch.pointer_mut(path).unwrap() = other;
+            assert!(
+                second_event(mismatch, registry, &base).unwrap().is_none(),
+                "{path}"
+            );
+        }
+        let failed = policy.resolve(
+            repo,
+            &event,
+            &base,
+            &head,
+            || panic!("failed metadata before registration lookup"),
+            |_| Err("transport unavailable".into()),
+        );
+        assert_eq!(failed.unwrap_err(), "transport unavailable");
+    }
+
+    #[test]
     fn branch_creation_and_dispatch_keep_a_bare_check_separate_from_delta_units() {
         let mut config = host(false);
         let ordinary = render(&config, SOURCE).unwrap();
@@ -104,6 +306,7 @@ mod projection {
                 baseline_tool_recipe: None,
                 retained_inputs: ".chrono-harness/state/inputs/retained.json".into(),
                 integration_evidence: None,
+                initial_publication: None,
                 promotions: Default::default(),
             });
         config.job_gating.detector.evidence_directory =
@@ -180,6 +383,7 @@ mod projection {
                 baseline_tool_recipe: None,
                 retained_inputs: ".chrono-harness/state/inputs/retained.json".into(),
                 integration_evidence: None,
+                initial_publication: None,
                 promotions: [("main".into(), "dev".into())].into(),
             }),
         });

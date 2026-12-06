@@ -321,11 +321,12 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
         Some(&scope),
         &artifact,
         c.schema == units::FULL_SCHEMA,
-        if unit.is_none() && c.has_promotions() {
-            c.standalone_profile.as_deref()
-        } else {
-            None
-        },
+        unit.is_none()
+            .then(|| {
+                c.standalone_detection_output()
+                    .zip(c.standalone_profile.as_deref())
+            })
+            .flatten(),
     )?;
     if let Some(days) =
         unit_evidence_retention(c.job_gating.evidence_retention_days, unit.is_some())
@@ -370,10 +371,11 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
     } else {
         ""
     };
-    let detection = if unit.is_none() && c.has_promotions() {
-        "needs.detect.outputs.promotion || needs.detect.outputs.detection"
-    } else {
-        "needs.detect.outputs.detection"
+    let detection = match (unit, c.standalone_detection_output()) {
+        (None, Some(output)) => {
+            format!("needs.detect.outputs.{output} || needs.detect.outputs.detection")
+        }
+        _ => "needs.detect.outputs.detection".into(),
     };
     body = body.replacen("          CHRONO_CHECK_SOURCE: ci\n", &format!("          CHRONO_CHECK_SOURCE: ci\n          CHRONO_CI_DETECTION: ${{{{ {detection} }}}}\n{extra}"), 1);
     if unit.is_some() {
@@ -496,8 +498,10 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
         .map(|s| format!("            {s}\n"))
         .collect::<String>();
     let mut outputs = "      detection: ${{ steps.detect.outputs.detection }}\n".to_string();
-    if c.has_promotions() {
-        outputs.push_str("      promotion: ${{ steps.detect.outputs.promotion }}\n");
+    if let Some(output) = c.standalone_detection_output() {
+        outputs.push_str(&format!(
+            "      {output}: ${{{{ steps.detect.outputs.{output} }}}}\n"
+        ));
     }
     if g.startup.is_some() {
         outputs.push_str("      startup_binding: ${{ steps.chrono_startup.outputs.binding }}\n      startup_artifact: ${{ steps.chrono_startup_upload.outputs.artifact-id }}\n");
@@ -737,34 +741,68 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         return Err("detector executed a different workflow source".into());
     }
     let repository = env("GITHUB_REPOSITORY")?;
-    if let Some((target, development)) = c.promotion_branches(&event, &payload, &repository) {
-        let base = context["base"].as_str().ok_or("promotion base missing")?;
-        if let Some(source) = crate::gather::promotion(
-            root,
-            &c,
-            &facts,
-            &repository,
-            &event,
-            &payload,
-            target,
-            development,
-            base,
-            candidate,
-        )? {
-            let receipt = json!({"source":source, "repository":repository, "target":target,
-                "development":development, "event_sha256":crate::value_digest(&payload)?,
-                "base":base, "candidate":candidate, "workflow_source_revision":revision,
-                "run":number("GITHUB_RUN_ID")?, "attempt":number("GITHUB_RUN_ATTEMPT")?});
-            use std::io::Write;
-            let mut file = fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(output)
-                .map_err(|e| e.to_string())?;
-            writeln!(file, "promotion={receipt}").map_err(|e| e.to_string())?;
-            facts.close()?;
-            return Ok(format!("{receipt}\n"));
+    let mut standalone_source = None;
+    if let Some(policy) = c.initial_publication_event(&event, &payload, &repository) {
+        let base = context["base"]
+            .as_str()
+            .ok_or("initial publication base missing")?;
+        if facts.parents(candidate)? == [base] {
+            let baseline: units::Config = decode(&facts.blob(base, path)?)?;
+            if baseline.initial_publication() == Some(policy) {
+                standalone_source = crate::gather::first_publication(
+                    root,
+                    &c,
+                    &facts,
+                    &repository,
+                    &payload,
+                    base,
+                    candidate,
+                )?
+                .map(|source| json!({"initial_publication":source}));
+            }
         }
+    }
+    if standalone_source.is_none() {
+        if let Some((target, development)) = c.promotion_branches(&event, &payload, &repository) {
+            let base = context["base"].as_str().ok_or("promotion base missing")?;
+            standalone_source = crate::gather::promotion(
+                root,
+                &c,
+                &facts,
+                &repository,
+                &event,
+                &payload,
+                target,
+                development,
+                base,
+                candidate,
+            )?
+            .map(|source| json!({"target":target,"development":development,"source":source}));
+        }
+    }
+    if let Some(mut receipt) = standalone_source {
+        let output_name = c
+            .standalone_detection_output()
+            .ok_or("missing standalone detector registration")?;
+        let fields = receipt
+            .as_object_mut()
+            .ok_or("invalid standalone receipt")?;
+        fields.insert("repository".into(), json!(repository));
+        fields.insert("event_sha256".into(), json!(crate::value_digest(&payload)?));
+        fields.insert("base".into(), context["base"].clone());
+        fields.insert("candidate".into(), json!(candidate));
+        fields.insert("workflow_source_revision".into(), json!(revision));
+        fields.insert("run".into(), json!(number("GITHUB_RUN_ID")?));
+        fields.insert("attempt".into(), json!(number("GITHUB_RUN_ATTEMPT")?));
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(output)
+            .map_err(|e| e.to_string())?;
+        writeln!(file, "{output_name}={receipt}").map_err(|e| e.to_string())?;
+        facts.close()?;
+        return Ok(format!("{receipt}\n"));
     }
     // Count complete immutable trees before obligation selection.
     // A rename contributes its deleted and added endpoint paths; nothing is truncated.
