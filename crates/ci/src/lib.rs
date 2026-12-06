@@ -539,10 +539,12 @@ fn render_job(
             Some(crate::units::Scope::Unit { unit }) => {
                 format!(" '--unit' {}", shell(unit))
             }
-            Some(crate::units::Scope::Collect { .. }) if let Some((output, _)) = standalone => {
-                format!(" ${{{{ needs.detect.outputs.{output} == '' && '--collect' || '' }}}}")
-            }
-            Some(crate::units::Scope::Collect { .. }) => " '--collect'".into(),
+            Some(crate::units::Scope::Collect { .. }) => match standalone {
+                Some((output, _)) => {
+                    format!(" ${{{{ needs.detect.outputs.{output} == '' && '--collect' || '' }}}}")
+                }
+                None => " '--collect'".into(),
+            },
         };
         let credentials = if matches!(scope, Some(crate::units::Scope::Collect { .. })) {
             "          GH_TOKEN: ${{ github.token }}\n"

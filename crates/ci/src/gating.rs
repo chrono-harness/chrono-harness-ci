@@ -752,6 +752,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 standalone_source = crate::gather::first_publication(
                     root,
                     &c,
+                    &facts,
                     &repository,
                     &payload,
                     base,
@@ -761,23 +762,23 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             }
         }
     }
-    if standalone_source.is_none()
-        && let Some((target, development)) = c.promotion_branches(&event, &payload, &repository)
-    {
-        let base = context["base"].as_str().ok_or("promotion base missing")?;
-        standalone_source = crate::gather::promotion(
-            root,
-            &c,
-            &facts,
-            &repository,
-            &event,
-            &payload,
-            target,
-            development,
-            base,
-            candidate,
-        )?
-        .map(|source| json!({"target":target,"development":development,"source":source}));
+    if standalone_source.is_none() {
+        if let Some((target, development)) = c.promotion_branches(&event, &payload, &repository) {
+            let base = context["base"].as_str().ok_or("promotion base missing")?;
+            standalone_source = crate::gather::promotion(
+                root,
+                &c,
+                &facts,
+                &repository,
+                &event,
+                &payload,
+                target,
+                development,
+                base,
+                candidate,
+            )?
+            .map(|source| json!({"target":target,"development":development,"source":source}));
+        }
     }
     if let Some(mut receipt) = standalone_source {
         let output_name = c

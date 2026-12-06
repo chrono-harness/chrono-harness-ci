@@ -718,6 +718,7 @@ impl units::InitialPublication {
         payload: &Value,
         before: &str,
         after: &str,
+        changed_paths: impl FnOnce() -> Result<Vec<String>, String>,
         mut read: impl FnMut(&[String]) -> Result<Vec<u8>, String>,
     ) -> Result<Option<Value>, String> {
         let mut request = |args: &[String]| crate::codec::json(&read(args)?);
@@ -742,50 +743,90 @@ impl units::InitialPublication {
             "-f".into(),
             "direction=asc".into(),
             "-f".into(),
-            "per_page=2".into(),
+            if self.registration_path.is_some() {
+                "per_page=3"
+            } else {
+                "per_page=2"
+            }
+            .into(),
         ])?;
         let rows = rows.as_array().ok_or("invalid initial branch activities")?;
-        let [birth, push] = rows.as_slice() else {
+        let [birth, first, tail @ ..] = rows.as_slice() else {
             return Ok(None);
         };
-        let zero = "0".repeat(before.len());
-        if birth["activity_type"] != "branch_creation"
-            || push["activity_type"] != "push"
-            || birth["ref"] != reference
-            || push["ref"] != reference
-            || birth["actor"]["id"] != self.actor_id
-            || push["actor"]["id"] != self.actor_id
-            || birth["before"] != zero
-            || birth["after"] != before
-            || push["before"] != before
-            || push["after"] != after
-        {
-            return Ok(None);
-        }
+        let root_oid = birth["after"]
+            .as_str()
+            .filter(|oid| full_oid(oid))
+            .ok_or("invalid initial branch commit")?;
         let id = |row: &Value| {
             row["id"]
                 .as_u64()
                 .filter(|id| *id > 0)
                 .ok_or("missing initial branch activity ID")
         };
+        let push_from = |row: &Value, start: &str| {
+            row["activity_type"] == "push"
+                && row["actor"]["id"] == self.actor_id
+                && row["ref"] == reference
+                && row["before"] == start
+        };
+        if birth["activity_type"] != "branch_creation"
+            || birth["actor"]["id"] != self.actor_id
+            || birth["ref"] != reference
+            || birth["before"] != "0".repeat(root_oid.len())
+            || !push_from(first, root_oid)
+        {
+            return Ok(None);
+        }
         let creation = id(birth)?;
-        let publication = id(push)?;
+        let publication = id(first)?;
         if creation >= publication {
             return Err("unordered initial branch activity".into());
         }
-        // The detector checkout has depth two. GitHub's Git object records the
-        // real parents even when this commit sits at the shallow boundary.
+        let mut source = json!({"creation_activity":creation,"publication_activity":publication,
+            "repository_id":metadata["id"],"template_id":self.template_id,"actor_id":self.actor_id,"owner_id":self.owner_id});
+        if root_oid != before || first["after"] != after {
+            let (Some(path), Some(registration)) =
+                (self.registration_path.as_deref(), tail.first())
+            else {
+                return Ok(None);
+            };
+            if first["after"] != before
+                || !push_from(registration, before)
+                || registration["after"] != after
+                || changed_paths()? != [path]
+            {
+                return Ok(None);
+            }
+            let registered = id(registration)?;
+            if registered <= publication {
+                return Err("unordered initial registration activity".into());
+            }
+            let first_commit = request(&[
+                "api".into(),
+                format!("repos/{repository}/git/commits/{before}"),
+            ])?;
+            if first_commit["sha"] != before
+                || !first_commit["parents"].as_array().is_some_and(
+                    |parents| matches!(parents.as_slice(), [parent] if parent["sha"] == root_oid),
+                )
+            {
+                return Err(
+                    "publication commit is not the direct child of the original root".into(),
+                );
+            }
+            source["registration_activity"] = json!(registered);
+            source["registration_path"] = json!(path);
+        }
+        // A depth-two detector checkout may have the true root at or beyond its shallow boundary.
         let root = request(&[
             "api".into(),
-            format!("repos/{repository}/git/commits/{before}"),
+            format!("repos/{repository}/git/commits/{root_oid}"),
         ])?;
-        if root["sha"] != before || !root["parents"].as_array().is_some_and(Vec::is_empty) {
+        if root["sha"] != root_oid || !root["parents"].as_array().is_some_and(Vec::is_empty) {
             return Err("first publication base is not the original root".into());
         }
-        Ok(Some(
-            json!({"creation_activity":creation,"publication_activity":publication,
-            "repository_id":metadata["id"],"template_id":self.template_id,"actor_id":self.actor_id,"owner_id":self.owner_id}),
-        ))
+        Ok(Some(source))
     }
 }
 
@@ -793,6 +834,7 @@ impl units::InitialPublication {
 pub(crate) fn first_publication(
     root: &Path,
     config: &units::Config,
+    facts: &crate::event_git::EventGit,
     repository: &str,
     payload: &Value,
     before: &str,
@@ -803,7 +845,14 @@ pub(crate) fn first_publication(
     let policy = config
         .initial_publication()
         .ok_or("missing initial publication selection")?;
-    let result = policy.resolve(repository, payload, before, after, |args| access.run(args));
+    let result = policy.resolve(
+        repository,
+        payload,
+        before,
+        after,
+        || facts.changed_paths(Some(before), after),
+        |args| access.run(args),
+    );
     let dir = config
         .job_gating
         .detector

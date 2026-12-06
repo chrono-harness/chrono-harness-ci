@@ -61,6 +61,7 @@ mod projection {
         let head = "b".repeat(40);
         let reference = "refs/heads/main";
         let policy = InitialPublication {
+            registration_path: None,
             owner_id: 5,
             template_id: 8,
             actor_id: 13,
@@ -135,11 +136,18 @@ mod projection {
         ];
         let resolve = |replies: Vec<Value>| {
             let mut calls = commands.iter().zip(replies);
-            let verdict = policy.resolve(repo, &event, &base, &head, |args| {
-                let (expected, response) = calls.next().expect("unexpected transport call");
-                assert_eq!(args, expected);
-                Ok(serde_json::to_vec(&response).unwrap())
-            });
+            let verdict = policy.resolve(
+                repo,
+                &event,
+                &base,
+                &head,
+                || panic!("first publication has no registration lookup"),
+                |args| {
+                    let (expected, response) = calls.next().expect("unexpected transport call");
+                    assert_eq!(args, expected);
+                    Ok(serde_json::to_vec(&response).unwrap())
+                },
+            );
             assert!(calls.next().is_none());
             verdict
         };
@@ -178,9 +186,69 @@ mod projection {
         let mut not_root = root.clone();
         not_root["parents"] = json!([{"sha":"d".repeat(40)}]);
         assert!(resolve(vec![metadata.clone(), activities.clone(), not_root]).is_err());
-        let failed = policy.resolve(repo, &event, &base, &head, |_| {
-            Err("transport unavailable".into())
-        });
+        let registry = "lean/targets.json";
+        let next = "f".repeat(40);
+        let registration = json!({"activity_type":"push","ref":reference,"actor":{"id":13},"id":103,"before":head,"after":next});
+        let extended = InitialPublication {
+            registration_path: Some(registry.into()),
+            ..policy.clone()
+        };
+        let second_event = |row: Value, changed: &str, parent: &str| {
+            let mut response = activities.clone();
+            response.as_array_mut().unwrap().push(row);
+            extended.resolve(
+                repo,
+                &event,
+                &head,
+                &next,
+                || Ok(vec![changed.to_owned()]),
+                |args| {
+                    let value = if args == commands[0] {
+                        metadata.clone()
+                    } else if args.contains(&"per_page=3".to_owned()) {
+                        response.clone()
+                    } else if args == ["api", &format!("repos/{repo}/git/commits/{head}")] {
+                        json!({"sha":head,"parents":[{"sha":parent}]})
+                    } else {
+                        assert_eq!(args, commands[2]);
+                        root.clone()
+                    };
+                    Ok(serde_json::to_vec(&value).unwrap())
+                },
+            )
+        };
+        let receipt = second_event(registration.clone(), registry, &base)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt["registration_activity"], 103);
+        assert_eq!(receipt["registration_path"], registry);
+        assert!(
+            second_event(registration.clone(), "README.md", &base)
+                .unwrap()
+                .is_none()
+        );
+        assert!(second_event(registration.clone(), registry, &next).is_err());
+        for (path, other) in [
+            ("/activity_type", json!("pr_merge")),
+            ("/before", json!(base)),
+            ("/actor/id", json!(14)),
+            ("/after", json!("d".repeat(40))),
+        ] {
+            let mut mismatch = registration.clone();
+            *mismatch.pointer_mut(path).unwrap() = other;
+            assert!(
+                second_event(mismatch, registry, &base).unwrap().is_none(),
+                "{path}"
+            );
+        }
+        let failed = policy.resolve(
+            repo,
+            &event,
+            &base,
+            &head,
+            || panic!("failed metadata before registration lookup"),
+            |_| Err("transport unavailable".into()),
+        );
         assert_eq!(failed.unwrap_err(), "transport unavailable");
     }
 

@@ -151,6 +151,12 @@ pub struct NativeOriginInputs {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct InitialPublication {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::string_present"
+    )]
+    pub registration_path: Option<String>,
     pub owner_id: u64,
     pub template_id: u64,
     pub actor_id: u64,
@@ -439,6 +445,9 @@ pub fn validate(c: &Config) -> Result<(), String> {
                     crate::files::relative_path(recipe)?;
                 }
                 if let Some(policy) = &origin.initial_publication {
+                    if let Some(path) = &policy.registration_path {
+                        crate::files::relative_path(path)?;
+                    }
                     let reference = &c.collection.branch_creation_base_ref;
                     if policy.actor_id == 0
                         || policy.owner_id == 0
