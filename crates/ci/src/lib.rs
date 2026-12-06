@@ -517,7 +517,7 @@ fn render_job(
     scope: Option<&crate::units::Scope>,
     artifact_prefix: &str,
     full_policy: bool,
-    promotion_profile: Option<&str>,
+    standalone: Option<(&str, &str)>,
 ) -> Result<String, String> {
     validate_policy(c, full_policy)?;
     relative_path(config_path)?;
@@ -539,8 +539,8 @@ fn render_job(
             Some(crate::units::Scope::Unit { unit }) => {
                 format!(" '--unit' {}", shell(unit))
             }
-            Some(crate::units::Scope::Collect { .. }) if promotion_profile.is_some() => {
-                " ${{ needs.detect.outputs.promotion == '' && '--collect' || '' }}".into()
+            Some(crate::units::Scope::Collect { .. }) if let Some((output, _)) = standalone => {
+                format!(" ${{{{ needs.detect.outputs.{output} == '' && '--collect' || '' }}}}")
             }
             Some(crate::units::Scope::Collect { .. }) => " '--collect'".into(),
         };
@@ -626,9 +626,9 @@ fn render_job(
             )
         };
         let ordinary = delivery(&c.check_config, selected);
-        let command = match promotion_profile {
-            Some(profile) => format!(
-                "if [[ '${{{{ needs.detect.outputs.promotion != '' }}}}' == true ]]; then\n            {}\n          else\n            {ordinary}\n          fi",
+        let command = match standalone {
+            Some((output, profile)) => format!(
+                "if [[ '${{{{ needs.detect.outputs.{output} != '' }}}}' == true ]]; then\n            {}\n          else\n            {ordinary}\n          fi",
                 delivery(profile, "all")
             ),
             None => ordinary,

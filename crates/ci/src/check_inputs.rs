@@ -349,20 +349,38 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 zero_before,
                 configured_push,
             );
-            let promotion = if standalone {
+            let direct = if standalone {
                 None
             } else {
                 let repository = named_env(&opts, "--repository-env")?;
-                let (target, development) = c.promotion_branches(&event, &payload, &repository)
-                    .ok_or("standalone checks require a manual request, branch creation, configured development push, or verified promotion")?;
                 let receipt: Value =
                     decode(crate::gating::env(crate::gating::DETECTION_ENV)?.as_bytes())?;
                 let attempt = crate::gating::number("GITHUB_RUN_ATTEMPT")?;
+                let source_matches = if let Some(proof) = receipt.get("initial_publication") {
+                    c.initial_publication_event(&event, &payload, &repository)
+                        .is_some_and(|policy| {
+                            proof["actor_id"] == policy.actor_id
+                                && proof["template_id"] == policy.template_id
+                                && proof["owner_id"] == policy.owner_id
+                                && proof["repository_id"] == payload["repository"]["id"]
+                                && proof["creation_activity"]
+                                    .as_u64()
+                                    .zip(proof["publication_activity"].as_u64())
+                                    .is_some_and(|(creation, publication)| {
+                                        creation > 0 && creation < publication
+                                    })
+                        })
+                } else {
+                    c.promotion_branches(&event, &payload, &repository)
+                        .is_some_and(|(target, development)| {
+                            receipt["target"] == target
+                                && receipt["development"] == development
+                                && receipt["source"].is_object()
+                        })
+                };
                 if receipt["repository"] != repository
                     || receipt["event_sha256"] != crate::value_digest(&payload)?
-                    || receipt["target"] != target
-                    || receipt["development"] != development
-                    || !receipt["source"].is_object()
+                    || !source_matches
                     || receipt["workflow_source_revision"] != revision
                     || receipt["run"] != crate::gating::number("GITHUB_RUN_ID")?
                     || !receipt["attempt"]
@@ -370,7 +388,8 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                         .is_some_and(|n| n > 0 && n <= attempt)
                 {
                     return Err(
-                        "promotion receipt differs from the native event and workflow".into(),
+                        "standalone detector receipt differs from the native event and workflow"
+                            .into(),
                     );
                 }
                 Some(receipt)
@@ -392,15 +411,21 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                     "standalone workflow or scoped profile differs from the fixed input".into(),
                 );
             }
-            if let Some(receipt) = promotion {
+            if let Some(receipt) = direct {
                 if receipt["base"] != evidence["base"]
                     || receipt["candidate"] != evidence["candidate"]
                 {
                     return Err(
-                        "promotion receipt differs from the native before/after range".into(),
+                        "standalone detector receipt differs from the native before/after range"
+                            .into(),
                     );
                 }
-                evidence["promotion"] = receipt;
+                let key = if receipt.get("initial_publication").is_some() {
+                    "initial_publication"
+                } else {
+                    "promotion"
+                };
+                evidence[key] = receipt;
             }
             facts.close()?;
             let raw = serde_json::to_vec_pretty(&evidence).map_err(|e| e.to_string())?;

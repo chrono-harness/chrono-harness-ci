@@ -708,6 +708,125 @@ pub(crate) fn worktree_observation(
     }
 }
 
+/// A repository can acquire its first publication before pull requests open. Bind
+/// this single range to the original GitHub repository and its oldest ref activity.
+#[cfg(not(verus_keep_ghost))]
+impl units::InitialPublication {
+    pub fn resolve(
+        &self,
+        repository: &str,
+        payload: &Value,
+        before: &str,
+        after: &str,
+        mut read: impl FnMut(&[String]) -> Result<Vec<u8>, String>,
+    ) -> Result<Option<Value>, String> {
+        let mut request = |args: &[String]| crate::codec::json(&read(args)?);
+        let metadata = request(&["api".into(), format!("repos/{repository}")])?;
+        if metadata["id"] != payload["repository"]["id"]
+            || metadata["full_name"] != repository
+            || metadata["owner"]["id"] != self.owner_id
+            || metadata["template_repository"]["id"] != self.template_id
+        {
+            return Ok(None);
+        }
+        let reference = payload["ref"]
+            .as_str()
+            .ok_or("missing initial publication ref")?;
+        let rows = request(&[
+            "api".into(),
+            "--method".into(),
+            "GET".into(),
+            format!("repos/{repository}/activity"),
+            "-f".into(),
+            format!("ref={reference}"),
+            "-f".into(),
+            "direction=asc".into(),
+            "-f".into(),
+            "per_page=2".into(),
+        ])?;
+        let rows = rows.as_array().ok_or("invalid initial branch activities")?;
+        let [birth, push] = rows.as_slice() else {
+            return Ok(None);
+        };
+        let zero = "0".repeat(before.len());
+        if birth["activity_type"] != "branch_creation"
+            || push["activity_type"] != "push"
+            || birth["ref"] != reference
+            || push["ref"] != reference
+            || birth["actor"]["id"] != self.actor_id
+            || push["actor"]["id"] != self.actor_id
+            || birth["before"] != zero
+            || birth["after"] != before
+            || push["before"] != before
+            || push["after"] != after
+        {
+            return Ok(None);
+        }
+        let id = |row: &Value| {
+            row["id"]
+                .as_u64()
+                .filter(|id| *id > 0)
+                .ok_or("missing initial branch activity ID")
+        };
+        let creation = id(birth)?;
+        let publication = id(push)?;
+        if creation >= publication {
+            return Err("unordered initial branch activity".into());
+        }
+        // The detector checkout has depth two. GitHub's Git object records the
+        // real parents even when this commit sits at the shallow boundary.
+        let root = request(&[
+            "api".into(),
+            format!("repos/{repository}/git/commits/{before}"),
+        ])?;
+        if root["sha"] != before || !root["parents"].as_array().is_some_and(Vec::is_empty) {
+            return Err("first publication base is not the original root".into());
+        }
+        Ok(Some(
+            json!({"creation_activity":creation,"publication_activity":publication,
+            "repository_id":metadata["id"],"template_id":self.template_id,"actor_id":self.actor_id,"owner_id":self.owner_id}),
+        ))
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn first_publication(
+    root: &Path,
+    config: &units::Config,
+    repository: &str,
+    payload: &Value,
+    before: &str,
+    after: &str,
+) -> Result<Option<Value>, String> {
+    let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let mut access = Transport::new(&root, &config.collection.runner, &config.gather)?;
+    let policy = config
+        .initial_publication()
+        .ok_or("missing initial publication selection")?;
+    let result = policy.resolve(repository, payload, before, after, |args| access.run(args));
+    let dir = config
+        .job_gating
+        .detector
+        .evidence_directory
+        .as_deref()
+        .ok_or("missing detector evidence directory")?;
+    let report = json!({"repository":repository,"base":before,"candidate":after,"commands":access.observations,
+        "source":result.as_ref().ok(),"error":result.as_ref().err()});
+    let saved = write_file(
+        &root,
+        &format!("{dir}first-publication.json"),
+        &serde_json::to_vec(&report).map_err(|e| e.to_string())?,
+    );
+    let closed = access.storage.close();
+    match (result, saved.and(closed)) {
+        (Err(error), Err(retention)) => {
+            Err(format!("{error}; first publication evidence: {retention}"))
+        }
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Ok(value), Ok(())) => Ok(value),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn promotion(
     root: &Path,

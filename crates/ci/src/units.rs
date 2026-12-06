@@ -139,9 +139,21 @@ pub struct NativeOriginInputs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_tool_recipe: Option<String>,
     pub integration_evidence: Option<String>,
+    /// Registered GitHub identities for the first publication on a generated repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_publication: Option<InitialPublication>,
     /// Stable target -> development source for verified repository promotions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub promotions: BTreeMap<String, String>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InitialPublication {
+    pub owner_id: u64,
+    pub template_id: u64,
+    pub actor_id: u64,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -259,6 +271,47 @@ impl Config {
             .and_then(|ctx| ctx.worktree_origin.as_ref())
             .is_some_and(|origin| !origin.promotions.is_empty())
     }
+    pub(crate) fn initial_publication(&self) -> Option<&InitialPublication> {
+        self.full_contexts
+            .as_ref()?
+            .worktree_origin
+            .as_ref()?
+            .initial_publication
+            .as_ref()
+    }
+
+    pub fn initial_publication_event(
+        &self,
+        event: &str,
+        payload: &Value,
+        repository: &str,
+    ) -> Option<&InitialPublication> {
+        let policy = self.initial_publication()?;
+        let reference = &self.collection.branch_creation_base_ref;
+        let repo = &payload["repository"];
+        (event == "push"
+            && payload["created"] == false
+            && payload["deleted"] == false
+            && payload["forced"] == false
+            && repo["id"].as_u64().is_some_and(|id| id > 0)
+            && repo["full_name"] == repository
+            && repo["owner"]["id"] == policy.owner_id
+            && payload["sender"]["id"] == policy.actor_id
+            && payload["ref"] == *reference
+            && reference
+                .strip_prefix("refs/heads/")
+                .is_some_and(|branch| repo["default_branch"] == branch))
+        .then_some(policy)
+    }
+
+    pub(crate) fn standalone_detection_output(&self) -> Option<&'static str> {
+        if self.initial_publication().is_some() {
+            Some("standalone")
+        } else {
+            self.has_promotions().then_some("promotion")
+        }
+    }
+
     pub fn promotion_branches<'a>(
         &'a self,
         event: &str,
@@ -384,6 +437,26 @@ pub fn validate(c: &Config) -> Result<(), String> {
                 artifact_path(&origin.retained_inputs)?;
                 if let Some(recipe) = &origin.baseline_tool_recipe {
                     crate::files::relative_path(recipe)?;
+                }
+                if let Some(policy) = &origin.initial_publication {
+                    let reference = &c.collection.branch_creation_base_ref;
+                    if policy.actor_id == 0
+                        || policy.owner_id == 0
+                        || policy.template_id == 0
+                        || c.standalone_profile.is_none()
+                        || !reference.strip_prefix("refs/heads/").is_some_and(|branch| {
+                            c.collection
+                                .push_branches
+                                .iter()
+                                .any(|registered| registered == branch)
+                        })
+                        || c.collection
+                            .push_baselines
+                            .iter()
+                            .any(|rule| reference.starts_with(&rule.ref_prefix))
+                    {
+                        return Err("initial publication requires positive GitHub identities, a registered default branch push and a standalone profile".into());
+                    }
                 }
                 for (target, source) in &origin.promotions {
                     let literal = |branch: &str| {
