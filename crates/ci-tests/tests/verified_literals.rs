@@ -2270,6 +2270,7 @@ fn portable_worktree_origin_preserves_birth_and_rebinds_runner_inputs() {
         baseline_tool_recipe: None,
         retained_inputs: ".chrono-harness/state/ci/pair.json".into(),
         integration_evidence: None,
+        initial_publication: None,
         promotions: Default::default(),
     };
     let round = obs.context(&base, &merge, &inputs).unwrap();
