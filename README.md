@@ -18,6 +18,8 @@
 
 完整单元宿主可在 `chrono-github-units/v2` 顶层填写 `standalone_profile`，指向已有的 `chrono-ci-check/v3` 检查配方。生成工作流在创建分支或手工运行时执行裸 `chrono-harness check`。首次提交盘点候选树。创建有历史的分支时使用登记的基线，手工运行接受完整的 `base` 和 `candidate`，或 `initial=true` 与无父的 `candidate`。普通 PR 和落地推送执行登记的完整单元与汇总。Runner 需要支持按该字段选择裸检查配方。 独立作业复用 aggregate 已登记的组件安装 Action。
 
+通过 GitHub 模板生成新仓库的宿主可同时设置 `generated_template_baseline: true`。默认分支的无父首个 push 会核对 GitHub 记录的来源仓库、创建期间的分支活动、固定源提交的 push 工作流和成功执行的原生检查步骤。检出相同的完整 Git 树后，裸检查以该源提交和候选提交为端点，核对两端的文件登记。来源、工作流、作业及其原始查询随作业证据保留。没有匹配来源或树时执行原有的无父清单检查。
+
 宿主可设置 `job_gating.aggregate_name_by_event: true`，让汇总作业报告 `<collection.name> / pull_request` 或 `<collection.name> / push`。同一分支接收两类事件时，分支保护可指定 PR 名称，分支 push 继续运行已登记的检查。
 
 需要在 detector 的启动步骤读取 Actions 原始产物时，宿主可登记 `job_gating.detector.bootstrap_github_token: true`。生成的步骤通过 `GH_TOKEN` 接收该工作流已有的只读凭据，默认不传递。

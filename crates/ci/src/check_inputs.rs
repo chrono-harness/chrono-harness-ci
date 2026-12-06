@@ -392,6 +392,24 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                     "standalone workflow or scoped profile differs from the fixed input".into(),
                 );
             }
+            if c.generated_template_baseline && event == "push" && evidence["initial"] == true {
+                let repository = named_env(&opts, "--repository-env")?;
+                if let Some(source) = crate::gather::generated_template(
+                    root,
+                    &c,
+                    &repository,
+                    &payload,
+                    candidate,
+                    &facts,
+                )? {
+                    evidence["base"] = source["source_commit"].clone();
+                    evidence["initial"] = json!(false);
+                    evidence["mode"] = json!("delta");
+                    evidence["source"] = json!("github-generated-template");
+                    evidence["generated_template"] = source;
+                    evidence["generated_template"]["git_facts"] = facts.observation()?;
+                }
+            }
             if let Some(receipt) = promotion {
                 if receipt["base"] != evidence["base"]
                     || receipt["candidate"] != evidence["candidate"]

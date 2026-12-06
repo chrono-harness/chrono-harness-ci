@@ -163,6 +163,210 @@ mod projection {
     }
 
     #[test]
+    fn generated_root_requires_original_source_publication_tree_and_native_check() {
+        use serde_json::{Value, json};
+        let mut config = host(false);
+        let repo = "books/generated";
+        let source = "books/template";
+        let candidate = "a".repeat(40);
+        let base = "b".repeat(40);
+        let tree = "e".repeat(40);
+        let zero = "0".repeat(40);
+        let template = json!({"id":2,"full_name":source,"default_branch":"main"});
+        let destination = json!({"id":1,"full_name":repo,"default_branch":"main","created_at":"2026-12-06T16:59:47Z","template_repository":template});
+        let event = json!({"repository":{"id":1,"full_name":repo,"default_branch":"main"},"ref":"refs/heads/main","created":true,"deleted":false,"after":candidate,"before":zero});
+        assert!(
+            config
+                .generated_template_source(repo, &event, &candidate, &tree, |_| panic!("disabled"))
+                .unwrap()
+                .is_none()
+        );
+        config.generated_template_baseline = true;
+        assert!(render(&config, SOURCE).is_err());
+        let birth = json!({"id":10,"ref":"refs/heads/main","timestamp":"2026-12-06T16:59:53Z","activity_type":"branch_creation","before":zero,"after":candidate});
+        let tip =
+            json!({"id":9,"ref":"refs/heads/main","timestamp":"2026-12-06T16:29:25Z","after":base});
+        let run = json!({"id":12,"run_attempt":1,"repository":{"id":2},"head_repository":{"id":2},"event":"push","head_branch":"main","path":WORKFLOW,"status":"completed","conclusion":"success","head_sha":base,"head_commit":{"id":base,"tree_id":tree}});
+        let job = json!({"id":14,"run_id":12,"run_attempt":1,"head_sha":base,"name":config.collection.name,"status":"completed","conclusion":"success","steps":[{"name":"Canonical harness check","status":"completed","conclusion":"success"}]});
+        let decide = |event: &Value,
+                      dest: &Value,
+                      births: &[Value],
+                      activity: &[Value],
+                      runs: &[Value],
+                      jobs: &[Value]| {
+            let mut requests = 0;
+            config.generated_template_source(repo, event, &candidate, &tree, |args| {
+                requests += 1;
+                let reply = match requests {
+                    1 => {
+                        assert_eq!(args, ["api", "repositories/1"]);
+                        dest.clone()
+                    }
+                    2 => {
+                        assert_eq!(
+                            args,
+                            [
+                                "api",
+                                "--method",
+                                "GET",
+                                "repos/books/generated/activity",
+                                "-f",
+                                "ref=refs/heads/main",
+                                "-f",
+                                "direction=desc",
+                                "-f",
+                                "activity_type=branch_creation",
+                                "-f",
+                                "per_page=2"
+                            ]
+                        );
+                        json!(births)
+                    }
+                    3 => {
+                        assert_eq!(
+                            args,
+                            [
+                                "api",
+                                "--method",
+                                "GET",
+                                "repos/books/template/activity",
+                                "-f",
+                                "ref=refs/heads/main",
+                                "-f",
+                                "direction=desc",
+                                "-f",
+                                "per_page=100",
+                                "--include"
+                            ]
+                        );
+                        return Ok(
+                            format!("HTTP/2.0 200 OK\r\n\r\n{}", json!(activity)).into_bytes()
+                        );
+                    }
+                    4 => {
+                        assert_eq!(
+                            args,
+                            [
+                                "api",
+                                "--method",
+                                "GET",
+                                "repositories/2/actions/workflows/check.yml/runs",
+                                "-f",
+                                "event=push",
+                                "-f",
+                                "branch=main",
+                                "-f",
+                                &format!("head_sha={base}"),
+                                "-f",
+                                "per_page=1"
+                            ]
+                        );
+                        json!({"workflow_runs":runs})
+                    }
+                    5 => {
+                        assert_eq!(
+                            args,
+                            [
+                                "api",
+                                "repositories/2/actions/runs/12/attempts/1/jobs?per_page=100",
+                                "--paginate",
+                                "--slurp"
+                            ]
+                        );
+                        json!([{"jobs":jobs}])
+                    }
+                    _ => panic!("unexpected GitHub request"),
+                };
+                Ok(reply.to_string().into_bytes())
+            })
+        };
+        let births = std::slice::from_ref(&birth);
+        let prior = std::slice::from_ref(&tip);
+        let runs = std::slice::from_ref(&run);
+        let jobs = std::slice::from_ref(&job);
+        let proof = decide(&event, &destination, births, prior, runs, jobs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            proof,
+            json!({"repository_id":1,"created_at":"2026-12-06T16:59:47Z","source_repository_id":2,"source_repository":source,"source_branch":"main","source_commit":base,"tree":tree,"workflow":WORKFLOW,"run":12,"attempt":1,"job":14,"publication":10,"source_activity":9})
+        );
+        for (field, value) in [
+            ("created", json!(false)),
+            ("deleted", json!(true)),
+            ("ref", json!("refs/heads/other")),
+            ("before", json!(base)),
+        ] {
+            let mut other = event.clone();
+            other[field] = value;
+            assert!(
+                config
+                    .generated_template_source(repo, &other, &candidate, &tree, |_| panic!(
+                        "unrelated event"
+                    ))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let mut no_template = destination.clone();
+        no_template["template_repository"] = Value::Null;
+        assert!(
+            decide(&event, &no_template, &[], &[], &[], &[])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            decide(
+                &event,
+                &destination,
+                &[birth.clone(), birth.clone()],
+                prior,
+                runs,
+                jobs
+            )
+            .unwrap()
+            .is_none()
+        );
+        let mut ambiguous = tip.clone();
+        ambiguous["timestamp"] = json!("2026-12-06T16:59:50Z");
+        assert!(decide(&event, &destination, births, &[ambiguous], runs, jobs).is_err());
+        assert!(
+            decide(&event, &destination, births, prior, &[], &[])
+                .unwrap()
+                .is_none()
+        );
+        for (pointer, value) in [
+            ("/head_commit/tree_id", json!(candidate)),
+            ("/head_repository/id", json!(1)),
+            ("/head_sha", json!(candidate)),
+            ("/event", json!("pull_request")),
+            ("/conclusion", json!("failure")),
+        ] {
+            let mut wrong = run.clone();
+            *wrong.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                decide(&event, &destination, births, prior, &[wrong], &[])
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        for (pointer, value) in [
+            ("/steps/0/conclusion", json!("skipped")),
+            ("/steps/0/name", json!("Set up job")),
+            ("/run_attempt", json!(2)),
+            ("/name", json!("wrong job")),
+        ] {
+            let mut wrong = job.clone();
+            *wrong.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                decide(&event, &destination, births, prior, runs, &[wrong])
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn promotion_checks_complete_ranges_and_keeps_regular_delivery_receipts() {
         use serde_json::{Value, json};
         let repo = "example/host";

@@ -317,7 +317,7 @@ pub(crate) fn context_input(bytes: &[u8]) -> Result<Value, String> {
 }
 /// GitHub Actions publishes job times in UTC, with second precision.
 #[cfg(not(verus_keep_ghost))]
-fn job_time<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
+pub(crate) fn job_time<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
     let time = row[field].as_str()?;
     let pattern = b"0000-00-00T00:00:00Z";
     if time.len() != pattern.len()
@@ -657,23 +657,6 @@ pub fn github_pull_publication(
         return Err("PR creation follows the native observation".into());
     }
 
-    let activity = |repository: &str, branch: &str, cursor: Option<&str>| {
-        let mut path = format!("repos/{repository}/activity");
-        if let Some(cursor) = cursor {
-            path.push_str("?after=");
-            path.push_str(cursor);
-        }
-        vec![
-            "api".into(),
-            "--method".into(),
-            "GET".into(),
-            path,
-            "-f".into(),
-            format!("ref=refs/heads/{branch}"),
-            "-f".into(),
-            "direction=desc".into(),
-        ]
-    };
     let mut args = activity(source_repo, &source_ref, None);
     args.extend([
         "-f".into(),
@@ -700,6 +683,77 @@ pub fn github_pull_publication(
         return Err("invalid GitHub branch creation or publication after PR creation".into());
     }
 
+    let prior = branch_tip_before(repo, &target_ref, published_at, published_at, &mut request)?
+        .ok_or("no target branch update before publication")?;
+    let target_commit = prior["after"]
+        .as_str()
+        .filter(|s| full_oid(s))
+        .ok_or("target branch was absent or invalid at publication")?;
+    let first = birth["after"].as_str().unwrap();
+    let compare = format!("repos/{repo}/compare/{target_commit}...{first}?per_page=1");
+    let comparison = crate::codec::json(&request(&[
+        "api".into(),
+        compare,
+        "--jq".into(),
+        "{base:.base_commit.sha,fork:.merge_base_commit.sha}".into(),
+    ])?)?;
+    if comparison["base"] != target_commit {
+        return Err("publication comparison base mismatch".into());
+    }
+    let fork_point = comparison["fork"]
+        .as_str()
+        .filter(|s| full_oid(s))
+        .ok_or("missing common ancestor at branch publication")?
+        .to_owned();
+    let publication = GithubBranchPublication {
+        repository: source_repo.into(),
+        target_repository: repo.into(),
+        source_ref: source_ref.clone(),
+        target_ref,
+        publication_activity: birth["id"].as_u64().unwrap(),
+        first_remote_commit: first.into(),
+        published_at: published_at.into(),
+        target_activity: prior["id"].as_u64().unwrap(),
+        target_commit: target_commit.into(),
+    };
+    Ok(WorktreeOrigin {
+        source_context_sha256: crate::codec::digest(&publication)?,
+        branch_ref: source_ref,
+        branch_started_at: published_at.into(),
+        source_head: first.into(),
+        fork_point,
+        run_kind: "integration".into(),
+        publication: Some(publication),
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn activity(repository: &str, branch: &str, cursor: Option<&str>) -> Vec<String> {
+    let mut path = format!("repos/{repository}/activity");
+    if let Some(cursor) = cursor {
+        path.push_str("?after=");
+        path.push_str(cursor);
+    }
+    vec![
+        "api".into(),
+        "--method".into(),
+        "GET".into(),
+        path,
+        "-f".into(),
+        format!("ref=refs/heads/{branch}"),
+        "-f".into(),
+        "direction=desc".into(),
+    ]
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn branch_tip_before(
+    repo: &str,
+    target_ref: &str,
+    created_at: &str,
+    published_at: &str,
+    mut request: impl FnMut(&[String]) -> Result<Vec<u8>, String>,
+) -> Result<Option<Value>, String> {
     // Read descending target events until the first older update is unambiguous.
     // A second event at the same second may be the first row of the next page.
     let mut cursor = None;
@@ -707,7 +761,7 @@ pub fn github_pull_publication(
     let mut previous = None;
     let mut nearest: Option<Value> = None;
     'pages: loop {
-        let mut args = activity(repo, &target_ref, cursor.as_deref());
+        let mut args = activity(repo, target_ref, cursor.as_deref());
         args.extend(["-f".into(), "per_page=100".into(), "--include".into()]);
         let bytes = request(&args)?;
         let response = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
@@ -717,11 +771,11 @@ pub fn github_pull_publication(
             .ok_or("missing headers on GitHub activity page")?;
         let rows: Vec<Value> = crate::codec::decode(data.as_bytes())?;
         for row in rows {
-            let at = activity_time(&row, &target_ref)?;
+            let at = activity_time(&row, target_ref)?;
             if previous.as_deref().is_some_and(|last: &str| at > last) {
                 return Err("target activity is not in descending time order".into());
             }
-            if at == published_at
+            if (created_at <= at && at <= published_at)
                 || nearest
                     .as_ref()
                     .is_some_and(|prior| prior["timestamp"] == at)
@@ -772,51 +826,11 @@ pub fn github_pull_publication(
         }
         cursor = Some(next.to_owned());
     }
-    let prior = nearest.ok_or("no target branch update before publication")?;
-    let target_commit = prior["after"]
-        .as_str()
-        .filter(|s| full_oid(s))
-        .ok_or("target branch was absent or invalid at publication")?;
-    let first = birth["after"].as_str().unwrap();
-    let compare = format!("repos/{repo}/compare/{target_commit}...{first}?per_page=1");
-    let comparison = crate::codec::json(&request(&[
-        "api".into(),
-        compare,
-        "--jq".into(),
-        "{base:.base_commit.sha,fork:.merge_base_commit.sha}".into(),
-    ])?)?;
-    if comparison["base"] != target_commit {
-        return Err("publication comparison base mismatch".into());
-    }
-    let fork_point = comparison["fork"]
-        .as_str()
-        .filter(|s| full_oid(s))
-        .ok_or("missing common ancestor at branch publication")?
-        .to_owned();
-    let publication = GithubBranchPublication {
-        repository: source_repo.into(),
-        target_repository: repo.into(),
-        source_ref: source_ref.clone(),
-        target_ref,
-        publication_activity: birth["id"].as_u64().unwrap(),
-        first_remote_commit: first.into(),
-        published_at: published_at.into(),
-        target_activity: prior["id"].as_u64().unwrap(),
-        target_commit: target_commit.into(),
-    };
-    Ok(WorktreeOrigin {
-        source_context_sha256: crate::codec::digest(&publication)?,
-        branch_ref: source_ref,
-        branch_started_at: published_at.into(),
-        source_head: first.into(),
-        fork_point,
-        run_kind: "integration".into(),
-        publication: Some(publication),
-    })
+    Ok(nearest)
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn activity_time<'a>(row: &'a Value, branch: &str) -> Result<&'a str, String> {
+pub(crate) fn activity_time<'a>(row: &'a Value, branch: &str) -> Result<&'a str, String> {
     if row["ref"] != format!("refs/heads/{branch}") || !row["id"].as_u64().is_some_and(|id| id > 0)
     {
         return Err("GitHub branch activity identity mismatch".into());
