@@ -4,6 +4,18 @@
   "status": "active",
   "files": [
     {
+      "path": "crates/ci/src/publisher_transport.rs",
+      "owner": "ci",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:ci-tests"
+        }
+      ]
+    },
+    {
       "path": "crates/ci/src/active_publisher.rs",
       "owner": "ci",
       "surface": "product",

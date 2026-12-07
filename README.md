@@ -119,7 +119,7 @@ Run `chrono-ci verify-active-publisher RUN ATTEMPT SOURCE BATCH` before download
 }
 ```
 
-Each invocation reads the current run once. The returned run ID, attempt, workflow path, branch, repository and head repository must match, and its status must be `in_progress`. A `workflow_dispatch` requires `manual_actor` to match both GitHub actor fields. Omit that field or set it to null to disable manual admission.
+Each invocation makes a fresh GET for the current run. It retries only temporary transport failures and rate limits, with at most four requests, a 120-second limit per request, and a 65-minute deadline for the invocation's read. Rate-limit backoff honors GitHub's retry and reset headers. The first successful observation is final for that invocation. Its run ID, attempt, workflow path, branch, repository and head repository must match, and its status must be `in_progress`. A `workflow_dispatch` requires `manual_actor` to match both GitHub actor fields. Omit that field or set it to null to disable manual admission.
 
 `RUN`, `ATTEMPT` and `BATCH` use positive decimal notation. `SOURCE` is the worker's selected target revision, encoded as 40 lowercase hexadecimal characters. The caller binds that revision and batch to the downloaded publisher plan. Exit 0 admits the call. Invalid input, a failed read, or a rejected observation exits 2 with a diagnostic on stderr. Stdout is empty on success and failure.
 

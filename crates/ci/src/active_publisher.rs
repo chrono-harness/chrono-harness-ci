@@ -8,6 +8,10 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(not(verus_keep_ghost))]
+#[path = "publisher_transport.rs"]
+mod transport;
+
 verus! {
 
 pub struct PublisherPolicy<'a> {
@@ -110,7 +114,6 @@ struct Config {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     use crate::{codec, verified_literals::hex_content};
-    use std::process::{Command, Stdio};
 
     let [run, attempt, source, batch] = args else {
         return Err("expected verify-active-publisher RUN ATTEMPT SOURCE BATCH".into());
@@ -170,27 +173,9 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
 
     // Read the current run, since an attempt-specific endpoint may serve superseded data.
     let endpoint = format!("repos/{repository}/actions/runs/{run}");
-    let response = Command::new("gh")
-        .args([
-            "api",
-            "--hostname",
-            "github.com",
-            "--method",
-            "GET",
-            &endpoint,
-        ])
-        .env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::null())
-        .output()
+    let body = transport::read_current_run(&endpoint)
         .map_err(|error| format!("read GitHub run {run}: {error}"))?;
-    if !response.status.success() {
-        return Err(format!(
-            "GitHub run {run} read failed ({}): {}",
-            response.status,
-            String::from_utf8_lossy(&response.stderr).trim_end()
-        ));
-    }
-    let observation = codec::json(&response.stdout)
+    let observation = codec::json(&body)
         .map_err(|error| format!("invalid GitHub run {run} response: {error}"))?;
     let row = PublisherRun {
         run: observation["id"].as_u64(),

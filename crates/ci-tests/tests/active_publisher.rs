@@ -41,12 +41,19 @@ fn a_manual_publication_needs_both_actor_identities(
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[path = "../../ci/src/publisher_transport.rs"]
+mod transport;
+
+#[cfg(not(verus_keep_ghost))]
 mod native {
+    use super::transport;
     use serde_json::{Value, json};
     use std::{
-        fs,
-        os::unix::fs::symlink,
-        process::{Command, Output},
+        cell::{Cell, RefCell},
+        fs, io,
+        os::unix::{fs::symlink, process::ExitStatusExt},
+        process::{Command, ExitStatus, Output},
+        time::{Duration, Instant, UNIX_EPOCH},
     };
 
     struct Replay {
@@ -166,6 +173,21 @@ mod native {
     }
 
     #[test]
+    fn both_cli_calls_recover_a_temporary_read_failure() {
+        let replay = Replay::new();
+        let transient = replay.root.path().join("transient-on-read");
+        fs::write(&transient, "1").unwrap();
+        replay.set_response(&replay.fixture["original_observations"][0]["row"]);
+        expect(replay.verify(), 0, "");
+        assert_eq!(replay.request_count(), 2);
+
+        fs::write(&transient, "3").unwrap();
+        replay.set_response(&replay.fixture["completed_observation"]["row"]);
+        expect(replay.verify(), 2, "is not the active protected publisher");
+        assert_eq!(replay.request_count(), 4);
+    }
+
+    #[test]
     fn policy_controls_events_and_the_dispatched_source_can_differ() {
         let replay = Replay::new();
         let mut row = replay.fixture["original_observations"][0]["row"].clone();
@@ -230,10 +252,11 @@ mod native {
         replay.set_response(row);
         fs::write(
             replay.root.path().join("failure"),
-            "HTTP 503 from offline fixture",
+            "HTTP 403 from offline fixture",
         )
         .unwrap();
-        expect(replay.verify(), 2, "HTTP 503 from offline fixture");
+        expect(replay.verify(), 2, "HTTP 403 from offline fixture");
+        assert_eq!(replay.request_count(), 11);
         fs::remove_file(replay.root.path().join("failure")).unwrap();
         for malformed in ["", "{", r#"{"id":1,"id":2}"#] {
             fs::write(replay.root.path().join("response.json"), malformed).unwrap();
@@ -241,6 +264,186 @@ mod native {
         }
         fs::remove_file(replay.root.path().join("gh")).unwrap();
         expect(replay.verify(), 2, "read GitHub run");
+    }
+
+    fn response(code: i32, stdout: &str, stderr: &str) -> io::Result<Output> {
+        Ok(Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().into(),
+            stderr: stderr.as_bytes().into(),
+        })
+    }
+
+    #[test]
+    fn retry_classes_and_rate_limit_headers_match_the_original() {
+        let now = UNIX_EPOCH + Duration::from_millis(100_500);
+        let mut headers = std::collections::BTreeMap::new();
+        let retry = |status, headers: &std::collections::BTreeMap<_, _>, message: &str| {
+            transport::retry_delay(status, headers, message, 2, now)
+        };
+
+        for status in [404, 408, 500, 502, 503, 504] {
+            assert_eq!(retry(Some(status), &headers, ""), Some((2, false)));
+        }
+        for status in [400, 401, 403, 405, 409, 501] {
+            assert_eq!(retry(Some(status), &headers, "TLS handshake"), None);
+        }
+        for message in [
+            "timed out",
+            "i/o timeout",
+            "connection reset",
+            "unexpected EOF",
+            "TLS handshake",
+        ] {
+            assert_eq!(retry(None, &headers, message), Some((2, false)));
+        }
+        assert_eq!(retry(None, &headers, "gh authentication failed"), None);
+        assert_eq!(retry(Some(429), &headers, ""), Some((120, true)));
+        assert_eq!(
+            retry(Some(403), &headers, "API RATE LIMIT"),
+            Some((120, true))
+        );
+
+        for (after, seconds) in [
+            ("0", 1),
+            ("8", 8),
+            ("Thu, 01 Jan 1970 00:01:42 GMT", 2),
+            ("Thu, 01 Jan 1970 00:01:00 GMT", 1),
+            ("invalid", 120),
+            ("999999999999999999999999", u64::MAX),
+        ] {
+            headers.insert("retry-after".into(), after.into());
+            assert_eq!(retry(Some(403), &headers, ""), Some((seconds, true)));
+        }
+        headers.insert("retry-after".into(), "5".into());
+        headers.insert("x-ratelimit-remaining".into(), "0".into());
+        headers.insert("x-ratelimit-reset".into(), "110".into());
+        assert_eq!(retry(Some(403), &headers, ""), Some((11, true)));
+    }
+
+    #[test]
+    fn retry_attempts_and_deadline_use_one_monotonic_budget() {
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let sleeps = RefCell::new(Vec::new());
+        let mut cutoffs = Vec::new();
+        let err = transport::read_with_recovery(
+            "fixture",
+            start + Duration::from_secs(130),
+            || clock.get(),
+            |delay| {
+                sleeps.borrow_mut().push(delay.as_secs());
+                clock.set(clock.get() + delay);
+            },
+            |until| {
+                cutoffs.push((until - clock.get()).as_secs());
+                if cutoffs.len() == 1 {
+                    clock.set(until);
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                response(1, "HTTP/2 503\r\n\r\n{}", "unavailable")
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("HTTP 503"), "{err}");
+        assert_eq!(cutoffs, [120, 9, 7, 3]);
+        assert_eq!(sleeps.into_inner(), [1, 2, 4]);
+
+        let err = transport::read_with_recovery(
+            "fixture",
+            start + Duration::from_secs(1),
+            || start,
+            |_| panic!("retry would reach the deadline"),
+            |until| {
+                assert_eq!(until, start + Duration::from_secs(1));
+                response(1, "", "gh: unavailable (HTTP 503)")
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("deadline: HTTP 503"), "{err}");
+
+        let err = transport::read_with_recovery(
+            "fixture",
+            start,
+            || start,
+            |_| panic!("unexpected sleep"),
+            |_| panic!("unexpected read"),
+        )
+        .unwrap_err();
+        assert!(err.contains("deadline expired"), "{err}");
+    }
+
+    #[test]
+    fn retry_returns_the_first_successful_body_and_rejects_a_cached_response() {
+        let start = Instant::now();
+        let mut replies = [
+            response(1, "HTTP/1.1 503 Service Unavailable\n\n{}", "HTTP 403"),
+            response(
+                0,
+                "HTTP/2.0 200 OK\r\nDate: test\r\n\r\n{\"status\":\"completed\"}",
+                "",
+            ),
+        ]
+        .into_iter();
+        assert_eq!(
+            transport::read_with_recovery(
+                "fixture",
+                start + Duration::from_secs(120),
+                || start,
+                |delay| assert_eq!(delay.as_secs(), 1),
+                |_| replies.next().unwrap(),
+            )
+            .unwrap(),
+            br#"{"status":"completed"}"#,
+        );
+        for (wire, diagnostic) in [
+            ("HTTP/2 304\r\n\r\n", "unexpected HTTP 304"),
+            (
+                "HTTP/2 503\r\nRetry-After: 5",
+                "missing GitHub HTTP header terminator",
+            ),
+            ("HTTP/2 403\r\n\r\n{}", "unexpected HTTP 403"),
+        ] {
+            let result = transport::read_with_recovery(
+                "fixture",
+                start + Duration::from_secs(120),
+                || start,
+                |_| panic!("unexpected retry"),
+                |_| response(0, wire, ""),
+            );
+            assert!(result.unwrap_err().contains(diagnostic));
+        }
+    }
+
+    #[test]
+    fn timed_out_gh_is_killed_and_reaped() {
+        let replay = Replay::new();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mock-publisher-gh"));
+        command
+            .current_dir(replay.root.path())
+            .env("PUBLISHER_FIXTURE_ENDPOINT", replay.endpoint())
+            .env("PUBLISHER_FIXTURE_HANG", "1")
+            .env("GH_PROMPT_DISABLED", "1")
+            .args([
+                "api",
+                "--hostname",
+                "github.com",
+                "--method",
+                "GET",
+                "--allow-escape-sequences",
+                "--include",
+                &replay.endpoint(),
+            ]);
+        let error =
+            transport::request(&mut command, Instant::now() + Duration::from_secs(1)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let pid = fs::read_to_string(replay.root.path().join("gh-pid")).unwrap();
+        let pid = rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap();
+        assert!(matches!(
+            rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG),
+            Err(rustix::io::Errno::CHILD)
+        ));
+        assert_eq!(replay.request_count(), 1);
     }
 
     #[test]
