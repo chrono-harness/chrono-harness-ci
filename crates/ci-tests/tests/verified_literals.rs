@@ -1961,6 +1961,45 @@ fn local_manifest_uses_actual_worktree_bytes_and_keeps_the_index() {
     assert_eq!(fs::read(&out).unwrap(), b"previous");
 }
 
+#[cfg(verus_keep_ghost)]
+fn unconditional_job_cannot_pass_without_success(result: u8) {
+    let accepted = policy::selected_jobs::selected_job_passes(Some(true), result, true);
+    assert(accepted == (result == 1));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn unconditional_job_requires_success_on_selected_and_unselected_plans() {
+    use serde_json::json;
+    let policy = json!({"detector":"detect","identity_output":"unit","required":["comparison"]});
+    for hit in [false, true] {
+        let selection = json!({"build":hit}).to_string();
+        let mut jobs = json!({"detect":{"result":"success"}, "build":{
+            "result": if hit { "success" } else { "skipped" }, "outputs":{"unit":"build"}}});
+        let run = |jobs: &serde_json::Value| {
+            chrono_ci::selected_jobs::evaluate(
+                &policy.to_string(),
+                &jobs.to_string(),
+                Some(&selection),
+            )
+            .unwrap()
+            .0
+        };
+        assert_eq!(run(&jobs), 1);
+        for (status, code) in [
+            (json!("success"), 0),
+            (json!("failure"), 1),
+            (json!("cancelled"), 1),
+            (json!("skipped"), 1),
+            (json!("unknown"), 1),
+            (json!(null), 1),
+        ] {
+            jobs["comparison"] = json!({"result":status});
+            assert_eq!(run(&jobs), code);
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn selected_job_results_require_matching_outputs_and_exhaustive_selection() {

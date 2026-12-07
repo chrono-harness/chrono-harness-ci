@@ -66,6 +66,8 @@ mod native {
         prerequisites: BTreeMap<String, Prerequisite>,
         #[serde(default)]
         excluded: BTreeSet<String>,
+        #[serde(default)]
+        required: BTreeSet<String>,
     }
 
     #[derive(Deserialize)]
@@ -84,11 +86,12 @@ mod native {
         outputs: Value,
     }
 
-    fn observe(name: &str, job: &Value) -> Result<Job, String> {
+    fn observe(name: &str, job: &Value, required: bool) -> Result<Job, String> {
         let result = match job["result"].as_str() {
             Some("success") => 1,
             Some("skipped") => 2,
             Some("failure" | "cancelled") => 3,
+            _ if required => 0,
             _ => return Err(format!("NEEDS job {name} has no valid result")),
         };
         Ok(Job {
@@ -124,11 +127,21 @@ mod native {
         {
             return Err("invalid detector or identity output in job policy".into());
         }
+        for name in &policy.required {
+            if name.is_empty()
+                || name == &policy.detector
+                || policy.excluded.contains(name)
+                || policy.prerequisites.contains_key(name)
+            {
+                return Err(format!("invalid unconditional job {name}"));
+            }
+        }
         for (name, prerequisite) in &policy.prerequisites {
             if name.is_empty()
                 || policy.excluded.contains(name)
                 || prerequisite.unit.is_empty()
                 || prerequisite.unit == policy.detector
+                || policy.required.contains(&prerequisite.unit)
                 || policy.excluded.contains(&prerequisite.unit)
                 || policy.prerequisites.contains_key(&prerequisite.unit)
             {
@@ -142,7 +155,10 @@ mod native {
         let mut jobs = BTreeMap::new();
         for (name, value) in &needs {
             if !policy.excluded.contains(name) {
-                jobs.insert(name.clone(), observe(name, value)?);
+                jobs.insert(
+                    name.clone(),
+                    observe(name, value, policy.required.contains(name))?,
+                );
             }
         }
         let detector = jobs
@@ -187,6 +203,15 @@ mod native {
             output.push_str(&format!("{label} unit={name} hit={selection} result={status} outputs_match={outputs_match}\n"));
             rows.push((hit, result, outputs_match));
         };
+        for name in &policy.required {
+            if hits.contains_key(name) {
+                return Err(format!(
+                    "unconditional job {name} is also a selectable unit"
+                ));
+            }
+            let job = jobs.remove(name);
+            record(name, Some(true), job.as_ref(), true);
+        }
         for (name, prerequisite) in &policy.prerequisites {
             let job = jobs.remove(name);
             let matched = job.as_ref().is_some_and(|job| {
