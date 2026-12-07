@@ -233,6 +233,12 @@ fn source_replay_cannot_replace_a_pin_or_a_required_current_profile(historical: 
 }
 
 #[cfg(verus_keep_ghost)]
+fn unconditional_job_cannot_pass_without_success(result: u8) {
+    let accepted = policy::selected_jobs::selected_job_passes(Some(true), result, true);
+    assert(accepted == (result == 1));
+}
+
+#[cfg(verus_keep_ghost)]
 fn skipped_selected_job_rejects_the_aggregate(rows: &[(Option<bool>, u8, bool)], index: usize)
     requires index < rows.len(), rows@[index as int].0 == Some(true), rows@[index as int].1 == 2,
 {
@@ -1959,12 +1965,6 @@ fn local_manifest_uses_actual_worktree_bytes_and_keeps_the_index() {
     fs::write(&out, "previous").unwrap();
     assert_eq!(run("missing-revision").status.code(), Some(2));
     assert_eq!(fs::read(&out).unwrap(), b"previous");
-}
-
-#[cfg(verus_keep_ghost)]
-fn unconditional_job_cannot_pass_without_success(result: u8) {
-    let accepted = policy::selected_jobs::selected_job_passes(Some(true), result, true);
-    assert(accepted == (result == 1));
 }
 
 #[cfg(not(verus_keep_ghost))]
