@@ -106,6 +106,23 @@ Run `chrono-ci check-result-partition` with a JSON object on stdin, for example 
 
 `chrono-ci protected-artifacts --stage-parent DIR` stages verified GitHub Actions archives in newest-artifact-ID order. Its JSON request names the repository and numeric repository ID, artifact, allowed branches, workflow path, job, and upload step. Set `max_candidates`, `archive_bytes`, `total_bytes`, `metadata_bytes`, `timeout_ms` and `request_timeout_ms` for the scan. Set `provenance_workers` to a value from 1 through 4 to check independent producers concurrently. The default is 1. Downloads follow artifact-ID order within the shared byte budget. The command examines the first 100 matching artifacts and the first 100 jobs of each selected attempt. A matching artifact must come from a successful push on protected branch history and carry the downloaded archive’s size and SHA-256. The result identifies the staged directory, ordered archives and verified producer fields. The caller owns that temporary directory.
 
+### Verify an active publisher attempt
+
+Run `chrono-ci verify-active-publisher RUN ATTEMPT SOURCE BATCH` before downloading the publisher's plan and again immediately before writing checkpoints. Supply `GITHUB_REPOSITORY` and an authenticated `gh` on PATH with permission to read Actions runs on GitHub.com. Set `CHRONO_PUBLISHER_POLICY` to a JSON object in the protected worker workflow. This example enables a named manual publisher.
+
+```json
+{
+  "workflow": ".github/workflows/publish.yml",
+  "default_branch": "dev",
+  "automatic_events": ["push", "schedule"],
+  "manual_actor": "release-operator"
+}
+```
+
+Each invocation reads the current run once. The returned run ID, attempt, workflow path, branch, repository and head repository must match, and its status must be `in_progress`. A `workflow_dispatch` requires `manual_actor` to match both GitHub actor fields. Omit that field or set it to null to disable manual admission.
+
+`RUN`, `ATTEMPT` and `BATCH` use positive decimal notation. `SOURCE` is the worker's selected target revision, encoded as 40 lowercase hexadecimal characters. The caller binds that revision and batch to the downloaded publisher plan. Exit 0 admits the call. Invalid input, a failed read, or a rejected observation exits 2 with a diagnostic on stderr. Stdout is empty on success and failure.
+
 `chrono-ci sibling-files SUFFIX` reads a JSON array of registered path patterns from stdin. It returns the sorted, unique sibling paths ending in the literal suffix. For example, lock files can select the project descriptors beside them. A recursive `**` segment visits visible directories. A segment beginning with a dot can select hidden entries. Sibling names may themselves begin with a dot. Searches stay in the working directory, including when an input names a directory alias. An empty match returns an empty JSON array.
 
 

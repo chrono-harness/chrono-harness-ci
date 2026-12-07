@@ -12,6 +12,12 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::vpanic as panic;
 
+#[cfg(verus_keep_ghost)]
+mod active_publisher;
+#[cfg(verus_keep_ghost)]
+#[path = "fixtures/mock_publisher_gh.rs"]
+mod mock_publisher_gh;
+
 verus! {
 
 #[cfg(verus_keep_ghost)]

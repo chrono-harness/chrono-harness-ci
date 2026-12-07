@@ -96,6 +96,13 @@ pub fn original_attempt(detector: u64, producer: u64, execution: u64) -> (valid:
     detector <= producer && producer <= execution
 }
 
+pub fn run_attempt_matches(observed_run: Option<u64>, observed_attempt: Option<u64>,
+    run: u64, attempt: u64) -> (matches: bool)
+    ensures matches == (observed_run == Some(run) && observed_attempt == Some(attempt)),
+{
+    observed_run == Some(run) && observed_attempt == Some(attempt)
+}
+
 pub fn original_field(observed: Option<&str>, expected: &str) -> (matches: bool)
     ensures matches == (observed is Some && observed.unwrap()@ == expected@),
 {
@@ -1443,9 +1450,12 @@ fn parent_run(
     c: &units::Config,
     attempt: u64,
 ) -> Result<(), String> {
-    if run["id"] != d.run_id
-        || run["run_attempt"] != attempt
-        || run["head_sha"] != d.event_head
+    if !run_attempt_matches(
+        run["id"].as_u64(),
+        run["run_attempt"].as_u64(),
+        d.run_id,
+        attempt,
+    ) || run["head_sha"] != d.event_head
         || run["event"] != d.event
         || run["path"] != c.run_workflow()
         || run["repository"]["full_name"] != repository

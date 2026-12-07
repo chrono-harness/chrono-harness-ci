@@ -114,6 +114,8 @@ use std::path::{Path, PathBuf};
 #[cfg(not(verus_keep_ghost))]
 mod actions_lock;
 #[cfg(not(verus_keep_ghost))]
+mod active_publisher;
+#[cfg(not(verus_keep_ghost))]
 mod artifact_source;
 #[cfg(not(verus_keep_ghost))]
 pub mod cache;
@@ -996,6 +998,12 @@ fn prepare_policy_fixed(
 }
 #[cfg(not(verus_keep_ghost))]
 pub fn dispatch(args: &[String]) -> Result<String, String> {
+    if args
+        .first()
+        .is_some_and(|name| name == "verify-active-publisher")
+    {
+        return active_publisher::dispatch(&args[1..]);
+    }
     if args.first().is_some_and(|name| name == "worktree-origin") {
         let [_, flag, path] = args else {
             return Err("expected worktree-origin --context PATH".into());

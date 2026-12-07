@@ -76,6 +76,7 @@ fn work(
                             | "isolate-detected-job"
                             | "isolate-selected-job"
                             | "isolate-optional-job"
+                            | "verify-active-publisher"
                     )
                 )
             });
