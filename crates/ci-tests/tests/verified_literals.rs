@@ -233,6 +233,12 @@ fn source_replay_cannot_replace_a_pin_or_a_required_current_profile(historical: 
 }
 
 #[cfg(verus_keep_ghost)]
+fn unconditional_job_cannot_pass_without_success(result: u8) {
+    let accepted = policy::selected_jobs::selected_job_passes(Some(true), result, true);
+    assert(accepted == (result == 1));
+}
+
+#[cfg(verus_keep_ghost)]
 fn skipped_selected_job_rejects_the_aggregate(rows: &[(Option<bool>, u8, bool)], index: usize)
     requires index < rows.len(), rows@[index as int].0 == Some(true), rows@[index as int].1 == 2,
 {
@@ -1959,6 +1965,54 @@ fn local_manifest_uses_actual_worktree_bytes_and_keeps_the_index() {
     fs::write(&out, "previous").unwrap();
     assert_eq!(run("missing-revision").status.code(), Some(2));
     assert_eq!(fs::read(&out).unwrap(), b"previous");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn unconditional_job_requires_success_on_selected_and_unselected_plans() {
+    use serde_json::json;
+    let policy = json!({"detector":"detect","identity_output":"unit","required":["comparison"]});
+    for hit in [false, true] {
+        let selection = json!({"build":hit}).to_string();
+        let mut jobs = json!({"detect":{"result":"success"}, "build":{
+            "result": if hit { "success" } else { "skipped" }, "outputs":{"unit":"build"}}});
+        let run = |jobs: &serde_json::Value| {
+            chrono_ci::selected_jobs::evaluate(
+                &policy.to_string(),
+                &jobs.to_string(),
+                Some(&selection),
+            )
+            .unwrap()
+            .0
+        };
+        assert_eq!(run(&jobs), 1);
+        for (status, code) in [
+            (json!("success"), 0),
+            (json!("failure"), 1),
+            (json!("cancelled"), 1),
+            (json!("skipped"), 1),
+            (json!("unknown"), 1),
+            (json!(null), 1),
+        ] {
+            jobs["comparison"] = json!({"result":status});
+            assert_eq!(run(&jobs), code);
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn unconditional_job_rejects_conflicting_selection_and_exclusion() {
+    use serde_json::json;
+    let needs = json!({"detect":{"result":"success"},"comparison":{"result":"success"}});
+    let mut policy =
+        json!({"detector":"detect","identity_output":"unit","required":["comparison"]});
+    let check = |policy: &serde_json::Value, selection: &str| {
+        chrono_ci::selected_jobs::evaluate(&policy.to_string(), &needs.to_string(), Some(selection))
+    };
+    assert!(check(&policy, r#"{"comparison":false}"#).is_err());
+    policy["excluded"] = json!(["comparison"]);
+    assert!(check(&policy, r#"{"build":false}"#).is_err());
 }
 
 #[cfg(not(verus_keep_ghost))]
