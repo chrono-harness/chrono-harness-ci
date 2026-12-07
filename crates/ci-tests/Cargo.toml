@@ -32,11 +32,24 @@ name = "mock-worktree-git"
 path = "tests/fixtures/mock_worktree_git.rs"
 test = false
 
+[[bin]]
+name = "mock-publisher-gh"
+path = "tests/fixtures/mock_publisher_gh.rs"
+test = false
+
+[[test]]
+name = "active_publisher"
+path = "tests/active_publisher.rs"
+
 [dev-dependencies]
+httpdate = "1"
+regex = "1"
+rustix = { version = "1", features = ["process"] }
 serde_json = "1"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 sha2 = "0.11"
 tempfile = "3"
+wait-timeout = "0.2"
 
 [[test]]
 name = "native_cache_action"

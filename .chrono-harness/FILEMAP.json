@@ -4,6 +4,114 @@
   "status": "active",
   "files": [
     {
+      "path": "crates/ci/src/publisher_transport.rs",
+      "owner": "ci",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:ci-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/ci/src/verified_download.rs",
+            "operation": "verify.ci-downloads"
+          },
+          {
+            "path": "crates/ci-tests/tests/verified_download.rs",
+            "operation": "verify.ci-downloads-tests"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/ci/src/active_publisher.rs",
+      "owner": "ci",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:ci-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/ci/src/verified_download.rs",
+            "operation": "verify.ci-downloads"
+          },
+          {
+            "path": "crates/ci-tests/tests/verified_download.rs",
+            "operation": "verify.ci-downloads-tests"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/ci-tests/tests/active_publisher.rs",
+      "owner": "ci-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:ci-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/ci-tests/tests/verified_download.rs",
+            "operation": "verify.ci-downloads-tests"
+          }
+        ]
+      }
+    },
+    {
+      "path": "crates/ci-tests/tests/fixtures/active-publisher.json",
+      "owner": "ci-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:ci-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "crates/ci-tests/tests/fixtures/mock_publisher_gh.rs",
+      "owner": "ci-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:ci-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/ci-tests/tests/verified_download.rs",
+            "operation": "verify.ci-downloads-tests"
+          }
+        ]
+      }
+    },
+    {
       "path": "crates/ci/src/artifact_source.rs",
       "owner": "ci",
       "surface": "product",

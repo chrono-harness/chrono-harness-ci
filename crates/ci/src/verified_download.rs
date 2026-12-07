@@ -24,6 +24,14 @@ pub use crate::{
 };
 
 #[cfg(verus_keep_ghost)]
+#[path = "active_publisher.rs"]
+pub mod active_publisher;
+#[cfg(verus_keep_ghost)]
+pub use self::active_publisher::{PublisherPolicy, PublisherRun, admits as admits_publisher};
+#[cfg(not(verus_keep_ghost))]
+pub use crate::active_publisher::{PublisherPolicy, PublisherRun, admits as admits_publisher};
+
+#[cfg(verus_keep_ghost)]
 #[path = "artifact_source.rs"]
 mod artifact_source;
 #[cfg(verus_keep_ghost)]
