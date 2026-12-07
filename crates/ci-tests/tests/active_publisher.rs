@@ -7,6 +7,14 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn a_retry_requires_time_for_a_new_read() {
+    use policy::active_publisher::transport::retry_delay_fits;
+    let expired = retry_delay_fits(0, 0);
+    let exact = retry_delay_fits(1_000_000_000, 1_000_000_000);
+    let fits = retry_delay_fits(1_000_000_000, 1_000_000_001);
+    assert(!expired && !exact && fits);
+}
+
 fn checkpoint_requires_the_attempt_to_still_be_active(
     row: &policy::PublisherRun<'_>, policy: &policy::PublisherPolicy<'_>,
     repository: &str, run: u64, attempt: u64,

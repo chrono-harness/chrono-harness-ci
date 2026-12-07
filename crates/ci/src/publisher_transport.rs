@@ -1,5 +1,8 @@
+#[cfg(not(verus_keep_ghost))]
 use regex::Regex;
+#[cfg(not(verus_keep_ghost))]
 use rustix::process::{Pid, Signal, kill_process_group};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     collections::BTreeMap,
     io::{self, Read, Seek},
@@ -8,12 +11,31 @@ use std::{
     sync::LazyLock,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(not(verus_keep_ghost))]
+use verus_builtin_macros::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+#[cfg(not(verus_keep_ghost))]
 use wait_timeout::ChildExt;
 
+verus! {
+
+pub(crate) fn retry_delay_fits(delay_ns: u128, remaining_ns: u128) -> (fits: bool)
+    ensures fits == (delay_ns < remaining_ns),
+{
+    delay_ns < remaining_ns
+}
+
+}
+
+#[cfg(not(verus_keep_ghost))]
 const ATTEMPTS: u32 = 4;
+#[cfg(not(verus_keep_ghost))]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(not(verus_keep_ghost))]
 const DEADLINE: Duration = Duration::from_secs(65 * 60);
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn read_current_run(endpoint: &str) -> Result<Vec<u8>, String> {
     let mut command = Command::new("gh");
     command
@@ -37,6 +59,7 @@ pub(super) fn read_current_run(endpoint: &str) -> Result<Vec<u8>, String> {
     )
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn request(command: &mut Command, until: Instant) -> io::Result<Output> {
     // File-backed streams can be captured without waiting for pipe EOF after killing gh.
     let mut stdout = tempfile::tempfile()?;
@@ -76,6 +99,7 @@ pub(super) fn request(command: &mut Command, until: Instant) -> io::Result<Outpu
     Ok(output)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn read_with_recovery(
     endpoint: &str,
     deadline: Instant,
@@ -101,9 +125,7 @@ pub(super) fn read_with_recovery(
                     return Err("unexpected HTTP 304 without a cached observation".into());
                 }
                 if output.status.success() {
-                    if let Some(status) = status
-                        && !(200..300).contains(&status)
-                    {
+                    if let Some(status) = status.filter(|status| !(200..300).contains(status)) {
                         return Err(format!(
                             "unexpected HTTP {status} from successful gh command"
                         ));
@@ -146,7 +168,10 @@ pub(super) fn read_with_recovery(
             return Err(diagnostic);
         };
         let delay = Duration::from_secs(seconds);
-        if delay >= deadline.saturating_duration_since(now()) {
+        if !retry_delay_fits(
+            delay.as_nanos(),
+            deadline.saturating_duration_since(now()).as_nanos(),
+        ) {
             return Err(format!(
                 "retry would reach the GitHub parent check deadline: {diagnostic}"
             ));
@@ -159,8 +184,10 @@ pub(super) fn read_with_recovery(
     unreachable!("last attempt returns its result")
 }
 
+#[cfg(not(verus_keep_ghost))]
 type Headers = BTreeMap<String, String>;
 
+#[cfg(not(verus_keep_ghost))]
 fn split_response(stdout: &[u8]) -> Result<(Option<u16>, Headers, &[u8]), String> {
     if !stdout.starts_with(b"HTTP/") {
         // gh can fail before receiving an HTTP response.
@@ -189,6 +216,7 @@ fn split_response(stdout: &[u8]) -> Result<(Option<u16>, Headers, &[u8]), String
     Err("missing GitHub HTTP header terminator".into())
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn retry_delay(
     status: Option<u16>,
     headers: &Headers,
@@ -214,10 +242,10 @@ pub(super) fn retry_delay(
                 delay = (delta.as_secs() + u64::from(delta.subsec_nanos() > 0)).max(1);
             }
         }
-        if exhausted
-            && let Some(reset) = headers
-                .get("x-ratelimit-reset")
-                .and_then(|value| decimal_seconds(value))
+        if let Some(reset) = headers
+            .get("x-ratelimit-reset")
+            .filter(|_| exhausted)
+            .and_then(|value| decimal_seconds(value))
         {
             let epoch_seconds = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
             delay = delay.max(reset.saturating_add(1).saturating_sub(epoch_seconds));
@@ -238,6 +266,7 @@ pub(super) fn retry_delay(
     temporary.then_some((backoff, false))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn decimal_seconds(value: &str) -> Option<u64> {
     (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| value.parse().unwrap_or(u64::MAX))
