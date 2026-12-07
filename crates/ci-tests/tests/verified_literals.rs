@@ -2002,6 +2002,21 @@ fn unconditional_job_requires_success_on_selected_and_unselected_plans() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn unconditional_job_rejects_conflicting_selection_and_exclusion() {
+    use serde_json::json;
+    let needs = json!({"detect":{"result":"success"},"comparison":{"result":"success"}});
+    let mut policy =
+        json!({"detector":"detect","identity_output":"unit","required":["comparison"]});
+    let check = |policy: &serde_json::Value, selection: &str| {
+        chrono_ci::selected_jobs::evaluate(&policy.to_string(), &needs.to_string(), Some(selection))
+    };
+    assert!(check(&policy, r#"{"comparison":false}"#).is_err());
+    policy["excluded"] = json!(["comparison"]);
+    assert!(check(&policy, r#"{"build":false}"#).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn selected_job_results_require_matching_outputs_and_exhaustive_selection() {
     use serde_json::json;
 
