@@ -228,24 +228,42 @@ impl TemplateBranchBinding {
         }
         let answers: Answers = serde_yaml_ng::from_slice(bytes)
             .map_err(|error| format!("{}: {error}", self.answers))?;
-        if answers.repository.eq_ignore_ascii_case(&self.template_repository) {
+        if answers
+            .repository
+            .eq_ignore_ascii_case(&self.template_repository)
+        {
             return Ok(());
         }
-        if answers.repository.is_empty() || answers.dev_branch.is_empty()
-            || answers.dev_branch.chars().any(|ch| ch.is_control() || " ~^:?*[\\".contains(ch))
-            || answers.dev_branch.contains("..") || answers.dev_branch.contains("@{")
+        if answers.repository.is_empty()
+            || answers.dev_branch.is_empty()
+            || answers
+                .dev_branch
+                .chars()
+                .any(|ch| ch.is_control() || " ~^:?*[\\".contains(ch))
+            || answers.dev_branch.contains("..")
+            || answers.dev_branch.contains("@{")
         {
-            return Err("template answers require a bound repository and valid default branch".into());
+            return Err(
+                "template answers require a bound repository and valid default branch".into(),
+            );
         }
         // Git ref names can contain literal Actions filter operators such as '+' and '!'.
-        let literal = answers.dev_branch.replace('!', "\\!").replace('+', "\\+").replace(']', "\\]");
+        let literal = answers
+            .dev_branch
+            .replace('!', "\\!")
+            .replace('+', "\\+")
+            .replace(']', "\\]");
         for branches in [&mut config.push_branches, &mut config.pull_request_branches] {
             if !super::Config::selects_event_default(branches) {
                 continue;
             }
             let mut resolved = Vec::new();
             for branch in branches.iter() {
-                let branch = if branch == super::EVENT_DEFAULT { &literal } else { branch };
+                let branch = if branch == super::EVENT_DEFAULT {
+                    &literal
+                } else {
+                    branch
+                };
                 if !resolved.contains(branch) {
                     resolved.push(branch.clone());
                 }

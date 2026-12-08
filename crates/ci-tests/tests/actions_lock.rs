@@ -97,7 +97,8 @@ mod projection {
             render_from(&config, SOURCE, |path| {
                 assert_eq!(path, ".chrono-harness/template-answers.yml");
                 Ok(format!("repository: {repo}\ndev_branch: {branch}\n").into_bytes())
-            }).map(|outputs| outputs[WORKFLOW].clone())
+            })
+            .map(|outputs| outputs[WORKFLOW].clone())
         };
         let source = render("Org/Template", "main").unwrap();
         assert!(source.contains("branches: [\"**\"]"));
@@ -106,8 +107,16 @@ mod projection {
         assert!(bound.contains("pull_request:\n    branches: [\"Trunk\"]"));
         assert!(!bound.contains("github.ref_name =="));
         assert!(!bound.contains("branches: [\"**\"]"));
-        assert!(render("org/consumer", "dev").unwrap().contains("push:\n    branches: [\"dev\"]"));
-        assert!(render("org/consumer", "Release+1").unwrap().contains(r#"branches: ["Release\\+1"]"#));
+        assert!(
+            render("org/consumer", "dev")
+                .unwrap()
+                .contains("push:\n    branches: [\"dev\"]")
+        );
+        assert!(
+            render("org/consumer", "Release+1")
+                .unwrap()
+                .contains(r#"branches: ["Release\\+1"]"#)
+        );
         assert!(render("org/consumer", "''").is_err());
     }
 
