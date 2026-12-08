@@ -85,6 +85,42 @@ mod projection {
     }
 
     #[test]
+    fn configured_host_projects_case_sensitive_native_branch_filters() {
+        let mut config = host(false);
+        config.collection.push_branches = vec!["dev".into(), ":default".into()];
+        config.collection.pull_request_branches = vec![":default".into()];
+        config.template_branch_binding = Some(chrono_ci::units::TemplateBranchBinding {
+            answers: ".chrono-harness/template-answers.yml".into(),
+            template_repository: "org/template".into(),
+        });
+        let render = |repo: &str, branch: &str| {
+            render_from(&config, SOURCE, |path| {
+                assert_eq!(path, ".chrono-harness/template-answers.yml");
+                Ok(format!("repository: {repo}\ndev_branch: {branch}\n").into_bytes())
+            })
+            .map(|outputs| outputs[WORKFLOW].clone())
+        };
+        let source = render("Org/Template", "main").unwrap();
+        assert!(source.contains("branches: [\"**\"]"));
+        let bound = render("org/consumer", "Trunk").unwrap();
+        assert!(bound.contains("push:\n    branches: [\"dev\",\"Trunk\"]"));
+        assert!(bound.contains("pull_request:\n    branches: [\"Trunk\"]"));
+        assert!(!bound.contains("github.ref_name =="));
+        assert!(!bound.contains("branches: [\"**\"]"));
+        assert!(
+            render("org/consumer", "dev")
+                .unwrap()
+                .contains("push:\n    branches: [\"dev\"]")
+        );
+        assert!(
+            render("org/consumer", "Release+1")
+                .unwrap()
+                .contains(r#"branches: ["Release\\+1"]"#)
+        );
+        assert!(render("org/consumer", "''").is_err());
+    }
+
+    #[test]
     fn first_publication_requires_the_two_original_activities_and_registered_identities() {
         use chrono_ci::units::{InitialPublication, NativeOriginInputs};
         use serde_json::{Value, json};

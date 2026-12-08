@@ -175,6 +175,8 @@ fn full_contexts_present<'de, D: serde::Deserializer<'de>>(
 pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reusable_caller: Option<ReusableCaller>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_branch_binding: Option<TemplateBranchBinding>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -206,6 +208,70 @@ pub struct Config {
     pub collection: super::Config,
     pub units: BTreeMap<String, Workflow>,
     pub gather: Gather,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateBranchBinding {
+    pub answers: String,
+    pub template_repository: String,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl TemplateBranchBinding {
+    fn project(&self, config: &mut super::Config, bytes: &[u8]) -> Result<(), String> {
+        #[derive(Deserialize)]
+        struct Answers {
+            repository: String,
+            dev_branch: String,
+        }
+        let answers: Answers = serde_yaml_ng::from_slice(bytes)
+            .map_err(|error| format!("{}: {error}", self.answers))?;
+        if answers
+            .repository
+            .eq_ignore_ascii_case(&self.template_repository)
+        {
+            return Ok(());
+        }
+        if answers.repository.is_empty()
+            || answers.dev_branch.is_empty()
+            || answers
+                .dev_branch
+                .chars()
+                .any(|ch| ch.is_control() || " ~^:?*[\\".contains(ch))
+            || answers.dev_branch.contains("..")
+            || answers.dev_branch.contains("@{")
+        {
+            return Err(
+                "template answers require a bound repository and valid default branch".into(),
+            );
+        }
+        // Git ref names can contain literal Actions filter operators such as '+' and '!'.
+        let literal = answers
+            .dev_branch
+            .replace('!', "\\!")
+            .replace('+', "\\+")
+            .replace(']', "\\]");
+        for branches in [&mut config.push_branches, &mut config.pull_request_branches] {
+            if !super::Config::selects_event_default(branches) {
+                continue;
+            }
+            let mut resolved = Vec::new();
+            for branch in branches.iter() {
+                let branch = if branch == super::EVENT_DEFAULT {
+                    &literal
+                } else {
+                    branch
+                };
+                if !resolved.contains(branch) {
+                    resolved.push(branch.clone());
+                }
+            }
+            *branches = resolved;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -807,22 +873,30 @@ pub fn render(c: &Config, config_path: &str) -> Result<BTreeMap<String, String>,
 pub fn render_from(
     c: &Config,
     config_path: &str,
-    read: impl FnOnce(&str) -> Result<Vec<u8>, String>,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<BTreeMap<String, String>, String> {
     validate(c)?;
     relative_path(config_path)?;
     if !config_path.starts_with(".chrono-harness/ci/") {
         return Err("unit source must belong to host CI configuration".into());
     }
+    let mut resolved = c.clone();
+    if let Some(binding) = &c.template_branch_binding {
+        relative_path(&binding.answers)?;
+        if binding.template_repository.split('/').count() != 2
+            || binding.template_repository.split('/').any(str::is_empty)
+        {
+            return Err("template branch binding requires the template owner/repository".into());
+        }
+        binding.project(&mut resolved.collection, &read(&binding.answers)?)?;
+    }
     if let Some(path) = &c.actions_lock {
         let (checkout, upload) =
             super::actions_lock::resolve(&read(path)?, &c.collection.workflow_path)?;
-        let mut resolved = c.clone();
         resolved.collection.checkout_action = checkout;
         resolved.collection.upload_artifact_action = upload;
-        return super::gating::render(&resolved, config_path);
     }
-    super::gating::render(c, config_path)
+    super::gating::render(&resolved, config_path)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -836,7 +910,7 @@ fn projection_changes(
     path: &str,
     c: &Config,
     verify: bool,
-    read: impl FnOnce(&str) -> Result<Vec<u8>, String>,
+    read: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<(String, String)>, String> {
     profile(root, c)?;
     super::cache::validate_registry(root, c.persistent_cache.as_ref())?;
@@ -857,7 +931,7 @@ pub(crate) fn verify_fixed(
     root: &Path,
     path: &str,
     c: &Config,
-    read: impl FnOnce(&str) -> Result<Vec<u8>, String>,
+    read: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
     projection_changes(root, path, c, true, read).map(|_| ())
 }
