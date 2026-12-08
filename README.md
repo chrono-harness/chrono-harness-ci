@@ -10,6 +10,8 @@
 
 `chrono-ci` 和其专属测试以本仓清单独立构建。执行 Git 事件、准备检查输入、收集报告和核对测试清单时，CI 使用宿主选定的 `chrono-harness` 可执行程序。宿主启用滚动日志时，`chrono-diagnostics cli-events-v1` 接收 CI 进程的起止状态与诊断。CI 的工作流投影、单元选择和 GitHub 事件处理由本仓维护。
 
+单元工作流提供 `template_branch_binding`，登记 `answers` 路径和 `template_repository`（owner/repo）。模板源和未设置的副本按事件选择默认分支。新宿主设置写入答案后，同一生成器把已绑定的默认分支与其他登记名称投影到 GitHub 的原生 `branches` 过滤器，区分大小写。默认分支改名后重新运行宿主设置并提交生成结果。
+
 独立仓库可以在现有 GitHub 作业中使用自己的原生检查命令和编译缓存。在 `.chrono-harness/ci/` 登记 `chrono-github-cache-actions/v1`，其中 `jobs.<job>.command` 是原命令的参数数组，`action_path` 是本仓 `.github/actions/<名称>/action.yml`，`persistent_cache` 采用现有 `chrono-github-cache/v1` 登记。运行 `chrono-ci generate --host-root . --config <登记路径>`，在工具已安装的 GitHub 作业中以 `uses: ./.github/actions/<名称>` 调用生成的 action。相同登记使用 `chrono-ci verify` 检查。重复保存者会在写任何 action 前报错，缓存目录由规划器核对。原生 action 的下载目录也作为规划器缓存登记。
 
 已有 PR 和发布汇总的宿主可在单作业配置设置 `workflow_call_only: true`。生成器将文件检查登记为 GitHub 可复用工作流。父作业用 `uses: ./.github/workflows/file-checks.yml` 调用，再用 `needs` 把结果纳入发布条件。父工作流负责订阅 PR 和 push，生成的作业使用调用方事件和原有固定提交检查。父工作流支持手动范围时声明原有的 base、candidate、initial 输入。独立作业从原始手动事件检出 candidate，允许它与工作流运行的 ref 不同。
