@@ -355,7 +355,10 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
         let needs: Vec<_> = std::iter::once("detect".into())
             .chain(c.units.keys().map(|u| job_id(u)))
             .collect();
-        let condition = if c.standalone_profile.is_some() {
+        let condition = if c.standalone_profile.is_some()
+            || super::Config::selects_event_default(&c.collection.push_branches)
+            || super::Config::selects_event_default(&c.collection.pull_request_branches)
+        {
             "always() && needs.detect.result != 'skipped'"
         } else {
             "always()"
@@ -470,8 +473,11 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
             branches.join(" || ")
         ));
     }
+    let event_condition = c.collection.event_condition();
     let detector_condition = if standalone {
-        format!("    if: ${{{{ github.event.deleted != true && !({standalone_event}) }}}}\n")
+        format!("    if: ${{{{ {event_condition} && !({standalone_event}) }}}}\n")
+    } else if event_condition != "github.event.deleted != true" {
+        format!("    if: ${{{{ {event_condition} }}}}\n")
     } else {
         String::new()
     };
@@ -600,8 +606,7 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
             body
         };
         let body = install_components(g, "aggregate", body)?;
-        let condition =
-            format!("    if: ${{{{ github.event.deleted != true && ({standalone_event}) }}}}\n");
+        let condition = format!("    if: ${{{{ {event_condition} && ({standalone_event}) }}}}\n");
         text.push_str("  standalone:\n");
         text.push_str(&body.replacen(
             "    if: ${{ github.event.deleted != true }}\n",

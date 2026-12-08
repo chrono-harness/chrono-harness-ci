@@ -329,6 +329,58 @@ fn validate_action_pins(c: &Config) -> Result<(), String> {
     action(&c.checkout_action, "actions/checkout")?;
     action(&c.upload_artifact_action, "actions/upload-artifact")
 }
+/// A colon cannot occur in a Git branch name.
+#[cfg(not(verus_keep_ghost))]
+const EVENT_DEFAULT: &str = ":default";
+
+#[cfg(not(verus_keep_ghost))]
+impl Config {
+    fn selects_event_default(branches: &[String]) -> bool {
+        branches.iter().any(|branch| branch == EVENT_DEFAULT)
+    }
+
+    pub fn branch_creation_reference(&self, payload: &Value) -> Result<String, String> {
+        if self.branch_creation_base_ref != EVENT_DEFAULT {
+            return Ok(self.branch_creation_base_ref.clone());
+        }
+        let branch = payload["repository"]["default_branch"]
+            .as_str()
+            .filter(|branch| !branch.is_empty())
+            .ok_or("branch creation requires the event repository.default_branch")?;
+        Ok(format!("refs/heads/{branch}"))
+    }
+
+    fn event_condition(&self) -> String {
+        let mut terms = vec!["github.event.deleted != true".to_owned()];
+        for (event, name, branches) in [
+            ("push", "github.ref_name", &self.push_branches),
+            (
+                "pull_request",
+                "github.base_ref",
+                &self.pull_request_branches,
+            ),
+        ] {
+            if !Self::selects_event_default(branches) {
+                continue;
+            }
+            let matches: Vec<_> = branches
+                .iter()
+                .map(|branch| {
+                    if branch == EVENT_DEFAULT {
+                        format!("{name} == github.event.repository.default_branch")
+                    } else {
+                        format!("{name} == '{}'", branch.replace('\'', "''"))
+                    }
+                })
+                .collect();
+            terms.push(format!(
+                "(github.event_name != '{event}' || {})",
+                matches.join(" || ")
+            ));
+        }
+        terms.join(" && ")
+    }
+}
 #[cfg(not(verus_keep_ghost))]
 fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
     if c.schema != "chrono-github-ci/v4" || c.facts_config.is_none() {
@@ -411,7 +463,23 @@ fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
     {
         return Err("missing/invalid CI settings".into());
     }
-    if !c.branch_creation_base_ref.starts_with("refs/heads/")
+    for branches in [&c.push_branches, &c.pull_request_branches] {
+        if Config::selects_event_default(branches)
+            && branches.iter().any(|branch| {
+                branch != EVENT_DEFAULT
+                    && (branch.is_empty()
+                        || branch.starts_with('!')
+                        || branch.chars().any(|ch| {
+                            ch.is_control()
+                                || matches!(ch, '*' | '?' | '[' | ']' | '+' | '\\' | ':')
+                        }))
+            })
+        {
+            return Err("default branch selection takes literal additional branch names".into());
+        }
+    }
+    if (c.branch_creation_base_ref != EVENT_DEFAULT
+        && !c.branch_creation_base_ref.starts_with("refs/heads/"))
         || c.branch_creation_base_ref.contains([' ', '\n', '\0'])
     {
         return Err("branch creation requires explicit refs/heads/... baseline".into());
@@ -455,6 +523,7 @@ pub fn render(c: &Config, config_path: &str) -> Result<String, String> {
         job
     };
     let header = render_header(c, None, false, MARKER);
+    let job = job.replacen("github.event.deleted != true", &c.event_condition(), 1);
     Ok(format!("{header}jobs:\n  check:\n{job}"))
 }
 
@@ -496,6 +565,13 @@ fn render_header(
         type: boolean
 "#
     };
+    let trigger = |branches: &[String]| {
+        if Config::selects_event_default(branches) {
+            "[\"**\"]".to_owned()
+        } else {
+            serde_json::to_string(branches).unwrap()
+        }
+    };
     format!(
         r#"{marker}name: {name}
 on:
@@ -507,8 +583,8 @@ on:
   contents: read
 {permissions}"#,
         name = scalar(&c.name),
-        push = serde_json::to_string(&c.push_branches).unwrap(),
-        pr = serde_json::to_string(&c.pull_request_branches).unwrap(),
+        push = trigger(&c.push_branches),
+        pr = trigger(&c.pull_request_branches),
     )
 }
 
@@ -919,12 +995,13 @@ fn prepare_policy_fixed(
                         )
                     } else if creation {
                         let event_ref = event_ref.unwrap();
-                        if event_ref == c.branch_creation_base_ref
+                        let baseline = c.branch_creation_reference(payload)?;
+                        if event_ref == baseline
                             || (standalone_branch && facts.parents(&candidate)?.is_empty())
                         {
                             (true, None, candidate, "baseline-creation-initial-inventory")
                         } else {
-                            let base = facts.remote_baseline(&c.branch_creation_base_ref)?;
+                            let base = facts.remote_baseline(&baseline)?;
                             (false, Some(base), candidate, "branch-creation-baseline-ref")
                         }
                     } else {
