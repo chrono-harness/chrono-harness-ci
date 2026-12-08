@@ -51,6 +51,40 @@ mod projection {
     }
 
     #[test]
+    fn default_branch_registration_tracks_event_identity_before_starting_jobs() {
+        let mut config = host(false);
+        config.collection.push_branches = vec![":default".into(), "dev".into()];
+        config.collection.pull_request_branches = vec![":default".into()];
+        config.collection.branch_creation_base_ref = ":default".into();
+        let generated = render(&config, SOURCE).unwrap();
+        let workflow = &generated[WORKFLOW];
+        assert!(workflow.contains("branches: [\"**\"]"));
+        assert!(workflow.contains("github.ref_name == github.event.repository.default_branch"));
+        assert!(workflow.contains("github.base_ref == github.event.repository.default_branch"));
+        assert!(workflow.contains("github.ref_name == 'dev'"));
+        assert!(!workflow.contains("github.base_ref == 'dev'"));
+        assert!(workflow.contains("needs.detect.result != 'skipped'"));
+        let event = serde_json::json!({"repository":{"default_branch":"trunk"}});
+        assert_eq!(
+            config.collection.branch_creation_reference(&event).unwrap(),
+            "refs/heads/trunk"
+        );
+        assert!(
+            config
+                .collection
+                .branch_creation_reference(&serde_json::Value::Null)
+                .is_err()
+        );
+        assert_eq!(
+            host(false)
+                .collection
+                .branch_creation_reference(&event)
+                .unwrap(),
+            "refs/heads/dev"
+        );
+    }
+
+    #[test]
     fn first_publication_requires_the_two_original_activities_and_registered_identities() {
         use chrono_ci::units::{InitialPublication, NativeOriginInputs};
         use serde_json::{Value, json};
