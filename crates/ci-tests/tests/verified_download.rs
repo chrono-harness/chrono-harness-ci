@@ -73,9 +73,13 @@ mod release_observation {
     use vstd::prelude::*;
 
     verus! {
-    pub fn version_pattern() -> (value: &'static str)
-        ensures value@ == "chrono-ci [0-9]+[.][0-9]+[.][0-9]+"@,
-    { "chrono-ci [0-9]+[.][0-9]+[.][0-9]+" }
+    pub fn version_line(version: &str) -> (line: String)
+        ensures line@ == "chrono-ci "@ + version@,
+    {
+        let mut line = String::from("chrono-ci ");
+        line.push_str(version);
+        line
+    }
 
     pub fn diagnostic() -> (value: &'static str)
         ensures value@ == "detect requires fixed host-root, config and github-output"@,
@@ -99,20 +103,67 @@ mod release_observation {
     }
 
     #[cfg(not(verus_keep_ghost))]
+    pub(super) fn check_files(
+        exit: i32,
+        version: &str,
+        version_file: &str,
+        error_file: &str,
+        mut search: impl FnMut(&str, &str, &str) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let version_ok = search("-Fx", &version_line(version), version_file)?;
+        let error_matches = search("-F", diagnostic(), error_file)?;
+        Ok(accepts(exit, version_ok, error_matches))
+    }
+
+    #[cfg(not(verus_keep_ghost))]
     pub(super) fn evaluate_observations() -> Result<(), String> {
         let arguments: Vec<_> = std::env::args().skip(1).collect();
         let [exit, version_file, error_file] = arguments.as_slice() else {
             return Err("usage: release_observation EXIT VERSION_FILE ERROR_FILE".into());
         };
         let exit = exit.parse::<i32>().map_err(|e| e.to_string())?;
-        let version_ok = grep("-Ex", version_pattern(), version_file)?;
-        let error_matches = grep("-F", diagnostic(), error_file)?;
-        let admitted = accepts(exit, version_ok, error_matches);
+        let admitted = check_files(
+            exit,
+            chrono_ci::PACKAGE_VERSION,
+            version_file,
+            error_file,
+            grep,
+        )?;
         if admitted {
             Ok(())
         } else {
             Err(format!("unexpected release observation for {arguments:?}"))
         }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn release_observes_the_exact_built_package_version() {
+    for (version, observed, expected) in [
+        ("0.1.25-alpha.1", "chrono-ci 0.1.25-alpha.1", true),
+        ("0.1.25", "chrono-ci 0.1.25", true),
+        ("0.1.25-alpha.2", "chrono-ci 0.1.25-alpha.1", false),
+        ("0.1.25-alpha.1", "chrono-ci 0.1.25", false),
+        ("0.1.25", "chrono-ci 0x1x25", false),
+        ("0.1.25", "chrono-ci 0.1.25 extra", false),
+    ] {
+        let admitted = release_observation::check_files(
+            1,
+            version,
+            "version",
+            "error",
+            |mode, pattern, path| match (mode, path) {
+                ("-Fx", "version") => Ok(observed == pattern),
+                ("-F", "error") => {
+                    Ok("detect requires fixed host-root, config and github-output"
+                        .contains(pattern))
+                }
+                _ => panic!("unexpected grep arguments: {mode} {pattern} {path}"),
+            },
+        )
+        .unwrap();
+        assert_eq!(admitted, expected, "{version} / {observed}");
     }
 }
 
