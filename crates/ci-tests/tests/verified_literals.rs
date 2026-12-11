@@ -2841,3 +2841,136 @@ fn publication_transport_checks_native_identity_and_cursor_boundaries() {
         .is_err()
     );
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths() {
+    use chrono_ci::landed_report::collect;
+    use serde_json::{Value, json};
+    use std::{fs, os::unix::fs::symlink, path::PathBuf};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let state = ".chrono-harness/state";
+    let slot = format!("{state}/local/check.json");
+    let report_path = format!("{state}/retained.json");
+    let stdout = format!("{state}/stdout");
+    let stderr = format!("{state}/stderr");
+    let launch = format!("{state}/launch");
+    fs::create_dir_all(root.join(state)).unwrap();
+    fs::write(
+        root.join(".chrono-harness/config.json"),
+        r#"{"canonical_check":{"profile":"profile.json"}}"#,
+    )
+    .unwrap();
+    let response = json!({"status":"passed","request_id":"request"});
+    let inline = json!({"schema":"chrono-check-report/v1","request":{"base":"base","candidate":"head","request_id":"request"},
+        "response":response,"judge":{"exit_code":0,"failure":null,"owned_work_joined":true},
+        "publication":{"exit_code":0}});
+    let reference = |path: &str| json!({"path":path,"sha256":"digest"});
+    let retained = json!({"schema":"chrono-check-report/v2","request":inline["request"],
+        "retained_report":report_path,"publication":{"slot":slot,"exit_code":0,"originals":[stdout,stderr]},
+        "judge":{"exit_code":0,"failure":null,"owned_work_joined":true,"stdout_complete":true,"stderr_complete":true,
+            "stdout_original":reference(&stdout),"stdout_sha256":"digest","stderr_original":reference(&stderr),
+            "stderr_sha256":"digest","launch_original":reference(&launch)}});
+    for p in [&stdout, &stderr, &launch, &report_path] {
+        fs::write(root.join(p), b"x").unwrap();
+    }
+    let execute = |originals, budget, head, report: &Value| {
+        fs::write(
+            root.join("profile.json"),
+            json!({"policy":{"collection_limits":{"report_bytes":budget}}}).to_string(),
+        )
+        .unwrap();
+        let mut paths = vec![];
+        let mut operations = vec![];
+        let result = collect(root, "base", head, &mut paths, |query| {
+            operations.push(query.clone());
+            Ok(match query["operation"].as_str().unwrap() {
+                "scoped-check-profile" => {
+                    assert_eq!(query["path"], "profile.json");
+                    json!({"report_path":slot,"retained_reference":originals})
+                }
+                "read-bounded-text" => {
+                    assert_eq!(query["limit"], budget);
+                    assert_eq!(query["path"], slot);
+                    let check = if originals {
+                        json!({"schema":"chrono-check-reference/v1","original":reference(&report_path)})
+                    } else {
+                        report.clone()
+                    };
+                    json!(check.to_string())
+                }
+                "read-original" if query["original"] == reference(&report_path) => {
+                    json!(report.to_string())
+                }
+                "read-original" if query["original"] == reference(&stdout) => {
+                    json!(response.to_string())
+                }
+                "verify-original"
+                    if [&stderr, &launch]
+                        .iter()
+                        .any(|p| query["original"] == reference(p)) =>
+                {
+                    Value::Null
+                }
+                _ => panic!("unexpected read: {query}"),
+            })
+        });
+        (result, paths, operations)
+    };
+    let directory = PathBuf::from(format!("{state}/local"));
+    let (ok, paths, operations) = execute(false, 4, "head", &inline);
+    assert!(ok.is_ok(), "{ok:?}");
+    assert_eq!(paths, [directory.clone()]);
+    assert_eq!(operations.len(), 2);
+    let (wrong, paths, _) = execute(false, 4, "different", &inline);
+    assert_eq!(
+        wrong.unwrap_err(),
+        "check result does not confirm the selected landed range"
+    );
+    assert_eq!(paths, [directory.clone()]);
+    let (ok, paths, operations) = execute(true, 4, "head", &retained);
+    assert!(ok.is_ok(), "{ok:?}");
+    assert_eq!(operations.len(), 6);
+    let mut expected = vec![directory];
+    expected.extend(
+        [
+            &report_path,
+            &report_path,
+            &stdout,
+            &stderr,
+            &stdout,
+            &stderr,
+            &launch,
+        ]
+        .map(PathBuf::from),
+    );
+    assert_eq!(paths, expected);
+    let (budget, paths, requests) = execute(true, 3, "head", &retained);
+    assert_eq!(
+        budget.unwrap_err(),
+        "landed report exceeds the registered byte limit"
+    );
+    assert_eq!(paths, expected);
+    assert_eq!(requests.len(), 5);
+    let mut mismatched = retained.clone();
+    mismatched["judge"]["stdout_complete"] = json!(false);
+    assert_eq!(
+        execute(true, 4, "head", &mismatched).0.unwrap_err(),
+        "incomplete or mismatched judge stdout"
+    );
+    symlink(root.join(&stdout), root.join(state).join("linked")).unwrap();
+    for name in [
+        format!("{state}/linked"),
+        format!("{state}/../stdout"),
+        format!("{state}/x*"),
+        format!("{state}//stdout"),
+    ] {
+        let mut invalid = retained.clone();
+        invalid["publication"]["originals"] = json!([name]);
+        assert_eq!(
+            execute(true, 4, "head", &invalid).0.unwrap_err(),
+            format!("invalid landed check artifact path: {name}")
+        );
+    }
+}

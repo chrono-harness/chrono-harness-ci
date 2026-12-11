@@ -104,6 +104,8 @@ mod files;
 #[cfg(not(verus_keep_ghost))]
 pub mod initial;
 #[cfg(not(verus_keep_ghost))]
+pub mod landed_report;
+#[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Deserializer, Serialize};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
@@ -1080,6 +1082,9 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
         .is_some_and(|name| name == "verify-active-publisher")
     {
         return active_publisher::dispatch(&args[1..]);
+    }
+    if args.first().is_some_and(|name| name == "landed-report") {
+        return landed_report::command(args);
     }
     if args.first().is_some_and(|name| name == "worktree-origin") {
         let [_, flag, path] = args else {
