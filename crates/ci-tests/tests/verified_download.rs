@@ -73,14 +73,6 @@ mod release_observation {
     use vstd::prelude::*;
 
     verus! {
-    pub fn version_line(version: &str) -> (line: String)
-        ensures line@ == "chrono-ci "@ + version@,
-    {
-        let mut line = String::from("chrono-ci ");
-        line.push_str(version);
-        line
-    }
-
     pub fn diagnostic() -> (value: &'static str)
         ensures value@ == "detect requires fixed host-root, config and github-output"@,
     { "detect requires fixed host-root, config and github-output" }
@@ -110,7 +102,7 @@ mod release_observation {
         error_file: &str,
         mut search: impl FnMut(&str, &str, &str) -> Result<bool, String>,
     ) -> Result<bool, String> {
-        let version_ok = search("-Fx", &version_line(version), version_file)?;
+        let version_ok = search("-Fx", &chrono_ci::version_line(version), version_file)?;
         let error_matches = search("-F", diagnostic(), error_file)?;
         Ok(accepts(exit, version_ok, error_matches))
     }
