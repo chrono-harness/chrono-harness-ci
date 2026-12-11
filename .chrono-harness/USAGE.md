@@ -48,3 +48,5 @@
 检测作业使用 `chrono-ci isolate-required-job EVENT CANDIDATE EVENT_REVISION CHANGED_PATHS` 生成比较基准和路径清单。普通 push 使用 before，PR 使用已核验的第一父提交。新分支 push 读取运行器提供的 GITHUB_EVENT_PATH、GITHUB_REF、GITHUB_SERVER_URL 和 GITHUB_REPOSITORY，核对创建事件与提交清单，并按比较链接选择基准。多提交比较使用已认证的 gh 逐页核对固定端点。清单有重复、达到推送载荷上限、与比较结果不符或基准无法取得时退出 2。
 
 `chrono-ci check-selected-jobs` 从 `CHRONO_CI_NEEDS` 读取 GitHub 的作业结果，从 `CHRONO_UNIT_SELECTION` 读取单元名到布尔值的选择表。宿主在 `CHRONO_JOB_POLICY` 指定检测作业、身份输出和前置作业。例如 `{"detector":"detect","identity_output":"unit","prerequisites":{"prepare":{"unit":"build","outputs":{"ready":"true"}}},"excluded":["comparison"]}` 要求 build 命中时 prepare 成功并输出指定字符串，build 成功并在 unit 输出中写入自身名称。build 未命中时两者均须跳过。宿主另行验证显式排除的作业。命令成功返回 0，调度或身份不符返回 1，格式错误返回 2。
+
+依赖落地工作流可以在固定候选的宿主根目录运行 `chrono-ci landed-report BASE CANDIDATE --runner .chrono-harness/bin/chrono-harness --upload-prefix host`。BASE 和 CANDIDATE 是刚执行检查的提交，host 是上传作业中宿主检出的相对目录。命令通过固定的 runner 读取本地报告或保留引用，核对提交与判官结果，再向 GITHUB_OUTPUT 追加多行输出 paths。配置的全量本地判定可以是 pass 或 warn。成功退出 0。读取、判定或写入失败时退出 2，已经定位的证据路径会写入同一输出，供失败作业保全原件。
