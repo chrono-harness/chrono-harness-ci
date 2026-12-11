@@ -60,10 +60,8 @@ fn work(
         ) {
             Ok(()) => Ok(0),
             Err(exception) => {
-                // The Python caller consumes this diagnostic on its private stdout pipe.
-                serde_json::to_writer(io::stdout().lock(), &exception)
-                    .map_err(|e| e.to_string())?;
-                event(json!({"diagnostic":exception["kind"]}))?;
+                eprintln!("{exception}");
+                event(json!({"diagnostic":exception}))?;
                 Ok(1)
             }
         };
