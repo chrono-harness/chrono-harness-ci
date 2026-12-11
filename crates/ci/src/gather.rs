@@ -584,7 +584,10 @@ impl Transport<'_> {
                 }
             } else {
                 if receipt.target_ref != target
-                    || !crate::verified_literals::matches_landed_pull(expected_pull, receipt.pull_number)
+                    || !crate::verified_literals::matches_landed_pull(
+                        expected_pull,
+                        receipt.pull_number,
+                    )
                 {
                     continue;
                 }

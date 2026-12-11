@@ -2605,8 +2605,12 @@ fn squash_origin_uses_the_unique_merged_pr_for_the_pushed_commit() {
     };
     // Replacing a closed PR may reuse the same head with a different PR number.
     let (_, expected) = resolve(std::slice::from_ref(&base), true).unwrap();
-    assert!(!chrono_ci::verified_literals::matches_landed_pull(expected, 298));
-    assert!(chrono_ci::verified_literals::matches_landed_pull(expected, 299));
+    assert!(!chrono_ci::verified_literals::matches_landed_pull(
+        expected, 298
+    ));
+    assert!(chrono_ci::verified_literals::matches_landed_pull(
+        expected, 299
+    ));
     assert!(chrono_ci::verified_literals::matches_landed_pull(None, 298));
     assert_eq!(
         resolve(std::slice::from_ref(&base), true).unwrap(),
