@@ -3216,3 +3216,23 @@ fn python_landing_command_reports_original_argument_file_and_document_errors() {
         Err("KeyError: 'canonical_check'".into())
     );
 }
+
+#[test]
+fn traced_report_attributes_arity_to_each_historical_launcher() {
+    use chrono_ci::landed_report::traced_python_command;
+    let root = tempfile::tempdir().unwrap();
+    for (origin, line) in [("copier", 113), ("registration", 95)] {
+        let args = [
+            origin,
+            "/place with spaces/runner.py",
+            "/unused",
+            "3.9.6",
+            "1",
+        ]
+        .map(str::to_owned);
+        let expected = format!(
+            "Traceback (most recent call last):\n  File \"/place with spaces/runner.py\", line {line}, in <module>\n    landed_report(*sys.argv[1:], paths=paths)\nTypeError: landed_report() missing 2 required positional arguments: 'base' and 'candidate'"
+        );
+        assert_eq!(traced_python_command(root.path(), &args), Err(expected));
+    }
+}
