@@ -462,6 +462,29 @@ pub fn landed_pull<'a>(
     selected.ok_or_else(|| "delivery merge needs one matching merged pull request".into())
 }
 
+/// Actions sometimes associates the completed run with a later PR on its reused branch.
+#[cfg(not(verus_keep_ghost))]
+pub fn reassociated_pull_run(run: &Value, prs: &[Value], target: &str, head: &str) -> bool {
+    let [pr] = prs else { return false };
+    let Some(sha) = pr["head"]["sha"].as_str() else {
+        return false;
+    };
+    let same_repository = |source: &Value, associated: &Value| {
+        source["id"]
+            .as_u64()
+            .is_some_and(|id| id > 0 && associated["id"].as_u64() == Some(id))
+    };
+    let same_repositories = same_repository(&run["repository"], &pr["base"]["repo"])
+        && same_repository(&run["head_repository"], &pr["head"]["repo"]);
+    let same_refs = pr["base"]["ref"] == target
+        && crate::verified_literals::pull_source_matches(
+            run["head_branch"].as_str(),
+            pr["head"]["ref"].as_str(),
+        );
+    pr["number"].as_u64().is_some_and(|n| n > 0)
+        && crate::verified_literals::reassociated_head(sha, head, same_repositories, same_refs)
+}
+
 /// Portable branch facts produced by a checked local worktree. A CI attempt owns
 /// its endpoints, clock, retained files and integration evidence independently.
 /// Confirm the GitHub-managed PR head when Actions omits the associated PR list.

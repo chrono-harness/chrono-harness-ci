@@ -180,6 +180,13 @@ pub fn text_is(value: Option<&str>, expected: &str) -> (same: bool)
     match value { Some(value) => <&str>::exec_eq(value, expected), None => false }
 }
 
+/// A later PR association is evidence of branch reuse only for the same repositories and refs.
+pub fn reassociated_head(sha: &str, original: &str, same_repositories: bool, same_refs: bool) -> (eligible: bool)
+    ensures eligible == (same_repositories && same_refs && object_id(sha.spec_bytes()) && sha@ != original@),
+{
+    same_repositories && same_refs && full_oid(sha) && !<&str>::exec_eq(sha, original)
+}
+
 /// A squash merge identifies its PR independently of runs for the same source commit.
 pub fn matches_landed_pull(expected: Option<u64>, observed: u64) -> (eligible: bool)
     ensures eligible == match expected {
