@@ -145,7 +145,9 @@ mod native {
 
     enum ReportSite {
         Unknown,
-        HostOpen,
+        ConfigOpen(bool),
+        ConfigJson(bool, Option<String>),
+        ProfileKey(bool),
         InlineSchema,
         Response,
         Range,
@@ -207,19 +209,19 @@ mod native {
             let native = format!("{}: {error}", path.display());
             ReportError {
                 native,
-                site: if relative == Path::new(HOST_CONFIG)
-                    && error.kind() == std::io::ErrorKind::NotFound
-                {
-                    ReportSite::HostOpen
-                } else {
-                    ReportSite::Unknown
-                },
+                site: ReportSite::ConfigOpen(relative == Path::new(HOST_CONFIG)),
                 ..ReportError::file(relative, error)
             }
         })?;
         // Python's config reader recognizes the non-finite scalar extensions.
         // A root scalar cannot supply the canonical_check mapping.
-        let parsed = parse_json(&bytes);
+        let parsed = parse_json(&bytes).map_err(|e| {
+            let modern = trailing_comma_diagnostic(&bytes, &e.python);
+            e.at(ReportSite::ConfigJson(
+                relative == Path::new(HOST_CONFIG),
+                modern,
+            ))
+        });
         if relative == Path::new(HOST_CONFIG) {
             if let Err(mut error) = parsed {
                 if std::str::from_utf8(&bytes).ok().is_some_and(|raw| {
@@ -229,11 +231,40 @@ mod native {
                     )
                 }) {
                     error.python = "TypeError: 'float' object is not subscriptable".into();
+                    error.site = ReportSite::ProfileKey(false);
                 }
                 return Err(error);
             }
         }
         parsed
+    }
+
+    // CPython 3.13 reports the comma itself when a closing bracket follows it.
+    fn trailing_comma_diagnostic(bytes: &[u8], previous: &str) -> Option<String> {
+        let reason = previous.strip_prefix("json.decoder.JSONDecodeError: ")?;
+        let offset: usize = reason
+            .rsplit_once(" (char ")?
+            .1
+            .strip_suffix(')')?
+            .parse()
+            .ok()?;
+        let source =
+            std::str::from_utf8(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes)).ok()?;
+        let (end, token) = source.char_indices().nth(offset)?;
+        let kind = match token {
+            ']' if reason.starts_with("Expecting value:") => "array",
+            '}' if reason.starts_with("Expecting property name enclosed in double quotes:") => {
+                "object"
+            }
+            _ => return None,
+        };
+        let prefix = source[..end]
+            .trim_end_matches([' ', '\n', '\r', '\t'])
+            .strip_suffix(',')?;
+        let (line, column, character) = diagnostic_position(prefix.as_bytes());
+        Some(format!(
+            "json.decoder.JSONDecodeError: Illegal trailing comma before end of {kind}: line {line} column {column} (char {character})"
+        ))
     }
 
     fn python_string(value: &str) -> String {
@@ -866,12 +897,14 @@ mod native {
             }
         };
         let host = config(HOST_CONFIG)?;
-        let canonical_field = |error: ReportError| ReportError {
+        let canonical_field = |error: ReportError, profile| ReportError {
+            site: ReportSite::ProfileKey(profile),
             native: "expected a JSON string".into(),
             ..error
         };
-        let canonical = field(&host, "canonical_check").map_err(canonical_field)?;
-        let profile_file = text(field(canonical, "profile").map_err(canonical_field)?)?;
+        let canonical = field(&host, "canonical_check").map_err(|e| canonical_field(e, false))?;
+        let profile_file =
+            text(field(canonical, "profile").map_err(|e| canonical_field(e, true))?)?;
         // Full profiles run without the older scoped runner capability. Defer a
         // file error until the scoped reader has reported and retained its slot.
         let other = (profile_file != HOST_CONFIG).then(|| config(profile_file));
@@ -1181,6 +1214,7 @@ mod native {
         script: &'a str,
         pathlib: &'a str,
         os_source: &'a str,
+        minor: u32,
         main_line: usize,
         config_line: usize,
         markers: Markers,
@@ -1389,32 +1423,51 @@ mod native {
                             "json.loads(result.stdout)"
                         },
                     );
-                    self.std_frame(
-                        out,
-                        "json/__init__.py",
-                        "loads",
-                        "return _default_decoder.decode(s)",
-                        "_default_decoder.decode(s)",
-                        false,
-                    )?;
-                    self.std_frame(
-                        out,
-                        "json/decoder.py",
-                        "decode",
-                        "obj, end = self.raw_decode(s, idx=_w(s, 0).end())",
-                        "self.raw_decode(s, idx=_w(s, 0).end())",
-                        false,
-                    )?;
-                    self.std_frame(
-                        out,
-                        "json/decoder.py",
-                        "raw_decode",
-                        "raise JSONDecodeError(\"Expecting value\", s, err.value) from None",
-                        "",
-                        false,
-                    )
+                    self.json_frames(out, "json.decoder.JSONDecodeError: Expecting value:")
                 }
             }
+        }
+
+        fn json_frames(&self, out: &mut String, diagnostic: &str) -> Option<()> {
+            let reason = diagnostic.strip_prefix("json.decoder.JSONDecodeError: ")?;
+            self.std_frame(
+                out,
+                "json/__init__.py",
+                "loads",
+                "return _default_decoder.decode(s)",
+                "_default_decoder.decode(s)",
+                false,
+            )?;
+            if reason.starts_with("Extra data:") {
+                return self.std_frame(
+                    out,
+                    "json/decoder.py",
+                    "decode",
+                    "raise JSONDecodeError(\"Extra data\", s, end)",
+                    "",
+                    false,
+                );
+            }
+            self.std_frame(
+                out,
+                "json/decoder.py",
+                "decode",
+                "obj, end = self.raw_decode(s, idx=_w(s, 0).end())",
+                "self.raw_decode(s, idx=_w(s, 0).end())",
+                false,
+            )?;
+            let (line, mark) = if reason.starts_with("Expecting value:") {
+                (
+                    "raise JSONDecodeError(\"Expecting value\", s, err.value) from None",
+                    "",
+                )
+            } else {
+                (
+                    "obj, end = self.scan_once(s, idx)",
+                    "self.scan_once(s, idx)",
+                )
+            };
+            self.std_frame(out, "json/decoder.py", "raw_decode", line, mark, false)
         }
 
         fn failure(&self, error: &ReportError, arity: bool) -> String {
@@ -1426,6 +1479,15 @@ mod native {
                     self.failure(publication, false)
                 );
             }
+            let diagnostic = match &error.site {
+                ConfigJson(_, Some(modern)) if self.minor >= 13 => modern,
+                _ if self.minor >= 11
+                    && error.python == "TypeError: string indices must be integers" =>
+                {
+                    "TypeError: string indices must be integers, not 'str'"
+                }
+                _ => &error.python,
+            };
             let mut out = String::from("Traceback (most recent call last):\n");
             let registration = self.main_line == 95;
             if matches!(error.site, OutputOpen | OutputVariable) {
@@ -1464,12 +1526,25 @@ mod native {
                         }
                         None
                     }
-                    HostOpen => {
-                        if self.config_frames(&mut out).is_none() {
+                    ConfigOpen(host) | ConfigJson(host, _) => {
+                        let is_json = matches!(error.site, ConfigJson(..));
+                        if self
+                            .config_frames(&mut out, host, is_json, diagnostic)
+                            .is_none()
+                        {
                             return error.python.clone();
                         }
                         None
                     }
+                    ProfileKey(inner) => Some((
+                        self.config_line + 1,
+                        "profile_path = host[\"canonical_check\"][\"profile\"]",
+                        if inner {
+                            "host[\"canonical_check\"][\"profile\"]"
+                        } else {
+                            "host[\"canonical_check\"]"
+                        },
+                    )),
                     InlineSchema => Some((
                         if registration { 81 } else { 94 },
                         "raise ValueError(\"expected an inline check report\")",
@@ -1499,21 +1574,44 @@ mod native {
                     );
                 }
             }
-            out.push_str(&error.python);
+            out.push_str(diagnostic);
             out
         }
 
-        fn config_frames(&self, out: &mut String) -> Option<()> {
+        fn config_frames(
+            &self,
+            out: &mut String,
+            host: bool,
+            json: bool,
+            diagnostic: &str,
+        ) -> Option<()> {
+            let (line, statement, reader, loads) = if host {
+                (
+                    self.config_line,
+                    "host = json.loads(Path(\".chrono-harness/config.json\").read_bytes())",
+                    "Path(\".chrono-harness/config.json\").read_bytes()",
+                    "json.loads(Path(\".chrono-harness/config.json\").read_bytes())",
+                )
+            } else {
+                (
+                    self.config_line + 5,
+                    "settings = json.loads(Path(profile_path).read_bytes())",
+                    "Path(profile_path).read_bytes()",
+                    "json.loads(Path(profile_path).read_bytes())",
+                )
+            };
+            let mark = if json && matches!(self.markers, Markers::Calls) {
+                ""
+            } else if json {
+                loads
+            } else {
+                reader
+            };
+            self.frame(out, self.script, line, "landed_report", statement, mark);
+            if json {
+                return self.json_frames(out, diagnostic);
+            }
             let source = fs::read_to_string(self.pathlib).ok()?;
-            let call = "Path(\".chrono-harness/config.json\").read_bytes()";
-            self.frame(
-                out,
-                self.script,
-                self.config_line,
-                "landed_report",
-                "host = json.loads(Path(\".chrono-harness/config.json\").read_bytes())",
-                call,
-            );
             // pathlib's source location comes from the launching interpreter. Read its
             // deployed statements without performing the filesystem operation a second time.
             let frame = |out: &mut String,
@@ -1573,13 +1671,19 @@ mod native {
             "registration" => legacy_line_numbers(true),
             _ => return Err("unknown landed report source".into()),
         };
-        let markers = match (version.split('.').nth(1), ranges.as_str()) {
-            (_, "0") | (Some("9" | "10"), _) => Markers::Hidden,
-            (Some("11" | "12"), "1") => Markers::Carets,
-            (Some("13" | "14"), "1") => Markers::Calls,
+        let minor = version
+            .split('.')
+            .nth(1)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let markers = match (minor, ranges.as_str()) {
+            (_, "0") | (9 | 10, _) => Markers::Hidden,
+            (11 | 12, "1") => Markers::Carets,
+            (13 | 14, "1") => Markers::Calls,
             _ => return python_command(root, args),
         };
         let trace = Trace {
+            minor,
             script,
             pathlib,
             os_source,

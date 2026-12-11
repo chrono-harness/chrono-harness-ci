@@ -3237,3 +3237,31 @@ fn traced_report_attributes_arity_to_each_historical_launcher() {
         assert_eq!(traced_python_command(root.path(), &args), Err(expected));
     }
 }
+
+#[test]
+fn traced_report_uses_the_failing_profile_lookup_and_interpreter_message() {
+    use chrono_ci::landed_report::traced_python_command;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join(".chrono-harness");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), r#"{"canonical_check":"bad"}"#).unwrap();
+    for (version, suffix) in [("3.9.6", ""), ("3.12.16", ", not 'str'")] {
+        let args = [
+            "registration",
+            "/fixed/reader.py",
+            "/unused/pathlib.py",
+            version,
+            "0",
+            "/unused/os.py",
+            "base",
+            "candidate",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            traced_python_command(temp.path(), &args),
+            Err(format!(
+                "Traceback (most recent call last):\n  File \"/fixed/reader.py\", line 95, in <module>\n    landed_report(*sys.argv[1:], paths=paths)\n  File \"/fixed/reader.py\", line 32, in landed_report\n    profile_path = host[\"canonical_check\"][\"profile\"]\nTypeError: string indices must be integers{suffix}"
+            ))
+        );
+    }
+}
