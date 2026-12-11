@@ -22,6 +22,38 @@ pub fn python_arguments(count: usize) -> (kind: PythonArguments)
     }
 }
 
+/// Positions in the original command are Unicode character offsets and one-based line/column.
+pub open spec fn position_after(bytes: Seq<u8>, n: int) -> (int, int, int)
+    recommends 0 <= n <= bytes.len()
+    decreases n,
+{
+    if n <= 0 { (1, 1, 0) } else {
+        let previous = position_after(bytes, n - 1);
+        let byte = bytes[n - 1];
+        if byte == 10 { (previous.0 + 1, 1, previous.2 + 1) }
+        else if byte < 128 || byte >= 192 { (previous.0, previous.1 + 1, previous.2 + 1) }
+        else { previous }
+    }
+}
+
+pub fn diagnostic_position(bytes: &[u8]) -> (pos: (u128, u128, u128))
+    ensures (pos.0 as int, pos.1 as int, pos.2 as int) == position_after(bytes@, bytes.len() as int),
+{
+    let (mut line, mut column, mut chars) = (1u128, 1u128, 0u128);
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(), line <= i as int + 1, column <= i as int + 1, chars <= i as int,
+            (line as int, column as int, chars as int) == position_after(bytes@, i as int),
+        decreases bytes.len() - i,
+    {
+        let byte = bytes[i];
+        if byte == 10 { line += 1; column = 1; chars += 1; }
+        else if byte < 128 || byte >= 192 { column += 1; chars += 1; }
+        i += 1;
+    }
+    (line, column, chars)
+}
+
 pub fn charge_original(remaining: u64, size: u64) -> (left: Option<u64>)
     ensures left.is_some() == (size <= remaining),
         left.is_some() ==> left.unwrap() as int + size as int == remaining as int,
@@ -78,17 +110,16 @@ mod native {
         path::{Component, Path, PathBuf},
     };
 
-    /// Native callers retain the CLI text. The Python entry also receives the original
-    /// error kind and arguments, so its interpreter can display the exception.
+    /// The two public commands have distinct diagnostic contracts.
     struct ReportError {
         native: String,
-        python: Value,
+        python: String,
     }
 
     impl From<String> for ReportError {
         fn from(native: String) -> Self {
             Self {
-                python: json!({"kind": "ValueError", "args": [&native]}),
+                python: format!("ValueError: {native}"),
                 native,
             }
         }
@@ -104,14 +135,14 @@ mod native {
         fn key(native: &str, key: &str) -> Self {
             Self {
                 native: native.into(),
-                python: json!({"kind": "KeyError", "args": [key]}),
+                python: format!("KeyError: {}", python_string(key)),
             }
         }
 
         fn file(path: &Path, error: std::io::Error) -> Self {
             Self {
                 native: format!("{}: {error}", path.display()),
-                python: json!({"kind": "OSError", "errno": error.raw_os_error(), "file": path}),
+                python: file_diagnostic(path, &error),
             }
         }
     }
@@ -125,34 +156,369 @@ mod native {
                 ..ReportError::file(relative, error)
             }
         })?;
-        parse_json(&bytes)
+        // Python's config reader recognizes the non-finite scalar extensions.
+        // A root scalar cannot supply the canonical_check mapping.
+        let parsed = parse_json(&bytes);
+        if relative == Path::new(HOST_CONFIG) {
+            if let Err(mut error) = parsed {
+                if std::str::from_utf8(&bytes).ok().is_some_and(|raw| {
+                    matches!(
+                        raw.trim_matches([' ', '\n', '\t', '\r']),
+                        "NaN" | "Infinity" | "-Infinity"
+                    )
+                }) {
+                    error.python = "TypeError: 'float' object is not subscriptable".into();
+                }
+                return Err(error);
+            }
+        }
+        parsed
     }
 
-    fn diagnostic_text(bytes: &[u8]) -> Value {
-        match std::str::from_utf8(bytes) {
-            Ok(text) => Value::String(text.to_owned()),
-            Err(_) => {
-                use std::fmt::Write;
-                let mut hex = String::with_capacity(bytes.len().saturating_mul(2));
-                for byte in bytes {
-                    write!(&mut hex, "{byte:02x}").unwrap();
+    fn python_string(value: &str) -> String {
+        use std::fmt::Write;
+        let quote = if value.contains('\'') && !value.contains('"') {
+            '"'
+        } else {
+            '\''
+        };
+        let mut result = String::from(quote);
+        for c in value.chars() {
+            match c {
+                '\n' => result.push_str("\\n"),
+                '\r' => result.push_str("\\r"),
+                '\t' => result.push_str("\\t"),
+                '\\' => result.push_str("\\\\"),
+                c if c == quote => {
+                    result.push('\\');
+                    result.push(c);
                 }
-                json!({"hex":hex})
+                c if c.is_control() || (c != ' ' && c.is_whitespace()) => {
+                    let n = c as u32;
+                    if n < 256 {
+                        write!(result, "\\x{n:02x}").unwrap();
+                    } else if n < 65536 {
+                        write!(result, "\\u{n:04x}").unwrap();
+                    } else {
+                        write!(result, "\\U{n:08x}").unwrap();
+                    }
+                }
+                c => result.push(c),
             }
+        }
+        result.push(quote);
+        result
+    }
+
+    fn python_repr(value: &Value) -> String {
+        match value {
+            Value::String(s) => python_string(s),
+            Value::Null => "None".into(),
+            Value::Bool(true) => "True".into(),
+            Value::Bool(false) => "False".into(),
+            Value::Number(n) => n.to_string(),
+            Value::Array(values) => format!(
+                "[{}]",
+                values
+                    .iter()
+                    .map(python_repr)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Value::Object(values) => format!(
+                "{{{}}}",
+                values
+                    .iter()
+                    .map(|(key, val)| format!("{}: {}", python_string(key), python_repr(val)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         }
     }
 
-    fn parse_json(bytes: &[u8]) -> Result<Value, ReportError> {
-        serde_json::from_slice(bytes).map_err(|error| ReportError {
-            native: error.to_string(),
-            python: json!({"kind": "JSONDecodeError", "document": diagnostic_text(bytes)}),
+    fn file_diagnostic(path: &Path, error: &std::io::Error) -> String {
+        use rustix::io::Errno;
+        let Some(code) = error.raw_os_error() else {
+            return format!("OSError: {error}");
+        };
+        let kind = match Errno::from_raw_os_error(code) {
+            Errno::NOENT => "FileNotFoundError",
+            Errno::ISDIR => "IsADirectoryError",
+            Errno::NOTDIR => "NotADirectoryError",
+            Errno::ACCESS | Errno::PERM => "PermissionError",
+            Errno::EXIST => "FileExistsError",
+            Errno::PIPE => "BrokenPipeError",
+            Errno::INTR => "InterruptedError",
+            Errno::AGAIN => "BlockingIOError",
+            Errno::TIMEDOUT => "TimeoutError",
+            _ => "OSError",
+        };
+        let text = error.to_string();
+        let reason = text
+            .strip_suffix(&format!(" (os error {code})"))
+            .unwrap_or(&text);
+        format!(
+            "{kind}: [Errno {code}] {reason}: {}",
+            python_string(&path.to_string_lossy())
+        )
+    }
+
+    fn invalid_utf8(bytes: &[u8], error: std::str::Utf8Error) -> String {
+        let first = error.valid_up_to();
+        let last = first + error.error_len().unwrap_or(bytes.len() - first) - 1;
+        let where_ = if first == last {
+            format!("byte 0x{:02x} in position {first}", bytes[first])
+        } else {
+            format!("bytes in position {first}-{last}")
+        };
+        let reason = if error.error_len().is_none() {
+            "unexpected end of data"
+        } else if (0xc2..=0xf4).contains(&bytes[first]) {
+            "invalid continuation byte"
+        } else {
+            "invalid start byte"
+        };
+        format!("UnicodeDecodeError: 'utf-8' codec can't decode {where_}: {reason}")
+    }
+
+    fn signal_name(number: i32) -> Option<&'static str> {
+        use rustix::process::Signal;
+        Some(match Signal::from_named_raw(number)? {
+            Signal::HUP => "SIGHUP",
+            Signal::INT => "SIGINT",
+            Signal::QUIT => "SIGQUIT",
+            Signal::ILL => "SIGILL",
+            Signal::TRAP => "SIGTRAP",
+            Signal::ABORT => "SIGABRT",
+            Signal::BUS => "SIGBUS",
+            Signal::FPE => "SIGFPE",
+            Signal::KILL => "SIGKILL",
+            Signal::USR1 => "SIGUSR1",
+            Signal::SEGV => "SIGSEGV",
+            Signal::USR2 => "SIGUSR2",
+            Signal::PIPE => "SIGPIPE",
+            Signal::ALARM => "SIGALRM",
+            Signal::TERM => "SIGTERM",
+            Signal::CHILD => "SIGCHLD",
+            Signal::CONT => "SIGCONT",
+            Signal::STOP => "SIGSTOP",
+            Signal::TSTP => "SIGTSTP",
+            Signal::TTIN => "SIGTTIN",
+            Signal::TTOU => "SIGTTOU",
+            Signal::URG => "SIGURG",
+            Signal::XCPU => "SIGXCPU",
+            Signal::XFSZ => "SIGXFSZ",
+            Signal::VTALARM => "SIGVTALRM",
+            Signal::PROF => "SIGPROF",
+            Signal::WINCH => "SIGWINCH",
+            Signal::IO => "SIGIO",
+            Signal::SYS => "SIGSYS",
+            #[cfg(target_os = "linux")]
+            Signal::STKFLT => "SIGSTKFLT",
+            #[cfg(target_os = "linux")]
+            Signal::POWER => "SIGPWR",
+            #[cfg(target_os = "macos")]
+            Signal::INFO => "SIGINFO",
+            #[cfg(target_os = "macos")]
+            Signal::EMT => "SIGEMT",
+            _ => return None,
         })
     }
 
+    pub fn child_diagnostic(
+        runner: &str,
+        capability: &str,
+        code: i32,
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> String {
+        for bytes in [stdout, stderr] {
+            if let Err(error) = std::str::from_utf8(bytes) {
+                return invalid_utf8(bytes, error);
+            }
+        }
+        let status = if code >= 0 {
+            format!("returned non-zero exit status {code}.")
+        } else {
+            let signal = code.unsigned_abs();
+            match i32::try_from(signal).ok().and_then(signal_name) {
+                Some(name) => format!("died with <Signals.{name}: {signal}>."),
+                None => format!("died with unknown signal {signal}."),
+            }
+        };
+        format!(
+            "subprocess.CalledProcessError: Command '[{}, {}]' {status}",
+            python_string(runner),
+            python_string(capability)
+        )
+    }
+
+    fn parse_json(bytes: &[u8]) -> Result<Value, ReportError> {
+        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+        serde_json::from_slice(bytes).map_err(|error| {
+            let python = match std::str::from_utf8(bytes) {
+                Ok(text) => json_diagnostic(text),
+                Err(error) => invalid_utf8(bytes, error),
+            };
+            ReportError {
+                native: error.to_string(),
+                python,
+            }
+        })
+    }
+
+    // On a syntax failure serde_json reports a byte position after scanning the token.
+    // The original command reports the character where the Python JSON token began.
+    fn json_diagnostic(text: &str) -> String {
+        #[derive(Clone, Copy)]
+        enum Next {
+            Value,
+            Key,
+            Colon,
+            AfterValue(bool),
+            End,
+        }
+        let b = text.as_bytes();
+        let mut i = 0;
+        let mut parents = Vec::new();
+        let mut next = Next::Value;
+        let (reason, offset) = 'scan: loop {
+            while b
+                .get(i)
+                .is_some_and(|c| matches!(c, b' ' | b'\n' | b'\r' | b'\t'))
+            {
+                i += 1;
+            }
+            let token = b.get(i).copied();
+            let start = i;
+            match next {
+                Next::End => break ("Extra data", i),
+                Next::AfterValue(object) => {
+                    if token == Some(if object { b'}' } else { b']' }) {
+                        parents.pop();
+                    } else if token == Some(b',') {
+                        i += 1;
+                        next = if object { Next::Key } else { Next::Value };
+                        continue;
+                    } else {
+                        break ("Expecting ',' delimiter", i);
+                    }
+                    i += 1;
+                }
+                Next::Colon => {
+                    if token != Some(b':') {
+                        break ("Expecting ':' delimiter", i);
+                    }
+                    i += 1;
+                    next = Next::Value;
+                    continue;
+                }
+                Next::Key if token != Some(b'"') => {
+                    break ("Expecting property name enclosed in double quotes", i);
+                }
+                Next::Value | Next::Key => match token {
+                    Some(b'{') | Some(b'[') => {
+                        let object = token == Some(b'{');
+                        i += 1;
+                        while b
+                            .get(i)
+                            .is_some_and(|c| matches!(c, b' ' | b'\n' | b'\r' | b'\t'))
+                        {
+                            i += 1;
+                        }
+                        if b.get(i) == Some(&(if object { b'}' } else { b']' })) {
+                            i += 1;
+                        } else {
+                            parents.push(object);
+                            next = if object { Next::Key } else { Next::Value };
+                            continue;
+                        }
+                    }
+                    Some(b'"') => {
+                        i += 1;
+                        loop {
+                            match b.get(i) {
+                                Some(b'"') => {
+                                    i += 1;
+                                    break;
+                                }
+                                Some(0..=31) => break 'scan ("Invalid control character at", i),
+                                Some(b'\\') => match b.get(i + 1) {
+                                    Some(b'u') => {
+                                        if !b
+                                            .get(i + 2..i + 6)
+                                            .is_some_and(|v| v.iter().all(u8::is_ascii_hexdigit))
+                                        {
+                                            break 'scan ("Invalid \\uXXXX escape", i + 1);
+                                        }
+                                        i += 6;
+                                    }
+                                    Some(
+                                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't',
+                                    ) => i += 2,
+                                    Some(_) => break 'scan ("Invalid \\escape", i),
+                                    None => break 'scan ("Unterminated string starting at", start),
+                                },
+                                Some(_) => i += 1,
+                                None => break 'scan ("Unterminated string starting at", start),
+                            }
+                        }
+                        if matches!(next, Next::Key) {
+                            next = Next::Colon;
+                            continue;
+                        }
+                    }
+                    _ => {
+                        if let Some(literal) =
+                            ["true", "false", "null", "NaN", "Infinity", "-Infinity"]
+                                .into_iter()
+                                .find(|v| text[i..].starts_with(v))
+                        {
+                            i += literal.len();
+                        } else {
+                            static NUMBER: std::sync::LazyLock<regex::Regex> =
+                                std::sync::LazyLock::new(|| {
+                                    regex::Regex::new(
+                                        r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?",
+                                    )
+                                    .unwrap()
+                                });
+                            let Some(number) = NUMBER.find(&text[i..]) else {
+                                break ("Expecting value", i);
+                            };
+                            i += number.end();
+                        }
+                    }
+                },
+            }
+            next = parents.last().copied().map_or(Next::End, Next::AfterValue);
+            if matches!(next, Next::End) && i == b.len() {
+                return "ValueError: the installed reader rejected this JSON document".into();
+            }
+        };
+        let (line, column, character) = diagnostic_position(&text.as_bytes()[..offset]);
+        format!(
+            "json.decoder.JSONDecodeError: {reason}: line {line} column {column} (char {character})"
+        )
+    }
+
     fn field<'a>(object: &'a Value, key: &str) -> Result<&'a Value, ReportError> {
-        object
-            .get(key)
-            .ok_or_else(|| ReportError::key("missing report field", key))
+        if let Some(value) = object.get(key) {
+            return Ok(value);
+        }
+        let message = match object {
+            Value::Object(_) => return Err(ReportError::key("missing report field", key)),
+            Value::Array(_) => "list indices must be integers or slices, not str",
+            Value::String(_) => "string indices must be integers",
+            Value::Null => "'NoneType' object is not subscriptable",
+            Value::Bool(_) => "'bool' object is not subscriptable",
+            Value::Number(n) if n.is_f64() => "'float' object is not subscriptable",
+            Value::Number(_) => "'int' object is not subscriptable",
+        };
+        Err(ReportError {
+            native: "missing report field".into(),
+            python: format!("TypeError: {message}"),
+        })
     }
 
     fn text(value: &Value) -> Result<&str, String> {
@@ -437,14 +803,12 @@ mod native {
             }
         };
         let host = config(HOST_CONFIG)?;
-        let canonical = host
-            .get("canonical_check")
-            .ok_or_else(|| ReportError::key("expected a JSON string", "canonical_check"))?;
-        let profile_file = text(
-            canonical
-                .get("profile")
-                .ok_or_else(|| ReportError::key("expected a JSON string", "profile"))?,
-        )?;
+        let canonical_field = |error: ReportError| ReportError {
+            native: "expected a JSON string".into(),
+            ..error
+        };
+        let canonical = field(&host, "canonical_check").map_err(canonical_field)?;
+        let profile_file = text(field(canonical, "profile").map_err(canonical_field)?)?;
         // Full profiles run without the older scoped runner capability. Defer a
         // file error until the scoped reader has reported and retained its slot.
         let other = (profile_file != HOST_CONFIG).then(|| config(profile_file));
@@ -544,8 +908,7 @@ mod native {
                 .unwrap_or_else(|| -output.status.signal().unwrap_or(1));
             return Err(ReportError {
                 native: format!("{capability} exited {code}"),
-                python: json!({"kind":"CalledProcessError","code":code,"argv":[runner,capability],
-                    "stdout":diagnostic_text(&output.stdout),"stderr":diagnostic_text(&output.stderr)}),
+                python: child_diagnostic(runner, capability, code, &output.stdout, &output.stderr),
             });
         }
         let reply = parse_json(&output.stdout)?;
@@ -555,7 +918,13 @@ mod native {
         let detail = field(&reply, "Err")?;
         Err(ReportError {
             native: detail.to_string(),
-            python: json!({"kind":"ValueError","args":[detail]}),
+            python: format!(
+                "ValueError: {}",
+                detail
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| python_repr(detail))
+            ),
         })
     }
 
@@ -618,14 +987,17 @@ mod native {
         );
         if let Err(mut publication) = publish_paths(prefix, paths) {
             if let Err(cause) = result {
-                publication.python["context"] = cause.python;
+                publication.python = format!(
+                    "{}\n\nDuring handling of the above exception, another exception occurred:\n\n{}",
+                    cause.python, publication.python
+                );
             }
             return Err(publication);
         }
         result
     }
 
-    pub fn python_command(root: &Path, args: &[String]) -> Result<(), Value> {
+    pub fn python_command(root: &Path, args: &[String]) -> Result<(), String> {
         let message = match python_arguments(args.len()) {
             PythonArguments::MissingBoth => {
                 "landed_report() missing 2 required positional arguments: 'base' and 'candidate'"
@@ -648,7 +1020,7 @@ mod native {
                 .map_err(|error| error.python);
             }
         };
-        Err(json!({"kind": "TypeError", "args": [message]}))
+        Err(format!("TypeError: {message}"))
     }
 
     pub fn command(args: &[String]) -> Result<String, String> {
@@ -672,4 +1044,4 @@ mod native {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use native::{collect, command, python_command};
+pub use native::{child_diagnostic, collect, command, python_command};

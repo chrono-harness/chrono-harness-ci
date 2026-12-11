@@ -3137,7 +3137,13 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
 #[test]
 fn python_landing_command_reports_original_argument_file_and_document_errors() {
     use chrono_ci::landed_report::python_command;
-    use serde_json::json;
+
+    let child_error =
+        chrono_ci::landed_report::child_diagnostic("runner", "retained-artifacts-v1", -6, b"", b"");
+    assert_eq!(
+        child_error,
+        "subprocess.CalledProcessError: Command '[\'runner\', \'retained-artifacts-v1\']' died with <Signals.SIGABRT: 6>."
+    );
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -3158,29 +3164,55 @@ fn python_landing_command_reports_original_argument_file_and_document_errors() {
     ] {
         assert_eq!(
             python_command(root, &vec![String::new(); count]),
-            Err(json!({"kind":"TypeError","args":[message]}))
+            Err(format!("TypeError: {message}"))
         );
     }
     let host = ".chrono-harness/config.json";
     assert_eq!(
         python_command(root, &args),
-        Err(json!({
-            "kind":"OSError","errno":2,"file":host
-        }))
+        Err(format!(
+            "FileNotFoundError: [Errno 2] No such file or directory: '{host}'"
+        ))
     );
     std::fs::create_dir(root.join(".chrono-harness")).unwrap();
     std::fs::write(root.join(host), b"{").unwrap();
     assert_eq!(
         python_command(root, &args),
-        Err(json!({
-            "kind":"JSONDecodeError","document":"{"
-        }))
+        Err("json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)".into())
     );
+    for (invalid, diagnostic) in [
+        ("null", "TypeError: 'NoneType' object is not subscriptable"),
+        ("42", "TypeError: 'int' object is not subscriptable"),
+        ("NaN", "TypeError: 'float' object is not subscriptable"),
+        ("false", "TypeError: 'bool' object is not subscriptable"),
+        ("1.75", "TypeError: 'float' object is not subscriptable"),
+        (
+            "[]",
+            "TypeError: list indices must be integers or slices, not str",
+        ),
+        (
+            "[1,]",
+            "json.decoder.JSONDecodeError: Expecting value: line 1 column 4 (char 3)",
+        ),
+        (
+            "{\"é\":1,\n \"x\":?}",
+            "json.decoder.JSONDecodeError: Expecting value: line 2 column 6 (char 13)",
+        ),
+        (
+            "{\"canonical_check\": null}",
+            "TypeError: 'NoneType' object is not subscriptable",
+        ),
+    ] {
+        std::fs::write(root.join(host), invalid).unwrap();
+        assert_eq!(
+            python_command(root, &args),
+            Err(diagnostic.into()),
+            "{invalid}"
+        );
+    }
     std::fs::write(root.join(host), b"{}").unwrap();
     assert_eq!(
         python_command(root, &args),
-        Err(json!({
-            "kind":"KeyError","args":["canonical_check"]
-        }))
+        Err("KeyError: 'canonical_check'".into())
     );
 }
