@@ -1047,37 +1047,113 @@ mod native {
         Ok(())
     }
 
-    // Match json.dumps for the request fields built by the deployed launcher.
-    // JSON escaping happens before whitespace is inserted between tokens.
-    fn python_request(input: &Value) -> Vec<u8> {
-        use std::fmt::Write;
-        fn encode(value: &Value) -> String {
-            match value {
-                Value::Array(items) => {
-                    format!(
-                        "[{}]",
-                        items.iter().map(encode).collect::<Vec<_>>().join(", ")
-                    )
+    // serde_json::Value sorts object keys. The runner receives Python's original
+    // insertion order for the four retained-reference objects forwarded verbatim.
+    #[derive(Default)]
+    struct ReferenceOrder {
+        expect_reference: bool,
+        expect_report: bool,
+        pending: std::collections::VecDeque<serde_yaml_ng::Value>,
+    }
+
+    impl ReferenceOrder {
+        fn observe(&mut self, operation: &str, value: &Value) {
+            #[derive(serde::Deserialize)]
+            struct Slot {
+                original: Option<serde_yaml_ng::Value>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Report {
+                judge: Option<Streams>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Streams {
+                stdout_original: Option<serde_yaml_ng::Value>,
+                stderr_original: Option<serde_yaml_ng::Value>,
+                launch_original: Option<serde_yaml_ng::Value>,
+            }
+            match operation {
+                "scoped-check-profile" => {
+                    self.expect_reference = value["retained_reference"] == true
                 }
-                Value::Object(items) => {
-                    let fields = items
-                        .iter()
-                        .map(|(key, value)| {
-                            format!("{}: {}", serde_json::to_string(key).unwrap(), encode(value))
-                        })
-                        .collect::<Vec<_>>();
-                    format!("{{{}}}", fields.join(", "))
+                "read-bounded-text" if self.expect_reference => {
+                    self.expect_reference = false;
+                    if let Some(slot) = value
+                        .as_str()
+                        .and_then(|doc| serde_json::from_str::<Slot>(doc).ok())
+                    {
+                        self.expect_report = slot.original.is_some();
+                        self.pending.extend(slot.original);
+                    }
                 }
-                other => other.to_string(),
+                "read-original" if self.expect_report => {
+                    self.expect_report = false;
+                    if let Some(judge) = value
+                        .as_str()
+                        .and_then(|doc| serde_json::from_str::<Report>(doc).ok())
+                        .and_then(|doc| doc.judge)
+                    {
+                        self.pending.extend(
+                            [
+                                judge.stdout_original,
+                                judge.stderr_original,
+                                judge.launch_original,
+                            ]
+                            .into_iter()
+                            .flatten(),
+                        );
+                    }
+                }
+                _ => {}
             }
         }
+    }
 
+    fn python_json(value: &impl serde::Serialize) -> String {
+        use std::io::{self, Write};
+        struct Spaces;
+        impl serde_json::ser::Formatter for Spaces {
+            fn begin_array_value<W: ?Sized + Write>(
+                &mut self,
+                writer: &mut W,
+                first: bool,
+            ) -> io::Result<()> {
+                if first {
+                    Ok(())
+                } else {
+                    writer.write_all(b", ")
+                }
+            }
+            fn begin_object_key<W: ?Sized + Write>(
+                &mut self,
+                writer: &mut W,
+                first: bool,
+            ) -> io::Result<()> {
+                self.begin_array_value(writer, first)
+            }
+            fn begin_object_value<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+                writer.write_all(b": ")
+            }
+        }
+        let mut serializer = serde_json::Serializer::with_formatter(Vec::new(), Spaces);
+        value
+            .serialize(&mut serializer)
+            .expect("JSON-compatible report request");
+        String::from_utf8(serializer.into_inner()).expect("encoded JSON is UTF-8")
+    }
+
+    fn python_request(input: &Value, original: Option<serde_yaml_ng::Value>) -> Vec<u8> {
+        use std::fmt::Write;
         let fields = ["operation", "path", "limit", "original"]
             .iter()
             .filter_map(|&key| {
-                input
-                    .get(key)
-                    .map(|value| format!("\"{key}\": {}", encode(value)))
+                input.get(key).map(|value| {
+                    let json = match (key, original.as_ref()) {
+                        ("original", Some(reference)) => python_json(reference),
+                        _ => python_json(value),
+                    };
+                    format!("\"{key}\": {json}")
+                })
             })
             .collect::<Vec<_>>();
         let mut escaped = String::new();
@@ -1093,7 +1169,12 @@ mod native {
         escaped.into_bytes()
     }
 
-    fn retained_query(root: &Path, runner: &str, input: Value) -> Result<Value, ReportError> {
+    fn retained_query(
+        root: &Path,
+        runner: &str,
+        input: Value,
+        references: &mut ReferenceOrder,
+    ) -> Result<Value, ReportError> {
         use std::os::unix::process::ExitStatusExt;
         use std::process::Stdio;
         let runner_site = |kind| match input["operation"].as_str() {
@@ -1113,7 +1194,13 @@ mod native {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| ReportError::file(Path::new(runner), e))?;
-        let request = python_request(&input);
+        let ordered = input.get("original").and_then(|requested| {
+            references
+                .pending
+                .pop_front()
+                .filter(|ordered| serde_json::to_value(ordered).ok().as_ref() == Some(requested))
+        });
+        let request = python_request(&input, ordered);
         let written = child.stdin.take().expect("piped stdin").write_all(&request);
         let output = child.wait_with_output().map_err(|e| e.to_string())?;
         if let Err(error) = written {
@@ -1142,6 +1229,7 @@ mod native {
             }
         })?;
         if let Some(value) = reply.get("Ok") {
+            references.observe(input["operation"].as_str().unwrap_or(""), value);
             return Ok(value.clone());
         }
         let detail = field(&reply, "Err")?;
@@ -1193,6 +1281,7 @@ mod native {
         prefix: &str,
         python: bool,
     ) -> Result<(), ReportError> {
+        let mut references = ReferenceOrder::default();
         let mut paths = vec![];
         let result = collect_report(
             root,
@@ -1201,7 +1290,7 @@ mod native {
             &mut paths,
             |input| {
                 if python {
-                    retained_query(root, runner, input)
+                    retained_query(root, runner, input, &mut references)
                 } else {
                     crate::runtime_session::Session::query(
                         root,

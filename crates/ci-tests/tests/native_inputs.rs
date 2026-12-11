@@ -578,6 +578,7 @@ mod native {
     // executable acting as the exact runner deployed below the host root.
     fn traced_report_runner() {
         let raw = std::io::stdin().lock().lines().next().unwrap().unwrap();
+        let retained = Path::new("ordered-reference").is_file();
         match serde_json::from_str::<Value>(&raw).unwrap()["operation"].as_str() {
             Some("scoped-check-profile") => {
                 assert_eq!(
@@ -586,7 +587,7 @@ mod native {
                 );
                 println!(
                     "{}",
-                    json!({"Ok":{"report_path":".chrono-harness/state/check.json","retained_reference":false}})
+                    json!({"Ok":{"report_path":".chrono-harness/state/check.json","retained_reference":retained}})
                 );
             }
             Some("read-bounded-text") => {
@@ -594,7 +595,19 @@ mod native {
                     raw,
                     r#"{"operation": "read-bounded-text", "path": ".chrono-harness/state/check.json", "limit": 67108864}"#
                 );
-                println!("{}", json!({"Err":"runner rejected report"}));
+                if retained {
+                    let doc = r#"{"schema":"chrono-check-reference/v1","original":{"sha256":"abcd","path":".chrono-harness/state/original"}}"#;
+                    println!("{}", json!({"Ok":doc}));
+                } else {
+                    println!("{}", json!({"Err":"runner rejected report"}));
+                }
+            }
+            Some("read-original") if retained => {
+                assert_eq!(
+                    raw,
+                    r#"{"operation": "read-original", "original": {"sha256": "abcd", "path": ".chrono-harness/state/original"}}"#
+                );
+                println!("{}", json!({"Err":"observed ordered reference"}));
             }
             other => panic!("unexpected report operation {other:?}"),
         }
@@ -612,23 +625,26 @@ mod native {
         )
         .unwrap();
         fs::write(root.join("profileé.json"), r#"{"policy":{}}"#).unwrap();
-        let output = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
-            .current_dir(root)
-            .env("GITHUB_OUTPUT", root)
-            .args([
-                "landed-report-python-trace",
-                "registration",
-                "/fixed/reader.py",
-                "/unused/pathlib.py",
-                "3.9.6",
-                "0",
-                "/unused/os.py",
-                "plain",
-                "base",
-                "candidate",
-            ])
-            .output()
-            .unwrap();
+        let run = || {
+            Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
+                .current_dir(root)
+                .env("GITHUB_OUTPUT", root)
+                .args([
+                    "landed-report-python-trace",
+                    "registration",
+                    "/fixed/reader.py",
+                    "/unused/pathlib.py",
+                    "3.9.6",
+                    "0",
+                    "/unused/os.py",
+                    "plain",
+                    "base",
+                    "candidate",
+                ])
+                .output()
+                .unwrap()
+        };
+        let output = run();
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         let expected = format!(
@@ -636,6 +652,16 @@ mod native {
             root.display()
         );
         assert_eq!(String::from_utf8(output.stderr).unwrap(), expected);
+        fs::write(root.join("ordered-reference"), b"").unwrap();
+        fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
+        fs::write(root.join(".chrono-harness/state/original"), b"").unwrap();
+        let ordered = run();
+        assert_eq!(ordered.status.code(), Some(1));
+        let diagnostic = String::from_utf8(ordered.stderr).unwrap();
+        assert!(
+            diagnostic.contains("ValueError: observed ordered reference"),
+            "{diagnostic}"
+        );
     }
 
     pub fn run() {
