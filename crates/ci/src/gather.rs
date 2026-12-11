@@ -524,6 +524,7 @@ impl Transport<'_> {
         target: &str,
         head: &str,
         expected_pull: Option<u64>,
+        landed: &str,
         directory: &str,
     ) -> Result<PullOriginReceipt, String> {
         let workflow = config.run_workflow();
@@ -564,16 +565,18 @@ impl Transport<'_> {
                 record_pull_number(&mut referenced_pull, number)?;
                 matched = Some(number);
             }
-            if (prs.is_empty() || matched.is_some())
+            let reused = crate::full::reassociated_pull_run(run, prs, target, head);
+            if (prs.is_empty() || matched.is_some() || reused)
                 && run["status"] == "completed"
                 && run["conclusion"] == "success"
             {
-                successful.push((run, matched));
+                successful.push((run, matched, reused));
             }
         }
-        successful.sort_by_key(|(run, _)| std::cmp::Reverse(run["id"].as_u64()));
+        successful.sort_by_key(|(run, _, _)| std::cmp::Reverse(run["id"].as_u64()));
         let mut selected = None;
-        for (source, association) in successful {
+        let mut merged_pull = expected_pull;
+        for (source, association, reused) in successful {
             if association.is_some() && selected.is_some() {
                 continue;
             }
@@ -583,9 +586,23 @@ impl Transport<'_> {
                     return Err("worktree origin receipt disagrees with its native PR".into());
                 }
             } else {
+                if reused && merged_pull.is_none() {
+                    let pages = self.api(
+                        &format!("repos/{repo}/commits/{landed}/pulls?per_page=100"),
+                        true,
+                    )?;
+                    merged_pull = crate::full::landed_pull(
+                        &pages,
+                        repo,
+                        target,
+                        landed,
+                        Some(head),
+                    )?["number"]
+                        .as_u64();
+                }
                 if receipt.target_ref != target
                     || !crate::verified_literals::matches_landed_pull(
-                        expected_pull,
+                        merged_pull,
                         receipt.pull_number,
                     )
                 {
@@ -1409,8 +1426,15 @@ fn observe_worktree(
                 target,
                 |endpoint| access.api(endpoint, true),
             )?;
-            let receipt =
-                access.merged_origin(repo, c, target, &head, pull, &c.gather.download_directory)?;
+            let receipt = access.merged_origin(
+                repo,
+                c,
+                target,
+                &head,
+                pull,
+                &detection.candidate,
+                &c.gather.download_directory,
+            )?;
             let admission = if let Some(range) = receipt.admission_range {
                 if !crate::verified_literals::valid_admission_range(
                     &range.base,

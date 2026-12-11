@@ -2584,6 +2584,40 @@ fn worktree_inventory_preserves_index_and_disk_facts() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn actions_can_reassociate_a_successful_run_to_a_later_head_on_the_same_branch() {
+    use chrono_ci::full::reassociated_pull_run;
+    use serde_json::json;
+
+    let head = "fcdb798eb22719e6831ee8d9ef7fbd41a5e58068";
+    let branch = "integration/763-ci-storage";
+    let target = "dev";
+    let run = json!({"head_branch":branch,"repository":{"id":81},"head_repository":{"id":82}});
+    let later = json!({"number":155,"head":{"ref":branch,"repo":{"id":82},
+                    "sha":"fadbc336cd73795872bbf34444ab6400e1041920"},
+                    "base":{"ref":target,"repo":{"id":81}}});
+    let associated = |prs: &[serde_json::Value]| reassociated_pull_run(&run, prs, target, head);
+    assert!(associated(std::slice::from_ref(&later)));
+    assert!(!associated(&[]));
+    assert!(!associated(&[later.clone(), later.clone()]));
+    for (pointer, wrong) in [
+        ("/number", json!(0)),
+        ("/head/sha", json!(head)),
+        ("/head/sha", json!("partial")),
+        ("/head/ref", json!("other")),
+        ("/base/ref", json!("release")),
+        ("/base/repo/id", json!(82)),
+        ("/head/repo/id", json!(81)),
+    ] {
+        let mut other = later.clone();
+        *other.pointer_mut(pointer).unwrap() = wrong;
+        assert!(!associated(&[other]), "{pointer}");
+    }
+    let missing = json!({"head_branch":branch});
+    assert!(!reassociated_pull_run(&missing, &[later], target, head));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn squash_origin_uses_the_unique_merged_pr_for_the_pushed_commit() {
     use chrono_ci::full::{landed_pull, landed_worktree_head};
     use serde_json::json;
