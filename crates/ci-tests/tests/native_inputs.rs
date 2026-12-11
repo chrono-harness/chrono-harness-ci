@@ -623,6 +623,7 @@ mod native {
                 "3.9.6",
                 "0",
                 "/unused/os.py",
+                "plain",
                 "base",
                 "candidate",
             ])

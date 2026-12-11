@@ -143,11 +143,34 @@ mod native {
         Rejected,
     }
 
+    #[derive(Clone, Copy)]
+    enum RetainedPhase {
+        ReferenceSchema,
+        Publication,
+        MissingOriginal,
+        StreamCopy,
+        Incomplete,
+        InvalidSource,
+        ReportJson,
+        ResponseJson,
+        Stat,
+        Budget,
+    }
+
+    #[derive(Clone, Copy)]
+    enum OriginalUse {
+        Report,
+        Stdout,
+        Stderr,
+        Launch,
+    }
+
     enum ReportSite {
         Unknown,
         ConfigOpen(bool),
         ConfigJson(bool, Option<String>),
         ProfileKey(bool),
+        Retained(RetainedPhase, OriginalUse),
         InlineSchema,
         Response,
         Range,
@@ -645,6 +668,7 @@ mod native {
         root: &Path,
         reference: &Value,
         operation: &str,
+        source: OriginalUse,
         remaining: &mut u64,
         paths: &mut Vec<PathBuf>,
         read: &mut impl FnMut(Value) -> Result<Value, ReportError>,
@@ -652,10 +676,14 @@ mod native {
         let p = path(root, text(field(reference, "path")?)?)?;
         paths.push(p.clone());
         let size = fs::metadata(root.join(&p))
-            .map_err(|error| ReportError::file(&p, error))?
+            .map_err(|error| {
+                ReportError::file(&p, error).at(ReportSite::Retained(RetainedPhase::Stat, source))
+            })?
             .len();
-        *remaining = charge_original(*remaining, size)
-            .ok_or("landed report exceeds the registered byte limit")?;
+        *remaining = charge_original(*remaining, size).ok_or_else(|| {
+            ReportError::from("landed report exceeds the registered byte limit")
+                .at(ReportSite::Retained(RetainedPhase::Budget, source))
+        })?;
         read(json!({"operation":operation,"original":reference}))
     }
 
@@ -667,26 +695,35 @@ mod native {
         paths: &mut Vec<PathBuf>,
         read: &mut impl FnMut(Value) -> Result<Value, ReportError>,
     ) -> Result<(Value, Value), ReportError> {
+        use RetainedPhase::*;
+        let stage = |phase| ReportSite::Retained(phase, OriginalUse::Report);
         if field(&check, "schema")? != "chrono-check-reference/v1" {
-            return Err("expected a retained check reference".into());
+            return Err(
+                ReportError::from("expected a retained check reference").at(stage(ReferenceSchema))
+            );
         }
         let reference = field(check, "original")?;
-        let source = path(root, text(field(reference, "path")?)?)?;
+        let source = path(root, text(field(reference, "path")?)?)
+            .map_err(|e| ReportError::from(e).at(stage(InvalidSource)))?;
         paths.push(source.clone());
         let report = decode(original(
             root,
             reference,
             "read-original",
+            OriginalUse::Report,
             &mut limit,
             paths,
             read,
-        )?)?;
+        )?)
+        .map_err(|e| e.at(stage(ReportJson)))?;
         if field(&report, "schema")? != "chrono-check-report/v2"
             || field(&report, "retained_report")? != &json!(source)
             || report.get("response").is_some()
             || field(field(&report, "publication")?, "slot")? != &json!(slot)
         {
-            return Err("unexpected retained check publication".into());
+            return Err(
+                ReportError::from("unexpected retained check publication").at(stage(Publication))
+            );
         }
         for name in field(field(&report, "publication")?, "originals")?
             .as_array()
@@ -695,7 +732,10 @@ mod native {
             let name = text(name)?;
             let p = path(root, name)?;
             if !root.join(&p).is_file() {
-                return Err(format!("missing publication original: {name}").into());
+                return Err(
+                    ReportError::from(format!("missing publication original: {name}"))
+                        .at(stage(MissingOriginal)),
+                );
             }
             if !p.starts_with(slot.parent().unwrap()) {
                 paths.push(p);
@@ -706,21 +746,48 @@ mod native {
             .iter()
             .any(|key| judge.get(key).is_some())
         {
-            return Err("retained process contains a second stream representation".into());
+            return Err(ReportError::from(
+                "retained process contains a second stream representation",
+            )
+            .at(stage(StreamCopy)));
         }
         let mut stream = |name: &str, operation: &str| {
             let reference = field(judge, &format!("{name}_original"))?;
             if field(judge, &format!("{name}_complete"))? != true
                 || field(reference, "sha256")? != field(judge, &format!("{name}_sha256"))?
             {
-                return Err(format!("incomplete or mismatched judge {name}").into());
+                return Err(
+                    ReportError::from(format!("incomplete or mismatched judge {name}"))
+                        .at(stage(Incomplete)),
+                );
             }
-            original(root, reference, operation, &mut limit, paths, read)
+            original(
+                root,
+                reference,
+                operation,
+                if name == "stdout" {
+                    OriginalUse::Stdout
+                } else {
+                    OriginalUse::Stderr
+                },
+                &mut limit,
+                paths,
+                read,
+            )
         };
-        let response = decode(stream("stdout", "read-original")?)?;
+        let response =
+            decode(stream("stdout", "read-original")?).map_err(|e| e.at(stage(ResponseJson)))?;
         stream("stderr", "verify-original")?;
         if let Some(launch) = judge.get("launch_original").filter(|v| !v.is_null()) {
-            original(root, launch, "verify-original", &mut limit, paths, read)?;
+            original(
+                root,
+                launch,
+                "verify-original",
+                OriginalUse::Launch,
+                &mut limit,
+                paths,
+                read,
+            )?;
         }
         Ok((report, response))
     }
@@ -1215,12 +1282,33 @@ mod native {
         pathlib: &'a str,
         os_source: &'a str,
         minor: u32,
+        color: bool,
         main_line: usize,
         config_line: usize,
         markers: Markers,
     }
 
     impl Trace<'_> {
+        fn styled(&self, code: &str, text: &str) -> String {
+            if self.color && !text.is_empty() {
+                format!("\x1b[{code}m{text}\x1b[0m")
+            } else {
+                text.to_owned()
+            }
+        }
+
+        fn header(&self, out: &mut String, filename: &str, line: usize, function: &str) {
+            use std::fmt::Write;
+            writeln!(
+                out,
+                "  File {}, line {}, in {}",
+                self.styled("35", &format!("\"{filename}\"")),
+                self.styled("35", &line.to_string()),
+                self.styled("35", function)
+            )
+            .unwrap();
+        }
+
         fn frame(
             &self,
             out: &mut String,
@@ -1231,20 +1319,17 @@ mod native {
             expression: &str,
         ) {
             use std::fmt::Write;
-            writeln!(
-                out,
-                "  File \"{filename}\", line {line}, in {function}\n    {source}"
-            )
-            .unwrap();
-            if matches!(self.markers, Markers::Hidden) || expression.is_empty() {
+            self.header(out, filename, line, function);
+            let start = source.find(expression);
+            if matches!(self.markers, Markers::Hidden)
+                || expression.is_empty()
+                || start.is_none()
+                || (matches!(self.markers, Markers::Carets) && expression == source)
+            {
+                writeln!(out, "    {source}").unwrap();
                 return;
             }
-            let Some(start) = source.find(expression) else {
-                return;
-            };
-            if matches!(self.markers, Markers::Carets) && expression == source {
-                return;
-            }
+            let start = start.expect("marker is in the source");
             let prefix = if expression.ends_with(']') {
                 expression.rfind('[').unwrap_or(0)
             } else if matches!(self.markers, Markers::Calls) {
@@ -1273,10 +1358,19 @@ mod native {
             };
             writeln!(
                 out,
+                "    {}{}{}{}",
+                &source[..start],
+                self.styled("31", &expression[..prefix]),
+                self.styled("1;31", &expression[prefix..]),
+                &source[start + expression.len()..]
+            )
+            .unwrap();
+            writeln!(
+                out,
                 "    {}{}{}",
                 " ".repeat(start),
-                "~".repeat(prefix),
-                "^".repeat(expression.len() - prefix)
+                self.styled("31", &"~".repeat(prefix)),
+                self.styled("1;31", &"^".repeat(expression.len() - prefix))
             )
             .unwrap();
         }
@@ -1321,13 +1415,7 @@ mod native {
                 }
                 if inside && line.starts_with(statement) {
                     if file == "os.py" && self.os_source.starts_with('<') {
-                        writeln!(
-                            out,
-                            "  File \"{}\", line {}, in {function}",
-                            self.os_source,
-                            i + 1
-                        )
-                        .ok()?;
+                        self.header(out, self.os_source, i + 1, function);
                     } else {
                         let filename = if file == "os.py" {
                             self.os_source
@@ -1428,6 +1516,169 @@ mod native {
             }
         }
 
+        fn retained_frames(
+            &self,
+            out: &mut String,
+            phase: RetainedPhase,
+            usage: OriginalUse,
+            diagnostic: &str,
+        ) -> Option<()> {
+            use RetainedPhase::*;
+            let registration = self.main_line == 95;
+            let report = |out: &mut String, copier, standalone, source, mark| {
+                self.frame(
+                    out,
+                    self.script,
+                    if registration { standalone } else { copier },
+                    "landed_report",
+                    source,
+                    mark,
+                );
+            };
+            let simple = match phase {
+                ReferenceSchema => Some((
+                    47,
+                    41,
+                    "raise ValueError(\"expected a retained check reference\")",
+                )),
+                Publication => Some((
+                    67,
+                    57,
+                    "raise ValueError(\"unexpected retained check publication\")",
+                )),
+                MissingOriginal => Some((
+                    71,
+                    61,
+                    "raise ValueError(f\"missing publication original: {name}\")",
+                )),
+                StreamCopy => Some((
+                    77,
+                    67,
+                    "raise ValueError(\"retained process contains a second stream representation\")",
+                )),
+                Incomplete => Some((
+                    84,
+                    71,
+                    "raise ValueError(f\"incomplete or mismatched judge {stream}\")",
+                )),
+                _ => None,
+            };
+            if let Some((copier, standalone, message)) = simple {
+                report(out, copier, standalone, message, "");
+                return Some(());
+            }
+            if matches!(phase, InvalidSource) {
+                let statement = "original_path = artifact_path(original[\"path\"])";
+                report(
+                    out,
+                    49,
+                    43,
+                    statement,
+                    if matches!(self.markers, Markers::Calls) {
+                        ""
+                    } else {
+                        "artifact_path(original[\"path\"])"
+                    },
+                );
+                self.frame(
+                    out,
+                    self.script,
+                    if registration { 26 } else { 32 },
+                    "artifact_path",
+                    "raise ValueError(f\"invalid landed check artifact path: {name}\")",
+                    "",
+                );
+                return Some(());
+            }
+            let use_site = if matches!(phase, ResponseJson) {
+                OriginalUse::Stdout
+            } else {
+                usage
+            };
+            let (copier, standalone, statement, read_call) = match use_site {
+                OriginalUse::Report => (
+                    60,
+                    54,
+                    "report = json.loads(read_reference(original, \"read-original\"))",
+                    "read_reference(original, \"read-original\")",
+                ),
+                OriginalUse::Stdout => (
+                    86,
+                    73,
+                    "response = json.loads(read_reference(ref, \"read-original\"))",
+                    "read_reference(ref, \"read-original\")",
+                ),
+                OriginalUse::Stderr => (
+                    88,
+                    75,
+                    "read_reference(ref, \"verify-original\")",
+                    "read_reference(ref, \"verify-original\")",
+                ),
+                OriginalUse::Launch => (
+                    90,
+                    77,
+                    "read_reference(judge[\"launch_original\"], \"verify-original\")",
+                    "read_reference(judge[\"launch_original\"], \"verify-original\")",
+                ),
+            };
+            let json = matches!(phase, ReportJson | ResponseJson);
+            let marked = if json {
+                if matches!(self.markers, Markers::Calls) {
+                    ""
+                } else {
+                    statement.split_once(" = ")?.1
+                }
+            } else {
+                read_call
+            };
+            report(out, copier, standalone, statement, marked);
+            if json {
+                return self.json_frames(out, diagnostic);
+            }
+            if matches!(phase, Budget) {
+                self.frame(
+                    out,
+                    self.script,
+                    if registration { 51 } else { 57 },
+                    "read_reference",
+                    "raise ValueError(\"landed report exceeds the registered byte limit\")",
+                    "",
+                );
+                return Some(());
+            }
+            self.frame(
+                out,
+                self.script,
+                if registration { 49 } else { 55 },
+                "read_reference",
+                "limit -= path.stat().st_size",
+                "path.stat()",
+            );
+            let source = fs::read_to_string(self.pathlib).ok()?;
+            let mut inside = false;
+            for (i, raw) in source.lines().enumerate() {
+                let line = raw.trim();
+                if let Some(def) = line.strip_prefix("def ") {
+                    inside = def.starts_with("stat(");
+                }
+                if inside
+                    && (line.starts_with("return os.stat(")
+                        || line.starts_with("return self._accessor.stat("))
+                {
+                    self.frame(
+                        out,
+                        self.pathlib,
+                        i + 1,
+                        "stat",
+                        line,
+                        line.strip_prefix("return ")?,
+                    );
+                    return Some(());
+                }
+            }
+            None
+        }
+
         fn json_frames(&self, out: &mut String, diagnostic: &str) -> Option<()> {
             let reason = diagnostic.strip_prefix("json.decoder.JSONDecodeError: ")?;
             self.std_frame(
@@ -1520,6 +1771,15 @@ mod native {
             } else {
                 self.script_start(&mut out);
                 let location = match error.site {
+                    Retained(phase, usage) => {
+                        if self
+                            .retained_frames(&mut out, phase, usage, diagnostic)
+                            .is_none()
+                        {
+                            return diagnostic.to_owned();
+                        }
+                        None
+                    }
                     Runner(profile, issue) => {
                         if self.runner_frames(&mut out, profile, issue).is_none() {
                             return error.python.clone();
@@ -1574,7 +1834,13 @@ mod native {
                     );
                 }
             }
-            out.push_str(diagnostic);
+            if let Some((kind, message)) = diagnostic.split_once(": ") {
+                out.push_str(&self.styled("1;35", kind));
+                out.push_str(": ");
+                out.push_str(&self.styled("35", message));
+            } else {
+                out.push_str(diagnostic);
+            }
             out
         }
 
@@ -1661,6 +1927,7 @@ mod native {
             version,
             ranges,
             os_source,
+            color,
             args @ ..,
         ] = input
         else {
@@ -1684,6 +1951,7 @@ mod native {
         };
         let trace = Trace {
             minor,
+            color: color == "color",
             script,
             pathlib,
             os_source,
