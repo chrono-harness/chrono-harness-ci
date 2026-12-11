@@ -10,7 +10,18 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
+#[cfg(not(verus_keep_ghost))]
+pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+use vstd::string::StringExecFns;
+
 verus! {
+pub fn version_line(version: &str) -> (line: String)
+    ensures line@ == "chrono-ci "@ + version@,
+{
+    String::from_str("chrono-ci ").concat(version)
+}
+
 pub fn single_check_cache(build_consumers: usize) -> (supported: bool)
     ensures supported == (build_consumers == 0),
 {
@@ -1191,7 +1202,7 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
         return check_inputs::dispatch(args);
     }
     if args == ["--version"] {
-        return Ok(format!("chrono-ci {}\n", env!("CARGO_PKG_VERSION")));
+        return Ok(format!("{}\n", version_line(PACKAGE_VERSION)));
     }
     let command = args
         .first()

@@ -50,6 +50,29 @@ fn work(
             }
         };
     }
+    if decoded.get(1).is_some_and(|op| {
+        matches!(
+            op.as_str(),
+            "landed-report-python" | "landed-report-python-trace"
+        )
+    }) {
+        let command = if decoded[1] == "landed-report-python-trace" {
+            chrono_ci::landed_report::traced_python_command
+        } else {
+            chrono_ci::landed_report::python_command
+        };
+        return match command(
+            &std::env::current_dir().map_err(|e| e.to_string())?,
+            &decoded[2..],
+        ) {
+            Ok(()) => Ok(0),
+            Err(exception) => {
+                eprintln!("{exception}");
+                event(json!({"diagnostic":exception}))?;
+                Ok(1)
+            }
+        };
+    }
     let result = chrono_ci::dispatch(decoded.get(1..).unwrap_or_default()).and_then(|output| {
         let mut stdout = io::stdout().lock();
         stdout

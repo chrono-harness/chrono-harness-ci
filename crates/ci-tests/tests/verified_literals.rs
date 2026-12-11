@@ -3133,3 +3133,148 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
     assert!(result.is_err());
     assert_eq!(paths, receipt_paths);
 }
+
+#[test]
+fn python_landing_command_reports_original_argument_file_and_document_errors() {
+    use chrono_ci::landed_report::python_command;
+
+    let child_error =
+        chrono_ci::landed_report::child_diagnostic("runner", "retained-artifacts-v1", -6, b"", b"");
+    assert_eq!(
+        child_error,
+        "subprocess.CalledProcessError: Command '[\'runner\', \'retained-artifacts-v1\']' died with <Signals.SIGABRT: 6>."
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let args = vec!["base".to_string(), "candidate".to_string()];
+    for (count, message) in [
+        (
+            0,
+            "landed_report() missing 2 required positional arguments: 'base' and 'candidate'",
+        ),
+        (
+            1,
+            "landed_report() missing 1 required positional argument: 'candidate'",
+        ),
+        (
+            3,
+            "landed_report() got multiple values for argument 'paths'",
+        ),
+    ] {
+        assert_eq!(
+            python_command(root, &vec![String::new(); count]),
+            Err(format!("TypeError: {message}"))
+        );
+    }
+    let host = ".chrono-harness/config.json";
+    assert_eq!(
+        python_command(root, &args),
+        Err(format!(
+            "FileNotFoundError: [Errno 2] No such file or directory: '{host}'"
+        ))
+    );
+    std::fs::create_dir(root.join(".chrono-harness")).unwrap();
+    std::fs::write(root.join(host), b"{").unwrap();
+    assert_eq!(
+        python_command(root, &args),
+        Err("json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)".into())
+    );
+    for (invalid, diagnostic) in [
+        ("null", "TypeError: 'NoneType' object is not subscriptable"),
+        ("42", "TypeError: 'int' object is not subscriptable"),
+        ("NaN", "TypeError: 'float' object is not subscriptable"),
+        ("false", "TypeError: 'bool' object is not subscriptable"),
+        ("1.75", "TypeError: 'float' object is not subscriptable"),
+        (
+            "[]",
+            "TypeError: list indices must be integers or slices, not str",
+        ),
+        (
+            "[1,]",
+            "json.decoder.JSONDecodeError: Expecting value: line 1 column 4 (char 3)",
+        ),
+        (
+            "{\"é\":1,\n \"x\":?}",
+            "json.decoder.JSONDecodeError: Expecting value: line 2 column 6 (char 13)",
+        ),
+        (
+            "{\"canonical_check\": null}",
+            "TypeError: 'NoneType' object is not subscriptable",
+        ),
+    ] {
+        std::fs::write(root.join(host), invalid).unwrap();
+        assert_eq!(
+            python_command(root, &args),
+            Err(diagnostic.into()),
+            "{invalid}"
+        );
+    }
+    std::fs::write(root.join(host), b"{}").unwrap();
+    assert_eq!(
+        python_command(root, &args),
+        Err("KeyError: 'canonical_check'".into())
+    );
+}
+
+#[test]
+fn traced_report_attributes_arity_to_each_historical_launcher() {
+    use chrono_ci::landed_report::traced_python_command;
+    let root = tempfile::tempdir().unwrap();
+    for (origin, line) in [("copier", 113), ("registration", 95)] {
+        let args = [
+            origin,
+            "/place with spaces/runner.py",
+            "/unused",
+            "3.9.6",
+            "1",
+            "unused-os.py",
+            "plain",
+        ]
+        .map(str::to_owned);
+        let expected = format!(
+            "Traceback (most recent call last):\n  File \"/place with spaces/runner.py\", line {line}, in <module>\n    landed_report(*sys.argv[1:], paths=paths)\nTypeError: landed_report() missing 2 required positional arguments: 'base' and 'candidate'"
+        );
+        assert_eq!(traced_python_command(root.path(), &args), Err(expected));
+        let mut colored = args;
+        colored[3] = "3.14.3".into();
+        colored[6] = "color".into();
+        let error = traced_python_command(root.path(), &colored).unwrap_err();
+        assert!(error.contains("\x1b[35m\"/place with spaces/runner.py\"\x1b[0m"));
+        assert!(
+            error.contains(
+                "\x1b[31mlanded_report\x1b[0m\x1b[1;31m(*sys.argv[1:], paths=paths)\x1b[0m"
+            )
+        );
+        assert!(error.contains("\x1b[1;35mTypeError\x1b[0m: \x1b[35m"));
+    }
+}
+
+#[test]
+fn traced_report_uses_the_failing_profile_lookup_and_interpreter_message() {
+    use chrono_ci::landed_report::traced_python_command;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join(".chrono-harness");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), r#"{"canonical_check":"bad"}"#).unwrap();
+    for (version, suffix) in [("3.9.6", ""), ("3.12.16", ", not 'str'")] {
+        let args = [
+            "registration",
+            "/fixed/reader.py",
+            "/unused/pathlib.py",
+            version,
+            "0",
+            "/unused/os.py",
+            "plain",
+            "base",
+            "candidate",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            traced_python_command(temp.path(), &args),
+            Err(format!(
+                "Traceback (most recent call last):\n  File \"/fixed/reader.py\", line 95, in <module>\n    landed_report(*sys.argv[1:], paths=paths)\n  File \"/fixed/reader.py\", line 32, in landed_report\n    profile_path = host[\"canonical_check\"][\"profile\"]\nTypeError: string indices must be integers{suffix}"
+            ))
+        );
+    }
+}

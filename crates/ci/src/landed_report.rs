@@ -5,6 +5,81 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+#[derive(Debug, PartialEq, Eq)]
+pub enum PythonArguments { MissingBoth, MissingCandidate, Range, DuplicatePaths }
+
+pub fn python_arguments(count: usize) -> (kind: PythonArguments)
+    ensures kind == (if count == 0 { PythonArguments::MissingBoth }
+        else if count == 1 { PythonArguments::MissingCandidate }
+        else if count == 2 { PythonArguments::Range }
+        else { PythonArguments::DuplicatePaths }),
+{
+    match count {
+        0 => PythonArguments::MissingBoth,
+        1 => PythonArguments::MissingCandidate,
+        2 => PythonArguments::Range,
+        _ => PythonArguments::DuplicatePaths,
+    }
+}
+
+/// Source locations belonging to the two deployed report readers.
+pub fn legacy_line_numbers(registration: bool) -> (lines: (usize, usize))
+    ensures lines == (if registration { (95usize, 31usize) } else { (113usize, 37usize) }),
+{
+    if registration { (95, 31) } else { (113, 37) }
+}
+
+/// An error in finally supersedes the report error and chains both tracebacks.
+#[derive(PartialEq, Eq)]
+pub enum PublicationResult { Success, ReportFailed, PublishFailed, Chained }
+
+pub fn final_result(report_ok: bool, output_ok: bool) -> (result: PublicationResult)
+    ensures
+        (result == PublicationResult::Success) == (report_ok && output_ok),
+        (result == PublicationResult::ReportFailed) == (!report_ok && output_ok),
+        (result == PublicationResult::PublishFailed) == (report_ok && !output_ok),
+        (result == PublicationResult::Chained) == (!report_ok && !output_ok),
+{
+    match (report_ok, output_ok) {
+        (true, true) => PublicationResult::Success,
+        (false, true) => PublicationResult::ReportFailed,
+        (true, false) => PublicationResult::PublishFailed,
+        (false, false) => PublicationResult::Chained,
+    }
+}
+
+/// Positions in the original command are Unicode character offsets and one-based line/column.
+pub open spec fn position_after(bytes: Seq<u8>, n: int) -> (int, int, int)
+    recommends 0 <= n <= bytes.len()
+    decreases n,
+{
+    if n <= 0 { (1, 1, 0) } else {
+        let previous = position_after(bytes, n - 1);
+        let byte = bytes[n - 1];
+        if byte == 10 { (previous.0 + 1, 1, previous.2 + 1) }
+        else if byte < 128 || byte >= 192 { (previous.0, previous.1 + 1, previous.2 + 1) }
+        else { previous }
+    }
+}
+
+pub fn diagnostic_position(bytes: &[u8]) -> (pos: (u128, u128, u128))
+    ensures (pos.0 as int, pos.1 as int, pos.2 as int) == position_after(bytes@, bytes.len() as int),
+{
+    let (mut line, mut column, mut chars) = (1u128, 1u128, 0u128);
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(), line <= i as int + 1, column <= i as int + 1, chars <= i as int,
+            (line as int, column as int, chars as int) == position_after(bytes@, i as int),
+        decreases bytes.len() - i,
+    {
+        let byte = bytes[i];
+        if byte == 10 { line += 1; column = 1; chars += 1; }
+        else if byte < 128 || byte >= 192 { column += 1; chars += 1; }
+        i += 1;
+    }
+    (line, column, chars)
+}
+
 pub fn charge_original(remaining: u64, size: u64) -> (left: Option<u64>)
     ensures left.is_some() == (size <= remaining),
         left.is_some() ==> left.unwrap() as int + size as int == remaining as int,
@@ -61,9 +136,506 @@ mod native {
         path::{Component, Path, PathBuf},
     };
 
-    fn read_json(path: &Path) -> Result<Value, String> {
-        let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+    #[derive(Clone, Copy)]
+    enum RunnerFailure {
+        Exit,
+        BadJson,
+        Rejected,
+    }
+
+    #[derive(Clone, Copy)]
+    enum RetainedPhase {
+        ReferenceSchema,
+        Publication,
+        MissingOriginal,
+        StreamCopy,
+        Incomplete,
+        InvalidSource,
+        ReportJson,
+        ResponseJson,
+        Stat,
+        Budget,
+    }
+
+    #[derive(Clone, Copy)]
+    enum OriginalUse {
+        Report,
+        Stdout,
+        Stderr,
+        Launch,
+    }
+
+    enum ReportSite {
+        Unknown,
+        ConfigOpen(bool),
+        ConfigJson(bool, Option<String>),
+        ProfileKey(bool),
+        Retained(RetainedPhase, OriginalUse),
+        InlineSchema,
+        Response,
+        Range,
+        OutputOpen,
+        OutputVariable,
+        Runner(bool, RunnerFailure),
+        During(Box<ReportError>, Box<ReportError>),
+    }
+
+    /// The two public commands have distinct diagnostic contracts.
+    struct ReportError {
+        native: String,
+        python: String,
+        site: ReportSite,
+    }
+
+    impl From<String> for ReportError {
+        fn from(native: String) -> Self {
+            Self {
+                site: ReportSite::Unknown,
+                python: format!("ValueError: {native}"),
+                native,
+            }
+        }
+    }
+
+    impl From<&str> for ReportError {
+        fn from(native: &str) -> Self {
+            native.to_owned().into()
+        }
+    }
+
+    impl ReportError {
+        fn at(mut self, site: ReportSite) -> Self {
+            self.site = site;
+            self
+        }
+
+        fn key(native: &str, key: &str) -> Self {
+            Self {
+                native: native.into(),
+                site: ReportSite::Unknown,
+                python: format!("KeyError: {}", python_string(key)),
+            }
+        }
+
+        fn file(path: &Path, error: std::io::Error) -> Self {
+            Self {
+                native: format!("{}: {error}", path.display()),
+                site: ReportSite::Unknown,
+                python: file_diagnostic(path, &error),
+            }
+        }
+    }
+
+    fn read_json(root: &Path, path: &Path) -> Result<Value, ReportError> {
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        let bytes = fs::read(path).map_err(|error| {
+            let native = format!("{}: {error}", path.display());
+            ReportError {
+                native,
+                site: ReportSite::ConfigOpen(relative == Path::new(HOST_CONFIG)),
+                ..ReportError::file(relative, error)
+            }
+        })?;
+        // Python's config reader recognizes the non-finite scalar extensions.
+        // A root scalar cannot supply the canonical_check mapping.
+        let parsed = parse_json(&bytes).map_err(|e| {
+            let modern = trailing_comma_diagnostic(&bytes, &e.python);
+            e.at(ReportSite::ConfigJson(
+                relative == Path::new(HOST_CONFIG),
+                modern,
+            ))
+        });
+        if relative == Path::new(HOST_CONFIG) {
+            if let Err(mut error) = parsed {
+                if std::str::from_utf8(&bytes).ok().is_some_and(|raw| {
+                    matches!(
+                        raw.trim_matches([' ', '\n', '\t', '\r']),
+                        "NaN" | "Infinity" | "-Infinity"
+                    )
+                }) {
+                    error.python = "TypeError: 'float' object is not subscriptable".into();
+                    error.site = ReportSite::ProfileKey(false);
+                }
+                return Err(error);
+            }
+        }
+        parsed
+    }
+
+    // CPython 3.13 reports the comma itself when a closing bracket follows it.
+    fn trailing_comma_diagnostic(bytes: &[u8], previous: &str) -> Option<String> {
+        let reason = previous.strip_prefix("json.decoder.JSONDecodeError: ")?;
+        let offset: usize = reason
+            .rsplit_once(" (char ")?
+            .1
+            .strip_suffix(')')?
+            .parse()
+            .ok()?;
+        let source =
+            std::str::from_utf8(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes)).ok()?;
+        let (end, token) = source.char_indices().nth(offset)?;
+        let kind = match token {
+            ']' if reason.starts_with("Expecting value:") => "array",
+            '}' if reason.starts_with("Expecting property name enclosed in double quotes:") => {
+                "object"
+            }
+            _ => return None,
+        };
+        let prefix = source[..end]
+            .trim_end_matches([' ', '\n', '\r', '\t'])
+            .strip_suffix(',')?;
+        let (line, column, character) = diagnostic_position(prefix.as_bytes());
+        Some(format!(
+            "json.decoder.JSONDecodeError: Illegal trailing comma before end of {kind}: line {line} column {column} (char {character})"
+        ))
+    }
+
+    fn python_string(value: &str) -> String {
+        use std::fmt::Write;
+        let quote = if value.contains('\'') && !value.contains('"') {
+            '"'
+        } else {
+            '\''
+        };
+        let mut result = String::from(quote);
+        for c in value.chars() {
+            match c {
+                '\n' => result.push_str("\\n"),
+                '\r' => result.push_str("\\r"),
+                '\t' => result.push_str("\\t"),
+                '\\' => result.push_str("\\\\"),
+                c if c == quote => {
+                    result.push('\\');
+                    result.push(c);
+                }
+                c if c.is_control() || (c != ' ' && c.is_whitespace()) => {
+                    let n = c as u32;
+                    if n < 256 {
+                        write!(result, "\\x{n:02x}").unwrap();
+                    } else if n < 65536 {
+                        write!(result, "\\u{n:04x}").unwrap();
+                    } else {
+                        write!(result, "\\U{n:08x}").unwrap();
+                    }
+                }
+                c => result.push(c),
+            }
+        }
+        result.push(quote);
+        result
+    }
+
+    fn python_repr(value: &Value) -> String {
+        match value {
+            Value::String(s) => python_string(s),
+            Value::Null => "None".into(),
+            Value::Bool(true) => "True".into(),
+            Value::Bool(false) => "False".into(),
+            Value::Number(n) => n.to_string(),
+            Value::Array(values) => format!(
+                "[{}]",
+                values
+                    .iter()
+                    .map(python_repr)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Value::Object(values) => format!(
+                "{{{}}}",
+                values
+                    .iter()
+                    .map(|(key, val)| format!("{}: {}", python_string(key), python_repr(val)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    fn file_diagnostic(path: &Path, error: &std::io::Error) -> String {
+        use rustix::io::Errno;
+        let Some(code) = error.raw_os_error() else {
+            return format!("OSError: {error}");
+        };
+        let kind = match Errno::from_raw_os_error(code) {
+            Errno::NOENT => "FileNotFoundError",
+            Errno::ISDIR => "IsADirectoryError",
+            Errno::NOTDIR => "NotADirectoryError",
+            Errno::ACCESS | Errno::PERM => "PermissionError",
+            Errno::EXIST => "FileExistsError",
+            Errno::PIPE => "BrokenPipeError",
+            Errno::INTR => "InterruptedError",
+            Errno::AGAIN => "BlockingIOError",
+            Errno::TIMEDOUT => "TimeoutError",
+            _ => "OSError",
+        };
+        let text = error.to_string();
+        let reason = text
+            .strip_suffix(&format!(" (os error {code})"))
+            .unwrap_or(&text);
+        format!(
+            "{kind}: [Errno {code}] {reason}: {}",
+            python_string(&path.to_string_lossy())
+        )
+    }
+
+    fn invalid_utf8(bytes: &[u8], error: std::str::Utf8Error) -> String {
+        let first = error.valid_up_to();
+        let last = first + error.error_len().unwrap_or(bytes.len() - first) - 1;
+        let where_ = if first == last {
+            format!("byte 0x{:02x} in position {first}", bytes[first])
+        } else {
+            format!("bytes in position {first}-{last}")
+        };
+        let reason = if error.error_len().is_none() {
+            "unexpected end of data"
+        } else if (0xc2..=0xf4).contains(&bytes[first]) {
+            "invalid continuation byte"
+        } else {
+            "invalid start byte"
+        };
+        format!("UnicodeDecodeError: 'utf-8' codec can't decode {where_}: {reason}")
+    }
+
+    fn signal_name(number: i32) -> Option<&'static str> {
+        use rustix::process::Signal;
+        Some(match Signal::from_named_raw(number)? {
+            Signal::HUP => "SIGHUP",
+            Signal::INT => "SIGINT",
+            Signal::QUIT => "SIGQUIT",
+            Signal::ILL => "SIGILL",
+            Signal::TRAP => "SIGTRAP",
+            Signal::ABORT => "SIGABRT",
+            Signal::BUS => "SIGBUS",
+            Signal::FPE => "SIGFPE",
+            Signal::KILL => "SIGKILL",
+            Signal::USR1 => "SIGUSR1",
+            Signal::SEGV => "SIGSEGV",
+            Signal::USR2 => "SIGUSR2",
+            Signal::PIPE => "SIGPIPE",
+            Signal::ALARM => "SIGALRM",
+            Signal::TERM => "SIGTERM",
+            Signal::CHILD => "SIGCHLD",
+            Signal::CONT => "SIGCONT",
+            Signal::STOP => "SIGSTOP",
+            Signal::TSTP => "SIGTSTP",
+            Signal::TTIN => "SIGTTIN",
+            Signal::TTOU => "SIGTTOU",
+            Signal::URG => "SIGURG",
+            Signal::XCPU => "SIGXCPU",
+            Signal::XFSZ => "SIGXFSZ",
+            Signal::VTALARM => "SIGVTALRM",
+            Signal::PROF => "SIGPROF",
+            Signal::WINCH => "SIGWINCH",
+            Signal::IO => "SIGIO",
+            Signal::SYS => "SIGSYS",
+            #[cfg(target_os = "linux")]
+            Signal::STKFLT => "SIGSTKFLT",
+            #[cfg(target_os = "linux")]
+            Signal::POWER => "SIGPWR",
+            #[cfg(target_os = "macos")]
+            Signal::INFO => "SIGINFO",
+            #[cfg(target_os = "macos")]
+            Signal::EMT => "SIGEMT",
+            _ => return None,
+        })
+    }
+
+    pub fn child_diagnostic(
+        runner: &str,
+        capability: &str,
+        code: i32,
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> String {
+        for bytes in [stdout, stderr] {
+            if let Err(error) = std::str::from_utf8(bytes) {
+                return invalid_utf8(bytes, error);
+            }
+        }
+        let status = if code >= 0 {
+            format!("returned non-zero exit status {code}.")
+        } else {
+            let signal = code.unsigned_abs();
+            match i32::try_from(signal).ok().and_then(signal_name) {
+                Some(name) => format!("died with <Signals.{name}: {signal}>."),
+                None => format!("died with unknown signal {signal}."),
+            }
+        };
+        format!(
+            "subprocess.CalledProcessError: Command '[{}, {}]' {status}",
+            python_string(runner),
+            python_string(capability)
+        )
+    }
+
+    fn parse_json(bytes: &[u8]) -> Result<Value, ReportError> {
+        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+        serde_json::from_slice(bytes).map_err(|error| {
+            let python = match std::str::from_utf8(bytes) {
+                Ok(text) => json_diagnostic(text),
+                Err(error) => invalid_utf8(bytes, error),
+            };
+            ReportError {
+                native: error.to_string(),
+                site: ReportSite::Unknown,
+                python,
+            }
+        })
+    }
+
+    // On a syntax failure serde_json reports a byte position after scanning the token.
+    // The original command reports the character where the Python JSON token began.
+    fn json_diagnostic(text: &str) -> String {
+        #[derive(Clone, Copy)]
+        enum Next {
+            Value,
+            Key,
+            Colon,
+            AfterValue(bool),
+            End,
+        }
+        let b = text.as_bytes();
+        let mut i = 0;
+        let mut parents = Vec::new();
+        let mut next = Next::Value;
+        let (reason, offset) = 'scan: loop {
+            while b
+                .get(i)
+                .is_some_and(|c| matches!(c, b' ' | b'\n' | b'\r' | b'\t'))
+            {
+                i += 1;
+            }
+            let token = b.get(i).copied();
+            let start = i;
+            match next {
+                Next::End => break ("Extra data", i),
+                Next::AfterValue(object) => {
+                    if token == Some(if object { b'}' } else { b']' }) {
+                        parents.pop();
+                    } else if token == Some(b',') {
+                        i += 1;
+                        next = if object { Next::Key } else { Next::Value };
+                        continue;
+                    } else {
+                        break ("Expecting ',' delimiter", i);
+                    }
+                    i += 1;
+                }
+                Next::Colon => {
+                    if token != Some(b':') {
+                        break ("Expecting ':' delimiter", i);
+                    }
+                    i += 1;
+                    next = Next::Value;
+                    continue;
+                }
+                Next::Key if token != Some(b'"') => {
+                    break ("Expecting property name enclosed in double quotes", i);
+                }
+                Next::Value | Next::Key => match token {
+                    Some(b'{') | Some(b'[') => {
+                        let object = token == Some(b'{');
+                        i += 1;
+                        while b
+                            .get(i)
+                            .is_some_and(|c| matches!(c, b' ' | b'\n' | b'\r' | b'\t'))
+                        {
+                            i += 1;
+                        }
+                        if b.get(i) == Some(&(if object { b'}' } else { b']' })) {
+                            i += 1;
+                        } else {
+                            parents.push(object);
+                            next = if object { Next::Key } else { Next::Value };
+                            continue;
+                        }
+                    }
+                    Some(b'"') => {
+                        i += 1;
+                        loop {
+                            match b.get(i) {
+                                Some(b'"') => {
+                                    i += 1;
+                                    break;
+                                }
+                                Some(0..=31) => break 'scan ("Invalid control character at", i),
+                                Some(b'\\') => match b.get(i + 1) {
+                                    Some(b'u') => {
+                                        if !b
+                                            .get(i + 2..i + 6)
+                                            .is_some_and(|v| v.iter().all(u8::is_ascii_hexdigit))
+                                        {
+                                            break 'scan ("Invalid \\uXXXX escape", i + 1);
+                                        }
+                                        i += 6;
+                                    }
+                                    Some(
+                                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't',
+                                    ) => i += 2,
+                                    Some(_) => break 'scan ("Invalid \\escape", i),
+                                    None => break 'scan ("Unterminated string starting at", start),
+                                },
+                                Some(_) => i += 1,
+                                None => break 'scan ("Unterminated string starting at", start),
+                            }
+                        }
+                        if matches!(next, Next::Key) {
+                            next = Next::Colon;
+                            continue;
+                        }
+                    }
+                    _ => {
+                        if let Some(literal) =
+                            ["true", "false", "null", "NaN", "Infinity", "-Infinity"]
+                                .into_iter()
+                                .find(|v| text[i..].starts_with(v))
+                        {
+                            i += literal.len();
+                        } else {
+                            static NUMBER: std::sync::LazyLock<regex::Regex> =
+                                std::sync::LazyLock::new(|| {
+                                    regex::Regex::new(
+                                        r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?",
+                                    )
+                                    .unwrap()
+                                });
+                            let Some(number) = NUMBER.find(&text[i..]) else {
+                                break ("Expecting value", i);
+                            };
+                            i += number.end();
+                        }
+                    }
+                },
+            }
+            next = parents.last().copied().map_or(Next::End, Next::AfterValue);
+            if matches!(next, Next::End) && i == b.len() {
+                return "ValueError: the installed reader rejected this JSON document".into();
+            }
+        };
+        let (line, column, character) = diagnostic_position(&text.as_bytes()[..offset]);
+        format!(
+            "json.decoder.JSONDecodeError: {reason}: line {line} column {column} (char {character})"
+        )
+    }
+
+    fn field<'a>(object: &'a Value, key: &str) -> Result<&'a Value, ReportError> {
+        if let Some(value) = object.get(key) {
+            return Ok(value);
+        }
+        let message = match object {
+            Value::Object(_) => return Err(ReportError::key("missing report field", key)),
+            Value::Array(_) => "list indices must be integers or slices, not str",
+            Value::String(_) => "string indices must be integers",
+            Value::Null => "'NoneType' object is not subscriptable",
+            Value::Bool(_) => "'bool' object is not subscriptable",
+            Value::Number(n) if n.is_f64() => "'float' object is not subscriptable",
+            Value::Number(_) => "'int' object is not subscriptable",
+        };
+        Err(ReportError {
+            native: "missing report field".into(),
+            site: ReportSite::Unknown,
+            python: format!("TypeError: {message}"),
+        })
     }
 
     fn text(value: &Value) -> Result<&str, String> {
@@ -72,8 +644,8 @@ mod native {
             .ok_or_else(|| "expected a JSON string".into())
     }
 
-    fn decode(value: Value) -> Result<Value, String> {
-        serde_json::from_str(text(&value)?).map_err(|error| error.to_string())
+    fn decode(value: Value) -> Result<Value, ReportError> {
+        parse_json(text(&value)?.as_bytes())
     }
 
     fn path(root: &Path, name: &str) -> Result<PathBuf, String> {
@@ -96,17 +668,22 @@ mod native {
         root: &Path,
         reference: &Value,
         operation: &str,
+        source: OriginalUse,
         remaining: &mut u64,
         paths: &mut Vec<PathBuf>,
-        read: &mut impl FnMut(Value) -> Result<Value, String>,
-    ) -> Result<Value, String> {
-        let p = path(root, text(&reference["path"])?)?;
+        read: &mut impl FnMut(Value) -> Result<Value, ReportError>,
+    ) -> Result<Value, ReportError> {
+        let p = path(root, text(field(reference, "path")?)?)?;
         paths.push(p.clone());
-        let size = fs::metadata(root.join(p))
-            .map_err(|error| error.to_string())?
+        let size = fs::metadata(root.join(&p))
+            .map_err(|error| {
+                ReportError::file(&p, error).at(ReportSite::Retained(RetainedPhase::Stat, source))
+            })?
             .len();
-        *remaining = charge_original(*remaining, size)
-            .ok_or("landed report exceeds the registered byte limit")?;
+        *remaining = charge_original(*remaining, size).ok_or_else(|| {
+            ReportError::from("landed report exceeds the registered byte limit")
+                .at(ReportSite::Retained(RetainedPhase::Budget, source))
+        })?;
         read(json!({"operation":operation,"original":reference}))
     }
 
@@ -116,63 +693,101 @@ mod native {
         slot: &Path,
         mut limit: u64,
         paths: &mut Vec<PathBuf>,
-        read: &mut impl FnMut(Value) -> Result<Value, String>,
-    ) -> Result<(Value, Value), String> {
-        if check["schema"] != "chrono-check-reference/v1" {
-            return Err("expected a retained check reference".into());
+        read: &mut impl FnMut(Value) -> Result<Value, ReportError>,
+    ) -> Result<(Value, Value), ReportError> {
+        use RetainedPhase::*;
+        let stage = |phase| ReportSite::Retained(phase, OriginalUse::Report);
+        if field(&check, "schema")? != "chrono-check-reference/v1" {
+            return Err(
+                ReportError::from("expected a retained check reference").at(stage(ReferenceSchema))
+            );
         }
-        let reference = &check["original"];
-        let source = path(root, text(&reference["path"])?)?;
+        let reference = field(check, "original")?;
+        let source = path(root, text(field(reference, "path")?)?)
+            .map_err(|e| ReportError::from(e).at(stage(InvalidSource)))?;
         paths.push(source.clone());
         let report = decode(original(
             root,
             reference,
             "read-original",
+            OriginalUse::Report,
             &mut limit,
             paths,
             read,
-        )?)?;
-        if report["schema"] != "chrono-check-report/v2"
-            || report["retained_report"] != json!(source)
+        )?)
+        .map_err(|e| e.at(stage(ReportJson)))?;
+        if field(&report, "schema")? != "chrono-check-report/v2"
+            || field(&report, "retained_report")? != &json!(source)
             || report.get("response").is_some()
-            || report["publication"]["slot"] != json!(slot)
+            || field(field(&report, "publication")?, "slot")? != &json!(slot)
         {
-            return Err("unexpected retained check publication".into());
+            return Err(
+                ReportError::from("unexpected retained check publication").at(stage(Publication))
+            );
         }
-        for name in report["publication"]["originals"]
+        for name in field(field(&report, "publication")?, "originals")?
             .as_array()
             .ok_or("expected publication originals")?
         {
             let name = text(name)?;
             let p = path(root, name)?;
             if !root.join(&p).is_file() {
-                return Err(format!("missing publication original: {name}"));
+                return Err(
+                    ReportError::from(format!("missing publication original: {name}"))
+                        .at(stage(MissingOriginal)),
+                );
             }
             if !p.starts_with(slot.parent().unwrap()) {
                 paths.push(p);
             }
         }
-        let judge = &report["judge"];
+        let judge = field(&report, "judge")?;
         if ["stdout", "stderr", "stdout_bytes", "stderr_bytes"]
             .iter()
             .any(|key| judge.get(key).is_some())
         {
-            return Err("retained process contains a second stream representation".into());
+            return Err(ReportError::from(
+                "retained process contains a second stream representation",
+            )
+            .at(stage(StreamCopy)));
         }
         let mut stream = |name: &str, operation: &str| {
-            let reference = &judge[format!("{name}_original")];
-            if judge[format!("{name}_complete")] != true
-                || reference.get("sha256").is_none()
-                || reference["sha256"] != judge[format!("{name}_sha256")]
+            let reference = field(judge, &format!("{name}_original"))?;
+            if field(judge, &format!("{name}_complete"))? != true
+                || field(reference, "sha256")? != field(judge, &format!("{name}_sha256"))?
             {
-                return Err(format!("incomplete or mismatched judge {name}"));
+                return Err(
+                    ReportError::from(format!("incomplete or mismatched judge {name}"))
+                        .at(stage(Incomplete)),
+                );
             }
-            original(root, reference, operation, &mut limit, paths, read)
+            original(
+                root,
+                reference,
+                operation,
+                if name == "stdout" {
+                    OriginalUse::Stdout
+                } else {
+                    OriginalUse::Stderr
+                },
+                &mut limit,
+                paths,
+                read,
+            )
         };
-        let response = decode(stream("stdout", "read-original")?)?;
+        let response =
+            decode(stream("stdout", "read-original")?).map_err(|e| e.at(stage(ResponseJson)))?;
         stream("stderr", "verify-original")?;
         if let Some(launch) = judge.get("launch_original").filter(|v| !v.is_null()) {
-            original(root, launch, "verify-original", &mut limit, paths, read)?;
+            original(
+                root,
+                launch,
+                "verify-original",
+                OriginalUse::Launch,
+                &mut limit,
+                paths,
+                read,
+            )?;
         }
         Ok((report, response))
     }
@@ -210,8 +825,8 @@ mod native {
         base: &str,
         candidate: &str,
         paths: &mut Vec<PathBuf>,
-        read: &mut impl FnMut(Value) -> Result<Value, String>,
-    ) -> Result<(), String> {
+        read: &mut impl FnMut(Value) -> Result<Value, ReportError>,
+    ) -> Result<(), ReportError> {
         let slot = path(root, LOCAL_SLOT)?;
         paths.push(slot.clone());
         let bytes = read(json!({"operation":"read-bounded-text","path":slot,"limit":64 << 20}))?;
@@ -252,17 +867,17 @@ mod native {
                     || report["base_snapshot"] != request["base"]["root"]
                     || p == Path::new(".chrono-harness/state")
                 {
-                    return Err(format!("unexpected publication directory: {name}"));
+                    return Err(format!("unexpected publication directory: {name}").into());
                 }
                 snapshot_contents(&target)?;
             } else if !target.is_file() {
-                return Err(format!("missing publication original: {name}"));
+                return Err(format!("missing publication original: {name}").into());
             }
             paths.push(p);
         }
         let registry =
             crate::files::no_symlink_parents(root, text(&settings["registries"]["judges"])?)?;
-        let bindings = read_json(&registry)?;
+        let bindings = read_json(root, &registry)?;
         let bindings = bindings["judges"]
             .as_array()
             .ok_or("expected configured judges")?;
@@ -296,7 +911,7 @@ mod native {
                     matches!(verdict, "pass" | "warn"),
                 )
             {
-                return Err(format!("full check does not confirm landed judge {id}"));
+                return Err(format!("full check does not confirm landed judge {id}").into());
             }
         }
         if !full_verdict(
@@ -318,8 +933,27 @@ mod native {
         mut read: impl FnMut(Value) -> Result<Value, String>,
         mut select: impl FnMut(&str) -> Result<Value, String>,
     ) -> Result<(), String> {
+        collect_report(
+            root,
+            base,
+            candidate,
+            paths,
+            |value| read(value).map_err(Into::into),
+            |file| select(file).map_err(Into::into),
+        )
+        .map_err(|error| error.native)
+    }
+
+    fn collect_report(
+        root: &Path,
+        base: &str,
+        candidate: &str,
+        paths: &mut Vec<PathBuf>,
+        mut read: impl FnMut(Value) -> Result<Value, ReportError>,
+        mut select: impl FnMut(&str) -> Result<Value, ReportError>,
+    ) -> Result<(), ReportError> {
         let mut config = |file: &str| {
-            let raw = read_json(&crate::files::no_symlink_parents(root, file)?)?;
+            let raw = read_json(root, &crate::files::no_symlink_parents(root, file)?)?;
             if raw["schema"]
                 .as_str()
                 .is_some_and(|id| id.starts_with("chrono-git-configs/"))
@@ -330,58 +964,1091 @@ mod native {
             }
         };
         let host = config(HOST_CONFIG)?;
-        let profile_file = text(&host["canonical_check"]["profile"])?;
-        let settings = if profile_file == HOST_CONFIG {
-            &host
-        } else {
-            &config(profile_file)?
+        let canonical_field = |error: ReportError, profile| ReportError {
+            site: ReportSite::ProfileKey(profile),
+            native: "expected a JSON string".into(),
+            ..error
         };
-        if matches!(settings["schema_version"].as_u64(), Some(3 | 4)) {
+        let canonical = field(&host, "canonical_check").map_err(|e| canonical_field(e, false))?;
+        let profile_file =
+            text(field(canonical, "profile").map_err(|e| canonical_field(e, true))?)?;
+        // Full profiles run without the older scoped runner capability. Defer a
+        // file error until the scoped reader has reported and retained its slot.
+        let other = (profile_file != HOST_CONFIG).then(|| config(profile_file));
+        let settings = match &other {
+            None => Some(&host),
+            Some(result) => result.as_ref().ok(),
+        };
+        if let Some(settings) =
+            settings.filter(|s| matches!(s["schema_version"].as_u64(), Some(3 | 4)))
+        {
             return full_report(root, settings, base, candidate, paths, &mut read);
         }
         let profile = read(json!({"operation":"scoped-check-profile","path":profile_file}))?;
-        let slot = path(root, text(&profile["report_path"])?)?;
+        let slot = path(root, text(field(&profile, "report_path")?)?)?;
         paths.push(slot.parent().unwrap().into());
-        let limit = match settings["policy"]["collection_limits"].get("report_bytes") {
+        let settings = match other {
+            Some(result) => result?,
+            None => host,
+        };
+        let policy = field(&settings, "policy")?;
+        let limit = match policy
+            .get("collection_limits")
+            .and_then(|limits| limits.get("report_bytes"))
+        {
             None => 64 << 20,
             Some(limit) => limit.as_u64().ok_or("invalid report byte limit")?,
         };
         let check = decode(read(
             json!({"operation":"read-bounded-text","path":slot,"limit":limit}),
         )?)?;
-        let (report, response) = match profile["retained_reference"]
+        let (report, response) = match field(&profile, "retained_reference")?
             .as_bool()
             .ok_or("missing retained_reference")?
         {
             true => retained(root, &check, &slot, limit, paths, &mut read)?,
             false => {
-                if check["schema"] != "chrono-check-report/v1" {
-                    return Err("expected an inline check report".into());
+                if field(&check, "schema")? != "chrono-check-report/v1" {
+                    return Err(ReportError::from("expected an inline check report")
+                        .at(ReportSite::InlineSchema));
                 }
-                let response = check
-                    .get("response")
-                    .ok_or("expected check response")?
+                let response = field(&check, "response")
+                    .map_err(|e| e.at(ReportSite::Response))?
                     .clone();
                 (check, response)
             }
         };
-        let q = &report["request"];
-        let judge = &report["judge"];
-        let linked =
-            q.get("request_id").is_some() && q.get("request_id") == response.get("request_id");
+        // Python's ordered conjunction stops before looking up the next missing field.
+        let q = field(&report, "request")?;
+        let base_ok = field(q, "base")? == base;
+        let candidate_ok = base_ok && field(q, "candidate")? == candidate;
+        let linked = candidate_ok && field(q, "request_id")? == field(&response, "request_id")?;
+        let judge_ok = linked && field(field(&report, "judge")?, "exit_code")?.as_i64() == Some(0);
+        let published =
+            judge_ok && field(field(&report, "publication")?, "exit_code")?.as_i64() == Some(0);
+        let completed = published && field(field(&report, "judge")?, "failure")?.is_null();
+        let joined = completed && field(field(&report, "judge")?, "owned_work_joined")? == true;
+        let passed = joined && field(&response, "status")? == "passed";
         if !confirms_range(
-            q["base"] == base,
-            q["candidate"] == candidate,
+            base_ok,
+            candidate_ok,
             linked,
-            judge["exit_code"].as_i64() == Some(0),
-            report["publication"]["exit_code"].as_i64() == Some(0),
-            judge.get("failure").is_some_and(Value::is_null),
-            judge["owned_work_joined"] == true,
-            response["status"] == "passed",
+            judge_ok,
+            published,
+            completed,
+            joined,
+            passed,
         ) {
-            return Err("check result does not confirm the selected landed range".into());
+            return Err(ReportError::from(
+                "check result does not confirm the selected landed range",
+            )
+            .at(ReportSite::Range));
         }
         Ok(())
+    }
+
+    // serde_json::Value sorts object keys. The runner receives Python's original
+    // insertion order for the four retained-reference objects forwarded verbatim.
+    #[derive(Default)]
+    struct ReferenceOrder {
+        expect_reference: bool,
+        expect_report: bool,
+        pending: std::collections::VecDeque<serde_yaml_ng::Value>,
+    }
+
+    impl ReferenceOrder {
+        fn observe(&mut self, operation: &str, value: &Value) {
+            #[derive(serde::Deserialize)]
+            struct Slot {
+                original: Option<serde_yaml_ng::Value>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Report {
+                judge: Option<Streams>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Streams {
+                stdout_original: Option<serde_yaml_ng::Value>,
+                stderr_original: Option<serde_yaml_ng::Value>,
+                launch_original: Option<serde_yaml_ng::Value>,
+            }
+            match operation {
+                "scoped-check-profile" => {
+                    self.expect_reference = value["retained_reference"] == true
+                }
+                "read-bounded-text" if self.expect_reference => {
+                    self.expect_reference = false;
+                    if let Some(slot) = value
+                        .as_str()
+                        .and_then(|doc| serde_json::from_str::<Slot>(doc).ok())
+                    {
+                        self.expect_report = slot.original.is_some();
+                        self.pending.extend(slot.original);
+                    }
+                }
+                "read-original" if self.expect_report => {
+                    self.expect_report = false;
+                    if let Some(judge) = value
+                        .as_str()
+                        .and_then(|doc| serde_json::from_str::<Report>(doc).ok())
+                        .and_then(|doc| doc.judge)
+                    {
+                        self.pending.extend(
+                            [
+                                judge.stdout_original,
+                                judge.stderr_original,
+                                judge.launch_original,
+                            ]
+                            .into_iter()
+                            .flatten(),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn python_json(value: &impl serde::Serialize) -> String {
+        use std::io::{self, Write};
+        struct Spaces;
+        impl serde_json::ser::Formatter for Spaces {
+            fn begin_array_value<W: ?Sized + Write>(
+                &mut self,
+                writer: &mut W,
+                first: bool,
+            ) -> io::Result<()> {
+                if first {
+                    Ok(())
+                } else {
+                    writer.write_all(b", ")
+                }
+            }
+            fn begin_object_key<W: ?Sized + Write>(
+                &mut self,
+                writer: &mut W,
+                first: bool,
+            ) -> io::Result<()> {
+                self.begin_array_value(writer, first)
+            }
+            fn begin_object_value<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+                writer.write_all(b": ")
+            }
+        }
+        let mut serializer = serde_json::Serializer::with_formatter(Vec::new(), Spaces);
+        value
+            .serialize(&mut serializer)
+            .expect("JSON-compatible report request");
+        String::from_utf8(serializer.into_inner()).expect("encoded JSON is UTF-8")
+    }
+
+    fn python_request(input: &Value, original: Option<serde_yaml_ng::Value>) -> Vec<u8> {
+        use std::fmt::Write;
+        let fields = ["operation", "path", "limit", "original"]
+            .iter()
+            .filter_map(|&key| {
+                input.get(key).map(|value| {
+                    let json = match (key, original.as_ref()) {
+                        ("original", Some(reference)) => python_json(reference),
+                        _ => python_json(value),
+                    };
+                    format!("\"{key}\": {json}")
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut escaped = String::new();
+        for c in format!("{{{}}}\n", fields.join(", ")).chars() {
+            if (c as u32) < 0x7f {
+                escaped.push(c);
+            } else {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    write!(escaped, "\\u{unit:04x}").unwrap();
+                }
+            }
+        }
+        escaped.into_bytes()
+    }
+
+    fn retained_query(
+        root: &Path,
+        runner: &str,
+        input: Value,
+        references: &mut ReferenceOrder,
+    ) -> Result<Value, ReportError> {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Stdio;
+        let runner_site = |kind| match input["operation"].as_str() {
+            Some("scoped-check-profile") => ReportSite::Runner(true, kind),
+            Some("read-bounded-text") => ReportSite::Runner(false, kind),
+            _ => ReportSite::Unknown,
+        };
+        let capability = "retained-artifacts-v1";
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new(root.join(runner));
+        let mut child = command
+            .arg0(runner)
+            .current_dir(root)
+            .arg(capability)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| ReportError::file(Path::new(runner), e))?;
+        let ordered = input.get("original").and_then(|requested| {
+            references
+                .pending
+                .pop_front()
+                .filter(|ordered| serde_json::to_value(ordered).ok().as_ref() == Some(requested))
+        });
+        let request = python_request(&input, ordered);
+        let written = child.stdin.take().expect("piped stdin").write_all(&request);
+        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        if let Err(error) = written {
+            if error.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(error.to_string().into());
+            }
+        }
+        if !output.status.success() {
+            let code = output
+                .status
+                .code()
+                .unwrap_or_else(|| -output.status.signal().unwrap_or(1));
+            return Err(ReportError {
+                native: format!("{capability} exited {code}"),
+                site: runner_site(RunnerFailure::Exit),
+                python: child_diagnostic(runner, capability, code, &output.stdout, &output.stderr),
+            });
+        }
+        let reply = parse_json(&output.stdout).map_err(|e| {
+            if e.python
+                .starts_with("json.decoder.JSONDecodeError: Expecting value:")
+            {
+                e.at(runner_site(RunnerFailure::BadJson))
+            } else {
+                e
+            }
+        })?;
+        if let Some(value) = reply.get("Ok") {
+            references.observe(input["operation"].as_str().unwrap_or(""), value);
+            return Ok(value.clone());
+        }
+        let detail = field(&reply, "Err")?;
+        Err(ReportError {
+            native: detail.to_string(),
+            site: runner_site(RunnerFailure::Rejected),
+            python: format!(
+                "ValueError: {}",
+                detail
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| python_repr(detail))
+            ),
+        })
+    }
+
+    fn publish_paths(prefix: &str, paths: Vec<PathBuf>) -> Result<(), ReportError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let target = std::env::var_os("GITHUB_OUTPUT").ok_or_else(|| {
+            ReportError::key("GITHUB_OUTPUT is required", "GITHUB_OUTPUT")
+                .at(ReportSite::OutputVariable)
+        })?;
+        let target = Path::new(&target);
+        let mut output = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(target)
+            .map_err(|e| ReportError::file(target, e).at(ReportSite::OutputOpen))?;
+        let mut record = String::from("paths<<LANDED_CHECK_PATHS\n");
+        let mut seen = HashSet::new();
+        for path in paths {
+            if seen.insert(path.clone()) {
+                record.push_str(&format!("{prefix}/{}\n", path.display()));
+            }
+        }
+        record.push_str("LANDED_CHECK_PATHS\n");
+        output
+            .write_all(record.as_bytes())
+            .map_err(|e| ReportError::file(target, e))
+    }
+
+    fn run(
+        root: &Path,
+        base: &str,
+        candidate: &str,
+        runner: &str,
+        prefix: &str,
+        python: bool,
+    ) -> Result<(), ReportError> {
+        let mut references = ReferenceOrder::default();
+        let mut paths = vec![];
+        let result = collect_report(
+            root,
+            base,
+            candidate,
+            &mut paths,
+            |input| {
+                if python {
+                    retained_query(root, runner, input, &mut references)
+                } else {
+                    crate::runtime_session::Session::query(
+                        root,
+                        runner,
+                        "retained-artifacts-v1",
+                        input,
+                    )
+                    .map_err(Into::into)
+                }
+            },
+            |file| {
+                crate::runtime_session::Session::selected_config(root, runner, file)
+                    .map_err(Into::into)
+            },
+        );
+        let publication = publish_paths(prefix, paths);
+        match final_result(result.is_ok(), publication.is_ok()) {
+            PublicationResult::Success | PublicationResult::ReportFailed => result,
+            PublicationResult::PublishFailed => publication,
+            PublicationResult::Chained => {
+                let (Err(cause), Err(publication)) = (result, publication) else {
+                    unreachable!("the two failed operations carry both diagnostics")
+                };
+                Err(ReportError {
+                    native: publication.native.clone(),
+                    python: format!(
+                        "{}\n\nDuring handling of the above exception, another exception occurred:\n\n{}",
+                        cause.python, publication.python
+                    ),
+                    site: ReportSite::During(Box::new(cause), Box::new(publication)),
+                })
+            }
+        }
+    }
+
+    fn python_report(root: &Path, args: &[String]) -> Result<(), ReportError> {
+        let message = match python_arguments(args.len()) {
+            PythonArguments::MissingBoth => {
+                "landed_report() missing 2 required positional arguments: 'base' and 'candidate'"
+            }
+            PythonArguments::MissingCandidate => {
+                "landed_report() missing 1 required positional argument: 'candidate'"
+            }
+            PythonArguments::DuplicatePaths => {
+                "landed_report() got multiple values for argument 'paths'"
+            }
+            PythonArguments::Range => {
+                return run(
+                    root,
+                    &args[0],
+                    &args[1],
+                    ".chrono-harness/bin/chrono-harness",
+                    "host",
+                    true,
+                );
+            }
+        };
+        Err(ReportError {
+            native: message.into(),
+            python: format!("TypeError: {message}"),
+            site: ReportSite::Unknown,
+        })
+    }
+
+    pub fn python_command(root: &Path, args: &[String]) -> Result<(), String> {
+        python_report(root, args).map_err(|error| error.python)
+    }
+
+    #[derive(Clone, Copy)]
+    enum Markers {
+        Hidden,
+        Carets,
+        Calls,
+    }
+
+    struct Trace<'a> {
+        script: &'a str,
+        pathlib: &'a str,
+        os_source: &'a str,
+        minor: u32,
+        color: bool,
+        main_line: usize,
+        config_line: usize,
+        markers: Markers,
+    }
+
+    impl Trace<'_> {
+        fn styled(&self, code: &str, text: &str) -> String {
+            if self.color && !text.is_empty() {
+                format!("\x1b[{code}m{text}\x1b[0m")
+            } else {
+                text.to_owned()
+            }
+        }
+
+        fn header(&self, out: &mut String, filename: &str, line: usize, function: &str) {
+            use std::fmt::Write;
+            writeln!(
+                out,
+                "  File {}, line {}, in {}",
+                self.styled("35", &format!("\"{filename}\"")),
+                self.styled("35", &line.to_string()),
+                self.styled("35", function)
+            )
+            .unwrap();
+        }
+
+        fn frame(
+            &self,
+            out: &mut String,
+            filename: &str,
+            line: usize,
+            function: &str,
+            source: &str,
+            expression: &str,
+        ) {
+            use std::fmt::Write;
+            self.header(out, filename, line, function);
+            let start = source.find(expression);
+            if matches!(self.markers, Markers::Hidden)
+                || expression.is_empty()
+                || start.is_none()
+                || (matches!(self.markers, Markers::Carets) && expression == source)
+            {
+                writeln!(out, "    {source}").unwrap();
+                return;
+            }
+            let start = start.expect("marker is in the source");
+            let prefix = if expression.ends_with(']') {
+                expression.rfind('[').unwrap_or(0)
+            } else if matches!(self.markers, Markers::Calls) {
+                {
+                    let mut depth = 0u32;
+                    expression
+                        .bytes()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(index, byte)| {
+                            if byte == b')' {
+                                depth += 1;
+                            }
+                            if byte == b'(' {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    return Some(index);
+                                }
+                            }
+                            None
+                        })
+                        .unwrap_or(0)
+                }
+            } else {
+                0
+            };
+            writeln!(
+                out,
+                "    {}{}{}{}",
+                &source[..start],
+                self.styled("31", &expression[..prefix]),
+                self.styled("1;31", &expression[prefix..]),
+                &source[start + expression.len()..]
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "    {}{}{}",
+                " ".repeat(start),
+                self.styled("31", &"~".repeat(prefix)),
+                self.styled("1;31", &"^".repeat(expression.len() - prefix))
+            )
+            .unwrap();
+        }
+
+        fn script_start(&self, out: &mut String) {
+            let statement = "landed_report(*sys.argv[1:], paths=paths)";
+            self.frame(
+                out,
+                self.script,
+                self.main_line,
+                "<module>",
+                statement,
+                statement,
+            );
+        }
+
+        fn std_frame(
+            &self,
+            out: &mut String,
+            file: &str,
+            function: &str,
+            statement: &str,
+            marked: &str,
+            multiline: bool,
+        ) -> Option<()> {
+            use std::fmt::Write;
+            let pathlib = Path::new(self.pathlib);
+            let parent = pathlib.parent()?;
+            let base = if pathlib.file_name()? == "__init__.py" {
+                parent.parent()?
+            } else {
+                parent
+            };
+            let path = base.join(file);
+            let src = fs::read_to_string(&path).ok()?;
+            let mut inside = false;
+            let mut lines = src.lines().enumerate();
+            while let Some((i, raw)) = lines.next() {
+                let line = raw.trim();
+                if let Some(rest) = line.strip_prefix("def ") {
+                    inside = rest.split_once('(')?.0 == function;
+                }
+                if inside && line.starts_with(statement) {
+                    if file == "os.py" && self.os_source.starts_with('<') {
+                        self.header(out, self.os_source, i + 1, function);
+                    } else {
+                        let filename = if file == "os.py" {
+                            self.os_source
+                        } else {
+                            path.to_str()?
+                        };
+                        self.frame(out, filename, i + 1, function, line, marked);
+                        if multiline && matches!(self.markers, Markers::Calls) {
+                            let following = lines.next()?.1;
+                            writeln!(
+                                out,
+                                "    {}",
+                                following.get(raw.len() - raw.trim_start().len()..)?
+                            )
+                            .ok()?;
+                        }
+                    }
+                    return Some(());
+                }
+            }
+            None
+        }
+
+        fn runner_frames(
+            &self,
+            out: &mut String,
+            profile: bool,
+            issue: RunnerFailure,
+        ) -> Option<()> {
+            use std::fmt::Write;
+            let standalone = self.main_line == 95;
+            let (line, source, call) = if profile {
+                (
+                    if standalone { 33 } else { 39 },
+                    "profile = read({\"operation\": \"scoped-check-profile\", \"path\": profile_path})",
+                    "read({\"operation\": \"scoped-check-profile\", \"path\": profile_path})",
+                )
+            } else {
+                (
+                    if standalone { 38 } else { 44 },
+                    "check = json.loads(read({\"operation\": \"read-bounded-text\", \"path\": str(slot), \"limit\": limit}))",
+                    "read({\"operation\": \"read-bounded-text\", \"path\": str(slot), \"limit\": limit})",
+                )
+            };
+            self.frame(out, self.script, line, "landed_report", source, call);
+            let shift = if standalone { 2 } else { 0 };
+            match issue {
+                RunnerFailure::Exit => {
+                    let long = matches!(self.markers, Markers::Calls);
+                    self.frame(
+                        out,
+                        self.script,
+                        13 - shift,
+                        "runner_read",
+                        "result = subprocess.run(",
+                        if long { "" } else { "subprocess.run(" },
+                    );
+                    if long {
+                        writeln!(out, "        [\".chrono-harness/bin/chrono-harness\", \"retained-artifacts-v1\"],").ok()?;
+                        writeln!(out, "        input=json.dumps(request) + \"\\n\", capture_output=True, text=True, check=True,").ok()?;
+                        writeln!(out, "    )").ok()?;
+                    }
+                    self.std_frame(
+                        out,
+                        "subprocess.py",
+                        "run",
+                        "raise CalledProcessError(retcode, process.args,",
+                        "",
+                        true,
+                    )
+                }
+                RunnerFailure::Rejected => {
+                    self.frame(
+                        out,
+                        self.script,
+                        19 - shift,
+                        "runner_read",
+                        "raise ValueError(reply[\"Err\"])",
+                        "",
+                    );
+                    Some(())
+                }
+                RunnerFailure::BadJson => {
+                    self.frame(
+                        out,
+                        self.script,
+                        17 - shift,
+                        "runner_read",
+                        "reply = json.loads(result.stdout)",
+                        if matches!(self.markers, Markers::Calls) {
+                            ""
+                        } else {
+                            "json.loads(result.stdout)"
+                        },
+                    );
+                    self.json_frames(out, "json.decoder.JSONDecodeError: Expecting value:")
+                }
+            }
+        }
+
+        fn retained_frames(
+            &self,
+            out: &mut String,
+            phase: RetainedPhase,
+            usage: OriginalUse,
+            diagnostic: &str,
+        ) -> Option<()> {
+            use RetainedPhase::*;
+            let registration = self.main_line == 95;
+            let report = |out: &mut String, copier, standalone, source, mark| {
+                self.frame(
+                    out,
+                    self.script,
+                    if registration { standalone } else { copier },
+                    "landed_report",
+                    source,
+                    mark,
+                );
+            };
+            let simple = match phase {
+                ReferenceSchema => Some((
+                    47,
+                    41,
+                    "raise ValueError(\"expected a retained check reference\")",
+                )),
+                Publication => Some((
+                    67,
+                    57,
+                    "raise ValueError(\"unexpected retained check publication\")",
+                )),
+                MissingOriginal => Some((
+                    71,
+                    61,
+                    "raise ValueError(f\"missing publication original: {name}\")",
+                )),
+                StreamCopy => Some((
+                    77,
+                    67,
+                    "raise ValueError(\"retained process contains a second stream representation\")",
+                )),
+                Incomplete => Some((
+                    84,
+                    71,
+                    "raise ValueError(f\"incomplete or mismatched judge {stream}\")",
+                )),
+                _ => None,
+            };
+            if let Some((copier, standalone, message)) = simple {
+                report(out, copier, standalone, message, "");
+                return Some(());
+            }
+            if matches!(phase, InvalidSource) {
+                let statement = "original_path = artifact_path(original[\"path\"])";
+                report(
+                    out,
+                    49,
+                    43,
+                    statement,
+                    if matches!(self.markers, Markers::Calls) {
+                        ""
+                    } else {
+                        "artifact_path(original[\"path\"])"
+                    },
+                );
+                self.frame(
+                    out,
+                    self.script,
+                    if registration { 26 } else { 32 },
+                    "artifact_path",
+                    "raise ValueError(f\"invalid landed check artifact path: {name}\")",
+                    "",
+                );
+                return Some(());
+            }
+            let use_site = if matches!(phase, ResponseJson) {
+                OriginalUse::Stdout
+            } else {
+                usage
+            };
+            let (copier, standalone, statement, read_call) = match use_site {
+                OriginalUse::Report => (
+                    60,
+                    54,
+                    "report = json.loads(read_reference(original, \"read-original\"))",
+                    "read_reference(original, \"read-original\")",
+                ),
+                OriginalUse::Stdout => (
+                    86,
+                    73,
+                    "response = json.loads(read_reference(ref, \"read-original\"))",
+                    "read_reference(ref, \"read-original\")",
+                ),
+                OriginalUse::Stderr => (
+                    88,
+                    75,
+                    "read_reference(ref, \"verify-original\")",
+                    "read_reference(ref, \"verify-original\")",
+                ),
+                OriginalUse::Launch => (
+                    90,
+                    77,
+                    "read_reference(judge[\"launch_original\"], \"verify-original\")",
+                    "read_reference(judge[\"launch_original\"], \"verify-original\")",
+                ),
+            };
+            let json = matches!(phase, ReportJson | ResponseJson);
+            let marked = if json {
+                if matches!(self.markers, Markers::Calls) {
+                    ""
+                } else {
+                    statement.split_once(" = ")?.1
+                }
+            } else {
+                read_call
+            };
+            report(out, copier, standalone, statement, marked);
+            if json {
+                return self.json_frames(out, diagnostic);
+            }
+            if matches!(phase, Budget) {
+                self.frame(
+                    out,
+                    self.script,
+                    if registration { 51 } else { 57 },
+                    "read_reference",
+                    "raise ValueError(\"landed report exceeds the registered byte limit\")",
+                    "",
+                );
+                return Some(());
+            }
+            self.frame(
+                out,
+                self.script,
+                if registration { 49 } else { 55 },
+                "read_reference",
+                "limit -= path.stat().st_size",
+                "path.stat()",
+            );
+            let source = fs::read_to_string(self.pathlib).ok()?;
+            let mut inside = false;
+            for (i, raw) in source.lines().enumerate() {
+                let line = raw.trim();
+                if let Some(def) = line.strip_prefix("def ") {
+                    inside = def.starts_with("stat(");
+                }
+                if inside
+                    && (line.starts_with("return os.stat(")
+                        || line.starts_with("return self._accessor.stat("))
+                {
+                    self.frame(
+                        out,
+                        self.pathlib,
+                        i + 1,
+                        "stat",
+                        line,
+                        line.strip_prefix("return ")?,
+                    );
+                    return Some(());
+                }
+            }
+            None
+        }
+
+        fn json_frames(&self, out: &mut String, diagnostic: &str) -> Option<()> {
+            let reason = diagnostic.strip_prefix("json.decoder.JSONDecodeError: ")?;
+            self.std_frame(
+                out,
+                "json/__init__.py",
+                "loads",
+                "return _default_decoder.decode(s)",
+                "_default_decoder.decode(s)",
+                false,
+            )?;
+            if reason.starts_with("Extra data:") {
+                return self.std_frame(
+                    out,
+                    "json/decoder.py",
+                    "decode",
+                    "raise JSONDecodeError(\"Extra data\", s, end)",
+                    "",
+                    false,
+                );
+            }
+            self.std_frame(
+                out,
+                "json/decoder.py",
+                "decode",
+                "obj, end = self.raw_decode(s, idx=_w(s, 0).end())",
+                "self.raw_decode(s, idx=_w(s, 0).end())",
+                false,
+            )?;
+            let (line, mark) = if reason.starts_with("Expecting value:") {
+                (
+                    "raise JSONDecodeError(\"Expecting value\", s, err.value) from None",
+                    "",
+                )
+            } else {
+                (
+                    "obj, end = self.scan_once(s, idx)",
+                    "self.scan_once(s, idx)",
+                )
+            };
+            self.std_frame(out, "json/decoder.py", "raw_decode", line, mark, false)
+        }
+
+        fn failure(&self, error: &ReportError, arity: bool) -> String {
+            use ReportSite::*;
+            if let During(cause, publication) = &error.site {
+                return format!(
+                    "{}\n\nDuring handling of the above exception, another exception occurred:\n\n{}",
+                    self.failure(cause, false),
+                    self.failure(publication, false)
+                );
+            }
+            let diagnostic = match &error.site {
+                ConfigJson(_, Some(modern)) if self.minor >= 13 => modern,
+                _ if self.minor >= 11
+                    && error.python == "TypeError: string indices must be integers" =>
+                {
+                    "TypeError: string indices must be integers, not 'str'"
+                }
+                _ => &error.python,
+            };
+            let mut out = String::from("Traceback (most recent call last):\n");
+            let registration = self.main_line == 95;
+            if matches!(error.site, OutputOpen | OutputVariable) {
+                self.frame(
+                    &mut out,
+                    self.script,
+                    self.main_line + 3,
+                    "<module>",
+                    "with open(os.environ[\"GITHUB_OUTPUT\"], \"a\") as output:",
+                    if matches!(error.site, OutputOpen) {
+                        "open(os.environ[\"GITHUB_OUTPUT\"], \"a\")"
+                    } else {
+                        "os.environ[\"GITHUB_OUTPUT\"]"
+                    },
+                );
+                if matches!(error.site, OutputVariable)
+                    && self
+                        .std_frame(
+                            &mut out,
+                            "os.py",
+                            "__getitem__",
+                            "raise KeyError(key) from None",
+                            "",
+                            false,
+                        )
+                        .is_none()
+                {
+                    return error.python.clone();
+                }
+            } else {
+                self.script_start(&mut out);
+                let location = match error.site {
+                    Retained(phase, usage) => {
+                        if self
+                            .retained_frames(&mut out, phase, usage, diagnostic)
+                            .is_none()
+                        {
+                            return diagnostic.to_owned();
+                        }
+                        None
+                    }
+                    Runner(profile, issue) => {
+                        if self.runner_frames(&mut out, profile, issue).is_none() {
+                            return error.python.clone();
+                        }
+                        None
+                    }
+                    ConfigOpen(host) | ConfigJson(host, _) => {
+                        let is_json = matches!(error.site, ConfigJson(..));
+                        if self
+                            .config_frames(&mut out, host, is_json, diagnostic)
+                            .is_none()
+                        {
+                            return error.python.clone();
+                        }
+                        None
+                    }
+                    ProfileKey(inner) => Some((
+                        self.config_line + 1,
+                        "profile_path = host[\"canonical_check\"][\"profile\"]",
+                        if inner {
+                            "host[\"canonical_check\"][\"profile\"]"
+                        } else {
+                            "host[\"canonical_check\"]"
+                        },
+                    )),
+                    InlineSchema => Some((
+                        if registration { 81 } else { 94 },
+                        "raise ValueError(\"expected an inline check report\")",
+                        "",
+                    )),
+                    Response => Some((
+                        if registration { 82 } else { 95 },
+                        "response = report[\"response\"]",
+                        "report[\"response\"]",
+                    )),
+                    Range => Some((
+                        if registration { 89 } else { 107 },
+                        "raise ValueError(\"check result does not confirm the selected landed range\")",
+                        "",
+                    )),
+                    _ if arity => None,
+                    _ => return error.python.clone(),
+                };
+                if let Some((line, source, expression)) = location {
+                    self.frame(
+                        &mut out,
+                        self.script,
+                        line,
+                        "landed_report",
+                        source,
+                        expression,
+                    );
+                }
+            }
+            if let Some((kind, message)) = diagnostic.split_once(": ") {
+                out.push_str(&self.styled("1;35", kind));
+                out.push_str(": ");
+                out.push_str(&self.styled("35", message));
+            } else {
+                out.push_str(diagnostic);
+            }
+            out
+        }
+
+        fn config_frames(
+            &self,
+            out: &mut String,
+            host: bool,
+            json: bool,
+            diagnostic: &str,
+        ) -> Option<()> {
+            let (line, statement, reader, loads) = if host {
+                (
+                    self.config_line,
+                    "host = json.loads(Path(\".chrono-harness/config.json\").read_bytes())",
+                    "Path(\".chrono-harness/config.json\").read_bytes()",
+                    "json.loads(Path(\".chrono-harness/config.json\").read_bytes())",
+                )
+            } else {
+                (
+                    self.config_line + 5,
+                    "settings = json.loads(Path(profile_path).read_bytes())",
+                    "Path(profile_path).read_bytes()",
+                    "json.loads(Path(profile_path).read_bytes())",
+                )
+            };
+            let mark = if json && matches!(self.markers, Markers::Calls) {
+                ""
+            } else if json {
+                loads
+            } else {
+                reader
+            };
+            self.frame(out, self.script, line, "landed_report", statement, mark);
+            if json {
+                return self.json_frames(out, diagnostic);
+            }
+            let source = fs::read_to_string(self.pathlib).ok()?;
+            // pathlib's source location comes from the launching interpreter. Read its
+            // deployed statements without performing the filesystem operation a second time.
+            let frame = |out: &mut String,
+                         function: &str,
+                         starts: &str,
+                         call: Option<&str>|
+             -> Option<String> {
+                let mut inside = false;
+                for (index, raw) in source.lines().enumerate() {
+                    let line = raw.trim();
+                    if line.starts_with("def ") {
+                        inside = line.strip_prefix("def ")?.split_once('(')?.0 == function;
+                    }
+                    if inside && line.starts_with(starts) {
+                        let expr = match call {
+                            Some(value) => value,
+                            None if function == "read_bytes" => {
+                                line.strip_prefix("with ")?.strip_suffix(" as f:")?
+                            }
+                            None => line.strip_prefix("return ")?,
+                        };
+                        self.frame(out, self.pathlib, index + 1, function, line, expr);
+                        return Some(line.to_owned());
+                    }
+                }
+                None
+            };
+            frame(out, "read_bytes", "with self.open(mode='rb'", None)?;
+            let open = frame(out, "open", "return io.open(self,", None)?;
+            if open.ends_with(',') {
+                frame(
+                    out,
+                    "_opener",
+                    "return self._accessor.open(self, flags, mode)",
+                    None,
+                )?;
+            }
+            Some(())
+        }
+    }
+
+    pub fn traced_python_command(root: &Path, input: &[String]) -> Result<(), String> {
+        let [
+            origin,
+            script,
+            pathlib,
+            version,
+            ranges,
+            os_source,
+            color,
+            args @ ..,
+        ] = input
+        else {
+            return Err("missing Python diagnostic provenance".into());
+        };
+        let (main_line, config_line) = match origin.as_str() {
+            "copier" => legacy_line_numbers(false),
+            "registration" => legacy_line_numbers(true),
+            _ => return Err("unknown landed report source".into()),
+        };
+        let minor = version
+            .split('.')
+            .nth(1)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let markers = match (minor, ranges.as_str()) {
+            (_, "0") | (9 | 10, _) => Markers::Hidden,
+            (11 | 12, "1") => Markers::Carets,
+            (13 | 14, "1") => Markers::Calls,
+            _ => return python_command(root, args),
+        };
+        let trace = Trace {
+            minor,
+            color: color == "color",
+            script,
+            pathlib,
+            os_source,
+            main_line,
+            config_line,
+            markers,
+        };
+        python_report(root, args).map_err(|error| trace.failure(&error, args.len() != 2))
     }
 
     pub fn command(args: &[String]) -> Result<String, String> {
@@ -398,44 +2065,11 @@ mod native {
             return Err("invalid landed report upload prefix".into());
         }
         let root = std::env::current_dir().map_err(|e| e.to_string())?;
-        let mut paths = vec![];
-        let result = collect(
-            &root,
-            base,
-            candidate,
-            &mut paths,
-            |input| {
-                crate::runtime_session::Session::query(
-                    &root,
-                    runner,
-                    "retained-artifacts-v1",
-                    input,
-                )
-            },
-            |file| crate::runtime_session::Session::selected_config(&root, runner, file),
-        );
-        if !paths.is_empty() {
-            let target = std::env::var_os("GITHUB_OUTPUT").ok_or("GITHUB_OUTPUT is required")?;
-            let mut output = fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(target)
-                .map_err(|e| e.to_string())?;
-            let mut record = String::from("paths<<LANDED_CHECK_PATHS\n");
-            let mut seen = HashSet::new();
-            for path in paths {
-                if seen.insert(path.clone()) {
-                    record.push_str(&format!("{prefix}/{}\n", path.display()));
-                }
-            }
-            record.push_str("LANDED_CHECK_PATHS\n");
-            output
-                .write_all(record.as_bytes())
-                .map_err(|e| e.to_string())?;
-        }
-        result.map(|_| String::new())
+        run(&root, base, candidate, runner, prefix, false)
+            .map(|()| String::new())
+            .map_err(|error| error.native)
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use native::{collect, command};
+pub use native::{child_diagnostic, collect, command, python_command, traced_python_command};
