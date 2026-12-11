@@ -558,6 +558,9 @@ impl Transport<'_> {
                     .as_u64()
                     .filter(|n| *n > 0)
                     .ok_or("missing PR number")?;
+                if !crate::verified_literals::matches_landed_pull(expected_pull, number) {
+                    continue;
+                }
                 record_pull_number(&mut referenced_pull, number)?;
                 matched = Some(number);
             }
@@ -580,7 +583,12 @@ impl Transport<'_> {
                     return Err("worktree origin receipt disagrees with its native PR".into());
                 }
             } else {
-                if receipt.target_ref != target {
+                if receipt.target_ref != target
+                    || !crate::verified_literals::matches_landed_pull(
+                        expected_pull,
+                        receipt.pull_number,
+                    )
+                {
                     continue;
                 }
                 let reference = format!("pull/{}/head", receipt.pull_number);

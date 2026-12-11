@@ -180,6 +180,19 @@ pub fn text_is(value: Option<&str>, expected: &str) -> (same: bool)
     match value { Some(value) => <&str>::exec_eq(value, expected), None => false }
 }
 
+/// A squash merge identifies its PR independently of runs for the same source commit.
+pub fn matches_landed_pull(expected: Option<u64>, observed: u64) -> (eligible: bool)
+    ensures eligible == match expected {
+        Some(number) => number == observed,
+        None => true,
+    },
+{
+    match expected {
+        Some(number) => number == observed,
+        None => true,
+    }
+}
+
 /// The native PR source must be present, nonempty and equal to the context branch.
 pub fn pull_source_matches(source: Option<&str>, branch: Option<&str>) -> (matches: bool)
     ensures matches == match source {
