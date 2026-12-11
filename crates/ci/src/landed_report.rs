@@ -281,7 +281,51 @@ mod native {
         format!("UnicodeDecodeError: 'utf-8' codec can't decode {where_}: {reason}")
     }
 
-    fn child_diagnostic(
+    fn signal_name(number: i32) -> Option<&'static str> {
+        use rustix::process::Signal;
+        Some(match Signal::from_named_raw(number)? {
+            Signal::HUP => "SIGHUP",
+            Signal::INT => "SIGINT",
+            Signal::QUIT => "SIGQUIT",
+            Signal::ILL => "SIGILL",
+            Signal::TRAP => "SIGTRAP",
+            Signal::ABORT => "SIGABRT",
+            Signal::BUS => "SIGBUS",
+            Signal::FPE => "SIGFPE",
+            Signal::KILL => "SIGKILL",
+            Signal::USR1 => "SIGUSR1",
+            Signal::SEGV => "SIGSEGV",
+            Signal::USR2 => "SIGUSR2",
+            Signal::PIPE => "SIGPIPE",
+            Signal::ALARM => "SIGALRM",
+            Signal::TERM => "SIGTERM",
+            Signal::CHILD => "SIGCHLD",
+            Signal::CONT => "SIGCONT",
+            Signal::STOP => "SIGSTOP",
+            Signal::TSTP => "SIGTSTP",
+            Signal::TTIN => "SIGTTIN",
+            Signal::TTOU => "SIGTTOU",
+            Signal::URG => "SIGURG",
+            Signal::XCPU => "SIGXCPU",
+            Signal::XFSZ => "SIGXFSZ",
+            Signal::VTALARM => "SIGVTALRM",
+            Signal::PROF => "SIGPROF",
+            Signal::WINCH => "SIGWINCH",
+            Signal::IO => "SIGIO",
+            Signal::SYS => "SIGSYS",
+            #[cfg(target_os = "linux")]
+            Signal::STKFLT => "SIGSTKFLT",
+            #[cfg(target_os = "linux")]
+            Signal::POWER => "SIGPWR",
+            #[cfg(target_os = "macos")]
+            Signal::INFO => "SIGINFO",
+            #[cfg(target_os = "macos")]
+            Signal::EMT => "SIGEMT",
+            _ => return None,
+        })
+    }
+
+    pub fn child_diagnostic(
         runner: &str,
         capability: &str,
         code: i32,
@@ -296,12 +340,9 @@ mod native {
         let status = if code >= 0 {
             format!("returned non-zero exit status {code}.")
         } else {
-            let signal = -code;
-            match rustix::process::Signal::from_named_raw(signal) {
-                Some(s) => format!(
-                    "died with <Signals.SIG{}: {signal}>.",
-                    format!("{s:?}").to_uppercase()
-                ),
+            let signal = code.unsigned_abs();
+            match i32::try_from(signal).ok().and_then(signal_name) {
+                Some(name) => format!("died with <Signals.{name}: {signal}>."),
                 None => format!("died with unknown signal {signal}."),
             }
         };
@@ -1003,4 +1044,4 @@ mod native {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use native::{collect, command, python_command};
+pub use native::{child_diagnostic, collect, command, python_command};

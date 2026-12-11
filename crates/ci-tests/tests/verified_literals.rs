@@ -3138,6 +3138,13 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
 fn python_landing_command_reports_original_argument_file_and_document_errors() {
     use chrono_ci::landed_report::python_command;
 
+    let child_error =
+        chrono_ci::landed_report::child_diagnostic("runner", "retained-artifacts-v1", -6, b"", b"");
+    assert_eq!(
+        child_error,
+        "subprocess.CalledProcessError: Command '[\'runner\', \'retained-artifacts-v1\']' died with <Signals.SIGABRT: 6>."
+    );
+
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let args = vec!["base".to_string(), "candidate".to_string()];
