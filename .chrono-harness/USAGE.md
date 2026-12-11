@@ -49,4 +49,4 @@
 
 `chrono-ci check-selected-jobs` 从 `CHRONO_CI_NEEDS` 读取 GitHub 的作业结果，从 `CHRONO_UNIT_SELECTION` 读取单元名到布尔值的选择表。宿主在 `CHRONO_JOB_POLICY` 指定检测作业、身份输出和前置作业。例如 `{"detector":"detect","identity_output":"unit","prerequisites":{"prepare":{"unit":"build","outputs":{"ready":"true"}}},"excluded":["comparison"]}` 要求 build 命中时 prepare 成功并输出指定字符串，build 成功并在 unit 输出中写入自身名称。build 未命中时两者均须跳过。宿主另行验证显式排除的作业。命令成功返回 0，调度或身份不符返回 1，格式错误返回 2。
 
-依赖落地工作流可以在固定候选的宿主根目录运行 `chrono-ci landed-report BASE CANDIDATE --runner .chrono-harness/bin/chrono-harness --upload-prefix host`。BASE 和 CANDIDATE 是刚执行检查的提交，host 是上传作业中宿主检出的相对目录。命令通过固定的 runner 读取本地报告或保留引用，核对提交与判官结果，再向 GITHUB_OUTPUT 追加多行输出 paths。配置的全量本地判定可以是 pass 或 warn。成功退出 0。读取、判定或写入失败时退出 2，已经定位的证据路径会写入同一输出，供失败作业保全原件。
+依赖落地工作流可以在固定候选的宿主根目录运行 `chrono-ci landed-report BASE CANDIDATE --runner .chrono-harness/bin/chrono-harness --upload-prefix host`。BASE 和 CANDIDATE 是刚执行检查的提交，host 是上传作业中宿主检出的相对目录。命令通过固定的 runner 读取本地报告或保留引用，核对提交与判官结果，再向 GITHUB_OUTPUT 追加多行输出 paths。配置的全量本地判定可以是 pass 或 warn。成功退出 0。报告读取或判定失败时退出 1。只要 GITHUB_OUTPUT 可写，命令就追加已经定位的证据路径，供失败作业保全原件。
