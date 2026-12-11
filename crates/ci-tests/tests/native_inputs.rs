@@ -574,6 +574,69 @@ mod native {
         assert!(check(&ctx, &mac, CONFIG, &duplicate).is_err());
     }
 
+    // Exercise the public reader and its subprocess protocol with this Rust test
+    // executable acting as the exact runner deployed below the host root.
+    fn traced_report_runner() {
+        let raw = std::io::stdin().lock().lines().next().unwrap().unwrap();
+        match serde_json::from_str::<Value>(&raw).unwrap()["operation"].as_str() {
+            Some("scoped-check-profile") => {
+                assert_eq!(
+                    raw,
+                    r#"{"operation": "scoped-check-profile", "path": "profile\u00e9.json"}"#
+                );
+                println!(
+                    "{}",
+                    json!({"Ok":{"report_path":".chrono-harness/state/check.json","retained_reference":false}})
+                );
+            }
+            Some("read-bounded-text") => {
+                assert_eq!(
+                    raw,
+                    r#"{"operation": "read-bounded-text", "path": ".chrono-harness/state/check.json", "limit": 67108864}"#
+                );
+                println!("{}", json!({"Err":"runner rejected report"}));
+            }
+            other => panic!("unexpected report operation {other:?}"),
+        }
+    }
+
+    fn check_traced_report_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let bin = root.join(".chrono-harness/bin");
+        fs::create_dir_all(&bin).unwrap();
+        symlink(env::current_exe().unwrap(), bin.join("chrono-harness")).unwrap();
+        fs::write(
+            root.join(".chrono-harness/config.json"),
+            r#"{"canonical_check":{"profile":"profileé.json"}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("profileé.json"), r#"{"policy":{}}"#).unwrap();
+        let output = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root)
+            .env("GITHUB_OUTPUT", root)
+            .args([
+                "landed-report-python-trace",
+                "registration",
+                "/fixed/reader.py",
+                "/unused/pathlib.py",
+                "3.9.6",
+                "0",
+                "/unused/os.py",
+                "base",
+                "candidate",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let expected = format!(
+            "Traceback (most recent call last):\n  File \"/fixed/reader.py\", line 95, in <module>\n    landed_report(*sys.argv[1:], paths=paths)\n  File \"/fixed/reader.py\", line 38, in landed_report\n    check = json.loads(read({{\"operation\": \"read-bounded-text\", \"path\": str(slot), \"limit\": limit}}))\n  File \"/fixed/reader.py\", line 17, in runner_read\n    raise ValueError(reply[\"Err\"])\nValueError: runner rejected report\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/fixed/reader.py\", line 98, in <module>\n    with open(os.environ[\"GITHUB_OUTPUT\"], \"a\") as output:\nIsADirectoryError: [Errno 21] Is a directory: '{}'\n",
+            root.display()
+        );
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), expected);
+    }
+
     pub fn run() {
         let args: Vec<String> = env::args().skip(1).collect();
         match args.first().map(String::as_str) {
@@ -609,8 +672,10 @@ mod native {
                 "observed-command-v1" => mock_observed(),
                 other => panic!("unexpected runner operation {other}"),
             },
+            Some("retained-artifacts-v1") if args.len() == 1 => traced_report_runner(),
             Some("case") => run_case(&args[1]),
             None => {
+                check_traced_report_boundary();
                 cross_platform_judges();
                 let executable = env::current_exe().unwrap();
                 for case in [

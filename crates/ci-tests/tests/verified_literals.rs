@@ -3228,6 +3228,7 @@ fn traced_report_attributes_arity_to_each_historical_launcher() {
             "/unused",
             "3.9.6",
             "1",
+            "unused-os.py",
         ]
         .map(str::to_owned);
         let expected = format!(
