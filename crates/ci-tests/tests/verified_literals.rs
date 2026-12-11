@@ -3133,3 +3133,54 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
     assert!(result.is_err());
     assert_eq!(paths, receipt_paths);
 }
+
+#[test]
+fn python_landing_command_reports_original_argument_file_and_document_errors() {
+    use chrono_ci::landed_report::python_command;
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let args = vec!["base".to_string(), "candidate".to_string()];
+    for (count, message) in [
+        (
+            0,
+            "landed_report() missing 2 required positional arguments: 'base' and 'candidate'",
+        ),
+        (
+            1,
+            "landed_report() missing 1 required positional argument: 'candidate'",
+        ),
+        (
+            3,
+            "landed_report() got multiple values for argument 'paths'",
+        ),
+    ] {
+        assert_eq!(
+            python_command(root, &vec![String::new(); count]),
+            Err(json!({"kind":"TypeError","args":[message]}))
+        );
+    }
+    let host = ".chrono-harness/config.json";
+    assert_eq!(
+        python_command(root, &args),
+        Err(json!({
+            "kind":"OSError","errno":2,"file":host
+        }))
+    );
+    std::fs::create_dir(root.join(".chrono-harness")).unwrap();
+    std::fs::write(root.join(host), b"{").unwrap();
+    assert_eq!(
+        python_command(root, &args),
+        Err(json!({
+            "kind":"JSONDecodeError","document":"{"
+        }))
+    );
+    std::fs::write(root.join(host), b"{}").unwrap();
+    assert_eq!(
+        python_command(root, &args),
+        Err(json!({
+            "kind":"KeyError","args":["canonical_check"]
+        }))
+    );
+}

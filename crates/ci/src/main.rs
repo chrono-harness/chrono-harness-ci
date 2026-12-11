@@ -50,6 +50,24 @@ fn work(
             }
         };
     }
+    if decoded
+        .get(1)
+        .is_some_and(|op| op == "landed-report-python")
+    {
+        return match chrono_ci::landed_report::python_command(
+            &std::env::current_dir().map_err(|e| e.to_string())?,
+            &decoded[2..],
+        ) {
+            Ok(()) => Ok(0),
+            Err(exception) => {
+                // The Python caller consumes this diagnostic on its private stdout pipe.
+                serde_json::to_writer(io::stdout().lock(), &exception)
+                    .map_err(|e| e.to_string())?;
+                event(json!({"diagnostic":exception["kind"]}))?;
+                Ok(1)
+            }
+        };
+    }
     let result = chrono_ci::dispatch(decoded.get(1..).unwrap_or_default()).and_then(|output| {
         let mut stdout = io::stdout().lock();
         stdout
