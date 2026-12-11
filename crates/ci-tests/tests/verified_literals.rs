@@ -2887,6 +2887,36 @@ fn publication_transport_checks_native_identity_and_cursor_boundaries() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn report_path_spelling_matches_the_deployed_unix_path_contract() {
+    use chrono_ci::landed_report::canonical_state_path;
+    use std::path::{Component, Path, PathBuf};
+    for prefix in [
+        ".chrono-harness/state",
+        ".chrono-harness/states",
+        "./.chrono-harness/state",
+        "/.chrono-harness/state",
+        "",
+    ] {
+        for tail in [
+            "", "/", "//file", "/.", "/..", "/a/.", "/a/..", "/a//b", "/.a", "/..a", "/中/文",
+            "/a/b", "/a/b/", "/a/./b", "/a/../b", "/file*", "/a\0", "/a\\b",
+        ] {
+            let input = format!("{prefix}{tail}");
+            let p = Path::new(&input);
+            let expected = p.starts_with(".chrono-harness/state")
+                && p.components().collect::<PathBuf>().as_os_str() == p.as_os_str()
+                && !p.components().any(|part| part == Component::ParentDir);
+            assert_eq!(
+                canonical_state_path(input.as_bytes()),
+                expected,
+                "{input:?}"
+            );
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths() {
     use chrono_ci::landed_report::collect;
     use serde_json::{Value, json};
