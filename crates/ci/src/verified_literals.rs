@@ -39,6 +39,9 @@ pub mod incremental_receipts;
 #[path = "input_siblings.rs"]
 pub mod input_siblings;
 #[cfg(verus_keep_ghost)]
+#[path = "landed_report.rs"]
+pub mod landed_report;
+#[cfg(verus_keep_ghost)]
 #[path = "migrate.rs"]
 pub mod migrate;
 #[cfg(verus_keep_ghost)]
