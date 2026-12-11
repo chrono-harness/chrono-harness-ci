@@ -22,6 +22,13 @@ pub fn python_arguments(count: usize) -> (kind: PythonArguments)
     }
 }
 
+/// Source locations belonging to the two deployed report readers.
+pub fn legacy_line_numbers(registration: bool) -> (lines: (usize, usize))
+    ensures lines == (if registration { (95usize, 31usize) } else { (113usize, 37usize) }),
+{
+    if registration { (95, 31) } else { (113, 37) }
+}
+
 /// Positions in the original command are Unicode character offsets and one-based line/column.
 pub open spec fn position_after(bytes: Seq<u8>, n: int) -> (int, int, int)
     recommends 0 <= n <= bytes.len()
@@ -114,11 +121,13 @@ mod native {
     struct ReportError {
         native: String,
         python: String,
+        missing_host: bool,
     }
 
     impl From<String> for ReportError {
         fn from(native: String) -> Self {
             Self {
+                missing_host: false,
                 python: format!("ValueError: {native}"),
                 native,
             }
@@ -135,6 +144,7 @@ mod native {
         fn key(native: &str, key: &str) -> Self {
             Self {
                 native: native.into(),
+                missing_host: false,
                 python: format!("KeyError: {}", python_string(key)),
             }
         }
@@ -142,6 +152,7 @@ mod native {
         fn file(path: &Path, error: std::io::Error) -> Self {
             Self {
                 native: format!("{}: {error}", path.display()),
+                missing_host: false,
                 python: file_diagnostic(path, &error),
             }
         }
@@ -153,6 +164,8 @@ mod native {
             let native = format!("{}: {error}", path.display());
             ReportError {
                 native,
+                missing_host: relative == Path::new(HOST_CONFIG)
+                    && error.kind() == std::io::ErrorKind::NotFound,
                 ..ReportError::file(relative, error)
             }
         })?;
@@ -362,6 +375,7 @@ mod native {
             };
             ReportError {
                 native: error.to_string(),
+                missing_host: false,
                 python,
             }
         })
@@ -517,6 +531,7 @@ mod native {
         };
         Err(ReportError {
             native: "missing report field".into(),
+            missing_host: false,
             python: format!("TypeError: {message}"),
         })
     }
@@ -908,6 +923,7 @@ mod native {
                 .unwrap_or_else(|| -output.status.signal().unwrap_or(1));
             return Err(ReportError {
                 native: format!("{capability} exited {code}"),
+                missing_host: false,
                 python: child_diagnostic(runner, capability, code, &output.stdout, &output.stderr),
             });
         }
@@ -918,6 +934,7 @@ mod native {
         let detail = field(&reply, "Err")?;
         Err(ReportError {
             native: detail.to_string(),
+            missing_host: false,
             python: format!(
                 "ValueError: {}",
                 detail
@@ -997,7 +1014,7 @@ mod native {
         result
     }
 
-    pub fn python_command(root: &Path, args: &[String]) -> Result<(), String> {
+    fn python_report(root: &Path, args: &[String]) -> Result<(), ReportError> {
         let message = match python_arguments(args.len()) {
             PythonArguments::MissingBoth => {
                 "landed_report() missing 2 required positional arguments: 'base' and 'candidate'"
@@ -1016,11 +1033,177 @@ mod native {
                     ".chrono-harness/bin/chrono-harness",
                     "host",
                     true,
-                )
-                .map_err(|error| error.python);
+                );
             }
         };
-        Err(format!("TypeError: {message}"))
+        Err(ReportError {
+            native: message.into(),
+            python: format!("TypeError: {message}"),
+            missing_host: false,
+        })
+    }
+
+    pub fn python_command(root: &Path, args: &[String]) -> Result<(), String> {
+        python_report(root, args).map_err(|error| error.python)
+    }
+
+    #[derive(Clone, Copy)]
+    enum Markers {
+        Hidden,
+        Carets,
+        Calls,
+    }
+
+    struct Trace<'a> {
+        script: &'a str,
+        pathlib: &'a str,
+        main_line: usize,
+        config_line: usize,
+        markers: Markers,
+    }
+
+    impl Trace<'_> {
+        fn frame(
+            &self,
+            out: &mut String,
+            filename: &str,
+            line: usize,
+            function: &str,
+            source: &str,
+            expression: &str,
+        ) {
+            use std::fmt::Write;
+            writeln!(
+                out,
+                "  File \"{filename}\", line {line}, in {function}\n    {source}"
+            )
+            .unwrap();
+            if matches!(self.markers, Markers::Hidden) || expression.is_empty() {
+                return;
+            }
+            let Some(start) = source.find(expression) else {
+                return;
+            };
+            if matches!(self.markers, Markers::Carets) && expression == source {
+                return;
+            }
+            let prefix = if matches!(self.markers, Markers::Calls) {
+                expression.rfind('(').unwrap_or(0)
+            } else {
+                0
+            };
+            writeln!(
+                out,
+                "    {}{}{}",
+                " ".repeat(start),
+                "~".repeat(prefix),
+                "^".repeat(expression.len() - prefix)
+            )
+            .unwrap();
+        }
+
+        fn script_start(&self, out: &mut String) {
+            let statement = "landed_report(*sys.argv[1:], paths=paths)";
+            self.frame(
+                out,
+                self.script,
+                self.main_line,
+                "<module>",
+                statement,
+                statement,
+            );
+        }
+
+        fn config_frames(&self, out: &mut String) -> Option<()> {
+            let source = fs::read_to_string(self.pathlib).ok()?;
+            let call = "Path(\".chrono-harness/config.json\").read_bytes()";
+            self.frame(
+                out,
+                self.script,
+                self.config_line,
+                "landed_report",
+                "host = json.loads(Path(\".chrono-harness/config.json\").read_bytes())",
+                call,
+            );
+            // pathlib's source location comes from the launching interpreter. Read its
+            // deployed statements without performing the filesystem operation a second time.
+            let frame = |out: &mut String,
+                         function: &str,
+                         starts: &str,
+                         call: Option<&str>|
+             -> Option<String> {
+                let mut inside = false;
+                for (index, raw) in source.lines().enumerate() {
+                    let line = raw.trim();
+                    if line.starts_with("def ") {
+                        inside = line.strip_prefix("def ")?.split_once('(')?.0 == function;
+                    }
+                    if inside && line.starts_with(starts) {
+                        let expr = match call {
+                            Some(value) => value,
+                            None if function == "read_bytes" => {
+                                line.strip_prefix("with ")?.strip_suffix(" as f:")?
+                            }
+                            None => line.strip_prefix("return ")?,
+                        };
+                        self.frame(out, self.pathlib, index + 1, function, line, expr);
+                        return Some(line.to_owned());
+                    }
+                }
+                None
+            };
+            frame(out, "read_bytes", "with self.open(mode='rb'", None)?;
+            let open = frame(out, "open", "return io.open(self,", None)?;
+            if open.ends_with(',') {
+                frame(
+                    out,
+                    "_opener",
+                    "return self._accessor.open(self, flags, mode)",
+                    None,
+                )?;
+            }
+            Some(())
+        }
+    }
+
+    pub fn traced_python_command(root: &Path, input: &[String]) -> Result<(), String> {
+        let [origin, script, pathlib, version, ranges, args @ ..] = input else {
+            return Err("missing Python diagnostic provenance".into());
+        };
+        let (main_line, config_line) = match origin.as_str() {
+            "copier" => legacy_line_numbers(false),
+            "registration" => legacy_line_numbers(true),
+            _ => return Err("unknown landed report source".into()),
+        };
+        let markers = match (version.split('.').nth(1), ranges.as_str()) {
+            (_, "0") | (Some("9" | "10"), _) => Markers::Hidden,
+            (Some("11" | "12"), "1") => Markers::Carets,
+            (Some("13" | "14"), "1") => Markers::Calls,
+            _ => return python_command(root, args),
+        };
+        let trace = Trace {
+            script,
+            pathlib,
+            main_line,
+            config_line,
+            markers,
+        };
+        let site = if args.len() != 2 { Some(false) } else { None };
+        let result = python_report(root, args);
+        let error = match result {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        let Some(config) = site.or(error.missing_host.then_some(true)) else {
+            return Err(error.python);
+        };
+        let mut out = String::from("Traceback (most recent call last):\n");
+        trace.script_start(&mut out);
+        if config && trace.config_frames(&mut out).is_none() {
+            return Err(error.python);
+        }
+        out.push_str(&error.python);
+        Err(out)
     }
 
     pub fn command(args: &[String]) -> Result<String, String> {
@@ -1044,4 +1227,4 @@ mod native {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use native::{child_diagnostic, collect, command, python_command};
+pub use native::{child_diagnostic, collect, command, python_command, traced_python_command};
