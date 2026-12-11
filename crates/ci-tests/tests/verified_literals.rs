@@ -2883,39 +2883,46 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
         .unwrap();
         let mut paths = vec![];
         let mut operations = vec![];
-        let result = collect(root, "base", head, &mut paths, |query| {
-            operations.push(query.clone());
-            Ok(match query["operation"].as_str().unwrap() {
-                "scoped-check-profile" => {
-                    assert_eq!(query["path"], "profile.json");
-                    json!({"report_path":slot,"retained_reference":originals})
-                }
-                "read-bounded-text" => {
-                    assert_eq!(query["limit"], budget);
-                    assert_eq!(query["path"], slot);
-                    let check = if originals {
-                        json!({"schema":"chrono-check-reference/v1","original":reference(&report_path)})
-                    } else {
-                        report.clone()
-                    };
-                    json!(check.to_string())
-                }
-                "read-original" if query["original"] == reference(&report_path) => {
-                    json!(report.to_string())
-                }
-                "read-original" if query["original"] == reference(&stdout) => {
-                    json!(response.to_string())
-                }
-                "verify-original"
-                    if [&stderr, &launch]
-                        .iter()
-                        .any(|p| query["original"] == reference(p)) =>
-                {
-                    Value::Null
-                }
-                _ => panic!("unexpected read: {query}"),
-            })
-        });
+        let result = collect(
+            root,
+            "base",
+            head,
+            &mut paths,
+            |query| {
+                operations.push(query.clone());
+                Ok(match query["operation"].as_str().unwrap() {
+                    "scoped-check-profile" => {
+                        assert_eq!(query["path"], "profile.json");
+                        json!({"report_path":slot,"retained_reference":originals})
+                    }
+                    "read-bounded-text" => {
+                        assert_eq!(query["limit"], budget);
+                        assert_eq!(query["path"], slot);
+                        let check = if originals {
+                            json!({"schema":"chrono-check-reference/v1","original":reference(&report_path)})
+                        } else {
+                            report.clone()
+                        };
+                        json!(check.to_string())
+                    }
+                    "read-original" if query["original"] == reference(&report_path) => {
+                        json!(report.to_string())
+                    }
+                    "read-original" if query["original"] == reference(&stdout) => {
+                        json!(response.to_string())
+                    }
+                    "verify-original"
+                        if [&stderr, &launch]
+                            .iter()
+                            .any(|p| query["original"] == reference(p)) =>
+                    {
+                        Value::Null
+                    }
+                    _ => panic!("unexpected read: {query}"),
+                })
+            },
+            |_| panic!("direct configuration"),
+        );
         (result, paths, operations)
     };
     let directory = PathBuf::from(format!("{state}/local"));
@@ -2973,4 +2980,113 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
             format!("invalid landed check artifact path: {name}")
         );
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn landed_local_full_report_uses_selected_configuration_and_checks_original_verdict() {
+    use chrono_ci::landed_report::collect;
+    use serde_json::{Value, json};
+    use std::{fs, os::unix::fs::symlink, path::PathBuf};
+
+    let tmp = tempfile::tempdir().unwrap();
+    use sha2::{Digest, Sha256};
+    let root = tmp.path().canonicalize().unwrap();
+    let host = ".chrono-harness/config.json";
+    let state = ".chrono-harness/state";
+    let slot = format!("{state}/report.json");
+    let original = format!("{state}/run-fixture.json");
+    let snapshot = format!("{state}/base-snapshot");
+    fs::create_dir_all(root.join(&snapshot)).unwrap();
+    fs::write(root.join(host), r#"{"schema":"chrono-git-configs/v2"}"#).unwrap();
+    let binding = json!({"id":"cost","selector":"every-delta"});
+    fs::write(
+        root.join("judges.json"),
+        json!({"judges":[binding]}).to_string(),
+    )
+    .unwrap();
+    let selected = json!({"schema_version":4,"canonical_check":{"profile":host},"registries":{"judges":"judges.json"}});
+    let report = json!({"schema_version":1,"scope":"configured-judges","base":"base","candidate":"candidate",
+        "base_snapshot":root.join(&snapshot),"report_path":original,"status":"warn",
+        "request":{"base":{"commit":"base","root":root.join(&snapshot)},"candidate":{"commit":"candidate"},
+            "observations":{"report_path":original}},
+        "preparation":{"request":{"source":"local"}},
+        "publication":{"schema":"chrono-report-publication/v1","slot":slot,"snapshot_failure":null,
+            "exit_code":0,"originals":[snapshot,snapshot]},
+        "judges":[{"id":"cost","binding":binding,"state":"executed","request_id":"r","exit_code":0,
+            "response":{"request_id":"r","judge_id":"cost","status":"warn"},
+            "process":{"exit_code":0,"owned_work_joined":true,"failure":null}}]});
+    let run = |report: &Value, matching: bool| {
+        let raw = report.to_string();
+        let mut paths = vec![];
+        let result = collect(
+            &root,
+            "base",
+            "candidate",
+            &mut paths,
+            |input| match input["operation"].as_str().unwrap() {
+                "read-bounded-text" => {
+                    assert_eq!(input["path"], slot);
+                    Ok(json!(raw))
+                }
+                "verify-original" => {
+                    assert_eq!(input["original"]["path"], original);
+                    assert_eq!(
+                        input["original"]["sha256"],
+                        Sha256::digest(raw.as_bytes())
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>()
+                    );
+                    if matching {
+                        Ok(Value::Null)
+                    } else {
+                        Err("original mismatch".into())
+                    }
+                }
+                _ => panic!("unexpected runner request {input}"),
+            },
+            |file| {
+                assert_eq!(file, host);
+                Ok(selected.clone())
+            },
+        );
+        (result, paths)
+    };
+    let receipt_paths = [PathBuf::from(&slot), PathBuf::from(&original)];
+    let (result, paths) = run(&report, true);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        paths,
+        [
+            receipt_paths.clone().as_slice(),
+            &[PathBuf::from(&snapshot)]
+        ]
+        .concat()
+    );
+    let (result, paths) = run(&report, false);
+    assert_eq!(result.unwrap_err(), "original mismatch");
+    assert_eq!(paths, receipt_paths);
+    for (pointer, replacement) in [
+        ("/request/base/commit", json!("another")),
+        ("/candidate", json!("another")),
+        ("/publication/exit_code", json!(2)),
+        ("/publication/snapshot_failure", json!("lost")),
+        ("/judges/0/process/owned_work_joined", json!(false)),
+        ("/judges/0/response/request_id", json!("other")),
+        ("/judges/0/response/status", json!("fail")),
+        ("/judges", json!([])),
+        ("/status", json!("pass")),
+    ] {
+        let mut broken = report.clone();
+        *broken.pointer_mut(pointer).unwrap() = replacement;
+        assert!(run(&broken, true).0.is_err(), "{pointer}");
+    }
+    fs::write(root.join(&snapshot).join("inside"), b"original").unwrap();
+    symlink("inside", root.join(&snapshot).join("alias")).unwrap();
+    assert!(run(&report, true).0.is_ok());
+    symlink(root.join(host), root.join(&snapshot).join("outside")).unwrap();
+    let (result, paths) = run(&report, true);
+    assert!(result.is_err());
+    assert_eq!(paths, receipt_paths);
 }

@@ -40,6 +40,14 @@ pub fn confirms_range(base: bool, candidate: bool, request: bool, judge: bool,
 {
     base && candidate && request && judge && publication && no_failure && joined && passed
 }
+
+/// Full owner reports allow an advisory verdict after all scheduled judges have joined.
+pub fn full_verdict(warning: bool, passed: bool, observed_warning: bool, complete: bool) -> (ok: bool)
+    ensures ok == (complete && ((observed_warning && warning) || (!observed_warning && passed))),
+{
+    complete && if observed_warning { warning } else { passed }
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -169,19 +177,171 @@ mod native {
         Ok((report, response))
     }
 
+    // The local, unscoped runner publishes one slot. CI unit and collection reports
+    // use their own paths and have different evidence contracts.
+    const LOCAL_SLOT: &str = ".chrono-harness/state/report.json";
+    const HOST_CONFIG: &str = ".chrono-harness/config.json";
+
+    fn snapshot_contents(dir: &Path) -> Result<(), String> {
+        let mut dirs = vec![dir.to_owned()];
+        while let Some(current) = dirs.pop() {
+            for entry in fs::read_dir(current).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let kind = entry.file_type().map_err(|e| e.to_string())?;
+                if kind.is_dir() {
+                    dirs.push(entry.path());
+                } else if !kind.is_file() {
+                    let target = entry.path().canonicalize().map_err(|e| e.to_string())?;
+                    if !kind.is_symlink() || !target.starts_with(dir) || !target.is_file() {
+                        return Err(format!(
+                            "unsupported published snapshot member: {}",
+                            entry.path().display()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn full_report(
+        root: &Path,
+        settings: &Value,
+        base: &str,
+        candidate: &str,
+        paths: &mut Vec<PathBuf>,
+        read: &mut impl FnMut(Value) -> Result<Value, String>,
+    ) -> Result<(), String> {
+        let slot = path(root, LOCAL_SLOT)?;
+        paths.push(slot.clone());
+        let bytes = read(json!({"operation":"read-bounded-text","path":slot,"limit":64 << 20}))?;
+        let raw = text(&bytes)?;
+        let report: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        let receipt = &report["publication"];
+        let request = &report["request"];
+        if report["schema_version"] != 1
+            || report["scope"] != "configured-judges"
+            || receipt["schema"] != "chrono-report-publication/v1"
+            || receipt["slot"] != LOCAL_SLOT
+            || report["preparation"]["request"]["source"] != "local"
+            || request["observations"]["report_path"] != report["report_path"]
+        {
+            return Err("unexpected local full report publication".into());
+        }
+        let original = path(root, text(&report["report_path"])?)?;
+        if original == slot {
+            return Err("expected a distinct retained full report".into());
+        }
+        paths.push(original.clone());
+        read(
+            json!({"operation":"verify-original","original":{"path":original,"sha256":crate::files::sha256(raw.as_bytes())}}),
+        )?;
+        let mut seen = HashSet::new();
+        for name in receipt["originals"]
+            .as_array()
+            .ok_or("expected publication originals")?
+        {
+            let name = text(name)?;
+            if !seen.insert(name) {
+                continue;
+            }
+            let p = path(root, name)?;
+            let target = root.join(&p);
+            if target.is_dir() {
+                if json!(target) != report["base_snapshot"]
+                    || report["base_snapshot"] != request["base"]["root"]
+                    || p == Path::new(".chrono-harness/state")
+                {
+                    return Err(format!("unexpected publication directory: {name}"));
+                }
+                snapshot_contents(&target)?;
+            } else if !target.is_file() {
+                return Err(format!("missing publication original: {name}"));
+            }
+            paths.push(p);
+        }
+        let registry =
+            crate::files::no_symlink_parents(root, text(&settings["registries"]["judges"])?)?;
+        let bindings = read_json(&registry)?;
+        let bindings = bindings["judges"]
+            .as_array()
+            .ok_or("expected configured judges")?;
+        let judges = report["judges"]
+            .as_array()
+            .ok_or("expected full judge results")?;
+        let mut executed = HashSet::new();
+        let mut warning = false;
+        for judge in judges {
+            let response = &judge["response"];
+            let process = &judge["process"];
+            let id = text(&judge["id"])?;
+            let verdict = text(&response["status"])?;
+            warning |= verdict == "warn";
+            if !executed.insert(id)
+                || !bindings
+                    .iter()
+                    .any(|b| b["id"] == id && b == &judge["binding"])
+                || response["judge_id"] != id
+                || judge["state"] != "executed"
+                || !confirms_range(
+                    report["base"] == base && request["base"]["commit"] == base,
+                    report["candidate"] == candidate && request["candidate"]["commit"] == candidate,
+                    judge["request_id"].is_string()
+                        && judge["request_id"] == response["request_id"],
+                    judge["exit_code"] == 0 && process["exit_code"] == 0,
+                    receipt["exit_code"] == 0
+                        && receipt.get("snapshot_failure") == Some(&Value::Null),
+                    process.get("failure") == Some(&Value::Null),
+                    process["owned_work_joined"] == true,
+                    matches!(verdict, "pass" | "warn"),
+                )
+            {
+                return Err(format!("full check does not confirm landed judge {id}"));
+            }
+        }
+        if !full_verdict(
+            report["status"] == "warn",
+            report["status"] == "pass",
+            warning,
+            !judges.is_empty() && executed.len() == bindings.len(),
+        ) {
+            return Err("full check does not confirm the configured verdict".into());
+        }
+        Ok(())
+    }
+
     pub fn collect(
         root: &Path,
         base: &str,
         candidate: &str,
         paths: &mut Vec<PathBuf>,
         mut read: impl FnMut(Value) -> Result<Value, String>,
+        mut select: impl FnMut(&str) -> Result<Value, String>,
     ) -> Result<(), String> {
-        let host = read_json(&root.join(".chrono-harness/config.json"))?;
+        let mut config = |file: &str| {
+            let raw = read_json(&crate::files::no_symlink_parents(root, file)?)?;
+            if raw["schema"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("chrono-git-configs/"))
+            {
+                select(file)
+            } else {
+                Ok(raw)
+            }
+        };
+        let host = config(HOST_CONFIG)?;
         let profile_file = text(&host["canonical_check"]["profile"])?;
+        let settings = if profile_file == HOST_CONFIG {
+            &host
+        } else {
+            &config(profile_file)?
+        };
+        if matches!(settings["schema_version"].as_u64(), Some(3 | 4)) {
+            return full_report(root, settings, base, candidate, paths, &mut read);
+        }
         let profile = read(json!({"operation":"scoped-check-profile","path":profile_file}))?;
         let slot = path(root, text(&profile["report_path"])?)?;
         paths.push(slot.parent().unwrap().into());
-        let settings = read_json(&root.join(profile_file))?;
         let limit = match settings["policy"]["collection_limits"].get("report_bytes") {
             None => 64 << 20,
             Some(limit) => limit.as_u64().ok_or("invalid report byte limit")?,
@@ -239,9 +399,21 @@ mod native {
         }
         let root = std::env::current_dir().map_err(|e| e.to_string())?;
         let mut paths = vec![];
-        let result = collect(&root, base, candidate, &mut paths, |input| {
-            crate::runtime_session::Session::query(&root, runner, "retained-artifacts-v1", input)
-        });
+        let result = collect(
+            &root,
+            base,
+            candidate,
+            &mut paths,
+            |input| {
+                crate::runtime_session::Session::query(
+                    &root,
+                    runner,
+                    "retained-artifacts-v1",
+                    input,
+                )
+            },
+            |file| crate::runtime_session::Session::selected_config(&root, runner, file),
+        );
         if !paths.is_empty() {
             let target = std::env::var_os("GITHUB_OUTPUT").ok_or("GITHUB_OUTPUT is required")?;
             let mut output = fs::OpenOptions::new()
