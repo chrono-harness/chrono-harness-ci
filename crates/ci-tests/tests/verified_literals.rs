@@ -3097,6 +3097,61 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn invalid_profile_is_sent_to_the_runner_before_its_slot_and_deferred_path_error() {
+    use chrono_ci::landed_report::collect;
+    use serde_json::{Value, json};
+    use std::{fs, path::PathBuf};
+
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir(tmp.path().join(".chrono-harness")).unwrap();
+    let slot = ".chrono-harness/state/local/check.json";
+    for profile in [
+        Value::Null,
+        json!(false),
+        json!(0),
+        json!(0.5),
+        json!([]),
+        json!({}),
+    ] {
+        fs::write(
+            tmp.path().join(".chrono-harness/config.json"),
+            json!({"canonical_check": {"profile": profile}}).to_string(),
+        )
+        .unwrap();
+        for accepted in [false, true] {
+            let mut paths = Vec::new();
+            let mut calls = Vec::new();
+            let result = collect(
+                tmp.path(),
+                "base",
+                "head",
+                &mut paths,
+                |request| {
+                    calls.push(request);
+                    if accepted {
+                        Ok(json!({"report_path": slot}))
+                    } else {
+                        Err("runner rejected path".into())
+                    }
+                },
+                |_| panic!("selected an external config"),
+            );
+            assert_eq!(
+                calls,
+                vec![json!({"operation": "scoped-check-profile", "path": profile})]
+            );
+            if accepted {
+                assert_eq!(result.unwrap_err(), "expected a JSON string");
+                assert_eq!(paths, vec![PathBuf::from(".chrono-harness/state/local")]);
+            } else {
+                assert_eq!(result.unwrap_err(), "runner rejected path");
+                assert!(paths.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn landed_local_full_report_uses_selected_configuration_and_checks_original_verdict() {
     use chrono_ci::landed_report::collect;
     use serde_json::{Value, json};

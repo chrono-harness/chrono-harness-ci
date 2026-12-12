@@ -60,6 +60,26 @@ pub fn python_float_token(bytes: &[u8]) -> (floating: bool)
     false
 }
 
+#[derive(Clone, Copy)]
+pub enum ProfileFile<'a> { Current, Named(&'a str), Invalid }
+
+/// A profile that names another file can be read before selecting the runner protocol.
+/// A non-path still goes through the original scoped runner before its deferred error.
+pub fn select_profile_file<'a>(path: Option<&'a str>, current: &str) -> (file: ProfileFile<'a>)
+    ensures match (path, file) {
+        (None, ProfileFile::Invalid) => true,
+        (Some(name), ProfileFile::Current) => name@ == current@,
+        (Some(name), ProfileFile::Named(other)) => name@ == other@ && name@ != current@,
+        _ => false,
+    },
+{
+    match path {
+        Some(name) if name == current => ProfileFile::Current,
+        Some(name) => ProfileFile::Named(name),
+        None => ProfileFile::Invalid,
+    }
+}
+
 /// An error in finally supersedes the report error and chains both tracebacks.
 #[derive(PartialEq, Eq)]
 pub enum PublicationResult { Success, ReportFailed, PublishFailed, Chained }
@@ -1047,6 +1067,7 @@ mod native {
         ConfigJson(bool, Option<String>),
         ConfigDecode(bool, Option<&'static str>),
         ProfileKey(bool),
+        ProfilePath(&'static str),
         Retained(RetainedPhase, OriginalUse),
         InlineSchema,
         Response,
@@ -1975,15 +1996,34 @@ mod native {
             ..error
         };
         let canonical = field(&host, "canonical_check").map_err(|e| canonical_field(e, false))?;
-        let profile_file =
-            text(field(canonical, "profile").map_err(|e| canonical_field(e, true))?)?;
-        // Full profiles run without the older scoped runner capability. Defer a
-        // file error until the scoped reader has reported and retained its slot.
-        let other = (profile_file != HOST_CONFIG).then(|| config(profile_file));
-        let settings = match &other {
-            None => Some(&host),
-            Some(result) => result.as_ref().ok(),
+        let profile_file = field(canonical, "profile").map_err(|e| canonical_field(e, true))?;
+        // Scoped mode sends the original value and retains its slot before trying Path(value).
+        let other = match select_profile_file(profile_file.as_str(), HOST_CONFIG) {
+            ProfileFile::Current => Ok(None),
+            ProfileFile::Named(file) => config(file).map(Some),
+            ProfileFile::Invalid => {
+                let name = match profile_file {
+                    Value::Null => "NoneType",
+                    Value::Bool(_) => "bool",
+                    Value::Number(n) if n.is_f64() => "float",
+                    Value::Number(_) => "int",
+                    Value::Array(_) => "list",
+                    Value::Object(_) => "dict",
+                    Value::String(_) => unreachable!("string profiles are files"),
+                };
+                Err(ReportError {
+                    native: "expected a JSON string".into(),
+                    python: format!(
+                        "TypeError: expected str, bytes or os.PathLike object, not {name}"
+                    ),
+                    site: ReportSite::ProfilePath(name),
+                })
+            }
         };
+        let settings = other
+            .as_ref()
+            .ok()
+            .map(|value| value.as_ref().unwrap_or(&host));
         if let Some(settings) =
             settings.filter(|s| matches!(s["schema_version"].as_u64(), Some(3 | 4)))
         {
@@ -1994,10 +2034,7 @@ mod native {
         let profile = read(json!({"operation":"scoped-check-profile","path":profile_file}))?;
         let slot = path(root, text(field(&profile, "report_path")?)?)?;
         paths.push(slot.parent().unwrap().into());
-        let settings = match other {
-            Some(result) => result?,
-            None => host,
-        };
+        let settings = other?.unwrap_or(host);
         let policy = field(&settings, "policy")?;
         let limit = match policy
             .get("collection_limits")
@@ -2553,7 +2590,13 @@ mod native {
                     "read({\"operation\": \"read-bounded-text\", \"path\": str(slot), \"limit\": limit})",
                 )
             };
-            self.frame(out, self.script, line, "landed_report", source, call);
+            let marked = if self.minor >= 14 && profile && matches!(issue, RunnerFailure::Rejected)
+            {
+                ""
+            } else {
+                call
+            };
+            self.frame(out, self.script, line, "landed_report", source, marked);
             let shift = if standalone { 2 } else { 0 };
             match issue {
                 RunnerFailure::Exit => {
@@ -2839,7 +2882,14 @@ mod native {
                     self.failure(publication, false)
                 );
             }
+            let path_diagnostic;
             let diagnostic = match &error.site {
+                ProfilePath(name) if self.minor >= 12 => {
+                    path_diagnostic = format!(
+                        "TypeError: argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{name}'"
+                    );
+                    &path_diagnostic
+                }
                 ConfigJson(_, Some(modern)) if self.minor >= 13 => modern,
                 _ if self.minor >= 11
                     && error.python == "TypeError: string indices must be integers" =>
@@ -2927,6 +2977,12 @@ mod native {
                         }
                         None
                     }
+                    ProfilePath(_) => {
+                        if self.invalid_profile_frames(&mut out).is_none() {
+                            return diagnostic.to_owned();
+                        }
+                        None
+                    }
                     ProfileKey(inner) => Some((
                         self.config_line + 1,
                         "profile_path = host[\"canonical_check\"][\"profile\"]",
@@ -2978,6 +3034,68 @@ mod native {
                 }
             }
             out
+        }
+
+        fn invalid_profile_frames(&self, out: &mut String) -> Option<()> {
+            use std::fmt::Write;
+            let line = self.config_line + 5;
+            self.frame(
+                out,
+                self.script,
+                line,
+                "landed_report",
+                "settings = json.loads(Path(profile_path).read_bytes())",
+                "Path(profile_path)",
+            );
+            let source = fs::read_to_string(self.pathlib).ok()?;
+            let lines: Vec<_> = source.lines().collect();
+            let locate = |statement: &str| lines.iter().position(|s| s.trim() == statement);
+            if self.minor < 12 {
+                for (function, prefix) in [
+                    ("__new__", "self = cls._from_parts(args"),
+                    ("_from_parts", "drv, root, parts = self._parse_args(args)"),
+                    ("_parse_args", "a = os.fspath(a)"),
+                ] {
+                    self.std_frame(out, "pathlib.py", function, prefix, "", false)?;
+                }
+            } else {
+                if let Some(index) = locate("super().__init__(*args)") {
+                    self.frame(
+                        out,
+                        self.pathlib,
+                        index + 1,
+                        "__init__",
+                        lines[index].trim(),
+                        "",
+                    );
+                }
+                let start = lines.windows(2).position(|pair| {
+                    pair[0].trim() == "raise TypeError("
+                        && pair[1].contains("argument should be a str")
+                })?;
+                self.frame(
+                    out,
+                    self.pathlib,
+                    start + 1,
+                    "__init__",
+                    lines[start].trim(),
+                    "",
+                );
+                if matches!(self.markers, Markers::Calls) {
+                    let end = lines[start + 1..]
+                        .iter()
+                        .position(|s| s.trim_end().ends_with(')'))?
+                        + start
+                        + 1;
+                    let count = end - start - 1;
+                    if count > 0 {
+                        writeln!(out, "    ...<{count} lines>...").unwrap();
+                    }
+                    let indent = lines[start].len() - lines[start].trim_start().len();
+                    writeln!(out, "    {}", &lines[end][indent..]).unwrap();
+                }
+            }
+            Some(())
         }
 
         fn config_frames(
