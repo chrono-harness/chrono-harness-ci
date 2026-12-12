@@ -814,13 +814,16 @@ impl units::ProtectedBaselineRegistration {
             format!("repos/{repository}/contents/{path}?ref={}", self.commit),
         ])?;
         let declaration: Value = crate::codec::json(&bytes)?;
-        let expected = json!({
+        let mut expected = json!({
             "schema": "chrono-ci-default-branch-baseline/v1",
             "repository": repository, "workflow": workflow, "unit": unit,
             "branch": source.branch, "commit": source.commit, "run": source.run,
             "attempt": source.attempt, "artifact_id": source.artifact_id,
             "archive_sha256": source.archive_sha256
         });
+        if let Some(detector) = &source.detector_artifact {
+            expected["detector_artifact"] = json!(detector);
+        }
         if declaration != expected {
             return Err("protected registration differs from the requested baseline source".into());
         }
@@ -893,29 +896,40 @@ fn qualify_baseline_source(
     if !transport.ancestry(repository, &source.commit, tip)? {
         return Err("baseline commit is outside current protected history".into());
     }
-    let artifact = transport.api(
-        &format!(
-            "repos/{repository}/actions/artifacts/{}",
-            source.artifact_id
-        ),
-        false,
+    let mut qualify = |id: u64, digest: &str, name: &str| {
+        let artifact = transport.api(
+            &format!("repos/{repository}/actions/artifacts/{}", id),
+            false,
+        )?;
+        let expected = format!("sha256:{digest}");
+        if artifact["id"] != id
+            || artifact["digest"] != expected
+            || artifact["workflow_run"]["repository_id"] != run["repository"]["id"]
+            || artifact["workflow_run"]["head_repository_id"] != run["repository"]["id"]
+        {
+            return Err("protected baseline artifact digest or repository differs".into());
+        }
+        Transport::artifact_metadata(
+            &json!([{"artifacts":[artifact]}]),
+            source.run,
+            repository,
+            name,
+            &source.commit,
+        )
+    };
+    qualify(
+        source.artifact_id,
+        &source.archive_sha256,
+        &format!("chrono-unit-{unit}-{}-{}", source.run, source.attempt),
     )?;
-    let name = format!("chrono-unit-{unit}-{}-{}", source.run, source.attempt);
-    let expected = format!("sha256:{}", source.archive_sha256);
-    if artifact["id"] != source.artifact_id
-        || artifact["digest"] != expected
-        || artifact["workflow_run"]["repository_id"] != run["repository"]["id"]
-        || artifact["workflow_run"]["head_repository_id"] != run["repository"]["id"]
-    {
-        return Err("protected baseline artifact digest or repository differs".into());
+    if let Some(detector) = &source.detector_artifact {
+        qualify(
+            detector.artifact_id,
+            &detector.archive_sha256,
+            &format!("chrono-detector-evidence-{}-{}", source.run, source.attempt),
+        )?;
     }
-    Transport::artifact_metadata(
-        &json!([{"artifacts":[artifact]}]),
-        source.run,
-        repository,
-        &name,
-        &source.commit,
-    )
+    Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]

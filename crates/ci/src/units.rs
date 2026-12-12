@@ -162,6 +162,16 @@ pub struct BaselineUnitOriginal {
     pub download_action: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected_registration: Option<ProtectedBaselineRegistration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detector_artifact: Option<BaselineDetectorArtifact>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaselineDetectorArtifact {
+    pub artifact_id: u64,
+    pub archive_sha256: String,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -565,6 +575,16 @@ pub fn validate(c: &Config) -> Result<(), String> {
                         {
                             return Err(format!(
                                 "invalid protected baseline registration for unit {unit}"
+                            ));
+                        }
+                    }
+                    if let Some(detector) = &source.detector_artifact {
+                        if detector.artifact_id == 0
+                            || detector.artifact_id == source.artifact_id
+                            || !crate::codec::is_digest(&detector.archive_sha256)
+                        {
+                            return Err(format!(
+                                "invalid protected detector artifact for unit {unit}"
                             ));
                         }
                     }

@@ -384,9 +384,42 @@ mod native {
         let logical = original["files"]["judge"]["blob"].as_str().unwrap();
         let report = json!({"candidate":BASE,"status":"warn","artifacts":{
             (logical):record(&blob,BLOB.len()),(PAIR):record(&pair_digest,pair.len())}});
-        let event = json!({"source":"push-before-after","candidate":BASE,"workflow_source_revision":BASE,
+        let mut event = json!({"source":"push-before-after","candidate":BASE,"workflow_source_revision":BASE,
             "scope":{"kind":"unit","unit":"ci"},"native_run":{"repository":repository,"run_id":4,"run_attempt":
                 if case == "archive-attempt" {2} else {1},"job":"unit_ci"}});
+        let shared = case.starts_with("archive-shared");
+        if shared {
+            config["full_contexts"]["worktree_origin"]["baseline_unit_originals"]["ci"]["detector_artifact"] =
+                json!({"artifact_id":10,"archive_sha256":digest(b"detector zip")});
+            let dir = root.join("chrono-baseline-10/native-inputs");
+            let manifest = serde_json::to_vec(&json!({"pair":PAIR,"artifacts":{
+                (PAIR):record(&pair_digest,pair.len()),
+                (logical):{"schema":"chrono-retained-blob/v1","length":BLOB.len(),"sha256":blob,
+                  "storage":format!("{DETECTOR}native-inputs/blobs/{blob}")}
+            }}))
+            .unwrap();
+            event["detection"] = json!({"repository":repository, "run_id":4,"run_attempt":1,
+                "candidate":BASE,"event":"push","event_head":BASE,
+                "input_original":{"path":format!("{DETECTOR}native-inputs/manifest.json"),"sha256":digest(&manifest)},
+                "shared_blobs":{(blob.clone()):BLOB.len()}});
+            if case == "archive-shared-run" {
+                event["detection"]["run_id"] = json!(5);
+            }
+            if case == "archive-shared-manifest" {
+                event["detection"]["input_original"]["sha256"] = json!(digest(b"other manifest"));
+            }
+            publish(&dir.join("manifest.json"), &manifest);
+            if case != "archive-shared-missing" {
+                publish(
+                    &dir.join("blobs").join(&blob),
+                    if case == "archive-shared-corrupt" {
+                        b"corrupt"
+                    } else {
+                        BLOB
+                    },
+                );
+            }
+        }
         for (name, data) in [
             ("event.json", event),
             ("check.json", report),
@@ -395,14 +428,16 @@ mod native {
             publish(&directory.join(name), &serde_json::to_vec(&data).unwrap());
         }
         publish(&directory.join(format!("blobs/{pair_digest}")), &pair);
-        publish(
-            &directory.join(format!("blobs/{blob}")),
-            if case == "archive-corrupt" {
-                b"corrupt"
-            } else {
-                BLOB
-            },
-        );
+        if !shared {
+            publish(
+                &directory.join(format!("blobs/{blob}")),
+                if case == "archive-corrupt" {
+                    b"corrupt"
+                } else {
+                    BLOB
+                },
+            );
+        }
     }
 
     fn selected_config() {
@@ -562,10 +597,24 @@ mod native {
         if case.starts_with("archive-") {
             let result = capture_unit(&root, &config, "ci", &context);
             match case {
-                "archive-good" => {
+                "archive-good" | "archive-shared-good" => {
                     result.unwrap();
                     assert_eq!(fs::read(path).unwrap(), b"unit pair");
                 }
+                "archive-shared-corrupt" => assert!(
+                    result
+                        .unwrap_err()
+                        .contains("shared detector original differs")
+                ),
+                "archive-shared-missing" => assert!(result.is_err()),
+                "archive-shared-manifest" => {
+                    assert!(result.unwrap_err().contains("detector manifest differs"))
+                }
+                "archive-shared-run" => assert!(
+                    result
+                        .unwrap_err()
+                        .contains("detector run identity differs")
+                ),
                 "archive-attempt" => assert!(result.unwrap_err().contains("event or unit differs")),
                 "archive-profile" | "archive-platform" => {
                     assert!(result.unwrap_err().contains("effective profile differs"))
@@ -971,6 +1020,11 @@ mod native {
                 let executable = env::current_exe().unwrap();
                 for case in [
                     "archive-good",
+                    "archive-shared-good",
+                    "archive-shared-corrupt",
+                    "archive-shared-missing",
+                    "archive-shared-manifest",
+                    "archive-shared-run",
                     "archive-attempt",
                     "archive-profile",
                     "archive-platform",

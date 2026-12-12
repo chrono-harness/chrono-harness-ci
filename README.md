@@ -48,6 +48,8 @@ Copier 等多个单元使用同一工具链的宿主可在 `job_gating.detector.
 
 更换归档形式的编译器时，可以采用上一份成功 push 的单元原件。在 `full_contexts.worktree_origin.baseline_unit_originals` 中以单元 ID 为键，登记基线提交 `commit`、受保护分支 `branch`、GitHub 的 `run`、`attempt`、`artifact_id`、64 位十六进制 `archive_sha256` 和以完整提交固定的 `download_action`（`actions/download-artifact`）。在托管检查配置的 `environment.inherit` 中登记 `RUNNER_TEMP`，让受管输入生产者读取官方 Action 的下载目录。原件必须仍在 GitHub 保留期内。检测器核对端点与来源，单元通过官方 Action 获取该工件，核对有效配置、同一单元的成功报告、原候选快照和各个文件的 SHA-256、长度，再用当前程序配对。此选择只适用于登记的基线提交，迁移落地后可从宿主登记移除。
 
+若原单元把共享输入交给同次 detector 上传，在该单元的来源登记中添加 `detector_artifact`，填写 `artifact_id` 和 `archive_sha256`。检测器同时核对两个归档的仓库、成功 push、提交和 attempt。单元从原事件读出共享文件和 manifest 摘要，再按单元报告核对文件字节。
+
 默认发布分支采用独立构建且没有分支保护时，可在来源中指定 `protected_registration`。其 `branch`、固定 `commit` 和仓内 `path` 指向已落地受保护分支的一份 JSON 登记。登记写入 `schema: chrono-ci-default-branch-baseline/v1`，并逐项列出原件的 `repository`、`workflow`、`unit`、`branch`、`commit`、`run`、`attempt`、`artifact_id`、`archive_sha256`。检测器从 GitHub 核对仓库默认分支、登记提交在受保护历史内，以及登记与所选原件的身份。实际默认分支 push、单元与原件仍由相同采集器核对。登记用于本次工具链迁移，原件到期或迁移完成后可一同退役。
 
 当全部已选单元与汇总使用相同平台，或 detector 提供零单元投影时，`check --collect` 调用 `chrono-inputs compose` 并保留来源清单与回执。有选中单元时从同一次父运行的已核对单元原报告取 pair 和 blob 映射。零单元时使用 detector 的原上传，同一父运行的局部重跑沿用实际生产 attempt。缺少原件、摘要不符或上传过期时汇总失败并保留证据。组合输入要求生产作业和汇总的业务环境符合相应的登记。将 `CHRONO_CI_NEEDS`、`GITHUB_JOB` 和 attempt 等作业传输信息放在 `canonical_check.inputs.inherit_environment`，凭据仍按宿主保管声明传递。引导须把固定的 `chrono-inputs` 及其当前依赖放进 PATH。当前集成使用尚未采用输入保留策略的 runner 状态路径。原字节、进程状态和传输地址位于作业上传目录。
