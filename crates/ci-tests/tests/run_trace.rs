@@ -49,6 +49,11 @@ mod native {
  "run" => {
     assert_eq!(args[1],"download");
     let root=Path::new(args.last().unwrap());
+    if args[6].starts_with("chrono-unit-") {
+        if change=="unavailable" && args[6].contains("-ui-") {return Err("offline".into());}
+        if change!="absent" {write(root,"check.json",json!({"changed":true}));}
+        return Ok(vec![]);
+    }
     let head="c".repeat(40);
     let mut reports=Vec::new();
     for unit in ["ui","db"] {
@@ -66,7 +71,7 @@ mod native {
  },
  _=>panic!("unexpected command")
  }
- }).unwrap()
+ }, |_|Ok(json!({"state":"observed"}))).unwrap()
     }
 
     #[test]
@@ -99,6 +104,20 @@ mod native {
             answer(json!({"failure_id":"absent"}), "")["status"],
             "missing"
         );
-        assert!(query("{}", |_| panic!("invalid requests must not read GitHub")).is_err());
+        assert!(
+            query(
+                "{}",
+                |_| panic!("invalid requests must not read GitHub"),
+                |_| panic!()
+            )
+            .is_err()
+        );
+        let mismatch = answer(json!({"verify_originals":true}), "unavailable");
+        assert_eq!(mismatch["units"][0]["original_gap"]["kind"], "transport");
+        assert_eq!(mismatch["units"][1]["report_bytes_equal"], false);
+        assert_eq!(mismatch["units"][0]["latest_job_attempt"], 2);
+        let missing = answer(json!({"verify_originals":true}), "absent");
+        assert_eq!(missing["status"], "missing");
+        assert!(missing["units"][0].get("report_bytes_equal").is_none());
     }
 }

@@ -2,6 +2,8 @@
 
 ## 按运行查询单元原件
 
+需要独立比对时，在请求中加入 `"verify_originals":true`。查询从各原生产尝试的归档分别取得 `check.json`，输出 `original_report_sha256` 与 `report_bytes_equal`。没有取到原件时返回 `original_gap`，已取得的汇总副本、作业与其他单元证据继续可读。单元的 `inputs.identity` 取自原报告，操作的 `process` 由 PATH 中的 `chrono-harness judge-evidence-v1` 按 `process-trace` 返回。缺失或不支持时该操作保留未知。
+
 在装有 `chrono-harness` 和已获目标仓 Actions 读取权限的 `gh` 的环境运行 `chrono-ci trace-run-v1`。标准输入是一个不超过 64 KiB 的 JSON 对象，例如
 
 ```json
