@@ -1023,6 +1023,60 @@ pub fn artifact_name(bytes: &[u8]) -> (literal: bool)
     true
 }
 
+/// GitHub's multiline output contains each collected path in first-seen order.
+struct PathOutput {
+    seen: std::collections::HashSet<String>,
+    bytes: Vec<u8>,
+}
+
+impl PathOutput {
+    fn new() -> (out: Self)
+        ensures out.seen.deep_view() == Set::<Seq<char>>::empty(),
+            vstd::std_specs::hash::hash_set_inv(&out.seen),
+            out.bytes@ == "paths<<LANDED_CHECK_PATHS\n".spec_bytes(),
+    {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice("paths<<LANDED_CHECK_PATHS\n".as_bytes());
+        Self { seen: std::collections::HashSet::new(), bytes }
+    }
+
+    fn append(&mut self, prefix: &str, path: &str)
+        requires vstd::std_specs::hash::hash_set_inv(&old(self).seen),
+        ensures vstd::std_specs::hash::hash_set_inv(&final(self).seen),
+            final(self).seen.deep_view() == old(self).seen.deep_view().insert(path@),
+            final(self).bytes@ == if old(self).seen.deep_view().contains(path@) {
+                old(self).bytes@
+            } else {
+                old(self).bytes@ + prefix.spec_bytes() + seq![47u8]
+                    + path.spec_bytes() + seq![10u8]
+            },
+    {
+        let key = path.to_owned();
+        assert(key@ == path@);
+        let ghost before = self.seen;
+        let inserted = self.seen.insert(key);
+        proof {
+            reveal(vstd::laws_eq::obeys_deep_eq);
+            vstd::std_specs::hash::lemma_hash_set_insert_ensures_if_obeys_deep_eq(&before, &self.seen, key, inserted);
+        }
+        if inserted {
+            self.bytes.extend_from_slice(prefix.as_bytes());
+            self.bytes.push(b'/');
+            self.bytes.extend_from_slice(path.as_bytes());
+            self.bytes.push(b'\n');
+            assert(self.bytes@ =~= old(self).bytes@ + prefix.spec_bytes() + seq![47u8]
+                + path.spec_bytes() + seq![10u8]);
+        }
+    }
+
+    fn finish(mut self) -> (record: Vec<u8>)
+        ensures record@ == self.bytes@ + "LANDED_CHECK_PATHS\n".spec_bytes(),
+    {
+        self.bytes.extend_from_slice("LANDED_CHECK_PATHS\n".as_bytes());
+        self.bytes
+    }
+}
+
 pub fn confirms_range(base: bool, candidate: bool, request: bool, judge: bool,
     publication: bool, no_failure: bool, joined: bool, passed: bool) -> (ok: bool)
     ensures ok == (base && candidate && request && judge && publication && no_failure && joined && passed),
@@ -2355,16 +2409,13 @@ mod native {
             .create(true)
             .open(target)
             .map_err(|e| ReportError::file(target, e).at(ReportSite::OutputOpen))?;
-        let mut record = String::from("paths<<LANDED_CHECK_PATHS\n");
-        let mut seen = HashSet::new();
+        let mut record = PathOutput::new();
         for path in paths {
-            if seen.insert(path.clone()) {
-                record.push_str(&format!("{prefix}/{}\n", path.display()));
-            }
+            // Report paths are canonical UTF-8 names by the time they reach publication.
+            record.append(prefix, &path.to_string_lossy());
         }
-        record.push_str("LANDED_CHECK_PATHS\n");
         output
-            .write_all(record.as_bytes())
+            .write_all(&record.finish())
             .map_err(|e| ReportError::file(target, e))
     }
 
