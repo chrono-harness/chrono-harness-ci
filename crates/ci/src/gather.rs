@@ -488,15 +488,17 @@ struct PullOriginReceipt {
     run: u64,
     attempt: u64,
     origin: crate::full::WorktreeOrigin,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    source_updates: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admission_range: Option<crate::full::AdmissionRange>,
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Transport<'_> {
-    fn shared_history(&mut self, repo: &str, ancestor: &str, head: &str) -> Result<(), String> {
+    fn ancestry(&mut self, repo: &str, ancestor: &str, head: &str) -> Result<bool, String> {
         if ancestor == head {
-            return Ok(());
+            return Ok(true);
         }
         let endpoint = format!("repos/{repo}/compare/{ancestor}...{head}?per_page=1");
         let raw = self.run(&[
@@ -506,12 +508,27 @@ impl Transport<'_> {
             "{base:.base_commit.sha,merge_base:.merge_base_commit.sha,status}".into(),
         ])?;
         let result = crate::codec::json(&raw)?;
-        if !crate::verified_literals::worktree_ancestor(
+        if crate::verified_literals::worktree_ancestor(
             ancestor,
             result["base"].as_str(),
             result["merge_base"].as_str(),
             result["status"].as_str(),
         ) {
+            return Ok(true);
+        }
+        if result["base"] == ancestor
+            && result["merge_base"]
+                .as_str()
+                .is_some_and(|oid| full_oid(oid) && oid != ancestor)
+            && matches!(result["status"].as_str(), Some("behind" | "diverged"))
+        {
+            return Ok(false);
+        }
+        Err("invalid native Git history comparison".into())
+    }
+
+    fn shared_history(&mut self, repo: &str, ancestor: &str, head: &str) -> Result<(), String> {
+        if !self.ancestry(repo, ancestor, head)? {
             return Err("worktree origin is outside the native Git history".into());
         }
         Ok(())
@@ -1367,100 +1384,144 @@ fn observe_worktree(
         .filter(|s| !s.is_empty())
         .ok_or("native attempt start time missing")?
         .to_owned();
-    let (origin, head, receipt, pull_admission) = match detection.event.as_str() {
-        "pull_request" => {
-            let pr = &payload["pull_request"];
-            let selected = c
-                .full_contexts
-                .as_ref()
-                .and_then(|ctx| ctx.worktree_origin.as_ref())
-                .and_then(|input| input.source);
-            let origin = match selected {
-                Some(units::BranchSource::GithubBranchPublication) => {
-                    crate::full::github_pull_publication(repo, pr, &metadata, |args| {
-                        access.run(args)
-                    })?
+    let (origin, head, mut receipt, pull_admission, retained_updates) =
+        match detection.event.as_str() {
+            "pull_request" => {
+                let pr = &payload["pull_request"];
+                let selected = c
+                    .full_contexts
+                    .as_ref()
+                    .and_then(|ctx| ctx.worktree_origin.as_ref())
+                    .and_then(|input| input.source);
+                let origin = match selected {
+                    Some(units::BranchSource::GithubBranchPublication) => {
+                        crate::full::github_pull_publication(repo, pr, &metadata, |args| {
+                            access.run(args)
+                        })?
+                    }
+                    None => crate::full::WorktreeOrigin::from_pull_request(
+                        pr["body"].as_str().ok_or("missing pull request body")?,
+                    )?,
+                };
+                if pr["head"]["ref"].as_str() != Some(origin.branch_ref.as_str())
+                    || pr["head"]["sha"] != detection.event_head
+                {
+                    return Err("portable origin disagrees with the pull request source".into());
                 }
-                None => crate::full::WorktreeOrigin::from_pull_request(
-                    pr["body"].as_str().ok_or("missing pull request body")?,
-                )?,
-            };
-            if pr["head"]["ref"].as_str() != Some(origin.branch_ref.as_str())
-                || pr["head"]["sha"] != detection.event_head
-            {
-                return Err("portable origin disagrees with the pull request source".into());
+                let receipt = PullOriginReceipt {
+                    pull_number: pr["number"]
+                        .as_u64()
+                        .filter(|n| *n > 0)
+                        .ok_or("missing original pull request number")?,
+                    repository: repo.clone(),
+                    target_ref: pr["base"]["ref"]
+                        .as_str()
+                        .ok_or("missing PR target")?
+                        .into(),
+                    head: detection.event_head.clone(),
+                    run,
+                    attempt,
+                    origin: origin.clone(),
+                    source_updates: Vec::new(),
+                    admission_range: Some(crate::full::AdmissionRange {
+                        base: base.to_owned(),
+                        candidate: detection.candidate.clone(),
+                        observed_at: observed_at.clone(),
+                    }),
+                };
+                (
+                    origin,
+                    detection.event_head.clone(),
+                    Some(receipt),
+                    None,
+                    Vec::new(),
+                )
             }
-            let receipt = PullOriginReceipt {
-                pull_number: pr["number"]
-                    .as_u64()
-                    .filter(|n| *n > 0)
-                    .ok_or("missing original pull request number")?,
-                repository: repo.clone(),
-                target_ref: pr["base"]["ref"]
+            "push" => {
+                let target = payload["ref"]
                     .as_str()
-                    .ok_or("missing PR target")?
-                    .into(),
-                head: detection.event_head.clone(),
-                run,
-                attempt,
-                origin: origin.clone(),
-                admission_range: Some(crate::full::AdmissionRange {
-                    base: base.to_owned(),
-                    candidate: detection.candidate.clone(),
-                    observed_at: observed_at.clone(),
-                }),
-            };
-            (origin, detection.event_head.clone(), Some(receipt), None)
-        }
-        "push" => {
-            let target = payload["ref"]
-                .as_str()
-                .and_then(|s| s.strip_prefix("refs/heads/"))
-                .ok_or("missing landed target branch")?;
-            let parents = facts.parents(&detection.candidate)?;
-            let (head, pull) = crate::full::landed_worktree_head(
-                &parents,
-                base,
-                &detection.candidate,
-                repo,
-                target,
-                |endpoint| access.api(endpoint, true),
-            )?;
-            let receipt = access.merged_origin(
-                repo,
-                c,
-                target,
+                    .and_then(|s| s.strip_prefix("refs/heads/"))
+                    .ok_or("missing landed target branch")?;
+                let parents = facts.parents(&detection.candidate)?;
+                let (head, pull) = crate::full::landed_worktree_head(
+                    &parents,
+                    base,
+                    &detection.candidate,
+                    repo,
+                    target,
+                    |endpoint| access.api(endpoint, true),
+                )?;
+                let receipt = access.merged_origin(
+                    repo,
+                    c,
+                    target,
+                    &head,
+                    pull,
+                    &detection.candidate,
+                    &c.gather.download_directory,
+                )?;
+                let admission = if let Some(range) = receipt.admission_range {
+                    if !crate::verified_literals::valid_admission_range(
+                        &range.base,
+                        &range.candidate,
+                        &range.observed_at,
+                    ) {
+                        return Err("invalid original PR detector admission range".into());
+                    }
+                    access.shared_history(repo, &receipt.origin.fork_point, &range.base)?;
+                    access.shared_history(repo, &range.base, base)?;
+                    Some(crate::full::PullAdmission {
+                        range,
+                        pull_number: receipt.pull_number,
+                        head: receipt.head,
+                        target_ref: receipt.target_ref,
+                        run: receipt.run,
+                        attempt: receipt.attempt,
+                    })
+                } else {
+                    None
+                };
+                (
+                    receipt.origin,
+                    head,
+                    None,
+                    admission,
+                    receipt.source_updates,
+                )
+            }
+            _ => return Err("unsupported event for automatic worktree origin".into()),
+        };
+    if !access.ancestry(repo, &origin.source_head, &head)? {
+        let birth = origin
+            .publication
+            .as_ref()
+            .ok_or("worktree origin is outside the native Git history")?;
+        if let Some(receipt) = &mut receipt {
+            let mut args = crate::full::activity(&birth.repository, &birth.source_ref, None);
+            args.extend([
+                "-f".into(),
+                "per_page=100".into(),
+                "--paginate".into(),
+                "--slurp".into(),
+            ]);
+            let pages = crate::codec::json(&access.run(&args)?)?;
+            receipt.source_updates =
+                crate::full::rewritten_publication(birth, &head, &observed_at, &pages)?;
+        } else {
+            let admission = pull_admission
+                .as_ref()
+                .ok_or("missing original rewritten PR admission")?;
+            // The successful original detector retained these exact update identities. The source
+            // branch may have been deleted on merge, so replay them against that PR observation.
+            crate::full::rewritten_publication(
+                birth,
                 &head,
-                pull,
-                &detection.candidate,
-                &c.gather.download_directory,
+                &admission.range.observed_at,
+                &json!([retained_updates]),
             )?;
-            let admission = if let Some(range) = receipt.admission_range {
-                if !crate::verified_literals::valid_admission_range(
-                    &range.base,
-                    &range.candidate,
-                    &range.observed_at,
-                ) {
-                    return Err("invalid original PR detector admission range".into());
-                }
-                access.shared_history(repo, &receipt.origin.fork_point, &range.base)?;
-                access.shared_history(repo, &range.base, base)?;
-                Some(crate::full::PullAdmission {
-                    range,
-                    pull_number: receipt.pull_number,
-                    head: receipt.head,
-                    target_ref: receipt.target_ref,
-                    run: receipt.run,
-                    attempt: receipt.attempt,
-                })
-            } else {
-                None
-            };
-            (receipt.origin, head, None, admission)
         }
-        _ => return Err("unsupported event for automatic worktree origin".into()),
-    };
-    access.shared_history(repo, &origin.source_head, &head)?;
+        access.shared_history(repo, &origin.fork_point, &head)?;
+    }
     access.shared_history(repo, &origin.fork_point, &origin.source_head)?;
     access.shared_history(repo, &origin.fork_point, base)?;
     if let Some(receipt) = receipt {

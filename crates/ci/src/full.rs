@@ -623,6 +623,64 @@ pub struct GithubBranchPublication {
     pub target_commit: String,
 }
 
+/// Return the native source updates from creation through the fixed PR head. Pages and rows
+/// follow GitHub's descending order. Updates strictly after this observation are irrelevant.
+#[cfg(not(verus_keep_ghost))]
+pub fn rewritten_publication(
+    birth: &GithubBranchPublication,
+    head: &str,
+    observed: &str,
+    pages: &Value,
+) -> Result<Vec<Value>, String> {
+    let mut updates = Vec::new();
+    let mut expected = head;
+    let mut previous = None;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut forced = false;
+    for page in pages.as_array().ok_or("invalid branch activity pages")? {
+        for row in page.as_array().ok_or("invalid branch activity page")? {
+            let time = activity_time(row, &birth.source_ref)?;
+            if previous.is_some_and(|newer| time > newer) {
+                return Err("source activity is not in descending time order".into());
+            }
+            previous = Some(time);
+            if time > observed {
+                continue;
+            }
+            let id = row["id"].as_u64().unwrap();
+            if !ids.insert(id) || row["after"].as_str() != Some(expected) {
+                return Err("source activity chain is ambiguous or discontinuous".into());
+            }
+            updates.push(json!({"id":id,"ref":row["ref"],"timestamp":time,
+                "activity_type":row["activity_type"],"before":row["before"],"after":row["after"]}));
+            if id == birth.publication_activity {
+                if forced
+                    && time == birth.published_at
+                    && row["activity_type"] == "branch_creation"
+                    && row["before"] == "0000000000000000000000000000000000000000"
+                    && expected == birth.first_remote_commit
+                {
+                    return Ok(updates);
+                }
+                return Err("source activity does not end at its recorded creation".into());
+            }
+            if !matches!(
+                row["activity_type"].as_str(),
+                Some("force_push" | "push" | "pr_merge" | "merge_queue_merge")
+            ) || time < birth.published_at
+            {
+                return Err("invalid source update in published branch history".into());
+            }
+            forced |= row["activity_type"] == "force_push";
+            expected = row["before"]
+                .as_str()
+                .filter(|oid| full_oid(oid))
+                .ok_or("missing source update before commit")?;
+        }
+    }
+    Err("source activity does not reach its recorded creation".into())
+}
+
 /// Resolve an ordinary PR from its native run and the repository activity API.
 /// The command callback is the registered transport, including its output and time budgets.
 #[cfg(not(verus_keep_ghost))]
