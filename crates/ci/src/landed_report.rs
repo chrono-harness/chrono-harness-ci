@@ -370,6 +370,45 @@ fn config_encoding(bytes: &[u8]) -> (encoding: (JsonEncoding, usize))
     (JsonEncoding::Utf8, 0)
 }
 
+spec fn wide_failure(bytes: Seq<u8>, start: int, utf32: bool, little: bool) -> Option<(int, int, bool)>
+    recommends 0 <= start <= bytes.len()
+    decreases bytes.len() - start,
+{
+    let width: int = if utf32 { 4 } else { 2 };
+    if start >= bytes.len() { None }
+    else if bytes.len() - start < width { Some((start, bytes.len() as int, false)) }
+    else if utf32 && (if little { bytes[start + 3] != 0 || bytes[start + 2] > 16 }
+        else { bytes[start] != 0 || bytes[start + 1] > 16 }) { Some((start, start + width, true)) }
+    else { wide_failure(bytes, start + width, utf32, little) }
+}
+
+/// Python's surrogatepass accepts unpaired surrogate code units during decoding.
+/// A partial code unit or a UTF-32 value above U+10FFFF is still an error.
+fn wide_decode_error(bytes: &[u8], start: usize, utf32: bool, little: bool)
+    -> (error: Option<(usize, usize, bool)>)
+    requires start <= bytes.len(),
+    ensures match error {
+        None => wide_failure(bytes@, start as int, utf32, little).is_none(),
+        Some((first, end, range)) =>  start <= first < end <= bytes.len()
+            && wide_failure(bytes@, start as int, utf32, little) == Some((first as int, end as int, range)),
+    }
+{
+    let width: usize = if utf32 { 4 } else { 2 };
+    let mut i = start;
+    while i < bytes.len()
+        invariant start <= i <= bytes.len(), width == (if utf32 { 4usize } else { 2usize }),
+            wide_failure(bytes@, start as int, utf32, little) == wide_failure(bytes@, i as int, utf32, little),
+        decreases bytes.len() - i,
+    {
+        proof { reveal(wide_failure); }
+        if bytes.len() - i < width { return Some((i, bytes.len(), false)); }
+        if utf32 && (if little { bytes[i + 3] != 0 || bytes[i + 2] > 16 }
+            else { bytes[i] != 0 || bytes[i + 1] > 16 }) { return Some((i, i + width, true)); }
+        i += width;
+    }
+    None
+}
+
 spec fn close_byte(object: bool) -> u8 { if object { 125 } else { 93 } }
 
 fn closing(object: bool) -> (b: u8)
@@ -903,6 +942,7 @@ mod native {
         Unknown,
         ConfigOpen(bool),
         ConfigJson(bool, Option<String>),
+        ConfigDecode(bool, Option<&'static str>),
         ProfileKey(bool),
         Retained(RetainedPhase, OriginalUse),
         InlineSchema,
@@ -1125,9 +1165,42 @@ mod native {
                 ..ReportError::file(relative, error)
             }
         })?;
+        let utf8_signature = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
         let decoded = config_text(&bytes);
+        if decoded.is_none() {
+            let (encoding, prefix) = config_encoding(&bytes);
+            let (name, utf32, little) = match encoding {
+                JsonEncoding::Utf16Le => ("utf-16-le", false, true),
+                JsonEncoding::Utf16Be => ("utf-16-be", false, false),
+                JsonEncoding::Utf32Le => ("utf-32-le", true, true),
+                JsonEncoding::Utf32Be => ("utf-32-be", true, false),
+                JsonEncoding::Utf8 => unreachable!("UTF-8 bytes are borrowed before parsing"),
+            };
+            if let Some((first, end, range)) = wide_decode_error(&bytes, prefix, utf32, little) {
+                let reason = if range {
+                    "code point not in range(0x110000)"
+                } else {
+                    "truncated data"
+                };
+                let diagnostic = unicode_decode_error(&bytes, name, first, end, reason);
+                return Err(ReportError {
+                    native: diagnostic.clone(),
+                    python: diagnostic,
+                    site: ReportSite::ConfigDecode(
+                        relative == Path::new(HOST_CONFIG),
+                        (prefix == 0).then_some(name),
+                    ),
+                });
+            }
+        }
         let bytes = decoded.as_deref().unwrap_or(&bytes);
         let parsed = parse_json_contents(bytes, max_digits).map_err(|e| {
+            if e.python.starts_with("UnicodeDecodeError: ") {
+                return e.at(ReportSite::ConfigDecode(
+                    relative == Path::new(HOST_CONFIG),
+                    utf8_signature.then_some("utf-8-sig"),
+                ));
+            }
             let modern = trailing_comma_diagnostic(bytes, &e.python);
             e.at(ReportSite::ConfigJson(
                 relative == Path::new(HOST_CONFIG),
@@ -1259,11 +1332,6 @@ mod native {
     fn invalid_utf8(bytes: &[u8], error: std::str::Utf8Error) -> String {
         let first = error.valid_up_to();
         let last = first + error.error_len().unwrap_or(bytes.len() - first) - 1;
-        let where_ = if first == last {
-            format!("byte 0x{:02x} in position {first}", bytes[first])
-        } else {
-            format!("bytes in position {first}-{last}")
-        };
         let reason = if error.error_len().is_none() {
             "unexpected end of data"
         } else if (0xc2..=0xf4).contains(&bytes[first]) {
@@ -1271,7 +1339,22 @@ mod native {
         } else {
             "invalid start byte"
         };
-        format!("UnicodeDecodeError: 'utf-8' codec can't decode {where_}: {reason}")
+        unicode_decode_error(bytes, "utf-8", first, last + 1, reason)
+    }
+
+    fn unicode_decode_error(
+        bytes: &[u8],
+        encoding: &str,
+        first: usize,
+        end: usize,
+        reason: &str,
+    ) -> String {
+        let where_ = if end - first == 1 {
+            format!("byte 0x{:02x} in position {first}", bytes[first])
+        } else {
+            format!("bytes in position {first}-{}", end - 1)
+        };
+        format!("UnicodeDecodeError: '{encoding}' codec can't decode {where_}: {reason}")
     }
 
     fn signal_name(number: i32) -> Option<&'static str> {
@@ -2549,6 +2632,18 @@ mod native {
         }
 
         fn json_frames(&self, out: &mut String, diagnostic: &str) -> Option<()> {
+            if diagnostic.starts_with("UnicodeDecodeError: ") {
+                let decode = "s.decode(detect_encoding(s), 'surrogatepass')";
+                let marker = if self.minor >= 13 { "" } else { decode };
+                return self.std_frame(
+                    out,
+                    "json/__init__.py",
+                    "loads",
+                    "s = s.decode(detect_encoding(s),",
+                    marker,
+                    false,
+                );
+            }
             let reason = if diagnostic.starts_with("ValueError: Exceeds the limit (") {
                 diagnostic
             } else {
@@ -2659,13 +2754,35 @@ mod native {
                         }
                         None
                     }
-                    ConfigOpen(host) | ConfigJson(host, _) => {
-                        let is_json = matches!(error.site, ConfigJson(..));
+                    ConfigOpen(host) | ConfigJson(host, _) | ConfigDecode(host, _) => {
+                        let is_json = !matches!(error.site, ConfigOpen(..));
                         if self
                             .config_frames(&mut out, host, is_json, diagnostic)
                             .is_none()
                         {
                             return error.python.clone();
+                        }
+                        if let ConfigDecode(_, Some(codec)) = error.site {
+                            let module = codec.replace('-', "_");
+                            let (statement, function) = if codec == "utf-8-sig" {
+                                ("(output, consumed) = codecs.", "utf_8")
+                            } else {
+                                ("return codecs.", module.as_str())
+                            };
+                            let call = format!("codecs.{function}_decode(input, errors, True)");
+                            if self
+                                .std_frame(
+                                    &mut out,
+                                    &format!("encodings/{module}.py"),
+                                    "decode",
+                                    statement,
+                                    &call,
+                                    false,
+                                )
+                                .is_none()
+                            {
+                                return error.python.clone();
+                            }
                         }
                         None
                     }
@@ -2713,6 +2830,11 @@ mod native {
                 out.push_str(&self.styled("35", message));
             } else {
                 out.push_str(diagnostic);
+            }
+            if let ConfigDecode(_, Some(codec)) = error.site {
+                if self.minor >= 11 {
+                    out.push_str(&format!("\ndecoding with '{codec}' codec failed"));
+                }
             }
             out
         }

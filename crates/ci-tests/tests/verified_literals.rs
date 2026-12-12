@@ -3250,6 +3250,26 @@ fn python_landing_command_reports_original_argument_file_and_document_errors() {
         python_command(root, &args),
         Err("json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)".into())
     );
+    for (bytes, expected) in [
+        (
+            &[0xff, 0xfe, 0x7b, 0, 0xff][..],
+            "'utf-16-le' codec can't decode byte 0xff in position 4: truncated data",
+        ),
+        (
+            &[0, 0, 0xfe, 0xff, 0, 0, 0, 0x7b, 0xaa, 0xbb][..],
+            "'utf-32-be' codec can't decode bytes in position 8-9: truncated data",
+        ),
+        (
+            &[0x7b, 0, 0, 0, 0xff, 0, 0, 1, 0xff][..],
+            "'utf-32-le' codec can't decode bytes in position 4-7: code point not in range(0x110000)",
+        ),
+    ] {
+        std::fs::write(root.join(host), bytes).unwrap();
+        assert_eq!(
+            python_command(root, &args),
+            Err(format!("UnicodeDecodeError: {expected}"))
+        );
+    }
     let doc = r#"{"中🌱": 1}"#;
     for little in [true, false] {
         let utf16: Vec<_> = doc
