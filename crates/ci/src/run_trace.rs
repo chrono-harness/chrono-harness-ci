@@ -34,6 +34,8 @@ mod native {
         unit: Option<String>,
         job_id: Option<u64>,
         failure_id: Option<String>,
+        #[serde(default)]
+        verify_originals: bool,
     }
 
     type Fault = (&'static str, String);
@@ -80,7 +82,40 @@ mod native {
         crate::codec::json(&bytes).map_err(|e| conflict(&format!("{path}: {e}")))
     }
 
-    fn locate(request: &Request, read: &mut ReadGh<'_>, output: &mut Value) -> Result<()> {
+    type Process<'a> = dyn FnMut(&Value) -> std::result::Result<Value, String> + 'a;
+
+    fn producer_digest(read: &mut ReadGh<'_>, repo: &str, run: u64, name: &str) -> Result<String> {
+        let dir = tempfile::tempdir().map_err(|e| ("transport", e.to_string()))?;
+        read(&[
+            "run".into(),
+            "download".into(),
+            run.to_string(),
+            "--repo".into(),
+            repo.into(),
+            "--name".into(),
+            name.into(),
+            "--dir".into(),
+            dir.path()
+                .to_str()
+                .ok_or_else(|| conflict("non-UTF8 temporary directory"))?
+                .into(),
+        ])
+        .map_err(|e| ("transport", e))?;
+        let path = files::no_symlink_parents(dir.path(), "check.json").map_err(|e| conflict(&e))?;
+        if !path.is_file() {
+            return Err(missing("producer check.json"));
+        }
+        files::file_identity(&path)
+            .map(|(sha, _)| sha)
+            .map_err(|e| ("transport", e))
+    }
+
+    fn locate(
+        request: &Request,
+        read: &mut ReadGh<'_>,
+        project: &mut Process<'_>,
+        output: &mut Value,
+    ) -> Result<()> {
         let (repo, run, attempt) = (&request.repository, request.run_id, request.attempt);
         let name = format!("chrono-collection-{run}-{attempt}");
         let listing = api(
@@ -235,7 +270,7 @@ mod native {
             if identity.get("artifact").is_some_and(|s| *s != original) {
                 return Err(conflict("unit artifact"));
             }
-            let artifact = artifact(&artifacts, &original, run)?;
+            let artifact = artifact(&artifacts, &original, run);
             let mut rows = reports
                 .iter()
                 .enumerate()
@@ -272,7 +307,13 @@ mod native {
                 {
                     matched = true
                 }
-                operations.push(json!({"operation":op["operation"],"status":op["status"],"error":op["error"],"receipt":op["receipt"]["digest"],"plan":op["receipt"]["plan"],"source":format!("{path}#/tests/executed/{i}")}));
+                let process = if op["receipt"]["process"].is_null() {
+                    json!({"state":"unknown","gap":"missing"})
+                } else {
+                    project(&op["receipt"]["process"])
+                        .unwrap_or_else(|e| json!({"state":"unknown","gap":e}))
+                };
+                operations.push(json!({"operation":op["operation"],"status":op["status"],"error":op["error"],"receipt":op["receipt"]["digest"],"plan":op["receipt"]["plan"],"process":process,"source":format!("{path}#/tests/executed/{i}")}));
             }
             let mut admission = Value::Null;
             if let Some(used) = completion["reports"].as_array() {
@@ -294,13 +335,43 @@ mod native {
             item["attempt"] = json!(producer);
             item["latest_job_attempt"] = json!(latest);
             item["artifact"] = json!(original);
-            item["artifact_id"] = artifact["id"].clone();
+            if let Ok(artifact) = &artifact {
+                item["artifact_id"] = artifact["id"].clone();
+            }
+            let original_result = artifact.and_then(|_| {
+                if request.verify_originals {
+                    producer_digest(read, repo, run, &original).map(Some)
+                } else {
+                    Ok(None)
+                }
+            });
+            let issue = match original_result {
+                Ok(Some(actual)) => {
+                    item["original_report_sha256"] = json!(actual);
+                    item["report_bytes_equal"] = json!(actual == hash);
+                    (actual != hash).then(|| conflict("producer check.json digest"))
+                }
+                Ok(None) => None,
+                Err(reason) => Some(reason),
+            };
+            if let Some((status, detail)) = issue {
+                let diagnostic =
+                    json!({"kind":status,"detail":detail,"unit":unit,"artifact":original});
+                item["original_gap"] = diagnostic.clone();
+                output["diagnostics"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(diagnostic);
+                if output["status"] == "resolved" || status == "conflict" {
+                    output["status"] = json!(status);
+                }
+            }
             item["report_sha256"] = json!(hash);
             item["report"] = json!(path);
             item["gather"] = json!(format!("gather.json#/result/units/{index}"));
             item["manifest"] = json!(format!("{leaf}#/reports/{report_index}"));
             item["status"] = report["status"].clone();
-            item["inputs"] = json!({"request_digest":report["request_digest"],"source":format!("{path}#/effective_inputs")});
+            item["inputs"] = json!({"identity":report["effective_inputs"]["identity"],"request_digest":report["request_digest"],"source":format!("{path}#/effective_inputs")});
             item["operations"] = json!(operations);
             item["admission"] = admission;
             output["units"].as_array_mut().unwrap().push(item);
@@ -319,6 +390,7 @@ mod native {
     pub fn query(
         input: &str,
         mut read: impl FnMut(&[String]) -> std::result::Result<Vec<u8>, String>,
+        mut project: impl FnMut(&Value) -> std::result::Result<Value, String>,
     ) -> std::result::Result<Value, String> {
         let req: Request = serde_json::from_str(input).map_err(|e| e.to_string())?;
         let segment = |s: &str| units::valid_id(s) && !matches!(s, "." | "..");
@@ -335,11 +407,55 @@ mod native {
             return Err("invalid run identity".into());
         }
         let mut out = json!({"schema":"chrono-ci-trace/v1","repository":req.repository,"run_id":req.run_id,"attempt":req.attempt,"status":"resolved","collection":null,"manifest":null,"units":[],"judgment":null,"diagnostics":[]});
-        if let Err((status, detail)) = locate(&req, &mut read, &mut out) {
+        if let Err((status, detail)) = locate(&req, &mut read, &mut project, &mut out) {
             out["status"] = json!(status);
-            out["diagnostics"] = json!([{"kind":status,"detail":detail}]);
+            out["diagnostics"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"kind":status,"detail":detail}));
         }
         Ok(out)
+    }
+
+    fn process_trace(process: &Value) -> std::result::Result<Value, String> {
+        let root = Path::new(".");
+        let runner = observed::installed(root)?;
+        let executable = files::resolve_program(root, "chrono-harness", None)?;
+        let (digest, _) = files::file_identity(&executable)?;
+        let mut input = serde_json::to_vec(&json!({"operation":"process-trace","process":process}))
+            .map_err(|e| e.to_string())?;
+        input.push(b'\n');
+        let spec = observed::CommandSpec {
+            program: executable
+                .to_str()
+                .ok_or("non-UTF8 runner path")?
+                .to_owned(),
+            args: vec!["judge-evidence-v1".into()],
+            env: std::env::vars().collect(),
+            timeout_seconds: 60,
+            output_limit_bytes: 65536,
+        };
+        let result = observed::run(
+            root,
+            &runner,
+            &spec,
+            &input,
+            &digest,
+            Duration::from_secs(60),
+        )?;
+        if let Some(reason) = result.capture_error() {
+            return Err(reason.into());
+        }
+        if result.exit_code != 0 {
+            return Err(format!("judge-evidence-v1 exited {}", result.exit_code));
+        }
+        let value: Value =
+            serde_json::from_slice(&result.stdout_bytes).map_err(|e| e.to_string())?;
+        value
+            .get("Ok")
+            .filter(|v| v.is_object())
+            .cloned()
+            .ok_or_else(|| "runner rejected process-trace".to_owned())
     }
 
     pub(crate) fn dispatch() -> std::result::Result<String, String> {
@@ -353,33 +469,38 @@ mod native {
         }
         let root = Path::new(".");
         let mut program = None;
-        query(&input, |args| {
-            if program.is_none() {
-                let executable = files::resolve_program(root, "gh", None)?;
-                let (digest, _) = files::file_identity(&executable)?;
-                program = Some((executable, digest, observed::installed(root)?));
-            }
-            let (exe, digest, runner) = program.as_ref().unwrap();
-            let spec = observed::CommandSpec {
-                program: exe.to_str().ok_or("non-UTF8 gh path")?.to_string(),
-                args: args.to_vec(),
-                env: std::env::vars().collect(),
-                timeout_seconds: 300,
-                output_limit_bytes: 16 * 1024 * 1024,
-            };
-            let result = observed::run(root, runner, &spec, &[], digest, Duration::from_secs(300))?;
-            if let Some(reason) = result.capture_error() {
-                return Err(reason.into());
-            }
-            if result.exit_code != 0 {
-                return Err(format!(
-                    "gh exited {}: {}",
-                    result.exit_code,
-                    String::from_utf8_lossy(&result.stderr_bytes)
-                ));
-            }
-            Ok(result.stdout_bytes)
-        })
+        query(
+            &input,
+            |args| {
+                if program.is_none() {
+                    let executable = files::resolve_program(root, "gh", None)?;
+                    let (digest, _) = files::file_identity(&executable)?;
+                    program = Some((executable, digest, observed::installed(root)?));
+                }
+                let (exe, digest, runner) = program.as_ref().unwrap();
+                let spec = observed::CommandSpec {
+                    program: exe.to_str().ok_or("non-UTF8 gh path")?.to_string(),
+                    args: args.to_vec(),
+                    env: std::env::vars().collect(),
+                    timeout_seconds: 300,
+                    output_limit_bytes: 16 * 1024 * 1024,
+                };
+                let result =
+                    observed::run(root, runner, &spec, &[], digest, Duration::from_secs(300))?;
+                if let Some(reason) = result.capture_error() {
+                    return Err(reason.into());
+                }
+                if result.exit_code != 0 {
+                    return Err(format!(
+                        "gh exited {}: {}",
+                        result.exit_code,
+                        String::from_utf8_lossy(&result.stderr_bytes)
+                    ));
+                }
+                Ok(result.stdout_bytes)
+            },
+            process_trace,
+        )
         .map(|v| v.to_string())
     }
 }
