@@ -3250,6 +3250,30 @@ fn python_landing_command_reports_original_argument_file_and_document_errors() {
         python_command(root, &args),
         Err("json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)".into())
     );
+    for (document, diagnostic) in [
+        (
+            format!("{}0{}", "[".repeat(130), "]".repeat(130)),
+            "TypeError: list indices must be integers or slices, not str",
+        ),
+        (
+            "9".repeat(401),
+            "TypeError: 'int' object is not subscriptable",
+        ),
+        (r#"{"x":NaN}"#.into(), "KeyError: 'canonical_check'"),
+        (r#"{"x":"\ud800"}"#.into(), "KeyError: 'canonical_check'"),
+        (
+            r#"{"x":{"canonical_check":[]},"y":[NaN]}"#.into(),
+            "KeyError: 'canonical_check'",
+        ),
+        (
+            r#"{"canonical_check":false,"x":"\ud800","canonical\u005fcheck":{"x":Infinity}}"#
+                .into(),
+            "KeyError: 'profile'",
+        ),
+    ] {
+        std::fs::write(root.join(host), document).unwrap();
+        assert_eq!(python_command(root, &args), Err(diagnostic.into()));
+    }
     for (invalid, diagnostic) in [
         (
             "[\"é\\q\"]",
