@@ -2888,6 +2888,36 @@ fn publication_transport_checks_native_identity_and_cursor_boundaries() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn traceback_marker_prefix_tracks_byte_offsets_and_python_style() {
+    use chrono_ci::landed_report::traceback_marker_prefix;
+
+    for (expression, prefix_without_calls, prefix_with_calls) in [
+        ("", "", ""),
+        ("f", "", ""),
+        ("f(x) ", "", ""),
+        ("f(x)", "", "f"),
+        ("λ(x)(nested(y))", "", "λ(x)"),
+        ("f((x))", "", "f"),
+        ("f(x))", "", ""),
+        ("(x)", "", ""),
+        ("a[λ][中]", "a[λ]", "a[λ]"),
+        ("map[a[i]]", "map[a", "map[a"),
+        ("λ()", "", "λ"),
+        ("f(x)]", "", ""),
+    ] {
+        for (calls, expected) in [(false, prefix_without_calls), (true, prefix_with_calls)] {
+            let end = traceback_marker_prefix(expression.as_bytes(), calls);
+            assert_eq!(
+                &expression[..end],
+                expected,
+                "{expression:?}, calls={calls}"
+            );
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn json_number_end_matches_the_original_diagnostic_pattern() {
     use chrono_ci::landed_report::scan_json_number;
     let previous =
