@@ -28,7 +28,7 @@
 
 本仓的检测器、原生验证单元和汇总共用 [.chrono-harness/ci/fixed-components/action.yml](ci/fixed-components/action.yml) 和 [安装脚本](ci/install.sh)。复合 Action 按提交固定可用的组件安装器，脚本从本仓的 mise 配方安装其余检查工具。两种安装均校验平台发行摘要。
 
-在本地工作树通过 `mise exec -- ./check.sh` 后，运行 `mise exec -- chrono-ci worktree-origin --context .chrono-harness/state/local/context.json`，把输出放在 PR 正文第一行。后续更新分支时使用当前提交对应的记录。托管作业使用该记录核对分支、起点和本次 PR 的 head。
+在本地工作树通过 `mise exec -- ./check.sh` 后，推送分支并在 PR 正文写明改动与验证结果。本仓在 [CI 登记](ci/units.json) 的 `full_contexts.worktree_origin.source` 中选择了 `github-branch-publication`。托管作业从 GitHub 分支活动核对来源与首次发布的提交，正文出现本地 `chrono-ci-worktree-origin` 记录会使检测失败。
 
 
 ## GitHub Actions 已选作业的检出
