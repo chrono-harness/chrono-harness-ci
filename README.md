@@ -1,5 +1,17 @@
 # chrono-harness-ci
 
+## 按运行查询单元原件
+
+在装有 `chrono-harness` 和已获目标仓 Actions 读取权限的 `gh` 的环境运行 `chrono-ci trace-run-v1`。标准输入是一个不超过 64 KiB 的 JSON 对象，例如
+
+```json
+{"repository":"chrono-harness/chrono-harness-example","run_id":48983451344,"attempt":2,"unit":"harness"}
+```
+
+`attempt` 指汇总尝试。可选的 `unit`、`job_id` 指单元及收集记录中的作业 ID，`failure_id` 指汇总 finding 的 code 或 id，或失败操作名。查询按需下载现有汇总包到临时目录，只读 GitHub 原件，结束后释放目录。旧收集清单缺少最新尝试时按作业原 ID 读取。每次调用 gh 的时限为 300 秒，输出限制为 16 MiB，下载包另占临时磁盘。
+
+合法请求在标准输出返回 `chrono-ci-trace/v1` 并退出 0。先读 `status`。只有 `resolved` 表示查询命中，`missing`、`transport` 和 `conflict` 的具体原因见 `diagnostics`。无效请求退出 2。汇总包中的 `gather.json` 给出收集状态，`manifest.json` 给出单元原件的路径和摘要，`check.json` 给出 `judgment.status` 及采纳或拒绝依据。单元 `attempt` 是原生产尝试，`latest_job_attempt` 是作业尝试。此处核对的是汇总包内已收取的单元报告字节，原生产归档通过工件 ID 定位。
+
 生成宿主 CI 工作流并计算执行范围。
 
 在仓库根目录运行 `mise exec -- ./check.sh`。本仓的 mise 配置固定 Verus 版本，按变更验证下载准入、库存和工作流生成。

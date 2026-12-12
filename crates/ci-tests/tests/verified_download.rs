@@ -14,6 +14,7 @@ use vstd::vpanic as panic;
 
 #[cfg(verus_keep_ghost)]
 mod active_publisher;
+mod run_trace;
 #[cfg(verus_keep_ghost)]
 #[path = "fixtures/mock_publisher_gh.rs"]
 mod mock_publisher_gh;

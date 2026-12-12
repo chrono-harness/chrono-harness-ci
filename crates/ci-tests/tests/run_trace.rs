@@ -1,0 +1,104 @@
+use super::policy::run_trace::ordered;
+#[cfg(not(verus_keep_ghost))]
+use verus_builtin_macros::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+#[cfg(verus_keep_ghost)]
+fn attempts(producer:u64, latest:u64, collection:u64) {
+    let ok = ordered(producer, latest, collection);
+    if producer == 0 || producer > latest || latest > collection { assert(!ok); }
+    else { assert(ok); }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+mod native {
+    use super::ordered;
+    use chrono_ci::run_trace::query;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::{fs, path::Path};
+
+    fn write(root: &Path, path: &str, v: Value) -> String {
+        let bytes = serde_json::to_vec(&v).unwrap();
+        fs::write(root.join(path), &bytes).unwrap();
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn request() -> Value {
+        json!({"repository":"org/host","run_id":92,"attempt":3})
+    }
+    fn answer(filter: Value, change: &str) -> Value {
+        let mut request = request();
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(filter.as_object().unwrap().clone());
+        query(&request.to_string(), |args|{
+ match args[0].as_str() {
+ "api" if args[1].ends_with("/jobs/231")=> Ok(json!({"id":231,"run_id":92,"run_attempt":2,"conclusion":"success"}).to_string().into_bytes()),
+ "api" => {
+    if change=="transport" {return Err("connection closed".into())}
+    Ok(json!([{"artifacts":[{"name":"chrono-collection-92-3","id":11,"expired":false,"workflow_run":{"id":92}},{"name":"chrono-unit-ui-92-1","id":12,"expired":false,"workflow_run":{"id":92}},{"name":"chrono-unit-db-92-3","id":13,"expired":false,"workflow_run":{"id":92}}]}]).to_string().into_bytes())
+ },
+ "run" => {
+    assert_eq!(args[1],"download");
+    let root=Path::new(args.last().unwrap());
+    let head="c".repeat(40);
+    let mut reports=Vec::new();
+    for unit in ["ui","db"] {
+       let path=format!("{unit}.json");
+       let digest=write(root,&path,json!({"candidate":head,"status":"pass","execution_scope":{"kind":"unit","unit":unit},"tests":{"executed":[{"operation":"compile","status":"passed","receipt":{"digest":"d"}}]}}));
+       reports.push(json!({"unit":unit,"path":format!("state/{path}"),"sha256":digest}));
+    }
+    let digest=write(root,"manifest.json",json!({"reports":reports}));
+    write(root,"gather.json",json!({"schema":"chrono-ci-gather/v1","repository":"org/host","result":{"status":"gathered-unjudged","candidate":head,"manifest_path":"state/manifest.json","manifest_sha256":digest,"units":[{"unit":"ui","run":92,"attempt":1,"job_id":231,"conclusion":"success"},{"unit":"db","run":92,"attempt":3,"latest_job_attempt":3,"job_id":232,"conclusion":"success"}]}}));
+    if change!="missing" {
+      write(root,"check.json",json!({"base":null,"candidate":head,"execution_scope":{"kind":"collect","manifest":"state/manifest.json"},"status":"fail","judges":[{"id":"ci","response":{"status":"fail"}}],"findings":[{"level":"error","code":"E_RECEIPT","message":"wrong receipt"}]}));
+    }
+    if change=="conflict" { write(root,"ui.json",json!({})); }
+    Ok(vec![])
+ },
+ _=>panic!("unexpected command")
+ }
+ }).unwrap()
+    }
+
+    #[test]
+    fn separates_attempts_and_preserves_rejections() {
+        assert!(ordered(1, 2, 3));
+        assert!(!ordered(2, 1, 3));
+        let result = answer(json!({}), "");
+        assert_eq!(result["status"], "resolved", "{result}");
+        assert_eq!(result["units"].as_array().unwrap().len(), 2);
+        assert_eq!(result["judgment"]["status"], "fail");
+        let filtered = answer(json!({"job_id":231,"failure_id":"E_RECEIPT"}), "");
+        assert_eq!(filtered["units"][0]["attempt"], 1);
+        assert_eq!(filtered["units"][0]["latest_job_attempt"], 2);
+        assert_eq!(
+            filtered["units"][0]["operations"][0]["operation"],
+            "compile"
+        );
+        assert_eq!(filtered["units"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn preserves_which_original_failed() {
+        for issue in ["missing", "transport", "conflict"] {
+            let result = answer(json!({}), issue);
+            assert_eq!(result["status"], issue, "{result}");
+            assert!(!result["diagnostics"].as_array().unwrap().is_empty());
+        }
+        assert_eq!(answer(json!({"unit":"absent"}), "")["status"], "missing");
+        assert_eq!(
+            answer(json!({"failure_id":"absent"}), "")["status"],
+            "missing"
+        );
+        assert!(query("{}", |_| panic!("invalid requests must not read GitHub")).is_err());
+    }
+}
