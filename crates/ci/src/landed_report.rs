@@ -1023,6 +1023,48 @@ pub fn artifact_name(bytes: &[u8]) -> (literal: bool)
     true
 }
 
+/// The report reader only interprets these configuration fields. Keep the
+/// selected member's source range, so unused Python JSON values never have
+/// to fit in serde_json::Value.
+#[derive(Clone, Copy)]
+enum ConfigShape {
+    Host,
+    Canonical,
+    Policy,
+    Limits,
+    Registries,
+    Leaf,
+}
+
+impl ConfigShape {
+    fn member(self, key: &str) -> (child: Option<Self>)
+        ensures
+            (child == Some(Self::Canonical)) == (self == Self::Host && key@ == "canonical_check"@),
+            (child == Some(Self::Policy)) == (self == Self::Host && key@ == "policy"@),
+            (child == Some(Self::Registries)) == (self == Self::Host && key@ == "registries"@),
+            (child == Some(Self::Limits)) == (self == Self::Policy && key@ == "collection_limits"@),
+            (child == Some(Self::Leaf)) == ((self == Self::Host && (key@ == "schema"@ || key@ == "schema_version"@))
+                || (self == Self::Canonical && key@ == "profile"@)
+                || (self == Self::Limits && key@ == "report_bytes"@)
+                || (self == Self::Registries && key@ == "judges"@)),
+            child != Some(Self::Host),
+    {
+        use ConfigShape::*;
+        match self {
+            Host if key == "schema" || key == "schema_version" => Some(Leaf),
+            Host if key == "canonical_check" => Some(Canonical),
+            Host if key == "policy" => Some(Policy),
+            Host if key == "registries" => Some(Registries),
+            Canonical if key == "profile" => Some(Leaf),
+            Limits if key == "report_bytes" => Some(Leaf),
+            Registries if key == "judges" => Some(Leaf),
+            Policy if key == "collection_limits" => Some(Limits),
+            _ => None,
+        }
+    }
+}
+
+
 /// GitHub's multiline output contains each collected path in first-seen order.
 struct PathOutput {
     seen: std::collections::HashSet<String>,
@@ -1193,36 +1235,6 @@ mod native {
                 native: format!("{}: {error}", path.display()),
                 site: ReportSite::Unknown,
                 python: file_diagnostic(path, &error),
-            }
-        }
-    }
-
-    /// The report reader only interprets these configuration fields. Keep the
-    /// selected member's source range, so unused Python JSON values never have
-    /// to fit in serde_json::Value.
-    #[derive(Clone, Copy)]
-    enum ConfigShape {
-        Host,
-        Canonical,
-        Policy,
-        Limits,
-        Registries,
-        Leaf,
-    }
-
-    impl ConfigShape {
-        fn member(self, key: &str) -> Option<Self> {
-            use ConfigShape::*;
-            match (self, key) {
-                (Host, "schema" | "schema_version") => Some(Leaf),
-                (Host, "canonical_check") => Some(Canonical),
-                (Host, "policy") => Some(Policy),
-                (Host, "registries") => Some(Registries),
-                (Canonical, "profile") | (Limits, "report_bytes") | (Registries, "judges") => {
-                    Some(Leaf)
-                }
-                (Policy, "collection_limits") => Some(Limits),
-                _ => None,
             }
         }
     }
