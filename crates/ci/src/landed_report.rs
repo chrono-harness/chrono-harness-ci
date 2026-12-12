@@ -1194,6 +1194,100 @@ impl ConfigShape {
 }
 
 
+// Preserve the field order of the four reference objects that Python forwards
+// verbatim. The JSON decoder supplies observations only for the selected reply.
+struct ReferenceOrder<T> {
+    expect_reference: bool,
+    expect_report: bool,
+    pending: std::collections::VecDeque<T>,
+}
+
+spec fn optional_reference<T>(reference: Option<T>) -> Seq<T> {
+    match reference { Some(value) => seq![value], None => Seq::empty() }
+}
+
+impl<T> ReferenceOrder<T> {
+    fn new() -> (order: Self)
+        ensures !order.expect_reference, !order.expect_report, order.pending@.len() == 0,
+    {
+        Self { expect_reference: false, expect_report: false, pending: std::collections::VecDeque::new() }
+    }
+
+    fn enqueue(&mut self, reference: Option<T>)
+        ensures final(self).pending@ == old(self).pending@ + optional_reference(reference),
+            final(self).expect_reference == old(self).expect_reference,
+            final(self).expect_report == old(self).expect_report,
+    {
+        if let Some(value) = reference { self.pending.push_back(value); }
+        assert(self.pending@ =~= old(self).pending@ + optional_reference(reference));
+    }
+
+    fn observe<P, S, R>(&mut self, operation: &str, retained: P, slot: S, streams: R)
+        where P: FnOnce() -> bool, S: FnOnce() -> Option<Option<T>>,
+            R: FnOnce() -> Option<(Option<T>, Option<T>, Option<T>)>,
+        requires retained.requires(()), slot.requires(()), streams.requires(()),
+        ensures
+            if operation@ == "scoped-check-profile"@ {
+                &&& retained.ensures((), final(self).expect_reference)
+                &&& final(self).expect_report == old(self).expect_report
+                &&& final(self).pending@ == old(self).pending@
+            } else if operation@ == "read-bounded-text"@ && old(self).expect_reference {
+                &&& !final(self).expect_reference
+                &&& exists|observed: Option<Option<T>>| #[trigger] slot.ensures((), observed)
+                    && match observed {
+                        None => final(self).expect_report == old(self).expect_report
+                            && final(self).pending@ == old(self).pending@,
+                        Some(reference) => final(self).expect_report == reference.is_some()
+                            && final(self).pending@ == old(self).pending@ + optional_reference(reference),
+                    }
+            } else if operation@ == "read-original"@ && old(self).expect_report {
+                &&& final(self).expect_reference == old(self).expect_reference
+                &&& !final(self).expect_report
+                &&& exists|observed: Option<(Option<T>, Option<T>, Option<T>)>| #[trigger] streams.ensures((), observed)
+                    && match observed {
+                        None => final(self).pending@ == old(self).pending@,
+                        Some((stdout, stderr, launch)) => final(self).pending@ == old(self).pending@
+                            + optional_reference(stdout) + optional_reference(stderr) + optional_reference(launch),
+                    }
+            } else { *final(self) == *old(self) },
+    {
+        if operation == "scoped-check-profile" {
+            self.expect_reference = retained();
+        } else if operation == "read-bounded-text" && self.expect_reference {
+            self.expect_reference = false;
+            if let Some(reference) = slot() {
+                self.expect_report = reference.is_some();
+                self.enqueue(reference);
+            }
+        } else if operation == "read-original" && self.expect_report {
+            self.expect_report = false;
+            if let Some((stdout, stderr, launch)) = streams() {
+                self.enqueue(stdout);
+                self.enqueue(stderr);
+                self.enqueue(launch);
+            }
+        }
+    }
+
+    fn take_matching<F: FnOnce(&T) -> bool>(&mut self, matches: F) -> (result: Option<T>)
+        requires forall|reference: &T| matches.requires((reference,)),
+        ensures final(self).expect_reference == old(self).expect_reference,
+            final(self).expect_report == old(self).expect_report,
+            if old(self).pending@.len() == 0 { result.is_none() && final(self).pending@.len() == 0 }
+            else {
+                let first = old(self).pending@[0];
+                &&& final(self).pending@ == old(self).pending@.skip(1)
+                &&& matches.ensures((&first,), result.is_some())
+                &&& result.is_some() ==> result == Some(first)
+            },
+    {
+        match self.pending.pop_front() {
+            Some(reference) if matches(&reference) => Some(reference),
+            _ => None,
+        }
+    }
+}
+
 /// GitHub's multiline output contains each collected path in first-seen order.
 struct PathOutput {
     seen: std::collections::HashSet<String>,
@@ -2401,66 +2495,48 @@ mod native {
         Ok(())
     }
 
-    // serde_json::Value sorts object keys. The runner receives Python's original
-    // insertion order for the four retained-reference objects forwarded verbatim.
-    #[derive(Default)]
-    struct ReferenceOrder {
-        expect_reference: bool,
-        expect_report: bool,
-        pending: std::collections::VecDeque<serde_yaml_ng::Value>,
-    }
-
-    impl ReferenceOrder {
-        fn observe(&mut self, operation: &str, value: &Value) {
-            #[derive(serde::Deserialize)]
-            struct Slot {
-                original: Option<serde_yaml_ng::Value>,
-            }
-            #[derive(serde::Deserialize)]
-            struct Report {
-                judge: Option<Streams>,
-            }
-            #[derive(serde::Deserialize)]
-            struct Streams {
-                stdout_original: Option<serde_yaml_ng::Value>,
-                stderr_original: Option<serde_yaml_ng::Value>,
-                launch_original: Option<serde_yaml_ng::Value>,
-            }
-            match operation {
-                "scoped-check-profile" => {
-                    self.expect_reference = value["retained_reference"] == true
-                }
-                "read-bounded-text" if self.expect_reference => {
-                    self.expect_reference = false;
-                    if let Some(slot) = value
-                        .as_str()
-                        .and_then(|doc| serde_json::from_str::<Slot>(doc).ok())
-                    {
-                        self.expect_report = slot.original.is_some();
-                        self.pending.extend(slot.original);
-                    }
-                }
-                "read-original" if self.expect_report => {
-                    self.expect_report = false;
-                    if let Some(judge) = value
-                        .as_str()
-                        .and_then(|doc| serde_json::from_str::<Report>(doc).ok())
-                        .and_then(|doc| doc.judge)
-                    {
-                        self.pending.extend(
-                            [
-                                judge.stdout_original,
-                                judge.stderr_original,
-                                judge.launch_original,
-                            ]
-                            .into_iter()
-                            .flatten(),
-                        );
-                    }
-                }
-                _ => {}
-            }
+    fn observe_reference_response(
+        order: &mut ReferenceOrder<serde_yaml_ng::Value>,
+        operation: &str,
+        value: &Value,
+    ) {
+        #[derive(serde::Deserialize)]
+        struct Slot {
+            original: Option<serde_yaml_ng::Value>,
         }
+        #[derive(serde::Deserialize)]
+        struct Report {
+            judge: Option<Streams>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Streams {
+            stdout_original: Option<serde_yaml_ng::Value>,
+            stderr_original: Option<serde_yaml_ng::Value>,
+            launch_original: Option<serde_yaml_ng::Value>,
+        }
+        order.observe(
+            operation,
+            || value["retained_reference"] == true,
+            || {
+                value
+                    .as_str()
+                    .and_then(|doc| serde_json::from_str::<Slot>(doc).ok())
+                    .map(|slot| slot.original)
+            },
+            || {
+                value
+                    .as_str()
+                    .and_then(|doc| serde_json::from_str::<Report>(doc).ok())
+                    .and_then(|doc| doc.judge)
+                    .map(|judge| {
+                        (
+                            judge.stdout_original,
+                            judge.stderr_original,
+                            judge.launch_original,
+                        )
+                    })
+            },
+        );
     }
 
     fn python_json(value: &impl serde::Serialize) -> String {
@@ -2522,7 +2598,7 @@ mod native {
         limits: ConfigLimits,
         runner: &str,
         input: Value,
-        references: &mut ReferenceOrder,
+        references: &mut ReferenceOrder<serde_yaml_ng::Value>,
     ) -> Result<Value, ReportError> {
         use std::os::unix::process::ExitStatusExt;
         use std::process::Stdio;
@@ -2544,10 +2620,9 @@ mod native {
             .spawn()
             .map_err(|e| ReportError::file(Path::new(runner), e, limits.python_minor))?;
         let ordered = input.get("original").and_then(|requested| {
-            references
-                .pending
-                .pop_front()
-                .filter(|ordered| serde_json::to_value(ordered).ok().as_ref() == Some(requested))
+            references.take_matching(|ordered| {
+                serde_json::to_value(ordered).ok().as_ref() == Some(requested)
+            })
         });
         let request = python_request(&input, ordered);
         let written = child.stdin.take().expect("piped stdin").write_all(&request);
@@ -2578,7 +2653,11 @@ mod native {
             }
         })?;
         if let Some(value) = reply.get("Ok") {
-            references.observe(input["operation"].as_str().unwrap_or(""), value);
+            observe_reference_response(
+                references,
+                input["operation"].as_str().unwrap_or(""),
+                value,
+            );
             return Ok(value.clone());
         }
         let detail = field(&reply, "Err")?;
@@ -2627,7 +2706,7 @@ mod native {
         prefix: &str,
         python_limits: Option<ConfigLimits>,
     ) -> Result<(), ReportError> {
-        let mut references = ReferenceOrder::default();
+        let mut references = ReferenceOrder::new();
         let mut paths = vec![];
         let result = collect_report(
             root,
