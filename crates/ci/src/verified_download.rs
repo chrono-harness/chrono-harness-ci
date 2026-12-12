@@ -33,6 +33,11 @@ pub use crate::active_publisher::{PublisherPolicy, PublisherRun, admits as admit
 #[path = "artifact_source.rs"]
 mod artifact_source;
 #[cfg(verus_keep_ghost)]
+#[path = "run_trace.rs"]
+pub mod run_trace;
+#[cfg(not(verus_keep_ghost))]
+pub use crate::run_trace;
+#[cfg(verus_keep_ghost)]
 #[path = "gather.rs"]
 mod gather;
 #[cfg(verus_keep_ghost)]

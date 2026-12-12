@@ -162,6 +162,8 @@ pub mod release;
 #[cfg(not(verus_keep_ghost))]
 mod requirements;
 #[cfg(not(verus_keep_ghost))]
+pub mod run_trace;
+#[cfg(not(verus_keep_ghost))]
 mod runtime_session;
 #[cfg(not(verus_keep_ghost))]
 pub mod startup;
@@ -1088,6 +1090,9 @@ fn prepare_policy_fixed(
 }
 #[cfg(not(verus_keep_ghost))]
 pub fn dispatch(args: &[String]) -> Result<String, String> {
+    if matches!(args, [name] if name == "trace-run-v1") {
+        return run_trace::dispatch();
+    }
     if args
         .first()
         .is_some_and(|name| name == "verify-active-publisher")

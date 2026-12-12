@@ -17,6 +17,7 @@ mod active_publisher;
 #[cfg(verus_keep_ghost)]
 #[path = "fixtures/mock_publisher_gh.rs"]
 mod mock_publisher_gh;
+mod run_trace;
 
 verus! {
 
