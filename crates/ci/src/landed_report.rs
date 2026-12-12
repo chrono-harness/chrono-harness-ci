@@ -1140,6 +1140,97 @@ pub fn charge_original(remaining: u64, size: u64) -> (left: Option<u64>)
     if size > remaining { None } else { Some(remaining - size) }
 }
 
+// The path is evidence even if metadata cannot be read. A failed runner
+// request still consumes the bytes already observed by stat.
+fn read_charged<P,V,E,S,B,R>(
+    paths: &mut Vec<P>, path: P, remaining: &mut u64, stat: S, limit_error: B, read: R,
+) -> (out: Result<V,E>)
+    where S: FnOnce() -> Result<u64,E>, B: FnOnce() -> E, R: FnOnce() -> Result<V,E>,
+    requires stat.requires(()), limit_error.requires(()), read.requires(()),
+    ensures
+        final(paths)@ == old(paths)@.push(path),
+        (exists|e:E| #[trigger] stat.ensures((), Err(e))
+            && out == Err(e) && *final(remaining) == *old(remaining))
+        || (exists|size:u64| #[trigger] stat.ensures((), Ok(size)) && (
+            if size <= *old(remaining) {
+                *final(remaining) as int + size as int == *old(remaining) as int
+                    && read.ensures((), out)
+            } else {
+                *final(remaining) == *old(remaining) && match out {
+                    Err(error) => limit_error.ensures((), error),
+                    Ok(_) => false,
+                }
+            })),
+{
+    paths.push(path);
+    let size = match stat() {
+        Err(error) => {
+            assert(stat.ensures((), Err(error)));
+            return Err(error);
+        }
+        Ok(size) => size,
+    };
+    assert(stat.ensures((), Ok(size)));
+    match charge_original(*remaining, size) {
+        Some(left) => {
+            *remaining = left;
+            read()
+        }
+        None => Err(limit_error()),
+    }
+}
+
+// Only files outside the slot directory need a separate upload entry.
+fn record_publication<P>(
+    paths: &mut Vec<P>, path: P, exists: bool, under_slot: bool,
+) -> (ok: bool)
+    ensures ok == exists,
+        final(paths)@ == if exists && !under_slot { old(paths)@.push(path) } else { old(paths)@ },
+{
+    if exists && !under_slot { paths.push(path); }
+    exists
+}
+
+// Python communicates through a pipe and ignores EPIPE. Waiting for the
+// process precedes both these decisions, and parsing comes after them.
+enum ProcessOutcome<E> { Write(E), Exit, Decode }
+
+fn process_outcome<E>(error: Option<E>, broken_pipe: bool, success: bool)
+    -> (step: ProcessOutcome<E>)
+    ensures
+        (step is Write) == (error.is_some() && !broken_pipe),
+        (step is Exit) == ((error.is_none() || broken_pipe) && !success),
+        (step is Decode) == ((error.is_none() || broken_pipe) && success),
+        match step { ProcessOutcome::Write(e) => error == Some(e), _ => true },
+{
+    if let Some(e) = error {
+        if !broken_pipe { return ProcessOutcome::Write(e); }
+    }
+    if success { ProcessOutcome::Decode } else { ProcessOutcome::Exit }
+}
+
+// Presence of Ok, including a JSON null, takes priority over Err. The
+// subscript operation on Err can itself fail for a malformed reply.
+fn runner_reply<V,E,F: FnOnce() -> E>(ok: Option<V>, rejection: F) -> (answer: Result<V,E>)
+    requires rejection.requires(()),
+    ensures match answer {
+        Ok(value) => ok == Some(value),
+        Err(error) => ok.is_none() && rejection.ensures((), error),
+    },
+{
+    match ok {
+        Some(value) => Ok(value),
+        None => Err(rejection()),
+    }
+}
+
+fn frame_offset(hidden: bool, carets: bool, empty: bool, entire_line: bool, found: Option<usize>)
+    -> (offset: Option<usize>)
+    ensures offset == if hidden || empty || (carets && entire_line) { None } else { found },
+{
+    if hidden || empty || (carets && entire_line) { None } else { found }
+}
+
 /// A literal followed by the end of the path or the next component boundary.
 pub open spec fn complete_component(path: Seq<u8>, start: int, literal: Seq<u8>) -> bool {
     path_part(path, start, literal)
@@ -2321,18 +2412,24 @@ mod native {
         read: &mut impl FnMut(Value) -> Result<Value, ReportError>,
     ) -> Result<Value, ReportError> {
         let p = path(root, text(field(reference, "path")?)?)?;
-        paths.push(p.clone());
-        let size = fs::metadata(root.join(&p))
-            .map_err(|error| {
-                ReportError::file(&p, error, python_minor)
-                    .at(ReportSite::Retained(RetainedPhase::Stat, source))
-            })?
-            .len();
-        *remaining = charge_original(*remaining, size).ok_or_else(|| {
-            ReportError::from("landed report exceeds the registered byte limit")
-                .at(ReportSite::Retained(RetainedPhase::Budget, source))
-        })?;
-        read(json!({"operation":operation,"original":reference}))
+        read_charged(
+            paths,
+            p.clone(),
+            remaining,
+            || {
+                fs::metadata(root.join(&p))
+                    .map(|metadata| metadata.len())
+                    .map_err(|error| {
+                        ReportError::file(&p, error, python_minor)
+                            .at(ReportSite::Retained(RetainedPhase::Stat, source))
+                    })
+            },
+            || {
+                ReportError::from("landed report exceeds the registered byte limit")
+                    .at(ReportSite::Retained(RetainedPhase::Budget, source))
+            },
+            || read(json!({"operation":operation,"original":reference})),
+        )
     }
 
     fn retained(
@@ -2390,14 +2487,13 @@ mod native {
         {
             let name = text(name)?;
             let p = path(root, name)?;
-            if !root.join(&p).is_file() {
+            let exists = root.join(&p).is_file();
+            let covered = exists && p.starts_with(slot.parent().unwrap());
+            if !record_publication(paths, p, exists, covered) {
                 return Err(
                     ReportError::from(format!("missing publication original: {name}"))
                         .at(stage(MissingOriginal)),
                 );
-            }
-            if !p.starts_with(slot.parent().unwrap()) {
-                paths.push(p);
             }
         }
         let judge = field(&report, "judge")?;
@@ -2879,21 +2975,27 @@ mod native {
         let request = python_request(&input, ordered);
         let written = child.stdin.take().expect("piped stdin").write_all(&request);
         let output = child.wait_with_output().map_err(|e| e.to_string())?;
-        if let Err(error) = written {
-            if error.kind() != std::io::ErrorKind::BrokenPipe {
-                return Err(error.to_string().into());
+        let broken_pipe = matches!(&written, Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe);
+        match process_outcome(written.err(), broken_pipe, output.status.success()) {
+            ProcessOutcome::Write(error) => return Err(error.to_string().into()),
+            ProcessOutcome::Decode => {}
+            ProcessOutcome::Exit => {
+                let code = output
+                    .status
+                    .code()
+                    .unwrap_or_else(|| -output.status.signal().unwrap_or(1));
+                return Err(ReportError {
+                    native: format!("{capability} exited {code}"),
+                    site: runner_site(RunnerFailure::Exit),
+                    python: child_diagnostic(
+                        runner,
+                        capability,
+                        code,
+                        &output.stdout,
+                        &output.stderr,
+                    ),
+                });
             }
-        }
-        if !output.status.success() {
-            let code = output
-                .status
-                .code()
-                .unwrap_or_else(|| -output.status.signal().unwrap_or(1));
-            return Err(ReportError {
-                native: format!("{capability} exited {code}"),
-                site: runner_site(RunnerFailure::Exit),
-                python: child_diagnostic(runner, capability, code, &output.stdout, &output.stderr),
-            });
         }
         let reply = parse_json(&output.stdout, limits.max_digits).map_err(|e| {
             if e.python
@@ -2904,26 +3006,22 @@ mod native {
                 e
             }
         })?;
-        if let Some(value) = reply.get("Ok") {
-            observe_reference_response(
-                references,
-                input["operation"].as_str().unwrap_or(""),
-                value,
-            );
-            return Ok(value.clone());
-        }
-        let detail = field(&reply, "Err")?;
-        Err(ReportError {
-            native: detail.to_string(),
-            site: runner_site(RunnerFailure::Rejected),
-            python: format!(
-                "ValueError: {}",
-                detail
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| python_repr(detail, limits.python_minor))
-            ),
-        })
+        let value = runner_reply(reply.get("Ok"), || match field(&reply, "Err") {
+            Err(error) => error,
+            Ok(detail) => ReportError {
+                native: detail.to_string(),
+                site: runner_site(RunnerFailure::Rejected),
+                python: format!(
+                    "ValueError: {}",
+                    detail
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| python_repr(detail, limits.python_minor))
+                ),
+            },
+        })?;
+        observe_reference_response(references, input["operation"].as_str().unwrap_or(""), value);
+        Ok(value.clone())
     }
 
     fn publish_paths(prefix: &str, paths: Vec<PathBuf>, minor: u32) -> Result<(), ReportError> {
@@ -3095,16 +3193,16 @@ mod native {
         ) {
             use std::fmt::Write;
             self.header(out, filename, line, function);
-            let start = source.find(expression);
-            if matches!(self.markers, Markers::Hidden)
-                || expression.is_empty()
-                || start.is_none()
-                || (matches!(self.markers, Markers::Carets) && expression == source)
-            {
+            let Some(start) = frame_offset(
+                matches!(self.markers, Markers::Hidden),
+                matches!(self.markers, Markers::Carets),
+                expression.is_empty(),
+                expression == source,
+                source.find(expression),
+            ) else {
                 writeln!(out, "    {source}").unwrap();
                 return;
-            }
-            let start = start.expect("marker is in the source");
+            };
             let prefix = traceback_marker_prefix(
                 expression.as_bytes(),
                 matches!(self.markers, Markers::Calls),

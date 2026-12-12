@@ -3130,13 +3130,34 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
         .map(PathBuf::from),
     );
     assert_eq!(paths, expected);
-    let (budget, paths, requests) = execute(true, 3, "head", &retained);
+    // Each of the four originals costs one byte. Stat and budget failure keep
+    // the newly observed path, but must not request that original.
+    for (budget, known) in [(0, 3), (1, 6), (2, 7), (3, 8)] {
+        let (result, paths, requests) = execute(true, budget, "head", &retained);
+        assert_eq!(
+            result.unwrap_err(),
+            "landed report exceeds the registered byte limit"
+        );
+        assert_eq!(paths, expected[..known]);
+        assert_eq!(requests, operations[..2 + budget as usize]);
+    }
+    for (missing, known, queries) in [(&report_path, 3, 2), (&launch, 8, 5)] {
+        fs::remove_file(root.join(missing)).unwrap();
+        let (result, paths, requests) = execute(true, 4, "head", &retained);
+        assert!(result.unwrap_err().contains("No such file"), "{missing}");
+        assert_eq!(paths, expected[..known]);
+        assert_eq!(requests, operations[..queries]);
+        fs::write(root.join(missing), b"x").unwrap();
+    }
+    let mut hidden = retained.clone();
+    hidden["publication"]["originals"] = json!([format!("{state}/absent"), stdout]);
+    let (result, paths, requests) = execute(true, 4, "head", &hidden);
     assert_eq!(
-        budget.unwrap_err(),
-        "landed report exceeds the registered byte limit"
+        result.unwrap_err(),
+        format!("missing publication original: {state}/absent")
     );
-    assert_eq!(paths, expected);
-    assert_eq!(requests.len(), 5);
+    assert_eq!(paths, expected[..3]);
+    assert_eq!(requests, operations[..3]);
     for (key, value) in [
         ("schema", json!("chrono-check-report/v1")),
         ("retained_report", json!("other")),
