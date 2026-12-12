@@ -108,10 +108,20 @@ mod native {
                 let commit = get("--commit");
                 assert!(matches!(commit, BASE | CANDIDATE));
                 assert_eq!(scoped, commit == CANDIDATE || script == "ordinary");
+                if script.starts_with("archive-") {
+                    assert_eq!(commit, CANDIDATE, "archived compiler must remain data");
+                }
                 if scoped {
                     assert_eq!(get("--unit"), "ci");
                 }
-                if script.starts_with("tool-") {
+                if script.starts_with("archive-") {
+                    publish(
+                        Path::new(get("--output")),
+                        &serde_json::to_vec(&json!({"commit":CANDIDATE,
+                        "selection":{"platform":"macos-aarch64"}}))
+                        .unwrap(),
+                    );
+                } else if script.starts_with("tool-") {
                     let installed = fs::read(TOOL).unwrap();
                     let expected = if commit == BASE && script != "tool-unchanged" {
                         BASE_TOOL
@@ -237,11 +247,29 @@ mod native {
                         .unwrap(),
                     );
                 } else {
-                    assert_eq!(fs::read_to_string(base).unwrap(), BASE);
-                    assert_eq!(
-                        fs::read_to_string(get("--candidate-snapshot")).unwrap(),
-                        CANDIDATE
-                    );
+                    if script.starts_with("archive-") {
+                        let snapshot: Value =
+                            serde_json::from_slice(&fs::read(base).unwrap()).unwrap();
+                        assert_eq!(snapshot["commit"], BASE);
+                        let blob = snapshot["files"]["judge"]["blob"].as_str().unwrap();
+                        assert_eq!(
+                            fs::read(Path::new(get("--base-root")).join(blob)).unwrap(),
+                            BLOB
+                        );
+                    } else {
+                        assert_eq!(fs::read_to_string(base).unwrap(), BASE);
+                    }
+                    if script.starts_with("archive-") {
+                        let value: Value =
+                            serde_json::from_slice(&fs::read(get("--candidate-snapshot")).unwrap())
+                                .unwrap();
+                        assert_eq!(value["commit"], CANDIDATE);
+                    } else {
+                        assert_eq!(
+                            fs::read_to_string(get("--candidate-snapshot")).unwrap(),
+                            CANDIDATE
+                        );
+                    }
                     publish(Path::new(get("--output")), b"unit pair");
                 }
             }
@@ -306,6 +334,58 @@ mod native {
         );
     }
 
+    fn archived_profile() -> Value {
+        json!({"schema_version":4,"facts_git":{"tool":"git"},"tools":[{"id":"git","program":"git"}],
+            "execution_units":{"units":{"ci":{"report_path":".chrono-harness/state/ci/check.json"}}}})
+    }
+
+    fn archived_case(root: &Path, case: &str, config: &mut Value) {
+        let directory = root.join("chrono-baseline-9");
+        let repository = "example/project";
+        config["full_contexts"]["worktree_origin"]["baseline_unit_originals"] = json!({
+            "ci":{"commit":BASE,"branch":"dev","run":4,"attempt":1,"artifact_id":9,
+            "archive_sha256":digest(b"archive"),"download_action":format!("actions/download-artifact@{BASE}")}
+        });
+        let blob = digest(BLOB);
+        let mut original = snapshot(BASE);
+        original["selection"] =
+            json!({"platform":if case=="archive-platform" {"linux-x86_64"} else {"macos-aarch64"}});
+        original["config_path"] = json!(".chrono-harness/ci/check.json");
+        original["config_digest"] =
+            json!(digest(&serde_json::to_vec(&archived_profile()).unwrap()));
+        if case == "archive-profile" {
+            original["config_digest"] = json!(digest(b"other platform"));
+        }
+        let pair = serde_json::to_vec(&json!({"base":{},"candidate":original})).unwrap();
+        let pair_digest = digest(&pair);
+        let record = |sha: &str, len: usize| {
+            json!({"schema":"chrono-retained-blob/v1","length":len,"sha256":sha,
+            "storage":format!(".chrono-harness/state/ci/blobs/{sha}")})
+        };
+        let logical = original["files"]["judge"]["blob"].as_str().unwrap();
+        let report = json!({"candidate":BASE,"status":"warn","artifacts":{
+            (logical):record(&blob,BLOB.len()),(PAIR):record(&pair_digest,pair.len())}});
+        let event = json!({"source":"push-before-after","candidate":BASE,"workflow_source_revision":BASE,
+            "scope":{"kind":"unit","unit":"ci"},"native_run":{"repository":repository,"run_id":4,"run_attempt":
+                if case == "archive-attempt" {2} else {1},"job":"unit_ci"}});
+        for (name, data) in [
+            ("event.json", event),
+            ("check.json", report),
+            ("preparation/native-candidate-inputs.json", original),
+        ] {
+            publish(&directory.join(name), &serde_json::to_vec(&data).unwrap());
+        }
+        publish(&directory.join(format!("blobs/{pair_digest}")), &pair);
+        publish(
+            &directory.join(format!("blobs/{blob}")),
+            if case == "archive-corrupt" {
+                b"corrupt"
+            } else {
+                BLOB
+            },
+        );
+    }
+
     fn selected_config() {
         let path: String = serde_json::from_reader(std::io::stdin()).unwrap();
         assert_eq!(path, ".chrono-harness/ci/check.json");
@@ -329,6 +409,9 @@ mod native {
                 .push(json!({"id":"registered-judge","program":TOOL}));
             cfg["environment"] = json!({"inputs":[{"id":"judge-bytes","location":TOOL,"presence":"present","sha256":sha}]});
         }
+        if case.starts_with("archive-") {
+            cfg = archived_profile();
+        }
         println!("{cfg}");
     }
 
@@ -343,9 +426,11 @@ mod native {
             config["full_contexts"]["worktree_origin"]["baseline_tool_recipe"] = json!(RECIPE);
             publish(Path::new(TOOL), NEW_TOOL);
         }
+        if case.starts_with("archive-") {
+            archived_case(&root, case, &mut config);
+        }
         let config = serde_json::from_value(config).unwrap();
-        let context =
-            json!({"base": BASE, "candidate": CANDIDATE, "native_run": {"job":"aggregate"}});
+        let context = json!({"base": BASE, "candidate": CANDIDATE, "native_run": {"repository":"example/project","job":"aggregate"}});
         let path = root.join(PAIR);
         if case == "collection" {
             let original = capture_collection(&root, &config, &context).unwrap();
@@ -442,6 +527,22 @@ mod native {
                 assert!(shared_detector_files(&root, &expected, &source).is_err());
             }
             assert!(!path.exists());
+            return;
+        }
+        if case.starts_with("archive-") {
+            let result = capture_unit(&root, &config, "ci", &context);
+            match case {
+                "archive-good" => {
+                    result.unwrap();
+                    assert_eq!(fs::read(path).unwrap(), b"unit pair");
+                }
+                "archive-attempt" => assert!(result.unwrap_err().contains("event or unit differs")),
+                "archive-profile" | "archive-platform" => {
+                    assert!(result.unwrap_err().contains("effective profile differs"))
+                }
+                "archive-corrupt" => assert!(result.unwrap_err().contains("baseline blob differs")),
+                _ => unreachable!(),
+            }
             return;
         }
         if case.starts_with("tool-") {
@@ -752,6 +853,11 @@ mod native {
                 cross_platform_judges();
                 let executable = env::current_exe().unwrap();
                 for case in [
+                    "archive-good",
+                    "archive-attempt",
+                    "archive-profile",
+                    "archive-platform",
+                    "archive-corrupt",
                     "tool-upgrade",
                     "tool-unchanged",
                     "tool-missing",
@@ -786,6 +892,7 @@ mod native {
                         .env("GITHUB_TOKEN", "do-not-capture")
                         .env("OTHER_SECRET", "do-not-capture")
                         .env("BASE_SECRET", "do-not-capture")
+                        .env("RUNNER_TEMP", root.path())
                         .args(["case", case])
                         .status()
                         .unwrap();

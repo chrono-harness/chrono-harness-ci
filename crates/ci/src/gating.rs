@@ -398,6 +398,29 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
         _ => "needs.detect.outputs.detection".into(),
     };
     body = body.replacen("          CHRONO_CHECK_SOURCE: ci\n", &format!("          CHRONO_CHECK_SOURCE: ci\n          CHRONO_CI_DETECTION: ${{{{ {detection} }}}}\n{extra}"), 1);
+    if let Some((unit, source)) = unit.and_then(|unit| {
+        c.full_contexts
+            .as_ref()?
+            .worktree_origin
+            .as_ref()?
+            .baseline_unit_originals
+            .get(unit)
+            .map(|source| (unit, source))
+    }) {
+        let original = format!(
+            "      - name: Download measured {unit} baseline inputs\n        if: ${{{{ fromJSON(needs.detect.outputs.detection).base == '{}' }}}}\n        uses: {}\n        with:\n          artifact-ids: {}\n          merge-multiple: true\n          run-id: {}\n          github-token: ${{{{ github.token }}}}\n          path: ${{{{ runner.temp }}}}/chrono-baseline-{}\n          digest-mismatch: error\n",
+            source.commit,
+            source.download_action,
+            source.artifact_id,
+            source.run,
+            source.artifact_id
+        );
+        body = body.replacen(
+            "      - name: Canonical harness check",
+            &format!("{original}      - name: Canonical harness check"),
+            1,
+        );
+    }
     if unit.is_some() {
         let command = format!(
             "{} production --host-root . --config {} --unit {} --github-output \"$GITHUB_OUTPUT\"",
@@ -900,6 +923,11 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             root, &c, &facts, &detection, &payload,
         )?);
     }
+    for unit in &detection.required_units {
+        if let Some(source) = c.baseline_unit_original(unit, detection.base.as_deref()) {
+            crate::gather::qualify_baseline_unit(root, &c, &detection.repository, unit, source)?;
+        }
+    }
     if let Some(unit) = shared_unit(&c, &detection) {
         let (original, blobs) =
             crate::native_inputs::capture_detector_unit(root, &c, &context, Some(unit))?;
@@ -996,6 +1024,7 @@ fn shared_unit<'a>(c: &'a units::Config, d: &Detection) -> Option<&'a str> {
         .as_deref()
         .filter(|unit| {
             d.base.is_some()
+                && c.baseline_unit_original(unit, d.base.as_deref()).is_none()
                 && d.required_units.len() > 1
                 && d.required_units.iter().any(|selected| selected == *unit)
         })
