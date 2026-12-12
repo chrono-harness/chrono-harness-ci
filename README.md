@@ -50,6 +50,8 @@
 
 生成宿主的发布服务可在 `full_contexts.worktree_origin.initial_publication` 登记三个 GitHub 数字 ID。Lean4Human 的 `owner_id` 为 363726305，`template_id` 为 1479728351，`actor_id` 为 363727369。登记须已存在于无父的首提交。如果登记必须引用首次发布的 SHA，可加上唯一的登记文件路径，如 `"registration_path":"lean/targets.json"`。检查器只在下一次活动是同一发布者对该文件的直接单亲推送时选中第二个范围。检测器核对仓库所属组织和源模板，读取默认分支最早的两条活动，确认该服务创建分支并将首提交直接推进至唯一子提交。汇总作业随后使用已登记的 `standalone_profile` 检查推送的完整 before/after 范围，输入包含原始活动 ID。[首次发布需求](https://github.com/chrono-harness/chrono-harness-ci/issues/189)
 
+如需在宿主生成内容后校正一份已有数据文件，在同一 `initial_publication` 中选择 `"correction_path":"problem.json"`。路径不能与登记文件相同。基线和候选须使用同一声明。仅当原发布者在默认分支直接推送一个签名有效、由该 Bot 编写的单亲提交，且两个固定树之间只修改该普通文件的内容时，检测器才为这次校正选择完整 `standalone_profile` 检查。回执绑定路径、签名提交和父提交。数据格式和允许校正的业务状态由宿主验证。[校正需求](https://github.com/chrono-harness/chrono-harness-ci/issues/352)
+
 对于从开发分支晋升到稳定分支的宿主，可在 `full_contexts.worktree_origin.promotions` 登记目标和来源，例如 `{"main":"dev"}`。检测器读取固定提交在来源分支的 push 工作流和已执行成功的汇总作业。快进使用实际 push 的 before 和 after，晋升 PR 校验合并提交的双亲；合并落地再核对原 PR。确认晋升后，分支保护所需的同一汇总作业使用已登记的 `standalone_profile` 验证完整范围。检测器的产物保留 GitHub 原始响应，汇总作业的输入保留来源 run、attempt 和汇总 job。普通工作树交付 PR 继续由已登记的单元和汇总检查。
 
 当原生单元与汇总作业运行在不同平台时，在 `units.<单元>.judge_config` 填写该单元在候选提交中登记的宿主配置路径。汇总使用同一候选提交的 Git 选择表、该配置和判官登记，核对单元实际使用的七个可执行文件及其摘要。各单元与汇总仍须使用同一份治理上下文。省略该字段时，单元的七项摘要须与汇总完全一致。

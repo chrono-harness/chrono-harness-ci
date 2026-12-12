@@ -1053,6 +1053,42 @@ pub(crate) fn worktree_observation(
 /// this single range to the original GitHub repository and its oldest ref activity.
 #[cfg(not(verus_keep_ghost))]
 impl units::InitialPublication {
+    pub fn matches_receipt(&self, proof: &Value, payload: &Value) -> bool {
+        let range = match (
+            proof.get("registration_path"),
+            proof.get("registration_activity"),
+            proof.get("correction"),
+        ) {
+            (None, None, None) => true,
+            (Some(path), Some(id), None) => {
+                self.registration_path
+                    .as_deref()
+                    .is_some_and(|expected| path == expected)
+                    && proof["publication_activity"]
+                        .as_u64()
+                        .zip(id.as_u64())
+                        .is_some_and(|(first, second)| first < second)
+            }
+            (None, None, Some(correction)) => {
+                self.correction_path
+                    .as_deref()
+                    .is_some_and(|expected| correction["path"] == expected)
+                    && correction["signed_commit"] == payload["after"]
+                    && correction["parent"] == payload["before"]
+            }
+            _ => false,
+        };
+        range
+            && proof["actor_id"] == self.actor_id
+            && proof["template_id"] == self.template_id
+            && proof["owner_id"] == self.owner_id
+            && proof["repository_id"] == payload["repository"]["id"]
+            && proof["creation_activity"]
+                .as_u64()
+                .zip(proof["publication_activity"].as_u64())
+                .is_some_and(|(creation, publication)| creation > 0 && creation < publication)
+    }
+
     pub fn resolve(
         &self,
         repository: &str,
@@ -1060,6 +1096,7 @@ impl units::InitialPublication {
         before: &str,
         after: &str,
         changed_paths: impl FnOnce() -> Result<Vec<String>, String>,
+        git: impl FnOnce(&[&str]) -> Result<String, String>,
         mut read: impl FnMut(&[String]) -> Result<Vec<u8>, String>,
     ) -> Result<Option<Value>, String> {
         let mut request = |args: &[String]| crate::codec::json(&read(args)?);
@@ -1126,7 +1163,49 @@ impl units::InitialPublication {
         }
         let mut source = json!({"creation_activity":creation,"publication_activity":publication,
             "repository_id":metadata["id"],"template_id":self.template_id,"actor_id":self.actor_id,"owner_id":self.owner_id});
-        if root_oid != before || first["after"] != after {
+        if root_oid != before && first["after"] != before {
+            let Some(path) = self.correction_path.as_deref() else {
+                return Ok(None);
+            };
+            if payload["after"] != after || payload["before"] != before {
+                return Ok(None);
+            }
+            // Compare both fixed trees, including file modes and any unregistered siblings.
+            let delta = git(&[
+                "diff-tree",
+                "--raw",
+                "--no-abbrev",
+                "--no-renames",
+                "-r",
+                "-z",
+                before,
+                after,
+                "--",
+            ])?;
+            let Some((header, paths)) = delta.split_once('\0') else {
+                return Ok(None);
+            };
+            let fields: Vec<_> = header.split(' ').collect();
+            if paths.strip_suffix('\0') != Some(path)
+                || !matches!(fields.as_slice(), [":100644", "100644", old, new, "M"]
+                    if old != new && full_oid(old) && full_oid(new))
+            {
+                return Ok(None);
+            }
+            let commit = request(&["api".into(), format!("repos/{repository}/commits/{after}")])?;
+            if commit["sha"] != after
+                || commit["author"]["id"] != self.actor_id
+                || commit["author"]["type"] != "Bot"
+                || commit["commit"]["verification"]["verified"] != true
+                || commit["commit"]["verification"]["reason"] != "valid"
+                || !commit["parents"].as_array().is_some_and(
+                    |parents| matches!(parents.as_slice(), [parent] if parent["sha"] == before),
+                )
+            {
+                return Ok(None);
+            }
+            source["correction"] = json!({"path":path,"signed_commit":after,"parent":before});
+        } else if root_oid != before || first["after"] != after {
             let (Some(path), Some(registration)) =
                 (self.registration_path.as_deref(), tail.first())
             else {
@@ -1192,6 +1271,7 @@ pub(crate) fn first_publication(
         before,
         after,
         || facts.changed_paths(Some(before), after),
+        |args| crate::event_git::git_text(&root, args),
         |args| access.run(args),
     );
     let dir = config
