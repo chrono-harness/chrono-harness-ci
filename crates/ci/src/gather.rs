@@ -242,6 +242,22 @@ impl GatherOriginals {
     }
 }
 
+/// Keep each process and its matching download decision together, including failed reads.
+#[cfg(not(verus_keep_ghost))]
+pub fn record_download(
+    observation: &mut Value,
+    artifact: &str,
+    directory: &str,
+    (attempt, max_attempts): (u32, u32),
+    elapsed: Duration,
+    status: Option<u16>,
+    (success, retry): (bool, bool),
+) {
+    observation["download"] = json!({"artifact":artifact,"attempt":attempt,"max_attempts":max_attempts,
+        "directory":directory,"http_status":status,"elapsed_ms":elapsed.as_millis(),
+        "action":if success {"completed"} else if retry {"retry"} else {"failed"}});
+}
+
 #[cfg(not(verus_keep_ghost))]
 struct Transport<'a> {
     root: &'a Path,
@@ -292,6 +308,9 @@ impl<'a> Transport<'a> {
             Duration::from_secs(self.config.timeout_seconds),
             self.config.output_limit_bytes,
         )?;
+        if let Some(budget) = &self.acquisition {
+            budget.remaining()?;
+        }
         if p.capture_error().is_some() || p.exit_code != 0 {
             return Err(
                 "GitHub transport failed; original bounded process evidence retained".into(),
@@ -338,7 +357,6 @@ impl<'a> Transport<'a> {
             "stdout_sha256":p.stdout_sha256,"stderr_sha256":p.stderr_sha256,"exit_code":p.exit_code,"failure":p.failure}));
         if let Some(budget) = &mut self.acquisition {
             budget.charge(p.stdout_bytes.len(), p.stderr_bytes.len());
-            budget.remaining()?;
         }
         Ok(p)
     }
@@ -484,10 +502,13 @@ impl<'a> Transport<'a> {
                     .ok_or("download path UTF-8")?
                     .into(),
             ];
+            let started = Instant::now();
             let p = self.process(&args, remaining, output_limit)?;
+            let elapsed = started.elapsed();
+            let budget = self.acquisition.as_ref().map(|b| b.remaining()).transpose();
             stdout_remaining = stdout_remaining.saturating_sub(p.stdout_bytes.len());
             stderr_remaining = stderr_remaining.saturating_sub(p.stderr_bytes.len());
-            let success = p.capture_error().is_none() && p.exit_code == 0;
+            let success = budget.is_ok() && p.capture_error().is_none() && p.exit_code == 0;
             let status = super::verified_download::http_status(&p.stderr_bytes);
             let delay = policy
                 .as_ref()
@@ -504,12 +525,19 @@ impl<'a> Transport<'a> {
                 delay.is_some_and(|d| d < deadline.saturating_duration_since(Instant::now())),
             );
             if policy.is_some() {
-                self.observations
-                    .last_mut()
-                    .ok_or("download observation missing")?["download"] = json!({"artifact":artifact,"attempt":attempt,"max_attempts":attempts,
-                        "directory":destination,"http_status":status,
-                        "action":if success {"completed"} else if retry {"retry"} else {"failed"}});
+                record_download(
+                    self.observations
+                        .last_mut()
+                        .ok_or("download observation missing")?,
+                    artifact,
+                    &destination,
+                    (attempt, attempts),
+                    elapsed,
+                    status,
+                    (success, retry),
+                );
             }
+            budget?;
             if success {
                 return Ok(destination);
             }
