@@ -30,13 +30,14 @@ mod roadmap_lock {
 use roadmap_lock::{RoadmapAction, roadmap_action};
 
 verus! {
-pub fn native_check_recipe() -> &'static str { include_str!("../../check.sh") }
+pub fn native_check_launcher() -> &'static str { include_str!("../../check.sh") }
+pub fn native_check_recipe() -> &'static str { include_str!("native-check.json") }
 
 /// Each deployed proof command must bind the gather and publisher admission sources.
 pub fn gather_source_check(command: &str, independent: bool) -> (matches: bool)
-    ensures matches == (command@ == if independent { r#"chrono-host-bootstrap check-compiler-sources proof ".chrono-harness/state/ci-proofs/$downloads_tests_operation.rlib" "$tests/verified_download.rs" "$include/verified_download.rs" "$include/observed.rs" "$include/requirements.rs" "$include/active_publisher.rs" "$include/publisher_transport.rs" "$include/artifact_source.rs" "$include/gather.rs" "$tests/active_publisher.rs" "$tests/fixtures/mock_publisher_gh.rs""#@ } else { r#"chrono-host-bootstrap check-compiler-sources proof ".chrono-harness/state/ci-proofs/$downloads_operation.rlib" "$src/verified_download.rs" "$src/observed.rs" "$src/requirements.rs" "$src/active_publisher.rs" "$src/publisher_transport.rs" "$src/artifact_source.rs" "$src/gather.rs""#@ }),
+    ensures matches == (command@ == if independent { r#"[".chrono-harness/state/ci-proofs/verify.ci-downloads-tests.rlib","crates/ci-tests/tests/verified_download.rs","crates/ci-tests/tests/../../ci/src/verified_download.rs","crates/ci-tests/tests/../../ci/src/observed.rs","crates/ci-tests/tests/../../ci/src/requirements.rs","crates/ci-tests/tests/../../ci/src/active_publisher.rs","crates/ci-tests/tests/../../ci/src/publisher_transport.rs","crates/ci-tests/tests/../../ci/src/artifact_source.rs","crates/ci-tests/tests/../../ci/src/gather.rs","crates/ci-tests/tests/active_publisher.rs","crates/ci-tests/tests/fixtures/mock_publisher_gh.rs"]"#@ } else { r#"[".chrono-harness/state/ci-proofs/verify.ci-downloads.rlib","crates/ci/src/verified_download.rs","crates/ci/src/observed.rs","crates/ci/src/requirements.rs","crates/ci/src/active_publisher.rs","crates/ci/src/publisher_transport.rs","crates/ci/src/artifact_source.rs","crates/ci/src/gather.rs"]"#@ }),
 {
-    let expected = if independent { r#"chrono-host-bootstrap check-compiler-sources proof ".chrono-harness/state/ci-proofs/$downloads_tests_operation.rlib" "$tests/verified_download.rs" "$include/verified_download.rs" "$include/observed.rs" "$include/requirements.rs" "$include/active_publisher.rs" "$include/publisher_transport.rs" "$include/artifact_source.rs" "$include/gather.rs" "$tests/active_publisher.rs" "$tests/fixtures/mock_publisher_gh.rs""# } else { r#"chrono-host-bootstrap check-compiler-sources proof ".chrono-harness/state/ci-proofs/$downloads_operation.rlib" "$src/verified_download.rs" "$src/observed.rs" "$src/requirements.rs" "$src/active_publisher.rs" "$src/publisher_transport.rs" "$src/artifact_source.rs" "$src/gather.rs""# };
+    let expected = if independent { r#"[".chrono-harness/state/ci-proofs/verify.ci-downloads-tests.rlib","crates/ci-tests/tests/verified_download.rs","crates/ci-tests/tests/../../ci/src/verified_download.rs","crates/ci-tests/tests/../../ci/src/observed.rs","crates/ci-tests/tests/../../ci/src/requirements.rs","crates/ci-tests/tests/../../ci/src/active_publisher.rs","crates/ci-tests/tests/../../ci/src/publisher_transport.rs","crates/ci-tests/tests/../../ci/src/artifact_source.rs","crates/ci-tests/tests/../../ci/src/gather.rs","crates/ci-tests/tests/active_publisher.rs","crates/ci-tests/tests/fixtures/mock_publisher_gh.rs"]"# } else { r#"[".chrono-harness/state/ci-proofs/verify.ci-downloads.rlib","crates/ci/src/verified_download.rs","crates/ci/src/observed.rs","crates/ci/src/requirements.rs","crates/ci/src/active_publisher.rs","crates/ci/src/publisher_transport.rs","crates/ci/src/artifact_source.rs","crates/ci/src/gather.rs"]"# };
     command.to_string() == expected.to_string()
 }
 
@@ -555,10 +556,27 @@ mod native {
 #[cfg(all(test, not(verus_keep_ghost)))]
 #[test]
 fn deployed_native_recipe_checks_both_gather_compiler_inputs() {
+    assert!(native_check_launcher().contains("component-check-v1"));
+    let recipe: serde_json::Value = serde_json::from_str(native_check_recipe()).unwrap();
+    let proofs = recipe["proofs"].as_array().unwrap();
+    let commands: Vec<_> = proofs
+        .iter()
+        .map(|proof| {
+            let mut args = vec![proof["artifact"].as_str().unwrap()];
+            args.extend(
+                proof["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|arg| arg.as_str().unwrap()),
+            );
+            serde_json::to_string(&args).unwrap()
+        })
+        .collect();
     for independent in [false, true] {
-        let count = native_check_recipe()
-            .lines()
-            .filter(|line| gather_source_check(line, independent))
+        let count = commands
+            .iter()
+            .filter(|args| gather_source_check(args, independent))
             .count();
         assert_eq!(count, 1);
     }
