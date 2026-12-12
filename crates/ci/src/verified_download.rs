@@ -42,8 +42,8 @@ pub use self::gather::{
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::gather::{
-    AcquisitionBudget, LatestAttempt, available_time, execution_identity, latest_attempt,
-    original_attempt, original_field, transport_limits,
+    AcquisitionBudget, GatherOriginals, LatestAttempt, available_time, execution_identity,
+    latest_attempt, original_attempt, original_field, transport_limits,
 };
 
 verus! {
