@@ -1708,6 +1708,19 @@ impl RangeField {
 #[derive(Clone, Copy)]
 enum Markers { Hidden, Carets, Calls }
 
+fn artifact_lines(registration: bool, slot: bool) -> (lines: (usize,usize))
+    ensures lines.0 == (if slot {
+        if registration { 34int } else { 40int }
+    } else {
+        if registration { 43int } else { 49int }
+    }), lines.1 == (if registration { 26int } else { 32int }),
+{
+    match (registration,slot) {
+        (true,true) => (34,26), (true,false) => (43,26),
+        (false,true) => (40,32), (false,false) => (49,32),
+    }
+}
+
 fn trace_markers(minor: u32, ranges: &str) -> (markers: Option<Markers>)
     ensures markers == if ranges@ == "0"@ || minor == 9 || minor == 10 {
         Some(Markers::Hidden)
@@ -1977,6 +1990,7 @@ mod native {
         StreamCopy,
         Incomplete,
         InvalidSource,
+        InvalidSlot,
         ReportJson,
         ResponseJson,
         Stat,
@@ -2993,7 +3007,12 @@ mod native {
         }
         let ((profile, slot), selected) = scope_with_slot(paths, other, || {
             let profile = read(json!({"operation":"scoped-check-profile","path":profile_file}))?;
-            let slot = path(root, text(field(&profile, "report_path")?)?)?;
+            let slot = path(root, text(field(&profile, "report_path")?)?).map_err(|e| {
+                ReportError::from(e).at(ReportSite::Retained(
+                    RetainedPhase::InvalidSlot,
+                    OriginalUse::Report,
+                ))
+            })?;
             let parent = slot.parent().unwrap().into();
             Ok(((profile, slot), parent))
         })?;
@@ -3736,23 +3755,36 @@ mod native {
                 report(out, copier, standalone, message, "");
                 return Some(());
             }
-            if matches!(phase, InvalidSource) {
-                let statement = "original_path = artifact_path(original[\"path\"])";
-                report(
+            if matches!(phase, InvalidSource | InvalidSlot) {
+                let slot = matches!(phase, InvalidSlot);
+                let (site, rejection) = artifact_lines(registration, slot);
+                let (statement, expression) = if slot {
+                    (
+                        "slot = artifact_path(profile[\"report_path\"])",
+                        "artifact_path(profile[\"report_path\"])",
+                    )
+                } else {
+                    (
+                        "original_path = artifact_path(original[\"path\"])",
+                        "artifact_path(original[\"path\"])",
+                    )
+                };
+                self.frame(
                     out,
-                    49,
-                    43,
+                    self.script,
+                    site,
+                    "landed_report",
                     statement,
                     if matches!(self.markers, Markers::Calls) {
                         ""
                     } else {
-                        "artifact_path(original[\"path\"])"
+                        expression
                     },
                 );
                 self.frame(
                     out,
                     self.script,
-                    if registration { 26 } else { 32 },
+                    rejection,
                     "artifact_path",
                     "raise ValueError(f\"invalid landed check artifact path: {name}\")",
                     "",

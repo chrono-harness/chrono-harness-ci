@@ -822,6 +822,13 @@ mod native {
         let retained = Path::new("ordered-reference").is_file();
         match serde_json::from_str::<Value>(&raw).unwrap()["operation"].as_str() {
             Some("scoped-check-profile") => {
+                if Path::new("invalid-slot").is_file() {
+                    println!(
+                        "{}",
+                        json!({"Ok":{"report_path":".chrono-harness/state/../bad"}})
+                    );
+                    return;
+                }
                 assert_eq!(
                     raw,
                     r#"{"operation": "scoped-check-profile", "path": "profile\u00e9.json"}"#
@@ -1002,6 +1009,37 @@ mod native {
             );
         }
         fs::remove_file(root.join("runner-reply")).unwrap();
+        fs::write(root.join("invalid-slot"), b"").unwrap();
+        let absent = root.join("absent");
+        for (origin, start, slot, path) in [("registration", 95, 34, 26), ("copier", 113, 40, 32)] {
+            let invalid = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
+                .current_dir(root)
+                .env("GITHUB_OUTPUT", &absent)
+                .args([
+                    "landed-report-python-trace",
+                    origin,
+                    "/fixed/reader.py",
+                    "/unused/pathlib.py",
+                    "3.9.6",
+                    "0",
+                    "/unused/os.py",
+                    "plain",
+                    "base",
+                    "candidate",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(invalid.status.code(), Some(1));
+            assert!(invalid.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(invalid.stderr).unwrap(),
+                format!(
+                    "Traceback (most recent call last):\n  File \"/fixed/reader.py\", line {start}, in <module>\n    landed_report(*sys.argv[1:], paths=paths)\n  File \"/fixed/reader.py\", line {slot}, in landed_report\n    slot = artifact_path(profile[\"report_path\"])\n  File \"/fixed/reader.py\", line {path}, in artifact_path\n    raise ValueError(f\"invalid landed check artifact path: {{name}}\")\nValueError: invalid landed check artifact path: .chrono-harness/state/../bad\n"
+                )
+            );
+            assert!(!absent.exists());
+        }
+        fs::remove_file(root.join("invalid-slot")).unwrap();
         fs::write(root.join("ordered-reference"), b"").unwrap();
         fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
         fs::write(root.join(".chrono-harness/state/original"), b"").unwrap();
