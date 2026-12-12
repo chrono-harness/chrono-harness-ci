@@ -381,6 +381,29 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
         _ => "needs.detect.outputs.detection".into(),
     };
     body = body.replacen("          CHRONO_CHECK_SOURCE: ci\n", &format!("          CHRONO_CHECK_SOURCE: ci\n          CHRONO_CI_DETECTION: ${{{{ {detection} }}}}\n{extra}"), 1);
+    if let Some((unit, source)) = unit.and_then(|unit| {
+        c.full_contexts
+            .as_ref()?
+            .worktree_origin
+            .as_ref()?
+            .baseline_unit_originals
+            .get(unit)
+            .map(|source| (unit, source))
+    }) {
+        let original = format!(
+            "      - name: Download measured {unit} baseline inputs\n        if: ${{{{ fromJSON(needs.detect.outputs.detection).base == '{}' }}}}\n        uses: {}\n        with:\n          artifact-ids: {}\n          merge-multiple: true\n          run-id: {}\n          github-token: ${{{{ github.token }}}}\n          path: ${{{{ runner.temp }}}}/chrono-baseline-{}\n          digest-mismatch: error\n",
+            source.commit,
+            source.download_action,
+            source.artifact_id,
+            source.run,
+            source.artifact_id
+        );
+        body = body.replacen(
+            "      - name: Canonical harness check",
+            &format!("{original}      - name: Canonical harness check"),
+            1,
+        );
+    }
     if unit.is_some() {
         let command = format!(
             "{} production --host-root . --config {} --unit {} --github-output \"$GITHUB_OUTPUT\"",
@@ -871,6 +894,27 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         detection.worktree_observation = Some(crate::gather::worktree_observation(
             root, &c, &facts, &detection, &payload,
         )?);
+    }
+    if let Some(origin) = c
+        .full_contexts
+        .as_ref()
+        .and_then(|contexts| contexts.worktree_origin.as_ref())
+    {
+        for unit in &detection.required_units {
+            if let Some(source) = origin
+                .baseline_unit_originals
+                .get(unit)
+                .filter(|source| detection.base.as_ref() == Some(&source.commit))
+            {
+                crate::gather::qualify_baseline_unit(
+                    root,
+                    &c,
+                    &detection.repository,
+                    unit,
+                    source,
+                )?;
+            }
+        }
     }
     if needs_detector_inputs(&c, &detection) {
         detection.input_original =

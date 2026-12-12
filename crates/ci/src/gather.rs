@@ -726,6 +726,79 @@ fn record_pull_number(previous: &mut Option<u64>, current: u64) -> Result<(), St
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(crate) fn qualify_baseline_unit(
+    root: &Path,
+    config: &units::Config,
+    repository: &str,
+    unit: &str,
+    source: &units::BaselineUnitOriginal,
+) -> Result<(), String> {
+    let mut transport = Transport::new(root, &config.collection.runner, &config.gather)?;
+    transport.begin_artifact()?;
+    let branch = transport.api(
+        &format!("repos/{repository}/branches/{}", source.branch),
+        false,
+    )?;
+    let run = transport.api(
+        &format!(
+            "repos/{repository}/actions/runs/{}/attempts/{}",
+            source.run, source.attempt
+        ),
+        false,
+    )?;
+    let repository_id = run["repository"]["id"]
+        .as_u64()
+        .filter(|id| *id != 0)
+        .ok_or("protected baseline repository ID missing")?;
+    if branch["protected"] != true
+        || branch["name"] != source.branch
+        || run["head_repository"]["id"].as_u64() != Some(repository_id)
+        || run["repository"]["full_name"] != repository
+        || run["head_repository"]["full_name"] != repository
+        || run["id"] != source.run
+        || run["run_attempt"] != source.attempt
+        || run["event"] != "push"
+        || run["path"] != config.run_workflow()
+        || run["head_branch"] != source.branch
+        || run["head_sha"] != source.commit
+        || run["status"] != "completed"
+        || run["conclusion"] != "success"
+    {
+        return Err("protected baseline push identity or conclusion differs".into());
+    }
+    let tip = branch["commit"]["sha"]
+        .as_str()
+        .filter(|sha| crate::full_oid(sha))
+        .ok_or("protected baseline branch tip missing")?;
+    if !transport.ancestry(repository, &source.commit, tip)? {
+        return Err("baseline commit is outside current protected history".into());
+    }
+    let artifact = transport.api(
+        &format!(
+            "repos/{repository}/actions/artifacts/{}",
+            source.artifact_id
+        ),
+        false,
+    )?;
+    let name = format!("chrono-unit-{unit}-{}-{}", source.run, source.attempt);
+    let expected = format!("sha256:{}", source.archive_sha256);
+    if artifact["id"] != source.artifact_id
+        || artifact["digest"] != expected
+        || artifact["workflow_run"]["repository_id"] != run["repository"]["id"]
+        || artifact["workflow_run"]["head_repository_id"] != run["repository"]["id"]
+    {
+        return Err("protected baseline artifact digest or repository differs".into());
+    }
+    Transport::artifact_metadata(
+        &json!([{"artifacts":[artifact]}]),
+        source.run,
+        repository,
+        &name,
+        &source.commit,
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn worktree_observation(
     root: &Path,
     c: &units::Config,

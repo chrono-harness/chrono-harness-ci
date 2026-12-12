@@ -2322,6 +2322,7 @@ fn portable_worktree_origin_preserves_birth_and_rebinds_runner_inputs() {
     let inputs = NativeOriginInputs {
         source: None,
         baseline_tool_recipe: None,
+        baseline_unit_originals: Default::default(),
         retained_inputs: ".chrono-harness/state/ci/pair.json".into(),
         integration_evidence: None,
         initial_publication: None,
