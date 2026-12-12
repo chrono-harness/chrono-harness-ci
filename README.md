@@ -2,6 +2,8 @@
 
 ## 按运行查询单元原件
 
+独立报告上传可声明 `.chrono-harness/state/collection/`，工件名中的 `github.run_id` 与 `github.run_attempt` 使用当次原值。按 `failure_id` 查询时，`judgment.failure` 保留原结果及位置，`judgment.exit_code` 是判官退出码。若在调度前失败，`operations` 可以为空。
+
 运行未提供汇总包时，查询从该次工作流的固定提交读取独立上传声明。只采用唯一明确上传 `.chrono-harness/state/check.json`、作业与上传时间匹配的原件。独立报告的 `standalone` 和 `operations` 分别指向上传归档和实际进程，`judgment.candidate` 来自原始请求和裁决。收集前失败的单元保留可核实的准备操作和摘要，汇总仍标为缺失。
 
 需要独立比对时，在请求中加入 `"verify_originals":true`。查询从各原生产尝试的归档分别取得 `check.json`，输出 `original_report_sha256` 与 `report_bytes_equal`。没有取到原件时返回 `original_gap`，已取得的汇总副本、作业与其他单元证据继续可读。单元的 `inputs.identity` 取自原报告，操作的 `process` 由 PATH 中的 `chrono-harness judge-evidence-v1` 按 `process-trace` 返回。缺失或不支持时该操作保留未知。
