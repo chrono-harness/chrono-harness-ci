@@ -1319,7 +1319,10 @@ mod native {
     }
 
     fn read_json(root: &Path, path: &Path, limits: ConfigLimits) -> Result<Value, ReportError> {
-        let ConfigLimits { max_digits, max_depth } = limits;
+        let ConfigLimits {
+            max_digits,
+            max_depth,
+        } = limits;
         let relative = path.strip_prefix(root).unwrap_or(path);
         let bytes = fs::read(path).map_err(|error| {
             let native = format!("{}: {error}", path.display());
@@ -1361,9 +1364,13 @@ mod native {
         if let Some(depth) = max_depth {
             // The interpreter decodes the entire byte input before entering its JSON scanner.
             if bytes.len() > depth && std::str::from_utf8(bytes).is_ok() {
-                if let (JsonFailure::Recursion(object), _) = scan_json(bytes, 0, false, max_digits, Some(depth)) {
+                if let (JsonFailure::Recursion(object), _) =
+                    scan_json(bytes, 0, false, max_digits, Some(depth))
+                {
                     let container = if object { "object" } else { "array" };
-                    let native = format!("maximum recursion depth exceeded while decoding a JSON {container} from a unicode string");
+                    let native = format!(
+                        "maximum recursion depth exceeded while decoding a JSON {container} from a unicode string"
+                    );
                     return Err(ReportError {
                         python: format!("RecursionError: {native}"),
                         native,
@@ -1633,7 +1640,9 @@ mod native {
 
     fn parse_json_contents(bytes: &[u8], max_digits: usize) -> Result<Value, ReportError> {
         if max_digits > 0 && bytes.len() > max_digits && std::str::from_utf8(bytes).is_ok() {
-            if let (JsonFailure::IntegerLimit(width), _) = scan_json(bytes, 0, false, max_digits, None) {
+            if let (JsonFailure::IntegerLimit(width), _) =
+                scan_json(bytes, 0, false, max_digits, None)
+            {
                 return Err(format!("Exceeds the limit ({max_digits} digits) for integer string conversion: value has {width} digits; use sys.set_int_max_str_digits() to increase the limit").into());
             }
         }
@@ -1937,7 +1946,14 @@ mod native {
         }
         let registry =
             crate::files::no_symlink_parents(root, text(&settings["registries"]["judges"])?)?;
-        let bindings = read_json(root, &registry, ConfigLimits { max_digits, max_depth: None })?;
+        let bindings = read_json(
+            root,
+            &registry,
+            ConfigLimits {
+                max_digits,
+                max_depth: None,
+            },
+        )?;
         let bindings = bindings["judges"]
             .as_array()
             .ok_or("expected configured judges")?;
@@ -2016,11 +2032,7 @@ mod native {
     ) -> Result<(), ReportError> {
         let max_digits = limits.max_digits;
         let mut config = |file: &str| {
-            let raw = read_json(
-                root,
-                &crate::files::no_symlink_parents(root, file)?,
-                limits,
-            )?;
+            let raw = read_json(root, &crate::files::no_symlink_parents(root, file)?, limits)?;
             if raw["schema"]
                 .as_str()
                 .is_some_and(|id| id.starts_with("chrono-git-configs/"))
@@ -2408,7 +2420,11 @@ mod native {
         }
     }
 
-    fn python_report(root: &Path, args: &[String], limits: ConfigLimits) -> Result<(), ReportError> {
+    fn python_report(
+        root: &Path,
+        args: &[String],
+        limits: ConfigLimits,
+    ) -> Result<(), ReportError> {
         let message = match python_arguments(args.len()) {
             PythonArguments::MissingBoth => {
                 "landed_report() missing 2 required positional arguments: 'base' and 'candidate'"
@@ -2869,7 +2885,9 @@ mod native {
                     false,
                 );
             }
-            let reason = if diagnostic.starts_with("ValueError: Exceeds the limit (") || diagnostic.starts_with("RecursionError: ") {
+            let reason = if diagnostic.starts_with("ValueError: Exceeds the limit (")
+                || diagnostic.starts_with("RecursionError: ")
+            {
                 diagnostic
             } else {
                 diagnostic.strip_prefix("json.decoder.JSONDecodeError: ")?
@@ -3240,11 +3258,19 @@ mod native {
             .unwrap_or(0);
         let mut settings = ranges.split('/');
         let ranges = settings.next().unwrap_or_default();
-        let max_digits = settings.next().unwrap_or("0").parse::<usize>()
+        let max_digits = settings
+            .next()
+            .unwrap_or("0")
+            .parse::<usize>()
             .map_err(|_| "invalid Python integer limit")?;
-        let recursion = settings.next().map(str::parse::<usize>).transpose()
+        let recursion = settings
+            .next()
+            .map(str::parse::<usize>)
+            .transpose()
             .map_err(|_| "invalid Python recursion limit")?;
-        if settings.next().is_some() { return Err("invalid Python diagnostic settings".into()); }
+        if settings.next().is_some() {
+            return Err("invalid Python diagnostic settings".into());
+        }
         // CPython 3.9 enters the original script, landed_report, loads, decode and
         // raw_decode before its C scanner can consume the next container.
         let max_depth = if minor == 9 {
@@ -3252,7 +3278,10 @@ mod native {
         } else {
             None
         };
-        let limits = ConfigLimits { max_digits, max_depth };
+        let limits = ConfigLimits {
+            max_digits,
+            max_depth,
+        };
         let markers = match (minor, ranges) {
             (_, "0") | (9 | 10, _) => Markers::Hidden,
             (11 | 12, "1") => Markers::Carets,
@@ -3269,8 +3298,7 @@ mod native {
             config_line,
             markers,
         };
-        python_report(root, args, limits)
-            .map_err(|error| trace.failure(&error, args.len() != 2))
+        python_report(root, args, limits).map_err(|error| trace.failure(&error, args.len() != 2))
     }
 
     pub fn command(args: &[String]) -> Result<String, String> {
