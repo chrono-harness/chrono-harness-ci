@@ -619,6 +619,56 @@ mod native {
         Ok(retained)
     }
 
+    fn baseline_detector_files(
+        temp: &Path,
+        event: &Value,
+        report: &Value,
+        source: &units::BaselineUnitOriginal,
+    ) -> Result<BTreeMap<String, PathBuf>, String> {
+        let Some(detector) = &source.detector_artifact else {
+            return Ok(BTreeMap::new());
+        };
+        let observed = &event["detection"];
+        if observed["run_id"] != source.run
+            || observed["run_attempt"] != source.attempt
+            || observed["repository"] != event["native_run"]["repository"]
+            || observed["event"] != "push"
+            || observed["event_head"] != source.commit
+            || observed["candidate"] != source.commit
+        {
+            return Err("protected baseline detector run identity differs".into());
+        }
+        let original: Original = serde_json::from_value(observed["input_original"].clone())
+            .map_err(|error| format!("protected baseline detector manifest: {error}"))?;
+        units::artifact_path(&original.path)?;
+        let member = "native-inputs/manifest.json";
+        let prefix = original
+            .path
+            .strip_suffix(member)
+            .filter(|directory| directory.ends_with('/'))
+            .ok_or("unexpected protected baseline detector manifest path")?;
+        let directory = format!("chrono-baseline-{}/", detector.artifact_id);
+        let path = no_symlink_parents(temp, &format!("{directory}{member}"))?;
+        let manifest =
+            fs::read_to_string(path).map_err(|e| format!("baseline detector manifest: {e}"))?;
+        let composition = detector_composition_source(
+            &original,
+            &manifest,
+            &json!({"source_directory":prefix,"directory":directory}),
+        )?;
+        let mut shared: BTreeMap<String, u64> =
+            serde_json::from_value(observed["shared_blobs"].clone())
+                .map_err(|e| format!("protected baseline detector blob declarations: {e}"))?;
+        let unit_blobs = report["artifacts"]
+            .as_object()
+            .ok_or("protected baseline unit artifacts missing")?
+            .values()
+            .filter_map(|value| value["sha256"].as_str())
+            .collect::<BTreeSet<_>>();
+        shared.retain(|digest, _| unit_blobs.contains(digest.as_str()));
+        shared_detector_files(temp, &shared, &composition)
+    }
+
     fn restore_baseline_unit(
         base_root: &Path,
         baseline: &Value,
@@ -669,6 +719,7 @@ mod native {
             .as_ref()
             .and_then(|contexts| contexts.worktree_origin.as_ref())
             .ok_or("missing baseline input registration")?;
+        let shared = baseline_detector_files(&temp, &event, &report, source)?;
         let artifact = |logical: &str| -> Result<(PathBuf, String, u64), String> {
             let item = &report["artifacts"][logical];
             let digest = item["sha256"]
@@ -684,7 +735,10 @@ mod native {
             {
                 return Err(format!("protected baseline storage differs for {logical}"));
             }
-            let path = no_symlink_parents(&archive, &member)?;
+            let path = match shared.get(digest) {
+                Some(file) => file.clone(),
+                None => no_symlink_parents(&archive, &member)?,
+            };
             if file_identity(&path)? != (digest.to_string(), length) {
                 return Err(format!("protected baseline blob differs: {logical}"));
             }

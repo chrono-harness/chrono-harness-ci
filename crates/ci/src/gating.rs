@@ -407,14 +407,22 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
             .get(unit)
             .map(|source| (unit, source))
     }) {
-        let original = format!(
-            "      - name: Download measured {unit} baseline inputs\n        if: ${{{{ fromJSON(needs.detect.outputs.detection).base == '{}' }}}}\n        uses: {}\n        with:\n          artifact-ids: {}\n          merge-multiple: true\n          run-id: {}\n          github-token: ${{{{ github.token }}}}\n          path: ${{{{ runner.temp }}}}/chrono-baseline-{}\n          digest-mismatch: error\n",
-            source.commit,
-            source.download_action,
+        let download = |label: &str, artifact_id: u64| {
+            format!(
+                "      - name: Download {label}\n        if: ${{{{ fromJSON(needs.detect.outputs.detection).base == '{}' }}}}\n        uses: {}\n        with:\n          artifact-ids: {artifact_id}\n          merge-multiple: true\n          run-id: {}\n          github-token: ${{{{ github.token }}}}\n          path: ${{{{ runner.temp }}}}/chrono-baseline-{artifact_id}\n          digest-mismatch: error\n",
+                source.commit, source.download_action, source.run
+            )
+        };
+        let mut original = download(
+            &format!("measured {unit} baseline inputs"),
             source.artifact_id,
-            source.run,
-            source.artifact_id
         );
+        if let Some(detector) = &source.detector_artifact {
+            original.push_str(&download(
+                "shared baseline detector inputs",
+                detector.artifact_id,
+            ));
+        }
         body = body.replacen(
             "      - name: Canonical harness check",
             &format!("{original}      - name: Canonical harness check"),
