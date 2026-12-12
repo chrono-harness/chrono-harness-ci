@@ -95,14 +95,14 @@ jobs:
         run: |
           '/bin/sh' '.chrono-harness/ci/install.sh'
       - name: Download measured ci baseline inputs
-        if: ${{ fromJSON(needs.detect.outputs.detection).base == 'f895b37e190c33e9fea588031ff4f52847f70e2f' }}
+        if: ${{ fromJSON(needs.detect.outputs.detection).base == '112e5b4484386551bcc101b6687be6cbb9c2dbf1' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          artifact-ids: 16591225999
+          artifact-ids: 16590889426
           merge-multiple: true
-          run-id: 48915649790
+          run-id: 48917199760
           github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/chrono-baseline-16591225999
+          path: ${{ runner.temp }}/chrono-baseline-16590889426
           digest-mismatch: error
       - name: Canonical harness check
         shell: bash
