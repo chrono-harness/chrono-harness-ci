@@ -1639,12 +1639,10 @@ fn trace_markers(minor: u32, ranges: &str) -> (markers: Option<Markers>)
         Some(Markers::Calls)
     } else { None },
 {
-    match (minor, ranges) {
-        (_, "0") | (9 | 10, _) => Some(Markers::Hidden),
-        (11 | 12, "1") => Some(Markers::Carets),
-        (13 | 14, "1") => Some(Markers::Calls),
-        _ => None,
-    }
+    if ranges == "0" || minor == 9 || minor == 10 { Some(Markers::Hidden) }
+    else if ranges == "1" && (minor == 11 || minor == 12) { Some(Markers::Carets) }
+    else if ranges == "1" && (minor == 13 || minor == 14) { Some(Markers::Calls) }
+    else { None }
 }
 
 // CPython 3.9 enters the script, landed_report, loads, decode and raw_decode
