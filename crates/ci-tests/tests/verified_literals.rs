@@ -3139,7 +3139,9 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
             "landed report exceeds the registered byte limit"
         );
         assert_eq!(paths, expected[..known]);
-        assert_eq!(requests, operations[..2 + budget as usize]);
+        let mut expected_requests = operations[..2 + budget as usize].to_vec();
+        expected_requests[1]["limit"] = json!(budget);
+        assert_eq!(requests, expected_requests);
     }
     for (missing, known, queries) in [(&report_path, 3, 2), (&launch, 8, 5)] {
         fs::remove_file(root.join(missing)).unwrap();
