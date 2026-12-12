@@ -1,7 +1,6 @@
 //! GitHub transports fixed unit artifacts. The scoped judge decides their acceptance.
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -83,7 +82,7 @@ pub fn execution_identity(
         && attempt is Some && earliest <= attempt.unwrap() <= parent),
 {
     if let (Some(r), Some(h), Some(id), Some(attempt)) = (observed_run, observed_head, id, attempt) {
-        r == run && <&str>::exec_eq(h, head) && id > 0 && earliest <= attempt && attempt <= parent
+        r == run && str::eq(h, head) && id > 0 && earliest <= attempt && attempt <= parent
     } else {
         false
     }
@@ -107,7 +106,7 @@ pub fn original_field(observed: Option<&str>, expected: &str) -> (matches: bool)
     ensures matches == (observed is Some && observed.unwrap()@ == expected@),
 {
     match observed {
-        Some(value) => <&str>::exec_eq(value, expected),
+        Some(value) => str::eq(value, expected),
         None => false,
     }
 }
@@ -133,10 +132,10 @@ impl<D> AcquisitionBudget<D> {
     }
 
     pub fn charge(&mut self, stdout: usize, stderr: usize)
-        ensures self.deadline == old(self).deadline,
-            self.stdout_remaining as int == if stdout <= old(self).stdout_remaining {
+        ensures final(self).deadline == old(self).deadline,
+            final(self).stdout_remaining as int == if stdout <= old(self).stdout_remaining {
                 old(self).stdout_remaining - stdout } else { 0 },
-            self.stderr_remaining as int == if stderr <= old(self).stderr_remaining {
+            final(self).stderr_remaining as int == if stderr <= old(self).stderr_remaining {
                 old(self).stderr_remaining - stderr } else { 0 },
     {
         self.stdout_remaining = self.stdout_remaining.saturating_sub(stdout);

@@ -1289,7 +1289,6 @@ pub fn prepare(
     Ok(report)
 }
 
-use vstd::contrib::exec_spec::ExecSpecEq;
 
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
@@ -1302,8 +1301,8 @@ pub fn workflow_header(schema: &str, name: &str, runner: &str, timeout: u32, com
     ensures valid == (schema@ == "chrono-github-full-ci/v2"@ && name@ != ""@ && runner@ != ""@
         && timeout > 0 && match command { Some(first) => first@ != ""@, None => false }),
 {
-    <&str>::exec_eq(schema,SCHEMA)
-        && !<&str>::exec_eq(name,"") && !<&str>::exec_eq(runner,"") && timeout > 0
-        && match command { Some(first) => !<&str>::exec_eq(first,""), None => false }
+    str::eq(schema,SCHEMA)
+        && !str::eq(name,"") && !str::eq(runner,"") && timeout > 0
+        && match command { Some(first) => !str::eq(first,""), None => false }
 }
 }

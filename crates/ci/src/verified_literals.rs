@@ -81,9 +81,8 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
-use vstd::contrib::exec_spec::ExecSpecEq;
-#[cfg(verus_keep_ghost)]
-use vstd::view::DeepView;
+#[cfg(not(verus_keep_ghost))]
+use crate::incremental_receipts;
 
 #[cfg(verus_keep_ghost)]
 #[path = "runtime_session.rs"]
@@ -161,13 +160,13 @@ pub fn full_oid(value: &str) -> (valid: bool)
 pub fn published_branch_ids(before: &str, after: &str) -> (valid: bool)
     ensures valid == (before@ == "0000000000000000000000000000000000000000"@ && object_id(after.spec_bytes()))
 {
-    <&str>::exec_eq(before, "0000000000000000000000000000000000000000") && full_oid(after)
+    str::eq(before, "0000000000000000000000000000000000000000") && full_oid(after)
 }
 
 pub fn valid_admission_range(base: &str, candidate: &str, observed_at: &str) -> (valid: bool)
     ensures valid == (object_id(base.spec_bytes()) && object_id(candidate.spec_bytes()) && observed_at@ != ""@),
 {
-    full_oid(base) && full_oid(candidate) && !<&str>::exec_eq(observed_at, "")
+    full_oid(base) && full_oid(candidate) && !str::eq(observed_at, "")
 }
 
 pub open spec fn optional_text_is(value: Option<&str>, expected: &str) -> bool {
@@ -177,14 +176,14 @@ pub open spec fn optional_text_is(value: Option<&str>, expected: &str) -> bool {
 pub fn text_is(value: Option<&str>, expected: &str) -> (same: bool)
     ensures same == optional_text_is(value, expected),
 {
-    match value { Some(value) => <&str>::exec_eq(value, expected), None => false }
+    match value { Some(value) => str::eq(value, expected), None => false }
 }
 
 /// A later PR association is evidence of branch reuse only for the same repositories and refs.
 pub fn reassociated_head(sha: &str, original: &str, same_repositories: bool, same_refs: bool) -> (eligible: bool)
     ensures eligible == (same_repositories && same_refs && object_id(sha.spec_bytes()) && sha@ != original@),
 {
-    same_repositories && same_refs && full_oid(sha) && !<&str>::exec_eq(sha, original)
+    same_repositories && same_refs && full_oid(sha) && !str::eq(sha, original)
 }
 
 /// A squash merge identifies its PR independently of runs for the same source commit.
@@ -280,13 +279,7 @@ pub fn observed_field_equal(first: Option<&[u8]>, second: Option<&[u8]>) -> (sam
 {
     match (first,second) {
         (None,None) => true,
-        (Some(first),Some(second)) => {
-            proof {
-                assert(first.deep_view() =~= first@);
-                assert(second.deep_view() =~= second@);
-            }
-            <&[u8]>::exec_eq(first,second)
-        },
+        (Some(first), Some(second)) => incremental_receipts::equal_bytes(first, second),
         _ => false,
     }
 }
@@ -312,7 +305,7 @@ pub fn native_job_binding(fields: &[(Option<&[u8]>, Option<&[u8]>)]) -> (same: b
 pub fn delivery_mode(schema: &str, push_branches: usize) -> (valid: bool)
     ensures valid == (schema@ == "chrono-github-release/v2"@ && push_branches == 0),
 {
-    <&str>::exec_eq(schema,"chrono-github-release/v2") && push_branches == 0
+    str::eq(schema,"chrono-github-release/v2") && push_branches == 0
 }
 
 pub fn delivery_nonempty(value: &str) -> (valid: bool)
@@ -332,7 +325,7 @@ pub fn publisher_index(jobs: &[&str], publisher: &str) -> (index: Option<usize>)
         invariant i <= jobs.len(), forall|j: int| 0 <= j < i ==> jobs@[j]@ != publisher@,
         decreases jobs.len() - i,
     {
-        if <&str>::exec_eq(jobs[i],publisher) { return Some(i); }
+        if str::eq(jobs[i],publisher) { return Some(i); }
         i += 1;
     }
     None
@@ -364,13 +357,13 @@ pub fn cache_save_event_guard(push_only: bool) -> (guard: &'static str)
 pub fn valid_download_config(schema: &str, entries: usize) -> (valid: bool)
     ensures valid == (schema@ == "chrono-github-downloads/v1"@ && entries > 0),
 {
-    <&str>::exec_eq(schema, "chrono-github-downloads/v1") && entries > 0
+    str::eq(schema, "chrono-github-downloads/v1") && entries > 0
 }
 
 pub fn valid_download_environment(key: &str) -> (valid: bool)
     ensures valid == (key@ == "CARGO_HOME"@ || key@ == "RUSTUP_HOME"@),
 {
-    <&str>::exec_eq(key, "CARGO_HOME") || <&str>::exec_eq(key, "RUSTUP_HOME")
+    str::eq(key, "CARGO_HOME") || str::eq(key, "RUSTUP_HOME")
 }
 
 pub open spec fn download_entry(
@@ -415,8 +408,8 @@ pub fn valid_download_artifact(
 {
     match (path, owner, is_tracked, kind) {
         (Some(path), Some(owner), Some(false), Some(kind)) =>
-            <&str>::exec_eq(path, expected_path) && <&str>::exec_eq(owner, expected_owner)
-                && !<&str>::exec_eq(kind, "execution-evidence"),
+            str::eq(path, expected_path) && str::eq(owner, expected_owner)
+                && !str::eq(kind, "execution-evidence"),
         _ => false,
     }
 }
@@ -456,7 +449,7 @@ pub fn valid_cache_registry(schema: Option<&str>, primary_checkout: bool) -> (va
     ensures valid <==> cache_registry(schema, primary_checkout),
 {
     match schema {
-        Some(schema) => <&str>::exec_eq(schema, "chrono-cache/v2") && primary_checkout,
+        Some(schema) => str::eq(schema, "chrono-cache/v2") && primary_checkout,
         None => false,
     }
 }
@@ -503,7 +496,7 @@ pub fn cache_has_text(values: &[&str], target: &str) -> (found: bool)
             forall|j: int| 0 <= j < i ==> values@[j]@ != target@,
         decreases values.len() - i,
     {
-        if <&str>::exec_eq(values[i], target) { return true; }
+        if str::eq(values[i], target) { return true; }
         i += 1;
     }
     false
@@ -529,7 +522,7 @@ pub fn cache_has_unique_text(values: &[&str]) -> (unique: bool)
                 forall|b: int| i < b < j ==> values@[i as int]@ != values@[b]@,
             decreases values.len() - j,
         {
-            if <&str>::exec_eq(values[i], values[j]) { return false; }
+            if str::eq(values[i], values[j]) { return false; }
             j += 1;
         }
         i += 1;

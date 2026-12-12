@@ -1,7 +1,6 @@
 //! Read local candidate facts and compare the worktree with a Git commit.
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -15,9 +14,9 @@ pub fn file_mode(symlink: bool, permissions: u32) -> (mode: u32)
 fn supported_index_entry(mode: &str, stage: &str) -> (supported: bool)
     ensures supported == (stage@ == "0"@ && (mode@ == "100644"@ || mode@ == "100755"@ || mode@ == "120000"@)),
 {
-    <&str>::exec_eq(stage, "0")
-        && (<&str>::exec_eq(mode, "100644") || <&str>::exec_eq(mode, "100755")
-            || <&str>::exec_eq(mode, "120000"))
+    str::eq(stage, "0")
+        && (str::eq(mode, "100644") || str::eq(mode, "100755")
+            || str::eq(mode, "120000"))
 }
 
 pub fn entry_changed(base: Option<(u32, &str)>, candidate: Option<(u32, &str)>) -> (changed: bool)
@@ -28,7 +27,7 @@ pub fn entry_changed(base: Option<(u32, &str)>, candidate: Option<(u32, &str)>) 
     },
 {
     match (base, candidate) {
-        (Some((bm, bi)), Some((cm, ci))) => bm != cm || !<&str>::exec_eq(bi, ci),
+        (Some((bm, bi)), Some((cm, ci))) => bm != cm || !str::eq(bi, ci),
         (None, None) => false,
         _ => true,
     }

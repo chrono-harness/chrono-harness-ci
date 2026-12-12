@@ -4,7 +4,6 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use vstd::contrib::exec_spec::ExecSpecEq;
 
 verus! {
 /// Compare the two ordered levels of scheduled work.
@@ -32,7 +31,7 @@ pub fn names_batch(inputs: &[String], selected: &str) -> (found: bool)
         invariant i <= inputs.len(), forall|j: int| 0 <= j < i ==> #[trigger] inputs@[j]@ != selected@,
         decreases inputs.len() - i,
     {
-        if <&str>::exec_eq(inputs[i].as_str(), selected) {
+        if str::eq(inputs[i].as_str(), selected) {
             return true;
         }
         i += 1;

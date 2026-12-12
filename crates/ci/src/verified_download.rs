@@ -4,7 +4,6 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use vstd::contrib::exec_spec::ExecSpecEq;
 
 #[cfg(verus_keep_ghost)]
 #[path = "observed.rs"]
@@ -106,7 +105,7 @@ pub fn unique_artifact<P: ArtifactPage>(pages: &[P], name: &str) -> (selected: O
             decreases len-r,
         {
             if let Some(value) = page.name(r) {
-                if <&str>::exec_eq(value,name) {
+                if str::eq(value,name) {
                     if let Some((a,b)) = found {
                         proof {
                             assert(present(pages@,name@,p as int,r as int));
@@ -158,9 +157,9 @@ pub fn admit_artifact(expired: Option<bool>, observed_run: Option<u64>, run: u64
     }),
 {
     if expired != Some(false) || observed_run != Some(run)
-        || !matches!(observed_head, Some(value) if <&str>::exec_eq(value,head)) { return Err(ArtifactError::Identity); }
+        || !matches!(observed_head, Some(value) if str::eq(value,head)) { return Err(ArtifactError::Identity); }
     if id.is_none() || id == Some(0u64) { return Err(ArtifactError::MissingId); }
-    if !matches!(observed_url, Some(value) if <&str>::exec_eq(value,url)) { return Err(ArtifactError::Endpoint); }
+    if !matches!(observed_url, Some(value) if str::eq(value,url)) { return Err(ArtifactError::Endpoint); }
     Ok(())
 }
 

@@ -1,7 +1,6 @@
 //! Explicit units scheduled as jobs within one parent workflow.
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -15,7 +14,7 @@ pub fn lock_selected(path: Option<&str>, checkout: &str, upload: &str) -> (resul
     match path {
         None => Ok(false),
         Some(p) => {
-            if <&str>::exec_eq(p, ".github/workflows/actions.lock") && checkout.is_empty() && upload.is_empty() {
+            if str::eq(p, ".github/workflows/actions.lock") && checkout.is_empty() && upload.is_empty() {
                 Ok(true)
             } else {
                 Err("actions_lock requires the GitHub workflow lockfile as the sole checkout/upload source")

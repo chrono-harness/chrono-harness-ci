@@ -5,7 +5,6 @@ use super::{full_oid, hex_content, hex_digit, object_id};
 use crate::verified_literals::{full_oid, hex_content};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -23,7 +22,7 @@ pub fn github_push_before(value: &str) -> (ok: bool)
 pub fn github_checkout_matches(candidate: &str, head: &str) -> (ok: bool)
     ensures ok == (candidate.spec_bytes().len() == 40 && object_id(candidate.spec_bytes()) && candidate@ == head@),
 {
-    candidate.len() == 40 && full_oid(candidate) && <&str>::exec_eq(candidate, head)
+    candidate.len() == 40 && full_oid(candidate) && str::eq(candidate, head)
 }
 
 /// A normal push agrees with the detected base; a branch creation uses the detected base.
@@ -32,7 +31,7 @@ pub fn agrees_with_detected_push(before: &str, expected: &str) -> (ok: bool)
         && (before@ == expected@ || before@ == "0000000000000000000000000000000000000000"@)),
 {
     expected.len() == 40 && full_oid(expected)
-        && (<&str>::exec_eq(before, expected) || <&str>::exec_eq(before, "0000000000000000000000000000000000000000"))
+        && (str::eq(before, expected) || str::eq(before, "0000000000000000000000000000000000000000"))
 }
 
 /// A missing pin can delegate to the source command only on an eligible replay.

@@ -6,7 +6,7 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
-fn equal_bytes(expected: &[u8], observed: &[u8]) -> (equal: bool)
+pub(crate) fn equal_bytes(expected: &[u8], observed: &[u8]) -> (equal: bool)
     ensures equal == (expected@ == observed@),
 {
     if expected.len() != observed.len() { return false; }

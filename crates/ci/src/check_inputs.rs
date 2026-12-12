@@ -1,7 +1,6 @@
 //! The existing CI producer owns event preparation and declared local collection.
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -19,9 +18,9 @@ pub fn admissible_option(flag: &str, already_present: bool) -> (valid: bool)
     ensures valid == (!already_present && (flag@ == "--config"@ || flag@ == "--event-env"@
         || flag@ == "--payload-env"@ || flag@ == "--revision-env"@ || flag@ == "--repository-env"@)),
 {
-    !already_present && (<&str>::exec_eq(flag, "--config") || <&str>::exec_eq(flag, "--event-env")
-        || <&str>::exec_eq(flag, "--payload-env") || <&str>::exec_eq(flag, "--revision-env")
-        || <&str>::exec_eq(flag, "--repository-env"))
+    !already_present && (str::eq(flag, "--config") || str::eq(flag, "--event-env")
+        || str::eq(flag, "--payload-env") || str::eq(flag, "--revision-env")
+        || str::eq(flag, "--repository-env"))
 }
 
 pub fn config_argument<'a>(selected: Option<&'a str>) -> (path: Result<&'a str, &'static str>)
@@ -37,7 +36,7 @@ pub fn config_argument<'a>(selected: Option<&'a str>) -> (path: Result<&'a str, 
 pub fn standalone_event(event: &str, created: bool, zero_before: bool, configured_push: bool) -> (allowed: bool)
     ensures allowed == (event@ == "workflow_dispatch"@ || (event@ == "push"@ && ((created && zero_before) || (!created && !zero_before && configured_push)))),
 {
-    <&str>::exec_eq(event, "workflow_dispatch") || (<&str>::exec_eq(event, "push") && ((created && zero_before) || (!created && !zero_before && configured_push)))
+    str::eq(event, "workflow_dispatch") || (str::eq(event, "push") && ((created && zero_before) || (!created && !zero_before && configured_push)))
 }
 
 pub fn bounded_request(bytes: usize) -> (valid: bool)

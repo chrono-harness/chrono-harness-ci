@@ -16,11 +16,16 @@ pub fn valid_cache_sources(builds: usize, program: bool, config: bool, direct_re
 pub fn claim_cache_writer<'a>(
     writers: &mut std::collections::BTreeMap<&'a str, &'a str>, cache: &'a str, job: &'a str,
 ) -> (prior: Option<&'a str>)
-    requires vstd::laws_cmp::obeys_cmp::<&'a str>(),
+    requires
+        vstd::laws_cmp::obeys_cmp::<&'a str>(),
+        vstd::laws_cmp::obeys_cmp_concrete_eq::<&'a str>(),
+        vstd::std_specs::btree::btree_map_inv(old(writers)),
     ensures
         prior == if old(writers)@.contains_key(cache) { Some(old(writers)@[cache]) } else { None },
-        writers@ == old(writers)@.insert(cache, job),
+        final(writers)@ == old(writers)@.insert(cache, job),
+        vstd::std_specs::btree::btree_map_inv(final(writers)),
 {
+    broadcast use vstd::std_specs::btree::lemma_btree_map_insert_ensures_if_obeys_cmp_concrete_eq;
     writers.insert(cache, job)
 }
 }

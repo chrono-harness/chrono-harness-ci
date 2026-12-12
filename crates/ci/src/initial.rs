@@ -78,7 +78,6 @@ impl Profile {
     }
 }
 
-use vstd::contrib::exec_spec::ExecSpecEq;
 
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
@@ -88,7 +87,7 @@ verus! {
 pub fn inventory_header(schema: &str, host_path: bool, timeout: u64, limit: usize) -> (valid: bool)
     ensures valid == (schema@ == "chrono-initial-check/v1"@ && host_path && timeout > 0 && 1 <= limit <= 67108864),
 {
-    <&str>::exec_eq(schema,"chrono-initial-check/v1") && host_path && timeout > 0
+    str::eq(schema,"chrono-initial-check/v1") && host_path && timeout > 0
         && limit > 0 && limit <= 67108864
 }
 }
