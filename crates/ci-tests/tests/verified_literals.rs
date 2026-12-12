@@ -3417,6 +3417,19 @@ fn python_landing_command_reports_original_argument_file_and_document_errors() {
             "{\"é\":1,\n \"x\":?}",
             "json.decoder.JSONDecodeError: Expecting value: line 2 column 6 (char 13)",
         ),
+        ("-0", "TypeError: 'int' object is not subscriptable"),
+        (
+            r#"{"canonical_check":18446744073709551616}"#,
+            "TypeError: 'int' object is not subscriptable",
+        ),
+        (
+            r#"{"canonical_check":-Infinity}"#,
+            "TypeError: 'float' object is not subscriptable",
+        ),
+        (
+            r#"{"canonical_check":[NaN]}"#,
+            "TypeError: list indices must be integers or slices, not str",
+        ),
         (
             "{\"canonical_check\": null}",
             "TypeError: 'NoneType' object is not subscriptable",
