@@ -426,11 +426,11 @@ spec fn finished(parents: Seq<bool>) -> Expect {
 spec fn expect_member(object: bool) -> Expect { if object { Expect::Key } else { Expect::Value } }
 
 /// The diagnostic returned by the first failed transition from this container stack.
-spec fn document_error(bytes: Seq<u8>, cursor: int, expect: Expect, parents: Seq<bool>)
+spec fn document_error(bytes: Seq<u8>, cursor: int, expect: Expect, parents: Seq<bool>, first_value: bool)
     -> (JsonFailure, int)
     decreases bytes.len() - cursor,
 {
-    if cursor < 0 || cursor > bytes.len() || (expect == Expect::End && cursor == bytes.len()) {
+    if cursor < 0 || cursor > bytes.len() || (expect == Expect::End && (first_value || cursor == bytes.len())) {
         (JsonFailure::Rejected, cursor)
     } else {
         let (turn, offset) = grammar_turn(bytes, whitespace_end(bytes, cursor), expect);
@@ -438,14 +438,14 @@ spec fn document_error(bytes: Seq<u8>, cursor: int, expect: Expect, parents: Seq
         else if offset <= cursor || offset > bytes.len() { (JsonFailure::Rejected, cursor) }
         else {
             match turn {
-                Turn::Value => document_error(bytes, offset, finished(parents), parents),
-                Turn::Key => document_error(bytes, offset, Expect::Colon, parents),
-                Turn::Colon => document_error(bytes, offset, Expect::Value, parents),
-                Turn::Comma(object) => document_error(bytes, offset, expect_member(object), parents),
-                Turn::Open(object) => document_error(bytes, offset, expect_member(object), parents.push(object)),
+                Turn::Value => document_error(bytes, offset, finished(parents), parents, first_value),
+                Turn::Key => document_error(bytes, offset, Expect::Colon, parents, first_value),
+                Turn::Colon => document_error(bytes, offset, Expect::Value, parents, first_value),
+                Turn::Comma(object) => document_error(bytes, offset, expect_member(object), parents, first_value),
+                Turn::Open(object) => document_error(bytes, offset, expect_member(object), parents.push(object), first_value),
                 Turn::Close => {
                     let outer = parents.drop_last();
-                    document_error(bytes, offset, finished(outer), outer)
+                    document_error(bytes, offset, finished(outer), outer, first_value)
                 }
                 Turn::Stop(reason) => (reason, offset),
             }
@@ -454,21 +454,24 @@ spec fn document_error(bytes: Seq<u8>, cursor: int, expect: Expect, parents: Seq
 }
 
 /// Run the grammar iteratively so deeply nested malformed reports use a bounded call stack.
-fn scan_document(bytes: &[u8]) -> (result: (JsonFailure, usize))
-    ensures result.1 <= bytes.len(),
-        (result.0, result.1 as int) == document_error(bytes@, 0, Expect::Value, Seq::empty()),
+fn scan_json(bytes: &[u8], start: usize, first_value: bool) -> (result: (JsonFailure, usize))
+    requires start <= bytes.len(),
+    ensures start <= result.1 <= bytes.len(),
+        result.0 == JsonFailure::Rejected ==> start < result.1,
+        (result.0, result.1 as int) == document_error(bytes@, start as int, Expect::Value, Seq::empty(), first_value),
 {
-    let mut cursor: usize = 0;
+    let mut cursor = start;
     let mut expect = Expect::Value;
     let mut parents: Vec<bool> = Vec::new();
     loop
-        invariant cursor <= bytes.len(),
+        invariant start <= cursor <= bytes.len(),
+            expect == Expect::End ==> start < cursor,
             expect is After ==> parents.len() > 0,
-            document_error(bytes@, 0, Expect::Value, Seq::empty())
-                == document_error(bytes@, cursor as int, expect, parents@),
+            document_error(bytes@, start as int, Expect::Value, Seq::empty(), first_value)
+                == document_error(bytes@, cursor as int, expect, parents@, first_value),
         decreases bytes.len() - cursor,
     {
-        if matches!(expect, Expect::End) && cursor == bytes.len() {
+        if matches!(expect, Expect::End) && (first_value || cursor == bytes.len()) {
             return (JsonFailure::Rejected, cursor);
         }
         let i = skip_json_space(bytes, cursor);
@@ -493,6 +496,24 @@ fn scan_document(bytes: &[u8]) -> (result: (JsonFailure, usize))
         }
         cursor = offset;
     }
+}
+
+fn scan_document(bytes: &[u8]) -> (result: (JsonFailure, usize))
+    ensures result.1 <= bytes.len(),
+        (result.0, result.1 as int) == document_error(bytes@, 0, Expect::Value, Seq::empty(), false),
+{
+    scan_json(bytes, 0, false)
+}
+
+/// Consume one complete value and leave the containing object's delimiter untouched.
+fn value_end(bytes: &[u8], start: usize) -> (end: Option<usize>)
+    requires start <= bytes.len(),
+    ensures end.is_some() ==> start < end.unwrap() <= bytes.len(),
+        end.is_some() == (document_error(bytes@, start as int, Expect::Value, Seq::empty(), true).0 == JsonFailure::Rejected),
+        end.is_some() ==> end.unwrap() as int == document_error(bytes@, start as int, Expect::Value, Seq::empty(), true).1,
+{
+    let (failure, end) = scan_json(bytes, start, true);
+    if matches!(failure, JsonFailure::Rejected) { Some(end) } else { None }
 }
 
 /// Positions in the original command are Unicode character offsets and one-based line/column.
@@ -721,6 +742,113 @@ mod native {
         }
     }
 
+    /// The report reader only interprets these configuration fields. Keep the
+    /// selected member's source range, so unused Python JSON values never have
+    /// to fit in serde_json::Value.
+    #[derive(Clone, Copy)]
+    enum ConfigShape {
+        Host,
+        Canonical,
+        Policy,
+        Limits,
+        Registries,
+        Leaf,
+    }
+
+    impl ConfigShape {
+        fn member(self, key: &str) -> Option<Self> {
+            use ConfigShape::*;
+            match (self, key) {
+                (Host, "schema" | "schema_version") => Some(Leaf),
+                (Host, "canonical_check") => Some(Canonical),
+                (Host, "policy") => Some(Policy),
+                (Host, "registries") => Some(Registries),
+                (Canonical, "profile") | (Limits, "report_bytes") | (Registries, "judges") => {
+                    Some(Leaf)
+                }
+                (Policy, "collection_limits") => Some(Limits),
+                _ => None,
+            }
+        }
+    }
+
+    fn projected_config(bytes: &[u8], shape: ConfigShape) -> Option<Value> {
+        if let Ok(value) = serde_json::from_slice(bytes) {
+            return Some(value);
+        }
+        if bytes.first() != Some(&b'{') || matches!(shape, ConfigShape::Leaf) {
+            return None;
+        }
+        let mut retained = std::collections::BTreeMap::new();
+        let mut cursor = skip_json_space(bytes, 1);
+        while bytes.get(cursor) != Some(&b'}') {
+            if bytes.get(cursor) != Some(&b'"') {
+                return None;
+            }
+            let (token, key_end) = json_string(bytes, cursor);
+            if !matches!(token, StringToken::Closed) {
+                return None;
+            }
+            let key = serde_json::from_slice::<String>(&bytes[cursor..key_end]).ok();
+            let colon = skip_json_space(bytes, key_end);
+            if bytes.get(colon) != Some(&b':') {
+                return None;
+            }
+            let start = skip_json_space(bytes, colon + 1);
+            let end = value_end(bytes, start)?;
+            if let Some((key, child)) =
+                key.and_then(|key| shape.member(&key).map(|child| (key, child)))
+            {
+                retained.insert(key, (child, &bytes[start..end]));
+            }
+            cursor = skip_json_space(bytes, end);
+            match bytes.get(cursor)? {
+                b'}' => break,
+                b',' => cursor = skip_json_space(bytes, cursor + 1),
+                _ => return None,
+            }
+        }
+        let mut result = serde_json::Map::new();
+        for (key, (child, source)) in retained {
+            result.insert(key, projected_config(source, child)?);
+        }
+        Some(Value::Object(result))
+    }
+
+    fn legacy_host_json(bytes: &[u8], mut error: ReportError) -> Result<Value, ReportError> {
+        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+        if std::str::from_utf8(bytes).is_err() {
+            return Err(error);
+        }
+        let start = skip_json_space(bytes, 0);
+        let Some(end) = bytes.iter().rposition(|b| !matches!(*b, 9 | 10 | 13 | 32)) else {
+            return Err(error);
+        };
+        let doc = &bytes[start..=end];
+        if !matches!(scan_document(doc).0, JsonFailure::Rejected) {
+            return Err(error);
+        }
+        if doc[0] == b'{' {
+            return projected_config(doc, ConfigShape::Host).ok_or(error);
+        }
+        // The first operation on the decoded root is subscripting with
+        // "canonical_check". Its diagnostic needs the scalar kind, never its magnitude.
+        let message = match doc[0] {
+            b'[' => "list indices must be integers or slices, not str",
+            b'"' => "string indices must be integers",
+            b'n' => "'NoneType' object is not subscriptable",
+            b't' | b'f' => "'bool' object is not subscriptable",
+            b'N' | b'I' => "'float' object is not subscriptable",
+            _ if doc == b"-Infinity" || doc.iter().any(|b| matches!(*b, b'.' | b'e' | b'E')) => {
+                "'float' object is not subscriptable"
+            }
+            _ => "'int' object is not subscriptable",
+        };
+        error.python = format!("TypeError: {message}");
+        error.site = ReportSite::ProfileKey(false);
+        Err(error)
+    }
+
     fn read_json(root: &Path, path: &Path) -> Result<Value, ReportError> {
         let relative = path.strip_prefix(root).unwrap_or(path);
         let bytes = fs::read(path).map_err(|error| {
@@ -731,8 +859,6 @@ mod native {
                 ..ReportError::file(relative, error)
             }
         })?;
-        // Python's config reader recognizes the non-finite scalar extensions.
-        // A root scalar cannot supply the canonical_check mapping.
         let parsed = parse_json(&bytes).map_err(|e| {
             let modern = trailing_comma_diagnostic(&bytes, &e.python);
             e.at(ReportSite::ConfigJson(
@@ -741,18 +867,7 @@ mod native {
             ))
         });
         if relative == Path::new(HOST_CONFIG) {
-            if let Err(mut error) = parsed {
-                if std::str::from_utf8(&bytes).ok().is_some_and(|raw| {
-                    matches!(
-                        raw.trim_matches([' ', '\n', '\t', '\r']),
-                        "NaN" | "Infinity" | "-Infinity"
-                    )
-                }) {
-                    error.python = "TypeError: 'float' object is not subscriptable".into();
-                    error.site = ReportSite::ProfileKey(false);
-                }
-                return Err(error);
-            }
+            return parsed.or_else(|error| legacy_host_json(&bytes, error));
         }
         parsed
     }
