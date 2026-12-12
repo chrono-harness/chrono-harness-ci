@@ -160,6 +160,17 @@ pub struct BaselineUnitOriginal {
     pub artifact_id: u64,
     pub archive_sha256: String,
     pub download_action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_registration: Option<ProtectedBaselineRegistration>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectedBaselineRegistration {
+    pub branch: String,
+    pub commit: String,
+    pub path: String,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -546,6 +557,17 @@ pub fn validate(c: &Config) -> Result<(), String> {
                     crate::files::relative_path(recipe)?;
                 }
                 for (unit, source) in &origin.baseline_unit_originals {
+                    if let Some(registration) = &source.protected_registration {
+                        crate::files::relative_path(&registration.path)?;
+                        if !c.collection.push_branches.contains(&registration.branch)
+                            || !super::full_oid(&registration.commit)
+                            || registration.branch == source.branch
+                        {
+                            return Err(format!(
+                                "invalid protected baseline registration for unit {unit}"
+                            ));
+                        }
+                    }
                     if !c.units.contains_key(unit)
                         || !super::full_oid(&source.commit)
                         || !c.collection.push_branches.contains(&source.branch)

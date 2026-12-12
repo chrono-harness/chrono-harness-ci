@@ -856,6 +856,77 @@ mod native {
         );
     }
 
+    fn protected_registration_qualifies_only_its_declared_default_baseline() {
+        use chrono_ci::units::{BaselineUnitOriginal, ProtectedBaselineRegistration};
+        let source: BaselineUnitOriginal = serde_json::from_value(json!({
+            "commit": BASE, "branch": "main", "run": 17, "attempt": 1, "artifact_id": 18,
+            "archive_sha256": digest(b"archive"),
+            "download_action": format!("actions/download-artifact@{BASE}")
+        }))
+        .unwrap();
+        let registration = ProtectedBaselineRegistration {
+            branch: "dev".into(),
+            commit: CANDIDATE.into(),
+            path: ".chrono-harness/ci/main-baseline.json".into(),
+        };
+        let repository = "org/project";
+        let workflow = ".github/workflows/check.yml";
+        let declaration = json!({
+            "schema":"chrono-ci-default-branch-baseline/v1","repository":repository,
+            "workflow":workflow,"unit":"ci","branch":"main","commit":BASE,"run":17,
+            "attempt":1,"artifact_id":18,"archive_sha256":digest(b"archive")
+        });
+        for case in [
+            "accepted",
+            "wrong-default",
+            "foreign-repository",
+            "unprotected",
+            "detached",
+            "wrong-unit",
+            "wrong-digest",
+            "missing",
+        ] {
+            let mut requests = Vec::new();
+            let outcome = registration.qualify(|args| {
+                requests.push(args.to_vec());
+                let response = match args[1].as_str() {
+                    "repos/org/project" => json!({
+                        "id": if case == "foreign-repository" { 88 } else { 77 },
+                        "default_branch": if case == "wrong-default" { "other" } else { "main" },
+                    }),
+                    "repos/org/project/branches/dev" => json!({
+                        "name":"dev", "protected":case != "unprotected", "commit":{"sha":BASE},
+                    }),
+                    path if path.starts_with("repos/org/project/compare/") => {
+                        assert_eq!(path, format!("repos/org/project/compare/{CANDIDATE}...{BASE}?per_page=1"));
+                        if case == "detached" {
+                            json!({"base":CANDIDATE,"merge_base":BASE,"status":"diverged"})
+                        } else {
+                            json!({"base":CANDIDATE,"merge_base":CANDIDATE,"status":"ahead"})
+                        }
+                    }
+                    "-H" => {
+                        assert_eq!(args[2], "Accept: application/vnd.github.raw+json");
+                        assert_eq!(args[3], format!("repos/org/project/contents/.chrono-harness/ci/main-baseline.json?ref={CANDIDATE}"));
+                        if case == "missing" { return Err("file absent".into()); }
+                        let mut value = declaration.clone();
+                        if case == "wrong-unit" { value["unit"] = json!("other"); }
+                        if case == "wrong-digest" { value["archive_sha256"] = json!(digest(b"other")); }
+                        value
+                    }
+                    _ => panic!("unexpected transport request: {args:?}"),
+                };
+                Ok(serde_json::to_vec(&response).unwrap())
+            }, repository, 77, workflow, "ci", &source);
+            assert_eq!(outcome.is_ok(), case == "accepted", "{case}: {outcome:?}");
+            let read_file = requests.iter().any(|args| args[1] == "-H");
+            assert_eq!(
+                read_file,
+                matches!(case, "accepted" | "wrong-unit" | "wrong-digest" | "missing")
+            );
+        }
+    }
+
     pub fn run() {
         let args: Vec<String> = env::args().skip(1).collect();
         match args.first().map(String::as_str) {
@@ -894,6 +965,7 @@ mod native {
             Some("retained-artifacts-v1") if args.len() == 1 => traced_report_runner(),
             Some("case") => run_case(&args[1]),
             None => {
+                protected_registration_qualifies_only_its_declared_default_baseline();
                 check_traced_report_boundary();
                 cross_platform_judges();
                 let executable = env::current_exe().unwrap();
