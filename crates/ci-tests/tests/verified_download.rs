@@ -72,6 +72,61 @@ fn gathered_unit_keeps_the_producer_and_latest_job_distinct() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn fixed_download_preserves_the_first_outage_and_each_attempt_duration() {
+    use serde_json::json;
+    use std::time::Duration;
+
+    let artifact = "chrono-unit-build-9-1";
+    let mut rows = [
+        json!({"exit_code":1,"stderr_bytes":b"HTTP 503: unavailable".to_vec()}),
+        json!({"exit_code":0,"stderr_bytes":[]}),
+    ];
+    for (index, row) in rows.iter_mut().enumerate() {
+        let attempt = index as u32 + 1;
+        let success = row["exit_code"] == 0;
+        let stderr: Vec<u8> = serde_json::from_value(row["stderr_bytes"].clone()).unwrap();
+        let status = policy::http_status(&stderr);
+        let retry = policy::retry(
+            success,
+            false,
+            attempt < 2,
+            status == Some(503),
+            100,
+            100,
+            true,
+        );
+        policy::record_download(
+            row,
+            artifact,
+            &format!("run/attempt-{attempt}"),
+            (attempt, 2),
+            Duration::from_millis([12, 45][index]),
+            status,
+            (success, retry),
+        );
+    }
+    assert_eq!(
+        rows[0]["stderr_bytes"],
+        json!(b"HTTP 503: unavailable".to_vec())
+    );
+    assert_eq!(
+        rows[0]["download"],
+        json!({"artifact":artifact,"attempt":1,"max_attempts":2,
+        "directory":"run/attempt-1","elapsed_ms":12,"http_status":503,"action":"retry"})
+    );
+    assert_eq!(
+        rows[1]["download"],
+        json!({"artifact":artifact,"attempt":2,"max_attempts":2,
+        "directory":"run/attempt-2","elapsed_ms":45,"http_status":null,"action":"completed"})
+    );
+    assert!(policy::original_field(
+        rows[1]["download"]["artifact"].as_str(),
+        artifact
+    ));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn requirements_use_the_original_streams_after_successful_capture() {
     use policy::{Reply, capture_error, query_reply};
     let stdout = br#"{"required_units":[]}"#;
