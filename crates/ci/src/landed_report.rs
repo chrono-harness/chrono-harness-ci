@@ -1023,6 +1023,64 @@ pub fn artifact_name(bytes: &[u8]) -> (literal: bool)
     true
 }
 
+struct ConfigMember {
+    key_end: usize,
+    value_start: usize,
+    value_end: usize,
+    next: usize,
+}
+
+/// The enclosing object has already passed the document grammar. A member
+/// ends at its own delimiter, even when nested values contain commas.
+spec fn member_ranges(bytes: Seq<u8>, key: int) -> Option<(int, int, int, int)> {
+    let (token, key_end) = string_suffix(bytes, key, key + 1);
+    let colon = whitespace_end(bytes, key_end);
+    let start = whitespace_end(bytes, colon + 1);
+    let (failure, end) = document_error(bytes, start, Expect::Value, Seq::empty(), true, 0, None);
+    let delimiter = whitespace_end(bytes, end);
+    if byte_at(bytes, key) != 34 || token != StringToken::Closed ||
+        byte_at(bytes, colon) != 58 || failure != JsonFailure::Rejected {
+        None
+    } else if byte_at(bytes, delimiter) == 125 {
+        Some((key_end, start, end, delimiter))
+    } else if byte_at(bytes, delimiter) == 44 {
+        Some((key_end, start, end, whitespace_end(bytes, delimiter + 1)))
+    } else {
+        None
+    }
+}
+
+fn scan_member(bytes: &[u8], key: usize) -> (result: Option<ConfigMember>)
+    requires key <= bytes.len(),
+    ensures match result {
+        None => member_ranges(bytes@, key as int).is_none(),
+        Some(m) => {
+            &&& key < m.key_end < m.value_start < m.value_end <= m.next <= bytes.len()
+            &&& member_ranges(bytes@, key as int) ==
+                Some((m.key_end as int, m.value_start as int, m.value_end as int, m.next as int))
+        },
+    },
+{
+    if key == bytes.len() || bytes[key] != b'"' { return None; }
+    let (token, key_end) = json_string(bytes, key);
+    if !matches!(token, StringToken::Closed) { return None; }
+    let colon = skip_json_space(bytes, key_end);
+    if colon == bytes.len() || bytes[colon] != b':' { return None; }
+    let value_start = skip_json_space(bytes, colon + 1);
+    let value_end = match value_end(bytes, value_start) {
+        Some(end) => end,
+        None => return None,
+    };
+    let delimiter = skip_json_space(bytes, value_end);
+    if delimiter == bytes.len() { return None; }
+    let next = match bytes[delimiter] {
+        b'}' => delimiter,
+        b',' => skip_json_space(bytes, delimiter + 1),
+        _ => return None,
+    };
+    Some(ConfigMember { key_end, value_start, value_end, next })
+}
+
 /// The report reader only interprets these configuration fields. Keep the
 /// selected member's source range, so unused Python JSON values never have
 /// to fit in serde_json::Value.
@@ -1259,31 +1317,14 @@ mod native {
         let mut retained = std::collections::BTreeMap::new();
         let mut cursor = skip_json_space(bytes, 1);
         while bytes.get(cursor) != Some(&b'}') {
-            if bytes.get(cursor) != Some(&b'"') {
-                return None;
-            }
-            let (token, key_end) = json_string(bytes, cursor);
-            if !matches!(token, StringToken::Closed) {
-                return None;
-            }
-            let key = serde_json::from_slice::<String>(&bytes[cursor..key_end]).ok();
-            let colon = skip_json_space(bytes, key_end);
-            if bytes.get(colon) != Some(&b':') {
-                return None;
-            }
-            let start = skip_json_space(bytes, colon + 1);
-            let end = value_end(bytes, start)?;
+            let member = scan_member(bytes, cursor)?;
+            let key = serde_json::from_slice::<String>(&bytes[cursor..member.key_end]).ok();
             if let Some((key, child)) =
                 key.and_then(|key| shape.member(&key).map(|child| (key, child)))
             {
-                retained.insert(key, (child, &bytes[start..end]));
+                retained.insert(key, (child, &bytes[member.value_start..member.value_end]));
             }
-            cursor = skip_json_space(bytes, end);
-            match bytes.get(cursor)? {
-                b'}' => break,
-                b',' => cursor = skip_json_space(bytes, cursor + 1),
-                _ => return None,
-            }
+            cursor = member.next;
         }
         Some(retained)
     }
