@@ -1707,6 +1707,74 @@ fn trace_source(out: &mut String, before: &str, prefix: &str, body: &str, after:
     out.push_str("\n");
 }
 
+// A scoped profile can fail before its settings are usable. Its runner slot
+// must still be requested, and an error in that request has priority.
+fn scope_with_slot<S,T,P,E,F: FnOnce() -> Result<(T,P),E>>(
+    paths: &mut Vec<P>, settings: Result<S,E>, discover: F,
+) -> (out: Result<(T,S),E>)
+    requires discover.requires(()),
+    ensures
+        (exists|e:E| #[trigger] discover.ensures((), Err(e))
+            && final(paths)@ == old(paths)@ && out == Err(e))
+        || (exists|t:T, parent:P| #[trigger] discover.ensures((), Ok((t,parent)))
+            && final(paths)@ == old(paths)@.push(parent)
+            && match settings {
+                Err(e) => out == Err(e),
+                Ok(value) => out == Ok((t,value)),
+            }),
+{
+    match discover() {
+        Err(e) => {
+            assert(discover.ensures((), Err(e)));
+            Err(e)
+        }
+        Ok((slot, parent)) => {
+            assert(discover.ensures((), Ok((slot, parent))));
+            paths.push(parent);
+            match settings {
+                Err(e) => Err(e),
+                Ok(value) => Ok((slot,value)),
+            }
+        }
+    }
+}
+
+fn local_profile(version: Option<u64>) -> (full: bool)
+    ensures full == (version == Some(3u64) || version == Some(4u64)),
+{
+    matches!(version, Some(3 | 4))
+}
+
+fn report_limit(setting: Option<Option<u64>>) -> (limit: Option<u64>)
+    ensures match setting { None => limit == Some(67108864u64), Some(n) => limit == n },
+{
+    assert((64u64 << 20) == 67108864u64) by (bit_vector);
+    match setting { None => Some(64u64 << 20), Some(n) => n }
+}
+
+fn full_publication(version: bool, scope: bool, schema: bool, slot: bool, local: bool, report: bool)
+    -> (ok: bool)
+    ensures ok == (version && scope && schema && slot && local && report),
+{
+    version && scope && schema && slot && local && report
+}
+
+fn snapshot_directory(published: bool, requested: bool, state_root: bool) -> (ok: bool)
+    ensures ok == (published && requested && !state_root),
+{
+    published && requested && !state_root
+}
+
+fn verdict_position(field: RangeField) -> (i: usize)
+    ensures i < 8, range_fields()[i as int] == field,
+{
+    use RangeField::*;
+    match field {
+        Base => 0, Candidate => 1, RequestId => 2, JudgeExit => 3, PublicationExit => 4,
+        Failure => 5, Joined => 6, Status => 7,
+    }
+}
+
 spec fn range_fields() -> Seq<RangeField> {
     use RangeField::*;
     seq![Base, Candidate, RequestId, JudgeExit, PublicationExit, Failure, Joined, Status]
@@ -2686,13 +2754,14 @@ mod native {
         let report: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
         let receipt = &report["publication"];
         let request = &report["request"];
-        if report["schema_version"] != 1
-            || report["scope"] != "configured-judges"
-            || receipt["schema"] != "chrono-report-publication/v1"
-            || receipt["slot"] != LOCAL_SLOT
-            || report["preparation"]["request"]["source"] != "local"
-            || request["observations"]["report_path"] != report["report_path"]
-        {
+        if !full_publication(
+            report["schema_version"] == 1,
+            report["scope"] == "configured-judges",
+            receipt["schema"] == "chrono-report-publication/v1",
+            receipt["slot"] == LOCAL_SLOT,
+            report["preparation"]["request"]["source"] == "local",
+            request["observations"]["report_path"] == report["report_path"],
+        ) {
             return Err("unexpected local full report publication".into());
         }
         let original = path(root, text(&report["report_path"])?)?;
@@ -2715,10 +2784,11 @@ mod native {
             let p = path(root, name)?;
             let target = root.join(&p);
             if target.is_dir() {
-                if json!(target) != report["base_snapshot"]
-                    || report["base_snapshot"] != request["base"]["root"]
-                    || p == Path::new(".chrono-harness/state")
-                {
+                if !snapshot_directory(
+                    json!(target) == report["base_snapshot"],
+                    report["base_snapshot"] == request["base"]["root"],
+                    p == Path::new(".chrono-harness/state"),
+                ) {
                     return Err(format!("unexpected publication directory: {name}").into());
                 }
                 snapshot_contents(&target)?;
@@ -2858,15 +2928,16 @@ mod native {
             .as_ref()
             .ok()
             .map(|value| value.as_ref().unwrap_or(&host));
-        if let Some(settings) =
-            settings.filter(|s| matches!(s["schema_version"].as_u64(), Some(3 | 4)))
-        {
+        if let Some(settings) = settings.filter(|s| local_profile(s["schema_version"].as_u64())) {
             return full_report(root, limits, settings, base, candidate, paths, &mut read);
         }
-        let profile = read(json!({"operation":"scoped-check-profile","path":profile_file}))?;
-        let slot = path(root, text(field(&profile, "report_path")?)?)?;
-        paths.push(slot.parent().unwrap().into());
-        let settings = other?.unwrap_or(host);
+        let ((profile, slot), selected) = scope_with_slot(paths, other, || {
+            let profile = read(json!({"operation":"scoped-check-profile","path":profile_file}))?;
+            let slot = path(root, text(field(&profile, "report_path")?)?)?;
+            let parent = slot.parent().unwrap().into();
+            Ok(((profile, slot), parent))
+        })?;
+        let settings = selected.unwrap_or(host);
         let policy = field(&settings, "policy")
             .map_err(|error| error.at(ReportSite::SettingsPolicy("settings[\"policy\"]")))?;
         let fields = settings_members(policy, "settings[\"policy\"].get")?;
@@ -2879,10 +2950,9 @@ mod native {
                 )
             })
             .transpose()?;
-        let limit = match collection_limits.and_then(|limits| limits.get("report_bytes")) {
-            None => 64 << 20,
-            Some(limit) => limit.as_u64().ok_or("invalid report byte limit")?,
-        };
+        let configured = collection_limits.and_then(|limits| limits.get("report_bytes"));
+        let limit =
+            report_limit(configured.map(Value::as_u64)).ok_or("invalid report byte limit")?;
         let check = decode(
             max_digits,
             read(json!({"operation":"read-bounded-text","path":slot,"limit":limit}))?,
@@ -3452,7 +3522,7 @@ mod native {
             } else {
                 self.frame(out, self.script, 97, "landed_report", statement, call);
             }
-            let i = field as usize;
+            let i = verdict_position(field);
             let (name, lambda) = predicates[i];
             let decisions = Path::new(self.script)
                 .parent()?
