@@ -69,6 +69,7 @@ dependencies = [
  "regex",
  "rustix",
  "serde_json",
+ "serde_yaml_ng",
  "sha2",
  "tempfile",
  "toml",

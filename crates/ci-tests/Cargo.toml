@@ -42,6 +42,7 @@ name = "active_publisher"
 path = "tests/active_publisher.rs"
 
 [dev-dependencies]
+serde_yaml_ng = "=0.10.0"
 httpdate = "1"
 regex = "1"
 rustix = { version = "1", features = ["process"] }

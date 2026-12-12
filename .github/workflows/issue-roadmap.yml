@@ -9,7 +9,7 @@ on:
     types: [completed]
   push:
     branches: ["dev"]
-    paths: [.chrono-harness/release.json, .github/workflows/issue-roadmap.yml]
+    paths: [.chrono-harness/release.json, .github/roadmap.cjs, .github/workflows/issue-roadmap.yml]
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,20 +26,18 @@ jobs:
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - name: Install the release verifier
-        uses: chrono-harness/chrono-harness-host-release@2dc371b27bb6ef9751d0d8e0f83e749d67483e49
+        uses: chrono-harness/chrono-harness-host-release@component-actions/stable
         with:
           add-to-path: 'true'
 
-      - name: Synchronize the release failure issue
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-        run: chrono-host-release sync-release-issue "$GITHUB_REPOSITORY" "$RUN_ID"
+      - uses: actions/github-script@v9.0.0
+        with:
+          script: await require('./.github/roadmap.cjs').releaseIssue(github, context)
   reconcile:
     needs: release-issue
     if: always() && (needs.release-issue.result == 'success' || needs.release-issue.result == 'skipped')
@@ -48,17 +46,19 @@ jobs:
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - name: Install the release verifier
-        uses: chrono-harness/chrono-harness-host-release@2dc371b27bb6ef9751d0d8e0f83e749d67483e49
+        uses: chrono-harness/chrono-harness-host-release@component-actions/stable
         with:
           add-to-path: 'true'
 
-      - name: Reconcile issues and milestones
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_TAG: ${{ github.event.release.tag_name }}
-        run: chrono-host-release sync-roadmap "$GITHUB_REPOSITORY" .chrono-harness/release.json "$EVENT_TAG"
+      - uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const fs = require('node:fs')
+            const file = '.chrono-harness/release.json'
+            const plan = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null
+            await require('./.github/roadmap.cjs')(github, context, plan)
