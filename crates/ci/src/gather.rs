@@ -494,36 +494,46 @@ struct PullOriginReceipt {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn github_ancestor(
+    run: &mut impl FnMut(&[String]) -> Result<Vec<u8>, String>,
+    repo: &str,
+    ancestor: &str,
+    head: &str,
+) -> Result<bool, String> {
+    if ancestor == head {
+        return Ok(true);
+    }
+    let endpoint = format!("repos/{repo}/compare/{ancestor}...{head}?per_page=1");
+    let raw = run(&[
+        "api".into(),
+        endpoint,
+        "--jq".into(),
+        "{base:.base_commit.sha,merge_base:.merge_base_commit.sha,status}".into(),
+    ])?;
+    let result = crate::codec::json(&raw)?;
+    if crate::verified_literals::worktree_ancestor(
+        ancestor,
+        result["base"].as_str(),
+        result["merge_base"].as_str(),
+        result["status"].as_str(),
+    ) {
+        return Ok(true);
+    }
+    if result["base"] == ancestor
+        && result["merge_base"]
+            .as_str()
+            .is_some_and(|oid| full_oid(oid) && oid != ancestor)
+        && matches!(result["status"].as_str(), Some("behind" | "diverged"))
+    {
+        return Ok(false);
+    }
+    Err("invalid native Git history comparison".into())
+}
+
+#[cfg(not(verus_keep_ghost))]
 impl Transport<'_> {
     fn ancestry(&mut self, repo: &str, ancestor: &str, head: &str) -> Result<bool, String> {
-        if ancestor == head {
-            return Ok(true);
-        }
-        let endpoint = format!("repos/{repo}/compare/{ancestor}...{head}?per_page=1");
-        let raw = self.run(&[
-            "api".into(),
-            endpoint,
-            "--jq".into(),
-            "{base:.base_commit.sha,merge_base:.merge_base_commit.sha,status}".into(),
-        ])?;
-        let result = crate::codec::json(&raw)?;
-        if crate::verified_literals::worktree_ancestor(
-            ancestor,
-            result["base"].as_str(),
-            result["merge_base"].as_str(),
-            result["status"].as_str(),
-        ) {
-            return Ok(true);
-        }
-        if result["base"] == ancestor
-            && result["merge_base"]
-                .as_str()
-                .is_some_and(|oid| full_oid(oid) && oid != ancestor)
-            && matches!(result["status"].as_str(), Some("behind" | "diverged"))
-        {
-            return Ok(false);
-        }
-        Err("invalid native Git history comparison".into())
+        github_ancestor(&mut |args| self.run(args), repo, ancestor, head)
     }
 
     fn shared_history(&mut self, repo: &str, ancestor: &str, head: &str) -> Result<(), String> {
@@ -759,6 +769,66 @@ pub(crate) fn qualify_baseline_unit(
 }
 
 #[cfg(not(verus_keep_ghost))]
+impl units::ProtectedBaselineRegistration {
+    pub fn qualify(
+        &self,
+        mut run: impl FnMut(&[String]) -> Result<Vec<u8>, String>,
+        repository: &str,
+        repository_id: u64,
+        workflow: &str,
+        unit: &str,
+        source: &units::BaselineUnitOriginal,
+    ) -> Result<(), String> {
+        let owner: Value =
+            crate::codec::json(&run(&["api".into(), format!("repos/{repository}")])?)?;
+        if owner["id"].as_u64() != Some(repository_id) || owner["default_branch"] != source.branch {
+            return Err("registered baseline push is outside the repository default branch".into());
+        }
+        let anchor: Value = crate::codec::json(&run(&[
+            "api".into(),
+            format!(
+                "repos/{repository}/branches/{}",
+                crate::artifact_source::github_path_segment(&self.branch)
+            ),
+        ])?)?;
+        let tip = anchor["commit"]["sha"]
+            .as_str()
+            .filter(|oid| crate::full_oid(oid))
+            .ok_or("protected registration branch tip missing")?;
+        if anchor["name"] != self.branch
+            || anchor["protected"] != true
+            || !github_ancestor(&mut run, repository, &self.commit, tip)?
+        {
+            return Err("baseline registration is outside authorized protected history".into());
+        }
+        let path = self
+            .path
+            .split('/')
+            .map(crate::artifact_source::github_path_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        let bytes = run(&[
+            "api".into(),
+            "-H".into(),
+            "Accept: application/vnd.github.raw+json".into(),
+            format!("repos/{repository}/contents/{path}?ref={}", self.commit),
+        ])?;
+        let declaration: Value = crate::codec::json(&bytes)?;
+        let expected = json!({
+            "schema": "chrono-ci-default-branch-baseline/v1",
+            "repository": repository, "workflow": workflow, "unit": unit,
+            "branch": source.branch, "commit": source.commit, "run": source.run,
+            "attempt": source.attempt, "artifact_id": source.artifact_id,
+            "archive_sha256": source.archive_sha256
+        });
+        if declaration != expected {
+            return Err("protected registration differs from the requested baseline source".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn qualify_baseline_source(
     transport: &mut Transport<'_>,
     config: &units::Config,
@@ -785,8 +855,7 @@ fn qualify_baseline_source(
         .as_u64()
         .filter(|id| *id != 0)
         .ok_or("protected baseline repository ID missing")?;
-    if branch["protected"] != true
-        || branch["name"] != source.branch
+    if branch["name"] != source.branch
         || run["head_repository"]["id"].as_u64() != Some(repository_id)
         || run["repository"]["full_name"] != repository
         || run["head_repository"]["full_name"] != repository
@@ -800,6 +869,22 @@ fn qualify_baseline_source(
         || run["conclusion"] != "success"
     {
         return Err("protected baseline push identity or conclusion differs".into());
+    }
+    match &source.protected_registration {
+        Some(registration) => registration.qualify(
+            |args| transport.run(args),
+            repository,
+            repository_id,
+            config.run_workflow(),
+            unit,
+            source,
+        )?,
+        None if branch["protected"] != true => {
+            return Err(
+                "baseline push requires a protected branch or its protected registration".into(),
+            );
+        }
+        None => {}
     }
     let tip = branch["commit"]["sha"]
         .as_str()
