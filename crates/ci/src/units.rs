@@ -193,6 +193,12 @@ pub struct InitialPublication {
         deserialize_with = "super::string_present"
     )]
     pub registration_path: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::string_present"
+    )]
+    pub correction_path: Option<String>,
     pub owner_id: u64,
     pub template_id: u64,
     pub actor_id: u64,
@@ -608,6 +614,14 @@ pub fn validate(c: &Config) -> Result<(), String> {
                 if let Some(policy) = &origin.initial_publication {
                     if let Some(path) = &policy.registration_path {
                         crate::files::relative_path(path)?;
+                    }
+                    if let Some(path) = &policy.correction_path {
+                        crate::files::relative_path(path)?;
+                        if policy.registration_path.as_ref() == Some(path) {
+                            return Err(
+                                "publication correction cannot edit the registration".into()
+                            );
+                        }
                     }
                     let reference = &c.collection.branch_creation_base_ref;
                     if policy.actor_id == 0

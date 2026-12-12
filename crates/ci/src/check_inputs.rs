@@ -357,36 +357,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 let attempt = crate::gating::number("GITHUB_RUN_ATTEMPT")?;
                 let source_matches = if let Some(proof) = receipt.get("initial_publication") {
                     c.initial_publication_event(&event, &payload, &repository)
-                        .is_some_and(|policy| {
-                            let registration = match (
-                                proof.get("registration_path"),
-                                proof.get("registration_activity"),
-                            ) {
-                                (None, None) => true,
-                                (Some(path), Some(id)) => {
-                                    policy
-                                        .registration_path
-                                        .as_deref()
-                                        .is_some_and(|expected| path == expected)
-                                        && proof["publication_activity"]
-                                            .as_u64()
-                                            .zip(id.as_u64())
-                                            .is_some_and(|(first, second)| first < second)
-                                }
-                                _ => false,
-                            };
-                            registration
-                                && proof["actor_id"] == policy.actor_id
-                                && proof["template_id"] == policy.template_id
-                                && proof["owner_id"] == policy.owner_id
-                                && proof["repository_id"] == payload["repository"]["id"]
-                                && proof["creation_activity"]
-                                    .as_u64()
-                                    .zip(proof["publication_activity"].as_u64())
-                                    .is_some_and(|(creation, publication)| {
-                                        creation > 0 && creation < publication
-                                    })
-                        })
+                        .is_some_and(|policy| policy.matches_receipt(proof, &payload))
                 } else {
                     c.promotion_branches(&event, &payload, &repository)
                         .is_some_and(|(target, development)| {

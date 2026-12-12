@@ -132,6 +132,7 @@ mod projection {
         let reference = "refs/heads/main";
         let policy = InitialPublication {
             registration_path: None,
+            correction_path: None,
             owner_id: 5,
             template_id: 8,
             actor_id: 13,
@@ -213,6 +214,7 @@ mod projection {
                 &base,
                 &head,
                 || panic!("first publication has no registration lookup"),
+                |_| panic!("first publication has no correction lookup"),
                 |args| {
                     let (expected, response) = calls.next().expect("unexpected transport call");
                     assert_eq!(args, expected);
@@ -273,6 +275,7 @@ mod projection {
                 &head,
                 &next,
                 || Ok(vec![changed.to_owned()]),
+                |_| panic!("registration has no correction lookup"),
                 |args| {
                     let value = if args == commands[0] {
                         metadata.clone()
@@ -312,12 +315,97 @@ mod projection {
                 "{path}"
             );
         }
+        let correction = InitialPublication {
+            correction_path: Some("problem.json".into()),
+            ..extended.clone()
+        };
+        let prepared = "c".repeat(40);
+        let mut update = event.clone();
+        update["before"] = json!(prepared);
+        update["after"] = json!(next);
+        let commit = json!({
+            "sha": next, "parents": [{"sha":prepared}], "author":{"id":13,"type":"Bot"},
+            "commit":{"verification":{"verified":true,"reason":"valid"}}
+        });
+        let diff = format!(":100644 100644 {base} {head} M\0problem.json\0");
+        let correct = |selection: &InitialPublication, changes: &str, signed: &Value| {
+            selection.resolve(
+                repo,
+                &update,
+                &prepared,
+                &next,
+                || panic!("not the immediate registration push"),
+                |args| {
+                    assert_eq!(
+                        args,
+                        [
+                            "diff-tree",
+                            "--raw",
+                            "--no-abbrev",
+                            "--no-renames",
+                            "-r",
+                            "-z",
+                            &prepared,
+                            &next,
+                            "--"
+                        ]
+                    );
+                    Ok(changes.into())
+                },
+                |args| {
+                    let value = if args == commands[0] {
+                        &metadata
+                    } else if args.contains(&"per_page=3".to_owned()) {
+                        &activities
+                    } else if args == ["api", &format!("repos/{repo}/commits/{next}")] {
+                        signed
+                    } else {
+                        assert_eq!(args, commands[2]);
+                        &root
+                    };
+                    Ok(serde_json::to_vec(value).unwrap())
+                },
+            )
+        };
+        let receipt = correct(&correction, &diff, &commit).unwrap().unwrap();
+        assert!(correction.matches_receipt(&receipt, &update));
+        assert!(!extended.matches_receipt(&receipt, &update));
+        assert!(!correction.matches_receipt(&receipt, &event));
+        assert!(correct(&extended, &diff, &commit).unwrap().is_none());
+        for changes in [
+            diff.replace("problem.json", "README.md"),
+            diff.replace("100644", "120000"),
+            diff.replace("100644", "100755"),
+            diff.replace(" M", " D"),
+            diff.replace(" M", " A"),
+            format!("{diff}{diff}"),
+            String::new(),
+        ] {
+            assert!(correct(&correction, &changes, &commit).unwrap().is_none());
+        }
+        for (path, bad) in [
+            ("/commit/verification/verified", json!(false)),
+            ("/commit/verification/reason", json!("unsigned")),
+            ("/author/id", json!(14)),
+            ("/author/type", json!("User")),
+            ("/sha", json!(head)),
+            ("/parents", json!([{"sha":head}])),
+            ("/parents", json!([{"sha":prepared},{"sha":head}])),
+        ] {
+            let mut wrong = commit.clone();
+            *wrong.pointer_mut(path).unwrap() = bad;
+            assert!(
+                correct(&correction, &diff, &wrong).unwrap().is_none(),
+                "{path}"
+            );
+        }
         let failed = policy.resolve(
             repo,
             &event,
             &base,
             &head,
             || panic!("failed metadata before registration lookup"),
+            |_| panic!("failed metadata before correction lookup"),
             |_| Err("transport unavailable".into()),
         );
         assert_eq!(failed.unwrap_err(), "transport unavailable");
@@ -411,6 +499,7 @@ mod projection {
             template_id: 2,
             actor_id: 3,
             registration_path: Some("lean/targets.json".into()),
+            correction_path: Some("problem.json".into()),
         });
         assert_eq!(root_workflow, render(&generated, SOURCE).unwrap());
         let promotions = &mut config
