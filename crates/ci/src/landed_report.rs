@@ -35,6 +35,31 @@ pub fn legacy_line_numbers(registration: bool) -> (lines: (usize, usize))
     if registration { (95, 31) } else { (113, 37) }
 }
 
+/// Python creates a float for a fractional number, an exponent or a named float constant.
+/// The caller has already validated the JSON token and identified it as numeric.
+pub fn python_float_token(bytes: &[u8]) -> (floating: bool)
+    ensures floating == (exists|i: int| 0 <= i < bytes.len()
+        && (bytes@[i] == b'.' || bytes@[i] == b'e' || bytes@[i] == b'E'
+            || bytes@[i] == b'I' || bytes@[i] == b'N')),
+{
+    let mut i = 0;
+    while i < bytes.len()
+        invariant
+            0 <= i <= bytes.len(),
+            forall|j: int| 0 <= j < i ==> !(bytes@[j] == b'.' || bytes@[j] == b'e'
+                || bytes@[j] == b'E' || bytes@[j] == b'I' || bytes@[j] == b'N'),
+        decreases bytes.len() - i,
+    {
+        if matches!(bytes[i], b'.' | b'e' | b'E' | b'I' | b'N') {
+            assert(exists|j: int| 0 <= j < bytes.len() && (bytes@[j] == b'.' || bytes@[j] == b'e'
+                || bytes@[j] == b'E' || bytes@[j] == b'I' || bytes@[j] == b'N'));
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// An error in finally supersedes the report error and chains both tracebacks.
 #[derive(PartialEq, Eq)]
 pub enum PublicationResult { Success, ReportFailed, PublishFailed, Chained }
@@ -1108,9 +1133,25 @@ mod native {
         }
     }
 
+    // A string-key lookup on a non-object depends only on its Python type.
+    // Preserve that type when a valid JSON value exceeds serde_json's representation.
+    fn subscript_operand(bytes: &[u8]) -> Value {
+        match bytes[0] {
+            b'[' => Value::Array(Vec::new()),
+            b'"' => Value::String(String::new()),
+            b'n' => Value::Null,
+            b't' | b'f' => Value::Bool(false),
+            _ if python_float_token(bytes) => json!(0.0),
+            _ => json!(0),
+        }
+    }
+
     fn projected_config(bytes: &[u8], shape: ConfigShape) -> Option<Value> {
         if let Ok(value) = serde_json::from_slice(bytes) {
             return Some(value);
+        }
+        if matches!(shape, ConfigShape::Canonical) && bytes.first() != Some(&b'{') {
+            return Some(subscript_operand(bytes));
         }
         if bytes.first() != Some(&b'{') || matches!(shape, ConfigShape::Leaf) {
             return None;
@@ -1175,18 +1216,8 @@ mod native {
         }
         // The first operation on the decoded root is subscripting with
         // "canonical_check". Its diagnostic needs the scalar kind, never its magnitude.
-        let message = match doc[0] {
-            b'[' => "list indices must be integers or slices, not str",
-            b'"' => "string indices must be integers",
-            b'n' => "'NoneType' object is not subscriptable",
-            b't' | b'f' => "'bool' object is not subscriptable",
-            b'N' | b'I' => "'float' object is not subscriptable",
-            _ if doc == b"-Infinity" || doc.iter().any(|b| matches!(*b, b'.' | b'e' | b'E')) => {
-                "'float' object is not subscriptable"
-            }
-            _ => "'int' object is not subscriptable",
-        };
-        error.python = format!("TypeError: {message}");
+        let operand = subscript_operand(doc);
+        error.python = field(&operand, "canonical_check").unwrap_err().python;
         error.site = ReportSite::ProfileKey(false);
         Err(error)
     }
