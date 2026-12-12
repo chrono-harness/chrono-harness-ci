@@ -3450,6 +3450,55 @@ fn traced_report_attributes_arity_to_each_historical_launcher() {
 }
 
 #[test]
+fn traced_report_enforces_the_interpreters_selected_integer_digit_limit() {
+    use chrono_ci::landed_report::traced_python_command;
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join(".chrono-harness/config.json");
+    std::fs::create_dir(config.parent().unwrap()).unwrap();
+    let digits = "9".repeat(641);
+    for (metadata, document, expected) in [
+        ("1/640", format!("-{digits}"), "value has 641 digits"),
+        (
+            "1/640",
+            format!(r#"{{"unused":{digits}}}"#),
+            "value has 641 digits",
+        ),
+        (
+            "1/0",
+            digits.clone(),
+            "TypeError: 'int' object is not subscriptable",
+        ),
+        (
+            "1/640",
+            digits[..640].to_owned(),
+            "TypeError: 'int' object is not subscriptable",
+        ),
+        (
+            "1/640",
+            format!("{digits}.0"),
+            "TypeError: 'float' object is not subscriptable",
+        ),
+        ("1/640", format!("[!,{digits}]"), "Expecting value"),
+    ] {
+        std::fs::write(&config, document).unwrap();
+        let args = [
+            "copier",
+            "/test/landed_report.py",
+            "/unused/pathlib.py",
+            "3.12.16",
+            metadata,
+            "/unused/os.py",
+            "plain",
+            "base",
+            "candidate",
+        ]
+        .map(str::to_owned);
+        let error = traced_python_command(root.path(), &args).unwrap_err();
+        assert!(error.contains(expected), "{error:?}");
+    }
+}
+
+#[test]
 fn traced_report_uses_the_failing_profile_lookup_and_interpreter_message() {
     use chrono_ci::landed_report::traced_python_command;
     let temp = tempfile::tempdir().unwrap();
