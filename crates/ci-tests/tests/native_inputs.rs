@@ -114,7 +114,14 @@ mod native {
                 if scoped {
                     assert_eq!(get("--unit"), "ci");
                 }
-                if script.starts_with("tool-") {
+                if script.starts_with("archive-") {
+                    publish(
+                        Path::new(get("--output")),
+                        &serde_json::to_vec(&json!({"commit":CANDIDATE,
+                        "selection":{"platform":"macos-aarch64"}}))
+                        .unwrap(),
+                    );
+                } else if script.starts_with("tool-") {
                     let installed = fs::read(TOOL).unwrap();
                     let expected = if commit == BASE && script != "tool-unchanged" {
                         BASE_TOOL
@@ -252,10 +259,17 @@ mod native {
                     } else {
                         assert_eq!(fs::read_to_string(base).unwrap(), BASE);
                     }
-                    assert_eq!(
-                        fs::read_to_string(get("--candidate-snapshot")).unwrap(),
-                        CANDIDATE
-                    );
+                    if script.starts_with("archive-") {
+                        let value: Value =
+                            serde_json::from_slice(&fs::read(get("--candidate-snapshot")).unwrap())
+                                .unwrap();
+                        assert_eq!(value["commit"], CANDIDATE);
+                    } else {
+                        assert_eq!(
+                            fs::read_to_string(get("--candidate-snapshot")).unwrap(),
+                            CANDIDATE
+                        );
+                    }
                     publish(Path::new(get("--output")), b"unit pair");
                 }
             }
@@ -334,6 +348,8 @@ mod native {
         });
         let blob = digest(BLOB);
         let mut original = snapshot(BASE);
+        original["selection"] =
+            json!({"platform":if case=="archive-platform" {"linux-x86_64"} else {"macos-aarch64"}});
         original["config_path"] = json!(".chrono-harness/ci/check.json");
         original["config_digest"] =
             json!(digest(&serde_json::to_vec(&archived_profile()).unwrap()));
@@ -840,6 +856,7 @@ mod native {
                     "archive-good",
                     "archive-attempt",
                     "archive-profile",
+                    "archive-platform",
                     "archive-corrupt",
                     "tool-upgrade",
                     "tool-unchanged",

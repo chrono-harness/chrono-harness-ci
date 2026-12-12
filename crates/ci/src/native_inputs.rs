@@ -620,6 +620,7 @@ mod native {
         unit: &str,
         source: &units::BaselineUnitOriginal,
         profile: &str,
+        current_snapshot: &Value,
     ) -> Result<(), String> {
         let temp = PathBuf::from(
             std::env::var_os("RUNNER_TEMP").ok_or("missing runner artifact directory")?,
@@ -685,7 +686,12 @@ mod native {
         let (pair_path, _, _) = artifact(&origin.retained_inputs)?;
         let pair: Value = decode(&fs::read(pair_path).map_err(|e| e.to_string())?)?;
         let snapshot = &pair["candidate"];
+        let platform = current_snapshot["selection"]["platform"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or("current unit platform selection missing")?;
         if snapshot["commit"] != source.commit
+            || snapshot["selection"]["platform"] != platform
             || snapshot["config_path"] != profile
             || snapshot["config_digest"] != crate::codec::digest(baseline)?
         {
@@ -863,7 +869,13 @@ mod native {
                 .map(|source| (unit, source))
         });
         if let Some((unit, source)) = archived {
-            restore_baseline_unit(&base_root, &baseline, c, context, unit, source, profile)?;
+            let current = decode(
+                &fs::read(no_symlink_parents(root, &candidate_snapshot)?)
+                    .map_err(|e| e.to_string())?,
+            )?;
+            restore_baseline_unit(
+                &base_root, &baseline, c, context, unit, source, profile, &current,
+            )?;
         } else {
             install_baseline_links(&commands, &base_root, &baseline, &cfg, recipe, &downloads)?;
             commands.run(

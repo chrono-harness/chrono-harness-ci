@@ -733,10 +733,46 @@ pub(crate) fn qualify_baseline_unit(
     unit: &str,
     source: &units::BaselineUnitOriginal,
 ) -> Result<(), String> {
-    let mut transport = Transport::new(root, &config.collection.runner, &config.gather)?;
+    let directory = config
+        .job_gating
+        .detector
+        .evidence_directory
+        .as_deref()
+        .ok_or("protected baseline detector evidence directory missing")?;
+    let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let mut transport = Transport::new(&root, &config.collection.runner, &config.gather)?;
+    let result = qualify_baseline_source(&mut transport, config, repository, unit, source);
+    let report = json!({"schema":"chrono-ci-baseline-acquisition/v1","unit":unit,"source":source,
+        "processes":transport.observations,"error":result.as_ref().err()});
+    let saved = write_file(
+        &root,
+        &format!("{directory}baseline-{unit}.json"),
+        &serde_json::to_vec(&report).map_err(|e| e.to_string())?,
+    );
+    let closed = transport.storage.close();
+    match (result, saved.and(closed)) {
+        (Err(error), Err(retention)) => {
+            Err(format!("{error}; protected baseline evidence: {retention}"))
+        }
+        (Ok(()), Err(error)) | (Err(error), Ok(())) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn qualify_baseline_source(
+    transport: &mut Transport<'_>,
+    config: &units::Config,
+    repository: &str,
+    unit: &str,
+    source: &units::BaselineUnitOriginal,
+) -> Result<(), String> {
     transport.begin_artifact()?;
     let branch = transport.api(
-        &format!("repos/{repository}/branches/{}", source.branch),
+        &format!(
+            "repos/{repository}/branches/{}",
+            crate::artifact_source::github_path_segment(&source.branch)
+        ),
         false,
     )?;
     let run = transport.api(

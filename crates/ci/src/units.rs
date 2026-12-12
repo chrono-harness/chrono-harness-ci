@@ -550,7 +550,6 @@ pub fn validate(c: &Config) -> Result<(), String> {
                     if !c.units.contains_key(unit)
                         || !super::full_oid(&source.commit)
                         || !c.collection.push_branches.contains(&source.branch)
-                        || !valid_id(&source.branch)
                         || source.run == 0
                         || source.attempt == 0
                         || source.artifact_id == 0
