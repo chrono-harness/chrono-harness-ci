@@ -168,8 +168,13 @@ mod native {
         assert_eq!(
             install["filter"]["tools"],
             serde_json::json!([
-                "verus", "chrono-ci", "chrono-inputs", "chrono-harness",
-                "chrono-judge-routes", "chrono-judge-cost", "chrono-judge-mixed",
+                "verus",
+                "chrono-ci",
+                "chrono-inputs",
+                "chrono-harness",
+                "chrono-judge-routes",
+                "chrono-judge-cost",
+                "chrono-judge-mixed",
                 "chrono-judge-workflow"
             ])
         );
