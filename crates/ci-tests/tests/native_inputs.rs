@@ -828,7 +828,8 @@ mod native {
                 );
                 println!(
                     "{}",
-                    json!({"Ok":{"report_path":".chrono-harness/state/check.json","retained_reference":retained}})
+                    json!({"Ok":{"report_path":".chrono-harness/state/check.json","retained_reference":retained},
+                        "Err":"Ok must win, even when Err is present"})
                 );
             }
             Some("read-bounded-text") => {
@@ -836,7 +837,17 @@ mod native {
                     raw,
                     r#"{"operation": "read-bounded-text", "path": ".chrono-harness/state/check.json", "limit": 67108864}"#
                 );
-                if retained {
+                if let Ok(mode) = fs::read_to_string("runner-reply") {
+                    match mode.as_str() {
+                        "exit" => {
+                            println!("not json");
+                            std::process::exit(7)
+                        }
+                        "missing" => println!("{{}}"),
+                        "ok-null" => println!(r#"{{"Ok":null,"Err":"ignored"}}"#),
+                        _ => panic!("unexpected reply fixture"),
+                    }
+                } else if retained {
                     let doc = r#"{"schema":"chrono-check-reference/v1","original":{"sha256":"abcd","path":".chrono-harness/state/original"}}"#;
                     println!("{}", json!({"Ok":doc}));
                 } else if let Ok(inline) = fs::read_to_string("verdict-report.json") {
@@ -971,6 +982,24 @@ mod native {
             root.display()
         );
         assert_eq!(String::from_utf8(output.stderr).unwrap(), expected);
+        for (mode, error) in [
+            ("exit", "non-zero exit status 7"),
+            ("missing", "KeyError: 'Err'"),
+            ("ok-null", "expected a JSON string"),
+        ] {
+            fs::write(root.join("runner-reply"), mode).unwrap();
+            let output = root.join("runner-output");
+            fs::write(&output, "").unwrap();
+            let reply = run(&output);
+            assert_eq!(reply.status.code(), Some(1));
+            let diagnostic = String::from_utf8(reply.stderr).unwrap();
+            assert!(diagnostic.contains(error), "{mode}: {diagnostic}");
+            assert_eq!(
+                fs::read(output).unwrap(),
+                b"paths<<LANDED_CHECK_PATHS\nhost/.chrono-harness/state\nLANDED_CHECK_PATHS\n"
+            );
+        }
+        fs::remove_file(root.join("runner-reply")).unwrap();
         fs::write(root.join("ordered-reference"), b"").unwrap();
         fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
         fs::write(root.join(".chrono-harness/state/original"), b"").unwrap();
