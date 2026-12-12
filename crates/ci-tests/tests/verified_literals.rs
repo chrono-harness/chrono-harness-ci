@@ -3250,6 +3250,51 @@ fn python_landing_command_reports_original_argument_file_and_document_errors() {
         python_command(root, &args),
         Err("json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)".into())
     );
+    let doc = r#"{"中🌱": 1}"#;
+    for little in [true, false] {
+        let utf16: Vec<_> = doc
+            .encode_utf16()
+            .flat_map(|unit| {
+                if little {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                }
+            })
+            .collect();
+        let utf32: Vec<_> = doc
+            .chars()
+            .flat_map(|c| {
+                if little {
+                    (c as u32).to_le_bytes()
+                } else {
+                    (c as u32).to_be_bytes()
+                }
+            })
+            .collect();
+        let utf16_bom = if little {
+            u16::to_le_bytes(0xfeff)
+        } else {
+            u16::to_be_bytes(0xfeff)
+        };
+        let utf32_bom = if little {
+            u32::to_le_bytes(0xfeff)
+        } else {
+            u32::to_be_bytes(0xfeff)
+        };
+        for (bom, body) in [
+            (utf16_bom.as_slice(), utf16.as_slice()),
+            (utf32_bom.as_slice(), utf32.as_slice()),
+        ] {
+            for prefix in [&[][..], bom] {
+                std::fs::write(root.join(host), [prefix, body].concat()).unwrap();
+                assert_eq!(
+                    python_command(root, &args),
+                    Err("KeyError: 'canonical_check'".into())
+                );
+            }
+        }
+    }
     for (document, diagnostic) in [
         (
             format!("{}0{}", "[".repeat(130), "]".repeat(130)),

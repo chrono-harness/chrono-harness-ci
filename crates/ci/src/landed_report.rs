@@ -322,6 +322,54 @@ fn peek(bytes: &[u8], i: usize) -> (b: u8)
     if i < bytes.len() { bytes[i] } else { 0 }
 }
 
+#[derive(Clone, Copy)]
+enum JsonEncoding { Utf8, Utf16Le, Utf16Be, Utf32Le, Utf32Be }
+
+/// CPython json.detect_encoding gives four-byte BOMs precedence over two-byte BOMs.
+spec fn detected_encoding(bytes: Seq<u8>) -> (JsonEncoding, int) {
+    let b0 = byte_at(bytes, 0); let b1 = byte_at(bytes, 1);
+    let b2 = byte_at(bytes, 2); let b3 = byte_at(bytes, 3);
+    if bytes.len() >= 4 && b0 == 255 && b1 == 254 && b2 == 0 && b3 == 0 { (JsonEncoding::Utf32Le, 4) }
+    else if bytes.len() >= 4 && b0 == 0 && b1 == 0 && b2 == 254 && b3 == 255 { (JsonEncoding::Utf32Be, 4) }
+    else if bytes.len() >= 2 && b0 == 255 && b1 == 254 { (JsonEncoding::Utf16Le, 2) }
+    else if bytes.len() >= 2 && b0 == 254 && b1 == 255 { (JsonEncoding::Utf16Be, 2) }
+    else if bytes.len() >= 3 && b0 == 239 && b1 == 187 && b2 == 191 { (JsonEncoding::Utf8, 3) }
+    else if bytes.len() >= 4 && b0 == 0 {
+        if b1 == 0 { (JsonEncoding::Utf32Be, 0) } else { (JsonEncoding::Utf16Be, 0) }
+    }
+    else if bytes.len() >= 4 && b1 == 0 {
+        if b2 == 0 && b3 == 0 { (JsonEncoding::Utf32Le, 0) } else { (JsonEncoding::Utf16Le, 0) }
+    }
+    else if bytes.len() == 2 && b0 == 0 { (JsonEncoding::Utf16Be, 0) }
+    else if bytes.len() == 2 && b1 == 0 { (JsonEncoding::Utf16Le, 0) }
+    else { (JsonEncoding::Utf8, 0) }
+}
+
+fn config_encoding(bytes: &[u8]) -> (encoding: (JsonEncoding, usize))
+    ensures (encoding.0, encoding.1 as int) == detected_encoding(bytes@), encoding.1 <= bytes.len(),
+{
+    let a = peek(bytes, 0); let b = peek(bytes, 1);
+    let c = peek(bytes, 2); let d = peek(bytes, 3);
+    if bytes.len() >= 4 {
+        if a == 255 && b == 254 && c == 0 && d == 0 { return (JsonEncoding::Utf32Le, 4); }
+        if a == 0 && b == 0 && c == 254 && d == 255 { return (JsonEncoding::Utf32Be, 4); }
+    }
+    if bytes.len() >= 2 {
+        if a == 255 && b == 254 { return (JsonEncoding::Utf16Le, 2); }
+        if a == 254 && b == 255 { return (JsonEncoding::Utf16Be, 2); }
+    }
+    if bytes.len() >= 3 && a == 239 && b == 187 && c == 191 { return (JsonEncoding::Utf8, 3); }
+    if bytes.len() >= 4 && a == 0 {
+        return if b == 0 { (JsonEncoding::Utf32Be, 0) } else { (JsonEncoding::Utf16Be, 0) };
+    }
+    if bytes.len() >= 4 && b == 0 {
+        return if c == 0 && d == 0 { (JsonEncoding::Utf32Le, 0) } else { (JsonEncoding::Utf16Le, 0) };
+    }
+    if bytes.len() == 2 && a == 0 { return (JsonEncoding::Utf16Be, 0); }
+    if bytes.len() == 2 && b == 0 { return (JsonEncoding::Utf16Le, 0); }
+    (JsonEncoding::Utf8, 0)
+}
+
 spec fn close_byte(object: bool) -> u8 { if object { 125 } else { 93 } }
 
 fn closing(object: bool) -> (b: u8)
@@ -816,7 +864,6 @@ mod native {
     }
 
     fn legacy_host_json(bytes: &[u8], mut error: ReportError) -> Result<Value, ReportError> {
-        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
         if std::str::from_utf8(bytes).is_err() {
             return Err(error);
         }
@@ -849,6 +896,48 @@ mod native {
         Err(error)
     }
 
+    fn config_text(bytes: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+        use std::borrow::Cow;
+        let (encoding, prefix) = config_encoding(bytes);
+        let source = &bytes[prefix..];
+        let text: String = match encoding {
+            JsonEncoding::Utf8 => return Some(Cow::Borrowed(source)),
+            JsonEncoding::Utf16Le | JsonEncoding::Utf16Be => {
+                let units = source.chunks_exact(2);
+                if !units.remainder().is_empty() {
+                    return None;
+                }
+                let decoded = units.map(|unit| {
+                    let word = [unit[0], unit[1]];
+                    if matches!(encoding, JsonEncoding::Utf16Le) {
+                        u16::from_le_bytes(word)
+                    } else {
+                        u16::from_be_bytes(word)
+                    }
+                });
+                char::decode_utf16(decoded).collect::<Result<_, _>>().ok()?
+            }
+            JsonEncoding::Utf32Le | JsonEncoding::Utf32Be => {
+                let units = source.chunks_exact(4);
+                if !units.remainder().is_empty() {
+                    return None;
+                }
+                units
+                    .map(|unit| {
+                        let word = [unit[0], unit[1], unit[2], unit[3]];
+                        let value = if matches!(encoding, JsonEncoding::Utf32Le) {
+                            u32::from_le_bytes(word)
+                        } else {
+                            u32::from_be_bytes(word)
+                        };
+                        char::from_u32(value)
+                    })
+                    .collect::<Option<_>>()?
+            }
+        };
+        Some(Cow::Owned(text.into_bytes()))
+    }
+
     fn read_json(root: &Path, path: &Path) -> Result<Value, ReportError> {
         let relative = path.strip_prefix(root).unwrap_or(path);
         let bytes = fs::read(path).map_err(|error| {
@@ -859,15 +948,17 @@ mod native {
                 ..ReportError::file(relative, error)
             }
         })?;
-        let parsed = parse_json(&bytes).map_err(|e| {
-            let modern = trailing_comma_diagnostic(&bytes, &e.python);
+        let decoded = config_text(&bytes);
+        let bytes = decoded.as_deref().unwrap_or(&bytes);
+        let parsed = parse_json_contents(bytes).map_err(|e| {
+            let modern = trailing_comma_diagnostic(bytes, &e.python);
             e.at(ReportSite::ConfigJson(
                 relative == Path::new(HOST_CONFIG),
                 modern,
             ))
         });
         if relative == Path::new(HOST_CONFIG) {
-            return parsed.or_else(|error| legacy_host_json(&bytes, error));
+            return parsed.or_else(|error| legacy_host_json(bytes, error));
         }
         parsed
     }
@@ -1079,7 +1170,10 @@ mod native {
     }
 
     fn parse_json(bytes: &[u8]) -> Result<Value, ReportError> {
-        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+        parse_json_contents(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes))
+    }
+
+    fn parse_json_contents(bytes: &[u8]) -> Result<Value, ReportError> {
         serde_json::from_slice(bytes).map_err(|error| {
             let python = match std::str::from_utf8(bytes) {
                 Ok(text) => json_diagnostic(text),
