@@ -2274,7 +2274,11 @@
           "kind": "test-execution",
           "to": "test:ci-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     }
   ],
   "project_edges": [
