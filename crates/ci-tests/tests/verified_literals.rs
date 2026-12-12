@@ -3341,11 +3341,31 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
 fn python_child_error_quotes_nonprinting_unicode_in_command_arguments() {
     use chrono_ci::landed_report::child_diagnostic;
 
-    let error = child_diagnostic("λ\u{200b}\u{e000}\u{378}", "\u{a0}\u{f0000}", 2, b"", b"");
-    assert_eq!(
-        error,
-        r"subprocess.CalledProcessError: Command '['λ\u200b\ue000\u0378', '\xa0\U000f0000']' returned non-zero exit status 2."
-    );
+    for (runner, capability, expected_arguments) in [
+        (
+            "λ\u{200b}\u{e000}\u{378}",
+            "\u{a0}\u{f0000}",
+            r"['λ\u200b\ue000\u0378', '\xa0\U000f0000']",
+        ),
+        (
+            "unter'minated",
+            "'both\"",
+            r#"["unter'minated", '\'both"']"#,
+        ),
+        (
+            "\0\u{b}\n\r\t\\",
+            "\u{2028}\u{f0000}",
+            r"['\x00\x0b\n\r\t\\', '\u2028\U000f0000']",
+        ),
+        ("", "", "['', '']"),
+    ] {
+        assert_eq!(
+            child_diagnostic(runner, capability, 2, b"", b""),
+            format!(
+                "subprocess.CalledProcessError: Command '{expected_arguments}' returned non-zero exit status 2."
+            )
+        );
+    }
 }
 
 #[test]
