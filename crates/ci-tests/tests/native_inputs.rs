@@ -28,8 +28,8 @@ fn main() {
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use chrono_ci::native_inputs::{
-        capture_collection, capture_detector, capture_unit, compose_collection, composition_source,
-        detector_composition_source,
+        capture_collection, capture_detector, capture_detector_unit, capture_unit,
+        compose_collection, composition_source, detector_composition_source,
     };
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -101,7 +101,7 @@ mod native {
         match args[0].as_str() {
             "capture" => {
                 assert!(
-                    !script.starts_with("detector"),
+                    !script.starts_with("detector") || script == "detector-shared",
                     "detector must use DELTA capture"
                 );
                 let scoped = args.iter().any(|arg| arg == "--unit");
@@ -123,6 +123,11 @@ mod native {
                     } else {
                         publish(Path::new(get("--output")), commit.as_bytes());
                     }
+                } else if script == "detector-shared" {
+                    publish(
+                        Path::new(get("--output")),
+                        &serde_json::to_vec(&snapshot(commit)).unwrap(),
+                    );
                 } else if script == "capture-failure" {
                     assert_eq!(commit, CANDIDATE);
                     (exit, stdout, stderr) =
@@ -354,9 +359,19 @@ mod native {
             return;
         }
         if case.starts_with("detector") {
-            let original = capture_detector(Path::new("."), &config, &context);
+            let original = if case == "detector-shared" {
+                let (original, blobs) =
+                    capture_detector_unit(Path::new("."), &config, &context, Some("ci")).unwrap();
+                assert_eq!(
+                    blobs.into_iter().collect::<Vec<_>>(),
+                    vec![(digest(BLOB), BLOB.len() as u64)]
+                );
+                Ok(original)
+            } else {
+                capture_detector(Path::new("."), &config, &context)
+            };
             let manifest_path = root.join(DETECTOR).join("native-inputs/manifest.json");
-            if case != "detector" {
+            if !matches!(case, "detector" | "detector-shared") {
                 let error = original.unwrap_err();
                 assert!(!manifest_path.exists());
                 if case == "detector-install-mismatch" {
@@ -395,6 +410,37 @@ mod native {
                     .count(),
                 1
             );
+            if case == "detector-shared" {
+                use chrono_ci::native_inputs::{restore_shared_files, shared_detector_files};
+                let sha = digest(BLOB);
+                let expected = std::collections::BTreeMap::from([(sha.clone(), BLOB.len() as u64)]);
+                let downloaded =
+                    ".chrono-harness/state/collection/downloads/detect/41/2/native-inputs/blobs";
+                let source_file = root.join(downloaded).join(&sha);
+                publish(&source_file, BLOB);
+                let files = shared_detector_files(&root, &expected, &source).unwrap();
+                let projection = json!({"shared_blobs":[sha]});
+                let directory = ".chrono-harness/state/collection/downloads/ci/41/2";
+                restore_shared_files(&root, directory, &projection, &files).unwrap();
+                assert_eq!(
+                    fs::read(root.join(directory).join("blobs").join(&sha)).unwrap(),
+                    BLOB
+                );
+                assert!(restore_shared_files(&root, directory, &projection, &files).is_err());
+                assert!(
+                    restore_shared_files(
+                        &root,
+                        directory,
+                        &json!({"shared_blobs":["unknown"]}),
+                        &files
+                    )
+                    .is_err()
+                );
+                publish(&source_file, b"changed");
+                assert!(shared_detector_files(&root, &expected, &source).is_err());
+                fs::remove_file(source_file).unwrap();
+                assert!(shared_detector_files(&root, &expected, &source).is_err());
+            }
             assert!(!path.exists());
             return;
         }
@@ -715,6 +761,7 @@ mod native {
                     "ordinary",
                     "capture-failure",
                     "detector",
+                    "detector-shared",
                     "detector-corrupt",
                     "detector-install-mismatch",
                     "collection",
