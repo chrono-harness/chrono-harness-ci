@@ -1332,11 +1332,12 @@ mod native {
                     if value.is_f64() {
                         return Ok(subscript_operand(bytes.trim_ascii()));
                     }
-                    if let Some(operand) = value.get_mut("canonical_check").filter(|v| v.is_f64())
-                        && let Some(mut members) = config_members(bytes.trim_ascii(), ConfigShape::Host)
-                        && let Some((_, source)) = members.remove("canonical_check")
-                    {
-                        *operand = subscript_operand(source);
+                    if let Some(operand) = value.get_mut("canonical_check").filter(|v| v.is_f64()) {
+                        let source = config_members(bytes.trim_ascii(), ConfigShape::Host)
+                            .and_then(|mut members| members.remove("canonical_check"));
+                        if let Some((_, source)) = source {
+                            *operand = subscript_operand(source);
+                        }
                     }
                     Ok(value)
                 }
