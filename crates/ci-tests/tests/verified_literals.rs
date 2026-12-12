@@ -3151,6 +3151,54 @@ fn invalid_profile_is_sent_to_the_runner_before_its_slot_and_deferred_path_error
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scoped_settings_preserve_invalid_get_receivers_after_the_slot_is_known() {
+    use chrono_ci::landed_report::collect;
+    use serde_json::json;
+    use std::{fs, path::PathBuf};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join(".chrono-harness");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("config.json"),
+        r#"{"canonical_check":{"profile":"settings.json"}}"#,
+    )
+    .unwrap();
+    for receiver in ["NaN", "[Infinity]", r#""\ud800""#, &"9".repeat(401)] {
+        for policy in [
+            receiver.to_owned(),
+            format!(r#"{{"collection_limits":{receiver}}}"#),
+        ] {
+            fs::write(
+                tmp.path().join("settings.json"),
+                format!(r#"{{"policy":{policy}}}"#),
+            )
+            .unwrap();
+            let mut paths = Vec::new();
+            let mut calls = Vec::new();
+            let result = collect(
+                tmp.path(),
+                "base",
+                "head",
+                &mut paths,
+                |request| {
+                    calls.push(request);
+                    Ok(json!({"report_path": ".chrono-harness/state/local/check.json"}))
+                },
+                |_| panic!("selected an external config"),
+            );
+            assert_eq!(result.unwrap_err(), "invalid report byte limit", "{policy}");
+            assert_eq!(paths, vec![PathBuf::from(".chrono-harness/state/local")]);
+            assert_eq!(
+                calls,
+                vec![json!({"operation": "scoped-check-profile", "path": "settings.json"})]
+            );
+        }
+    }
+}
+
 #[test]
 fn landed_local_full_report_uses_selected_configuration_and_checks_original_verdict() {
     use chrono_ci::landed_report::collect;
