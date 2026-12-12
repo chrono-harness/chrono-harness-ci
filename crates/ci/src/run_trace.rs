@@ -184,15 +184,22 @@ mod native {
                 else {
                     continue;
                 };
-                let Some(name) = step["with"]["name"].as_str().filter(|s| units::valid_id(s))
-                else {
+                let Some(name) = step["with"]["name"].as_str() else {
                     continue;
                 };
+                let name = name
+                    .replace("${{ github.run_id }}", &run.to_string())
+                    .replace("${{ github.run_attempt }}", &attempt.to_string());
+                if !units::valid_id(&name) {
+                    continue;
+                }
                 let paths = step["with"]["path"].as_str().unwrap_or("");
-                if !paths
-                    .lines()
-                    .any(|line| line.trim() == ".chrono-harness/state/check.json")
-                {
+                if !paths.lines().any(|line| {
+                    matches!(
+                        line.trim(),
+                        ".chrono-harness/state/check.json" | ".chrono-harness/state/collection/"
+                    )
+                }) {
                     continue;
                 }
                 let job_name = job["name"].as_str().unwrap_or(id);
@@ -207,7 +214,7 @@ mod native {
         }
         let (name, job_name, step) =
             declared.ok_or_else(|| missing("registered standalone report"))?;
-        let source = artifact(artifacts, name, run)?;
+        let source = artifact(artifacts, &name, run)?;
         let created = source["created_at"]
             .as_str()
             .ok_or_else(|| missing("archive creation time"))?;
@@ -241,7 +248,7 @@ mod native {
         if request.job_id.is_some_and(|j| job["id"] != j) || request.unit.is_some() {
             return Err(missing("requested unit or job"));
         }
-        let dir = download(read, repo, run, name)?;
+        let dir = download(read, repo, run, &name)?;
         let (doc, digest) = document(dir.path(), "check.json")?;
         let req = &doc["request"];
         let response = &doc["response"];
@@ -256,7 +263,7 @@ mod native {
             return Err(conflict("standalone check identity"));
         }
         out["standalone"] = json!({"artifact":name,"artifact_id":source["id"],"workflow":path,"head_sha":head,"job_id":job["id"],"attempt":attempt,"report":"check.json","report_sha256":digest,"request_id":req["request_id"]});
-        out["judgment"] = json!({"candidate":req["candidate"],"base":req["base"],"status":response["status"],"results":response["results"]});
+        out["judgment"] = json!({"candidate":req["candidate"],"base":req["base"],"status":response["status"],"exit_code":doc["judge"]["exit_code"],"results":response["results"]});
         let mut ops = vec![];
         for (index, execution) in evidence["executed"]
             .as_array()
@@ -288,8 +295,19 @@ mod native {
                 .unwrap_or_else(|gap| json!({"state":"unknown","gap":gap}));
             ops.push(json!({"operation":op,"status":row["status"],"cause":row["cause"],"exit_code":row["exit_code"],"process":process,"receipt":receipt["digest"],"plan":receipt["plan"],"source":format!("check.json#/response/evidence/executed/{index}")}));
         }
-        if ops.is_empty() && request.failure_id.is_some() {
-            return Err(missing("failure_id"));
+        if let Some(id) = &request.failure_id {
+            let mut rows = response["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, row)| row["id"] == id.as_str() && row["status"] == "failed");
+            let (i, row) = rows.next().ok_or_else(|| missing("failure_id"))?;
+            if rows.next().is_some() {
+                return Err(conflict("ambiguous failure_id"));
+            }
+            out["judgment"]["failure"] =
+                json!({"source":format!("check.json#/response/results/{i}"),"result":row});
         }
         out["operations"] = json!(ops);
         Ok(())

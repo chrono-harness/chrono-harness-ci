@@ -75,6 +75,47 @@ mod native {
     }
 
     #[test]
+    fn directory_upload_retains_a_judge_failure_without_creating_an_execution() {
+        let mut req = request();
+        req["failure_id"] = json!("ci.inventory");
+        for action in [
+            "chrono-check-${{ github.run_id }}-${{ github.run_attempt }}",
+            "chrono-check-${{ unknown }}",
+        ] {
+            let head = "a".repeat(40);
+            let answer=query(&req.to_string(), |args|{
+                let endpoint=&args[1];
+                let reply=if endpoint.contains("/artifacts?") {
+                    json!([{"artifacts":[{"name":"chrono-check-92-3","id":1,"expired":false,"created_at":"03","workflow_run":{"id":92,"head_sha":head}}]}])
+                }else if endpoint.contains("/contents/"){
+                    json!({"jobs":{"check":{"steps":[{"uses":"actions/upload-artifact@abc","name":"Preserve","with":{"name":action,"path":".chrono-harness/state/collection/"}}]}}})
+                }else if endpoint.contains("/jobs?"){
+                    json!([{"jobs":[{"id":98,"run_id":92,"run_attempt":3,"name":"check","head_sha":head,"completed_at":"04","steps":[{"name":"Preserve","conclusion":"success","started_at":"02"}]}]}])
+                }else if endpoint=="download" {
+                    assert_eq!(args[6],"chrono-check-92-3");
+                    write(Path::new(args.last().unwrap()),"check.json",json!({"schema":"chrono-check-report/v1","judge":{"exit_code":1},"request":{"request_id":"r","candidate":head},"response":{"request_id":"r","status":"failed","results":[{"id":"ci.inventory","status":"failed","exit_code":null,"cause":"removed path"}],"evidence":{"candidate":head,"executed":[]}}}));
+                    return Ok(vec![]);
+                }else{
+                    json!({"id":92,"run_attempt":3,"repository":{"full_name":"org/host"},"head_sha":head,"path":".github/workflows/check.yml"})
+                };
+                Ok(reply.to_string().into_bytes())
+            },|_|panic!("no process should be requested")).unwrap();
+            if action.contains("unknown") {
+                assert_eq!(answer["status"], "missing");
+                continue;
+            }
+            assert_eq!(answer["status"], "resolved", "{answer}");
+            assert_eq!(answer["judgment"]["exit_code"], 1);
+            assert_eq!(
+                answer["judgment"]["failure"]["result"]["cause"],
+                "removed path"
+            );
+            assert!(answer["judgment"]["failure"]["result"]["exit_code"].is_null());
+            assert_eq!(answer["operations"], json!([]));
+        }
+    }
+
+    #[test]
     fn standalone_requires_the_actual_workflow_and_attempt() {
         for attempt in [2, 3] {
             let sha = "b".repeat(40);
