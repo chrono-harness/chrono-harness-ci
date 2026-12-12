@@ -97,12 +97,12 @@
       "retained_inputs": ".chrono-harness/state/inputs/retained.json",
       "baseline_unit_originals": {
         "ci": {
-          "commit": "bb47658620b9010539c34b2582cba960057f8347",
+          "commit": "f17570e7d73cedecfb089a5da71b528a09e0d7ba",
           "branch": "dev",
-          "run": 48920758485,
+          "run": 48921313005,
           "attempt": 1,
-          "artifact_id": 16594185080,
-          "archive_sha256": "6d5245ad3c62e87be1c31732868395f3f1eb61b4db7269c89c3b1715e8a1ab69",
+          "artifact_id": 16593244459,
+          "archive_sha256": "48325091a3a1c90f8d8c0660798b7fcba65e50d9b37ea977bdaa9f29d02f3e94",
           "download_action": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
         }
       }
