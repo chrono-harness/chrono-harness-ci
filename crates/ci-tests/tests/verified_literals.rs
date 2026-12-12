@@ -3137,12 +3137,57 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
     );
     assert_eq!(paths, expected);
     assert_eq!(requests.len(), 5);
-    let mut mismatched = retained.clone();
-    mismatched["judge"]["stdout_complete"] = json!(false);
-    assert_eq!(
-        execute(true, 4, "head", &mismatched).0.unwrap_err(),
-        "incomplete or mismatched judge stdout"
-    );
+    for (key, value) in [
+        ("schema", json!("chrono-check-report/v1")),
+        ("retained_report", json!("other")),
+        ("response", Value::Null),
+        ("publication", json!({"slot":"other"})),
+    ] {
+        // Later missing fields would raise a lookup error if read too soon.
+        let mut report = retained.clone();
+        report.as_object_mut().unwrap().remove("publication");
+        if key == "schema" {
+            report.as_object_mut().unwrap().remove("retained_report");
+        }
+        report[key] = value;
+        let (result, paths, queries) = execute(true, 4, "head", &report);
+        assert_eq!(result.unwrap_err(), "unexpected retained check publication");
+        assert_eq!(paths, expected[..3]);
+        assert_eq!(queries.len(), 3);
+    }
+    for key in ["stdout", "stderr", "stdout_bytes", "stderr_bytes"] {
+        let mut report = retained.clone();
+        report["judge"][key] = Value::Null;
+        let (result, paths, queries) = execute(true, 4, "head", &report);
+        assert_eq!(
+            result.unwrap_err(),
+            "retained process contains a second stream representation"
+        );
+        assert_eq!(paths, expected[..5]);
+        assert_eq!(queries.len(), 3);
+    }
+    for (name, count) in [("stdout", 3), ("stderr", 4)] {
+        for complete in [false, true] {
+            let mut report = retained.clone();
+            let judge = &mut report["judge"];
+            judge[format!("{name}_complete")] = json!(complete);
+            if complete {
+                judge[format!("{name}_sha256")] = json!("different");
+            } else {
+                judge
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(&format!("{name}_sha256"));
+            }
+            let (result, paths, queries) = execute(true, 4, "head", &report);
+            assert_eq!(
+                result.unwrap_err(),
+                format!("incomplete or mismatched judge {name}")
+            );
+            assert_eq!(paths, expected[..count + 2]);
+            assert_eq!(queries.len(), count);
+        }
+    }
     symlink(root.join(&stdout), root.join(state).join("linked")).unwrap();
     for name in [
         format!("{state}/linked"),
