@@ -4,6 +4,12 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+use super::cache_action::has_part;
+#[cfg(verus_keep_ghost)]
+use super::cache_action::path_part;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
 verus! {
 #[derive(Debug, PartialEq, Eq)]
 pub enum PythonArguments { MissingBoth, MissingCandidate, Range, DuplicatePaths }
@@ -87,6 +93,54 @@ pub fn charge_original(remaining: u64, size: u64) -> (left: Option<u64>)
     if size > remaining { None } else { Some(remaining - size) }
 }
 
+/// A literal followed by the end of the path or the next component boundary.
+pub open spec fn complete_component(path: Seq<u8>, start: int, literal: Seq<u8>) -> bool {
+    path_part(path, start, literal)
+        && (start + literal.len() == path.len() || path[start + literal.len()] == 47)
+}
+
+fn component_is(path: &[u8], start: usize, literal: &[u8]) -> (matches: bool)
+    ensures matches == complete_component(path@, start as int, literal@),
+{
+    if !has_part(path, start, literal) { return false; }
+    assert(start as int + literal.len() <= path.len()) by { reveal(path_part); }
+    let end = start + literal.len();
+    end == path.len() || path[end] == 47
+}
+
+pub open spec fn invalid_separator(path: Seq<u8>, i: int) -> bool {
+    path[i] == 47 && (i + 1 == path.len() || path[i + 1] == 47
+        || complete_component(path, i + 1, ".".spec_bytes())
+        || complete_component(path, i + 1, "..".spec_bytes()))
+}
+
+/// The host workflow uses POSIX paths. Check their original spelling before consulting the filesystem.
+pub fn canonical_state_path(path: &[u8]) -> (valid: bool)
+    ensures valid == (complete_component(path@, 0, ".chrono-harness/state".spec_bytes())
+        && forall|i: int| 0 <= i < path.len() ==> !#[trigger] invalid_separator(path@, i)),
+{
+    if !component_is(path, 0, ".chrono-harness/state".as_bytes()) { return false; }
+    let mut i = 0;
+    while i < path.len()
+        invariant i <= path.len(),
+            forall|j: int| 0 <= j < i ==> !#[trigger] invalid_separator(path@, j),
+        decreases path.len() - i,
+    {
+        if path[i] == 47 {
+            let start = i + 1;
+            if start == path.len() || path[start] == 47
+                || component_is(path, start, ".".as_bytes())
+                || component_is(path, start, "..".as_bytes())
+            {
+                assert(invalid_separator(path@, i as int));
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
 pub fn artifact_name(bytes: &[u8]) -> (literal: bool)
     ensures literal == (forall|i: int| 0 <= i < bytes.len() ==>
         !(#[trigger] bytes@[i] == 13 || bytes@[i] == 10 || bytes@[i] == 42
@@ -133,7 +187,7 @@ mod native {
         collections::HashSet,
         fs,
         io::Write,
-        path::{Component, Path, PathBuf},
+        path::{Path, PathBuf},
     };
 
     #[derive(Clone, Copy)]
@@ -651,11 +705,7 @@ mod native {
     fn path(root: &Path, name: &str) -> Result<PathBuf, String> {
         let p = Path::new(name);
         let invalid = || format!("invalid landed check artifact path: {name}");
-        // Path equality on Unix normalizes repeated separators. Compare original bytes.
-        let parts: PathBuf = p.components().collect();
-        if !p.starts_with(".chrono-harness/state")
-            || parts.as_os_str() != p.as_os_str()
-            || p.components().any(|part| part == Component::ParentDir)
+        if !canonical_state_path(name.as_bytes())
             || !artifact_name(name.as_bytes())
             || p.ancestors().any(|part| root.join(part).is_symlink())
         {
