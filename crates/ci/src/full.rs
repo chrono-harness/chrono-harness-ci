@@ -1289,7 +1289,6 @@ pub fn prepare(
     Ok(report)
 }
 
-
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]

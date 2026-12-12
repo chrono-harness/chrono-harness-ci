@@ -13,14 +13,13 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
-use vstd::string::StringSliceAdditionalSpecFns;
-#[cfg(verus_keep_ghost)]
-use vstd::std_specs::iter::IteratorSpec;
+use vstd::std_specs::btree::{btree_map_wf, btree_set_inv, btree_set_wf};
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::cmp::OrdSpec;
 #[cfg(verus_keep_ghost)]
-use vstd::std_specs::btree::{btree_map_wf, btree_set_inv, btree_set_wf};
-
+use vstd::std_specs::iter::IteratorSpec;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 

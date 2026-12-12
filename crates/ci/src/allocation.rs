@@ -4,7 +4,6 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-
 verus! {
 /// Compare the two ordered levels of scheduled work.
 pub fn phase_order(wave: u32, stage: u32, selected_wave: u32, selected_stage: u32) -> (order: i8)
