@@ -2268,9 +2268,7 @@ mod native {
         if let Some(settings) =
             settings.filter(|s| matches!(s["schema_version"].as_u64(), Some(3 | 4)))
         {
-            return full_report(
-                root, max_digits, settings, base, candidate, paths, &mut read,
-            );
+            return full_report(root, limits, settings, base, candidate, paths, &mut read);
         }
         let profile = read(json!({"operation":"scoped-check-profile","path":profile_file}))?;
         let slot = path(root, text(field(&profile, "report_path")?)?)?;
@@ -2279,7 +2277,7 @@ mod native {
         let policy = field(&settings, "policy")
             .map_err(|error| error.at(ReportSite::SettingsPolicy("settings[\"policy\"]")))?;
         let fields = settings_members(policy, "settings[\"policy\"].get")?;
-        let limits = fields
+        let collection_limits = fields
             .get("collection_limits")
             .map(|value| {
                 settings_members(
@@ -2288,7 +2286,7 @@ mod native {
                 )
             })
             .transpose()?;
-        let limit = match limits.and_then(|limits| limits.get("report_bytes")) {
+        let limit = match collection_limits.and_then(|limits| limits.get("report_bytes")) {
             None => 64 << 20,
             Some(limit) => limit.as_u64().ok_or("invalid report byte limit")?,
         };
