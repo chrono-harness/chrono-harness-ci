@@ -844,6 +844,7 @@ mod native {
                             std::process::exit(7)
                         }
                         "missing" => println!("{{}}"),
+                        "nested" => println!("{}", json!({"Err":{"key":[null,true,"x",{},[]]}})),
                         "ok-null" => println!(r#"{{"Ok":null,"Err":"ignored"}}"#),
                         _ => panic!("unexpected reply fixture"),
                     }
@@ -985,6 +986,7 @@ mod native {
         for (mode, error) in [
             ("exit", "non-zero exit status 7"),
             ("missing", "KeyError: 'Err'"),
+            ("nested", "ValueError: {'key': [None, True, 'x', {}, []]}"),
             ("ok-null", "expected a JSON string"),
         ] {
             fs::write(root.join("runner-reply"), mode).unwrap();
