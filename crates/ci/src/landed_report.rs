@@ -306,7 +306,7 @@ enum Expect { Value, Key, Colon, After(bool), End }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JsonFailure {
-    Rejected, Extra, Comma, Colon, Key, Value, Unterminated, Control, Escape, UnicodeEscape,
+    Rejected, Extra, Comma, Colon, Key, Value, Unterminated, Control, Escape, UnicodeEscape, IntegerLimit(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -376,9 +376,39 @@ fn closing(object: bool) -> (b: u8)
     ensures b == close_byte(object),
 { if object { 125 } else { 93 } }
 
+spec fn integer_width(bytes: Seq<u8>, i: int, end: int) -> int {
+    let first = if byte_at(bytes, i) == 45 { i + 1 } else { i };
+    if first < end && (forall|j: int| first <= j < end ==> decimal_digit(#[trigger] bytes[j]))
+    { end - first } else { 0 }
+}
+
+/// Python bounds integer conversion only. A fraction or exponent is decoded as a float.
+fn exceeds_integer_limit(bytes: &[u8], i: usize, end: usize, limit: usize) -> (width: usize)
+    requires i < end <= bytes.len(),
+    ensures width == (if limit > 0 && integer_width(bytes@, i as int, end as int) > limit
+        { integer_width(bytes@, i as int, end as int) } else { 0 }),
+{
+    let first = if bytes[i] == 45 { i + 1 } else { i };
+    if limit == 0 || end - first <= limit { return 0; }
+    let mut j = first;
+    while j < end
+        invariant first <= j <= end, end <= bytes.len(),
+            i < end, first == (if byte_at(bytes@, i as int) == 45 { i as int + 1 } else { i as int }),
+            forall|k: int| first <= k < j ==> decimal_digit(#[trigger] bytes@[k]),
+        decreases end - j,
+    {
+        if bytes[j] < 48 || bytes[j] > 57 {
+            assert(!decimal_digit(bytes@[j as int]));
+            return 0;
+        }
+        j += 1;
+    }
+    end - first
+}
+
 /// One grammatical action at the first nonblank byte. Finishing a quoted key consumes
 /// the same token as a quoted value, but leaves its object expecting a colon.
-spec fn grammar_turn(bytes: Seq<u8>, i: int, expect: Expect) -> (Turn, int) {
+spec fn grammar_turn(bytes: Seq<u8>, i: int, expect: Expect, max_digits: usize) -> (Turn, int) {
     let b = byte_at(bytes, i);
     match expect {
         Expect::End => (Turn::Stop(JsonFailure::Extra), i),
@@ -410,7 +440,11 @@ spec fn grammar_turn(bytes: Seq<u8>, i: int, expect: Expect) -> (Turn, int) {
                 if width > 0 { (Turn::Value, i + width) }
                 else {
                     match json_number_end(bytes, i) {
-                        Some(end) => (Turn::Value, end),
+                        Some(end) => {
+                            let width = integer_width(bytes, i, end);
+                            if max_digits > 0 && width > max_digits { (Turn::Stop(JsonFailure::IntegerLimit(width as usize)), i) }
+                            else { (Turn::Value, end) }
+                        }
                         None => (Turn::Stop(JsonFailure::Value), i),
                     }
                 }
@@ -419,9 +453,9 @@ spec fn grammar_turn(bytes: Seq<u8>, i: int, expect: Expect) -> (Turn, int) {
     }
 }
 
-fn read_turn(bytes: &[u8], i: usize, expect: Expect) -> (step: (Turn, usize))
+fn read_turn(bytes: &[u8], i: usize, expect: Expect, max_digits: usize) -> (step: (Turn, usize))
     requires i <= bytes.len(),
-    ensures (step.0, step.1 as int) == grammar_turn(bytes@, i as int, expect),
+    ensures (step.0, step.1 as int) == grammar_turn(bytes@, i as int, expect, max_digits),
         i <= step.1 <= bytes.len(),
         !(step.0 is Stop) ==> i < step.1,
 {
@@ -458,7 +492,11 @@ fn read_turn(bytes: &[u8], i: usize, expect: Expect) -> (step: (Turn, usize))
                 if width > 0 { (Turn::Value, i + width) }
                 else {
                     match scan_json_number(bytes, i) {
-                        Some(end) => (Turn::Value, end),
+                        Some(end) => {
+                            let width = exceeds_integer_limit(bytes, i, end, max_digits);
+                            if width > 0 { (Turn::Stop(JsonFailure::IntegerLimit(width)), i) }
+                            else { (Turn::Value, end) }
+                        }
                         None => (Turn::Stop(JsonFailure::Value), i),
                     }
                 }
@@ -474,26 +512,26 @@ spec fn finished(parents: Seq<bool>) -> Expect {
 spec fn expect_member(object: bool) -> Expect { if object { Expect::Key } else { Expect::Value } }
 
 /// The diagnostic returned by the first failed transition from this container stack.
-spec fn document_error(bytes: Seq<u8>, cursor: int, expect: Expect, parents: Seq<bool>, first_value: bool)
+spec fn document_error(bytes: Seq<u8>, cursor: int, expect: Expect, parents: Seq<bool>, first_value: bool, max_digits: usize)
     -> (JsonFailure, int)
     decreases bytes.len() - cursor,
 {
     if cursor < 0 || cursor > bytes.len() || (expect == Expect::End && (first_value || cursor == bytes.len())) {
         (JsonFailure::Rejected, cursor)
     } else {
-        let (turn, offset) = grammar_turn(bytes, whitespace_end(bytes, cursor), expect);
+        let (turn, offset) = grammar_turn(bytes, whitespace_end(bytes, cursor), expect, max_digits);
         if turn is Stop { (turn->Stop_0, offset) }
         else if offset <= cursor || offset > bytes.len() { (JsonFailure::Rejected, cursor) }
         else {
             match turn {
-                Turn::Value => document_error(bytes, offset, finished(parents), parents, first_value),
-                Turn::Key => document_error(bytes, offset, Expect::Colon, parents, first_value),
-                Turn::Colon => document_error(bytes, offset, Expect::Value, parents, first_value),
-                Turn::Comma(object) => document_error(bytes, offset, expect_member(object), parents, first_value),
-                Turn::Open(object) => document_error(bytes, offset, expect_member(object), parents.push(object), first_value),
+                Turn::Value => document_error(bytes, offset, finished(parents), parents, first_value, max_digits),
+                Turn::Key => document_error(bytes, offset, Expect::Colon, parents, first_value, max_digits),
+                Turn::Colon => document_error(bytes, offset, Expect::Value, parents, first_value, max_digits),
+                Turn::Comma(object) => document_error(bytes, offset, expect_member(object), parents, first_value, max_digits),
+                Turn::Open(object) => document_error(bytes, offset, expect_member(object), parents.push(object), first_value, max_digits),
                 Turn::Close => {
                     let outer = parents.drop_last();
-                    document_error(bytes, offset, finished(outer), outer, first_value)
+                    document_error(bytes, offset, finished(outer), outer, first_value, max_digits)
                 }
                 Turn::Stop(reason) => (reason, offset),
             }
@@ -502,11 +540,11 @@ spec fn document_error(bytes: Seq<u8>, cursor: int, expect: Expect, parents: Seq
 }
 
 /// Run the grammar iteratively so deeply nested malformed reports use a bounded call stack.
-fn scan_json(bytes: &[u8], start: usize, first_value: bool) -> (result: (JsonFailure, usize))
+fn scan_json(bytes: &[u8], start: usize, first_value: bool, max_digits: usize) -> (result: (JsonFailure, usize))
     requires start <= bytes.len(),
     ensures start <= result.1 <= bytes.len(),
         result.0 == JsonFailure::Rejected ==> start < result.1,
-        (result.0, result.1 as int) == document_error(bytes@, start as int, Expect::Value, Seq::empty(), first_value),
+        (result.0, result.1 as int) == document_error(bytes@, start as int, Expect::Value, Seq::empty(), first_value, max_digits),
 {
     let mut cursor = start;
     let mut expect = Expect::Value;
@@ -515,16 +553,16 @@ fn scan_json(bytes: &[u8], start: usize, first_value: bool) -> (result: (JsonFai
         invariant start <= cursor <= bytes.len(),
             expect == Expect::End ==> start < cursor,
             expect is After ==> parents.len() > 0,
-            document_error(bytes@, start as int, Expect::Value, Seq::empty(), first_value)
-                == document_error(bytes@, cursor as int, expect, parents@, first_value),
+            document_error(bytes@, start as int, Expect::Value, Seq::empty(), first_value, max_digits)
+                == document_error(bytes@, cursor as int, expect, parents@, first_value, max_digits),
         decreases bytes.len() - cursor,
     {
         if matches!(expect, Expect::End) && (first_value || cursor == bytes.len()) {
             return (JsonFailure::Rejected, cursor);
         }
         let i = skip_json_space(bytes, cursor);
-        let (turn, offset) = read_turn(bytes, i, expect);
-        assert((turn, offset as int) == grammar_turn(bytes@, whitespace_end(bytes@, cursor as int), expect));
+        let (turn, offset) = read_turn(bytes, i, expect, max_digits);
+        assert((turn, offset as int) == grammar_turn(bytes@, whitespace_end(bytes@, cursor as int), expect, max_digits));
         match turn {
             Turn::Stop(reason) => return (reason, offset),
             Turn::Open(object) => {
@@ -548,19 +586,19 @@ fn scan_json(bytes: &[u8], start: usize, first_value: bool) -> (result: (JsonFai
 
 fn scan_document(bytes: &[u8]) -> (result: (JsonFailure, usize))
     ensures result.1 <= bytes.len(),
-        (result.0, result.1 as int) == document_error(bytes@, 0, Expect::Value, Seq::empty(), false),
+        (result.0, result.1 as int) == document_error(bytes@, 0, Expect::Value, Seq::empty(), false, 0),
 {
-    scan_json(bytes, 0, false)
+    scan_json(bytes, 0, false, 0)
 }
 
 /// Consume one complete value and leave the containing object's delimiter untouched.
 fn value_end(bytes: &[u8], start: usize) -> (end: Option<usize>)
     requires start <= bytes.len(),
     ensures end.is_some() ==> start < end.unwrap() <= bytes.len(),
-        end.is_some() == (document_error(bytes@, start as int, Expect::Value, Seq::empty(), true).0 == JsonFailure::Rejected),
-        end.is_some() ==> end.unwrap() as int == document_error(bytes@, start as int, Expect::Value, Seq::empty(), true).1,
+        end.is_some() == (document_error(bytes@, start as int, Expect::Value, Seq::empty(), true, 0).0 == JsonFailure::Rejected),
+        end.is_some() ==> end.unwrap() as int == document_error(bytes@, start as int, Expect::Value, Seq::empty(), true, 0).1,
 {
-    let (failure, end) = scan_json(bytes, start, true);
+    let (failure, end) = scan_json(bytes, start, true, 0);
     if matches!(failure, JsonFailure::Rejected) { Some(end) } else { None }
 }
 
@@ -951,7 +989,11 @@ mod native {
         Some(Value::Object(result))
     }
 
-    fn legacy_host_json(bytes: &[u8], mut error: ReportError) -> Result<Value, ReportError> {
+    fn legacy_host_json(
+        bytes: &[u8],
+        mut error: ReportError,
+        max_digits: usize,
+    ) -> Result<Value, ReportError> {
         if std::str::from_utf8(bytes).is_err() {
             return Err(error);
         }
@@ -960,7 +1002,10 @@ mod native {
             return Err(error);
         };
         let doc = &bytes[start..=end];
-        if !matches!(scan_document(doc).0, JsonFailure::Rejected) {
+        if !matches!(
+            scan_json(doc, 0, false, max_digits).0,
+            JsonFailure::Rejected
+        ) {
             return Err(error);
         }
         if doc[0] == b'{' {
@@ -1026,7 +1071,7 @@ mod native {
         Some(Cow::Owned(text.into_bytes()))
     }
 
-    fn read_json(root: &Path, path: &Path) -> Result<Value, ReportError> {
+    fn read_json(root: &Path, path: &Path, max_digits: usize) -> Result<Value, ReportError> {
         let relative = path.strip_prefix(root).unwrap_or(path);
         let bytes = fs::read(path).map_err(|error| {
             let native = format!("{}: {error}", path.display());
@@ -1038,7 +1083,7 @@ mod native {
         })?;
         let decoded = config_text(&bytes);
         let bytes = decoded.as_deref().unwrap_or(&bytes);
-        let parsed = parse_json_contents(bytes).map_err(|e| {
+        let parsed = parse_json_contents(bytes, max_digits).map_err(|e| {
             let modern = trailing_comma_diagnostic(bytes, &e.python);
             e.at(ReportSite::ConfigJson(
                 relative == Path::new(HOST_CONFIG),
@@ -1046,7 +1091,7 @@ mod native {
             ))
         });
         if relative == Path::new(HOST_CONFIG) {
-            return parsed.or_else(|error| legacy_host_json(bytes, error));
+            return parsed.or_else(|error| legacy_host_json(bytes, error, max_digits));
         }
         parsed
     }
@@ -1257,11 +1302,19 @@ mod native {
         )
     }
 
-    fn parse_json(bytes: &[u8]) -> Result<Value, ReportError> {
-        parse_json_contents(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes))
+    fn parse_json(bytes: &[u8], max_digits: usize) -> Result<Value, ReportError> {
+        parse_json_contents(
+            bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes),
+            max_digits,
+        )
     }
 
-    fn parse_json_contents(bytes: &[u8]) -> Result<Value, ReportError> {
+    fn parse_json_contents(bytes: &[u8], max_digits: usize) -> Result<Value, ReportError> {
+        if max_digits > 0 && bytes.len() > max_digits && std::str::from_utf8(bytes).is_ok() {
+            if let (JsonFailure::IntegerLimit(width), _) = scan_json(bytes, 0, false, max_digits) {
+                return Err(format!("Exceeds the limit ({max_digits} digits) for integer string conversion: value has {width} digits; use sys.set_int_max_str_digits() to increase the limit").into());
+            }
+        }
         serde_json::from_slice(bytes).map_err(|error| {
             let python = match std::str::from_utf8(bytes) {
                 Ok(text) => json_diagnostic(text),
@@ -1282,6 +1335,9 @@ mod native {
         let reason = match failure {
             JsonFailure::Rejected => {
                 return "ValueError: the installed reader rejected this JSON document".into();
+            }
+            JsonFailure::IntegerLimit(_) => {
+                unreachable!("syntax diagnostics use the unbounded scanner")
             }
             JsonFailure::Extra => "Extra data",
             JsonFailure::Comma => "Expecting ',' delimiter",
@@ -1325,8 +1381,8 @@ mod native {
             .ok_or_else(|| "expected a JSON string".into())
     }
 
-    fn decode(value: Value) -> Result<Value, ReportError> {
-        parse_json(text(&value)?.as_bytes())
+    fn decode(max_digits: usize, value: Value) -> Result<Value, ReportError> {
+        parse_json(text(&value)?.as_bytes(), max_digits)
     }
 
     fn path(root: &Path, name: &str) -> Result<PathBuf, String> {
@@ -1369,6 +1425,7 @@ mod native {
         check: &Value,
         slot: &Path,
         mut limit: u64,
+        max_digits: usize,
         paths: &mut Vec<PathBuf>,
         read: &mut impl FnMut(Value) -> Result<Value, ReportError>,
     ) -> Result<(Value, Value), ReportError> {
@@ -1383,15 +1440,18 @@ mod native {
         let source = path(root, text(field(reference, "path")?)?)
             .map_err(|e| ReportError::from(e).at(stage(InvalidSource)))?;
         paths.push(source.clone());
-        let report = decode(original(
-            root,
-            reference,
-            "read-original",
-            OriginalUse::Report,
-            &mut limit,
-            paths,
-            read,
-        )?)
+        let report = decode(
+            max_digits,
+            original(
+                root,
+                reference,
+                "read-original",
+                OriginalUse::Report,
+                &mut limit,
+                paths,
+                read,
+            )?,
+        )
         .map_err(|e| e.at(stage(ReportJson)))?;
         if field(&report, "schema")? != "chrono-check-report/v2"
             || field(&report, "retained_report")? != &json!(source)
@@ -1452,8 +1512,8 @@ mod native {
                 read,
             )
         };
-        let response =
-            decode(stream("stdout", "read-original")?).map_err(|e| e.at(stage(ResponseJson)))?;
+        let response = decode(max_digits, stream("stdout", "read-original")?)
+            .map_err(|e| e.at(stage(ResponseJson)))?;
         stream("stderr", "verify-original")?;
         if let Some(launch) = judge.get("launch_original").filter(|v| !v.is_null()) {
             original(
@@ -1498,6 +1558,7 @@ mod native {
 
     fn full_report(
         root: &Path,
+        max_digits: usize,
         settings: &Value,
         base: &str,
         candidate: &str,
@@ -1554,7 +1615,7 @@ mod native {
         }
         let registry =
             crate::files::no_symlink_parents(root, text(&settings["registries"]["judges"])?)?;
-        let bindings = read_json(root, &registry)?;
+        let bindings = read_json(root, &registry, max_digits)?;
         let bindings = bindings["judges"]
             .as_array()
             .ok_or("expected configured judges")?;
@@ -1612,6 +1673,7 @@ mod native {
     ) -> Result<(), String> {
         collect_report(
             root,
+            0,
             base,
             candidate,
             paths,
@@ -1623,6 +1685,7 @@ mod native {
 
     fn collect_report(
         root: &Path,
+        max_digits: usize,
         base: &str,
         candidate: &str,
         paths: &mut Vec<PathBuf>,
@@ -1630,7 +1693,11 @@ mod native {
         mut select: impl FnMut(&str) -> Result<Value, ReportError>,
     ) -> Result<(), ReportError> {
         let mut config = |file: &str| {
-            let raw = read_json(root, &crate::files::no_symlink_parents(root, file)?)?;
+            let raw = read_json(
+                root,
+                &crate::files::no_symlink_parents(root, file)?,
+                max_digits,
+            )?;
             if raw["schema"]
                 .as_str()
                 .is_some_and(|id| id.starts_with("chrono-git-configs/"))
@@ -1659,7 +1726,9 @@ mod native {
         if let Some(settings) =
             settings.filter(|s| matches!(s["schema_version"].as_u64(), Some(3 | 4)))
         {
-            return full_report(root, settings, base, candidate, paths, &mut read);
+            return full_report(
+                root, max_digits, settings, base, candidate, paths, &mut read,
+            );
         }
         let profile = read(json!({"operation":"scoped-check-profile","path":profile_file}))?;
         let slot = path(root, text(field(&profile, "report_path")?)?)?;
@@ -1676,14 +1745,15 @@ mod native {
             None => 64 << 20,
             Some(limit) => limit.as_u64().ok_or("invalid report byte limit")?,
         };
-        let check = decode(read(
-            json!({"operation":"read-bounded-text","path":slot,"limit":limit}),
-        )?)?;
+        let check = decode(
+            max_digits,
+            read(json!({"operation":"read-bounded-text","path":slot,"limit":limit}))?,
+        )?;
         let (report, response) = match field(&profile, "retained_reference")?
             .as_bool()
             .ok_or("missing retained_reference")?
         {
-            true => retained(root, &check, &slot, limit, paths, &mut read)?,
+            true => retained(root, &check, &slot, limit, max_digits, paths, &mut read)?,
             false => {
                 if field(&check, "schema")? != "chrono-check-report/v1" {
                     return Err(ReportError::from("expected an inline check report")
@@ -1837,6 +1907,7 @@ mod native {
 
     fn retained_query(
         root: &Path,
+        max_digits: usize,
         runner: &str,
         input: Value,
         references: &mut ReferenceOrder,
@@ -1885,7 +1956,7 @@ mod native {
                 python: child_diagnostic(runner, capability, code, &output.stdout, &output.stderr),
             });
         }
-        let reply = parse_json(&output.stdout).map_err(|e| {
+        let reply = parse_json(&output.stdout, max_digits).map_err(|e| {
             if e.python
                 .starts_with("json.decoder.JSONDecodeError: Expecting value:")
             {
@@ -1945,18 +2016,19 @@ mod native {
         candidate: &str,
         runner: &str,
         prefix: &str,
-        python: bool,
+        python_max_digits: Option<usize>,
     ) -> Result<(), ReportError> {
         let mut references = ReferenceOrder::default();
         let mut paths = vec![];
         let result = collect_report(
             root,
+            python_max_digits.unwrap_or(0),
             base,
             candidate,
             &mut paths,
             |input| {
-                if python {
-                    retained_query(root, runner, input, &mut references)
+                if let Some(max_digits) = python_max_digits {
+                    retained_query(root, max_digits, runner, input, &mut references)
                 } else {
                     crate::runtime_session::Session::query(
                         root,
@@ -1992,7 +2064,7 @@ mod native {
         }
     }
 
-    fn python_report(root: &Path, args: &[String]) -> Result<(), ReportError> {
+    fn python_report(root: &Path, args: &[String], max_digits: usize) -> Result<(), ReportError> {
         let message = match python_arguments(args.len()) {
             PythonArguments::MissingBoth => {
                 "landed_report() missing 2 required positional arguments: 'base' and 'candidate'"
@@ -2010,7 +2082,7 @@ mod native {
                     &args[1],
                     ".chrono-harness/bin/chrono-harness",
                     "host",
-                    true,
+                    Some(max_digits),
                 );
             }
         };
@@ -2022,7 +2094,7 @@ mod native {
     }
 
     pub fn python_command(root: &Path, args: &[String]) -> Result<(), String> {
-        python_report(root, args).map_err(|error| error.python)
+        python_report(root, args, 0).map_err(|error| error.python)
     }
 
     #[derive(Clone, Copy)]
@@ -2435,7 +2507,11 @@ mod native {
         }
 
         fn json_frames(&self, out: &mut String, diagnostic: &str) -> Option<()> {
-            let reason = diagnostic.strip_prefix("json.decoder.JSONDecodeError: ")?;
+            let reason = if diagnostic.starts_with("ValueError: Exceeds the limit (") {
+                diagnostic
+            } else {
+                diagnostic.strip_prefix("json.decoder.JSONDecodeError: ")?
+            };
             self.std_frame(
                 out,
                 "json/__init__.py",
@@ -2698,7 +2774,16 @@ mod native {
             .nth(1)
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        let markers = match (minor, ranges.as_str()) {
+        let (ranges, max_digits) = match ranges.split_once('/') {
+            Some((ranges, digits)) => (
+                ranges,
+                digits
+                    .parse::<usize>()
+                    .map_err(|_| "invalid Python integer limit")?,
+            ),
+            None => (ranges.as_str(), 0),
+        };
+        let markers = match (minor, ranges) {
             (_, "0") | (9 | 10, _) => Markers::Hidden,
             (11 | 12, "1") => Markers::Carets,
             (13 | 14, "1") => Markers::Calls,
@@ -2714,7 +2799,8 @@ mod native {
             config_line,
             markers,
         };
-        python_report(root, args).map_err(|error| trace.failure(&error, args.len() != 2))
+        python_report(root, args, max_digits)
+            .map_err(|error| trace.failure(&error, args.len() != 2))
     }
 
     pub fn command(args: &[String]) -> Result<String, String> {
@@ -2731,7 +2817,7 @@ mod native {
             return Err("invalid landed report upload prefix".into());
         }
         let root = std::env::current_dir().map_err(|e| e.to_string())?;
-        run(&root, base, candidate, runner, prefix, false)
+        run(&root, base, candidate, runner, prefix, None)
             .map(|()| String::new())
             .map_err(|error| error.native)
     }
