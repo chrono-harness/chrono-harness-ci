@@ -1146,7 +1146,8 @@ spec fn joined_parts(values: Seq<String>, n: int) -> Seq<char>
     decreases n,
 {
     if n <= 0 || n > values.len() { Seq::empty() }
-    else { joined_parts(values, n-1) + (if n == 1 { ""@ } else { ", "@ }) + values[n-1]@ }
+    else if n == 1 { values[0]@ }
+    else { joined_parts(values, n-1) + ", "@ + values[n-1]@ }
 }
 
 fn repr_container(object: bool, values: &[String]) -> (out: String)
@@ -1162,7 +1163,9 @@ fn repr_container(object: bool, values: &[String]) -> (out: String)
     {
         if i > 0 { body.push_str(", "); }
         body.push_str(values[i].as_str());
-        assert(body@ == opening@ + joined_parts(values@, i + 1));
+        assert(body@ =~= opening@ + joined_parts(values@, i + 1)) by {
+            reveal_with_fuel(joined_parts, 2);
+        }
         i += 1;
     }
     body.push_str(if object { "}" } else { "]" });
