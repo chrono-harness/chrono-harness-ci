@@ -80,6 +80,68 @@ pub fn select_profile_file<'a>(path: Option<&'a str>, current: &str) -> (file: P
     }
 }
 
+// Look left of the closing delimiter. Subscripts select the last '['. Calls
+// select the '(' that balances the final ')', counting intervening calls.
+pub open spec fn marker_open(bytes: Seq<u8>, end: int, subscript: bool, depth: int) -> int
+    decreases end,
+{
+    if end <= 0 || end > bytes.len() { 0 }
+    else {
+        let i = end - 1;
+        let byte = bytes[i];
+        if subscript && byte == 91 || !subscript && byte == 40 && depth == 1 { i }
+        else {
+            let next_depth = if !subscript && byte == 41 { depth + 1 }
+                else if !subscript && byte == 40 { depth - 1 } else { depth };
+            marker_open(bytes, i, subscript, next_depth)
+        }
+    }
+}
+
+/// Byte offset that separates the tildes from the carets in a traceback frame.
+pub fn traceback_marker_prefix(bytes: &[u8], calls: bool) -> (prefix: usize)
+    ensures
+        prefix == 0 || (prefix < bytes.len() && (bytes@[prefix as int] == 91 || bytes@[prefix as int] == 40)),
+        prefix as int == {
+            let last = bytes@.len() - 1;
+            if last >= 0 && (bytes@[last] == 93 || (calls && bytes@[last] == 41)) {
+                marker_open(bytes@, last, bytes@[last] == 93, 1)
+            } else { 0 }
+        },
+{
+    if bytes.is_empty() { return 0; }
+    let last = bytes.len() - 1;
+    let subscript = bytes[last] == b']';
+    if !subscript && (!calls || bytes[last] != b')') { return 0; }
+
+    let mut end = last;
+    let mut depth: usize = 1;
+    while end > 0
+        invariant
+            last + 1 == bytes.len(),
+            subscript == (bytes@[last as int] == 93),
+            subscript || (calls && bytes@[last as int] == 41),
+            end <= last,
+            1 <= depth <= bytes.len() - end,
+            marker_open(bytes@, last as int, subscript, 1)
+                == marker_open(bytes@, end as int, subscript, depth as int),
+        decreases end,
+    {
+        let i = end - 1;
+        let byte = bytes[i];
+        if subscript {
+            if byte == b'[' { return i; }
+        } else if byte == b'(' {
+            if depth == 1 { return i; }
+            depth -= 1;
+        } else if byte == b')' {
+            depth += 1;
+        }
+        end = i;
+    }
+    0
+}
+
 /// An error in finally supersedes the report error and chains both tracebacks.
 #[derive(PartialEq, Eq)]
 pub enum PublicationResult { Success, ReportFailed, PublishFailed, Chained }
@@ -2676,32 +2738,10 @@ mod native {
                 return;
             }
             let start = start.expect("marker is in the source");
-            let prefix = if expression.ends_with(']') {
-                expression.rfind('[').unwrap_or(0)
-            } else if matches!(self.markers, Markers::Calls) && expression.ends_with(')') {
-                {
-                    let mut depth = 0u32;
-                    expression
-                        .bytes()
-                        .enumerate()
-                        .rev()
-                        .find_map(|(index, byte)| {
-                            if byte == b')' {
-                                depth += 1;
-                            }
-                            if byte == b'(' {
-                                depth = depth.saturating_sub(1);
-                                if depth == 0 {
-                                    return Some(index);
-                                }
-                            }
-                            None
-                        })
-                        .unwrap_or(0)
-                }
-            } else {
-                0
-            };
+            let prefix = traceback_marker_prefix(
+                expression.as_bytes(),
+                matches!(self.markers, Markers::Calls),
+            );
             writeln!(
                 out,
                 "    {}{}{}{}",
