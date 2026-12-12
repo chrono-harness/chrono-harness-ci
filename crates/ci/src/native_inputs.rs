@@ -285,7 +285,7 @@ mod native {
 
     // Read only the declared raw HTTP asset from the fixed checkout. The host recipe
     // is data: none of its tasks, plugins, environment or historical tools execute.
-    fn baseline_asset(recipe: &Path, name: &str, digest: &str) -> Result<String, String> {
+    fn baseline_asset(recipe: &Path, name: &str, digest: &str) -> Result<Option<String>, String> {
         let text = fs::read_to_string(recipe).map_err(|e| format!("{}: {e}", recipe.display()))?;
         let recipe: toml::Table = toml::from_str(&text).map_err(|e| e.to_string())?;
         let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -294,11 +294,13 @@ mod native {
             ("macos", "aarch64") => "macos-arm64",
             (os, arch) => return Err(format!("unsupported mise platform {os}/{arch}")),
         };
-        let tool = recipe
+        let Some(tool) = recipe
             .get("tools")
             .and_then(|tools| tools.get(format!("http:{name}")))
             .filter(|tool| tool.get("bin").and_then(toml::Value::as_str) == Some(name))
-            .ok_or_else(|| format!("missing raw HTTP recipe for {name}"))?;
+        else {
+            return Ok(None);
+        };
         let asset = tool
             .get("platforms")
             .and_then(|v| v.get(platform))
@@ -316,19 +318,16 @@ mod native {
             .get("url")
             .and_then(toml::Value::as_str)
             .filter(|v| v.starts_with("https://") && !v.chars().any(char::is_control))
-            .map(str::to_owned)
+            .map(|url| Some(url.to_owned()))
             .ok_or_else(|| "missing HTTPS asset URL".into())
     }
 
     fn download_baseline_tool(
         commands: &Commands<'_>,
-        base: &Path,
-        recipe: &str,
+        url: &str,
         directory: &Path,
-        name: &str,
         digest: &str,
     ) -> Result<PathBuf, String> {
-        let url = baseline_asset(&no_symlink_parents(base, recipe)?, name, digest)?;
         let asset = directory.join(digest);
         // Only files verified during this capture can already occupy this private directory.
         if !asset.exists() {
@@ -350,7 +349,7 @@ mod native {
                     "--output",
                     output,
                     "--",
-                    &url,
+                    url,
                 ],
                 &format!("fetch-base-tool-{digest}"),
             )?;
@@ -384,11 +383,19 @@ mod native {
             if let (Some(recipe), Some(pin)) = (recipe, installed_pin(baseline, program)) {
                 let pin_changed = Some(pin) != installed_pin(candidate, program);
                 if !present || (pin_changed && file_identity(&installed)?.0 != pin) {
-                    installed =
-                        download_baseline_tool(commands, base, recipe, downloads, name, pin)
-                            .map_err(|e| {
-                                format!("E_NATIVE_INPUTS: baseline tool {program}: {e}")
-                            })?;
+                    let tool_error = |error: String| {
+                        format!("E_NATIVE_INPUTS: baseline tool {program}: {error}")
+                    };
+                    let recipe = no_symlink_parents(base, recipe).map_err(tool_error)?;
+                    let Some(url) = baseline_asset(&recipe, name, pin).map_err(tool_error)? else {
+                        if !present && !pin_changed {
+                            // Scoped Inputs capture checks the registered file if this endpoint needs it.
+                            continue;
+                        }
+                        return Err(tool_error(format!("missing raw HTTP recipe for {name}")));
+                    };
+                    installed = download_baseline_tool(commands, &url, downloads, pin)
+                        .map_err(tool_error)?;
                 }
             }
             if installed.is_file() {
