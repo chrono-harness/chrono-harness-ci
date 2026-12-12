@@ -434,6 +434,20 @@ impl Config {
         let (target, source) = branches.get_key_value(target)?;
         (event == "push" || pr["head"]["ref"] == source.as_str()).then_some((target, source))
     }
+    pub(crate) fn baseline_unit_original(
+        &self,
+        unit: &str,
+        base: Option<&str>,
+    ) -> Option<&BaselineUnitOriginal> {
+        self.full_contexts
+            .as_ref()?
+            .worktree_origin
+            .as_ref()?
+            .baseline_unit_originals
+            .get(unit)
+            .filter(|source| Some(source.commit.as_str()) == base)
+    }
+
     pub fn run_workflow(&self) -> &str {
         self.reusable_caller
             .as_ref()

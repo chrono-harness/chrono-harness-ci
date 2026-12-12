@@ -1826,7 +1826,7 @@ fn detector_inputs(
     download_prefix: &str,
     limit: u64,
     transport: &mut Transport<'_>,
-) -> Result<Value, String> {
+) -> Result<(Value, BTreeMap<String, std::path::PathBuf>), String> {
     let directory = c
         .job_gating
         .detector
@@ -1862,13 +1862,15 @@ fn detector_inputs(
             "source_directory":directory,"directory":format!("{destination}/")
         }),
     )?;
+    let files =
+        super::native_inputs::shared_detector_files(transport.root, &d.shared_blobs, &source)?;
     transport
         .acquisition
         .as_ref()
         .ok_or("artifact budget missing")?
         .remaining()?;
     transport.acquisition = None;
-    Ok(source)
+    Ok((source, files))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1961,15 +1963,15 @@ fn inner(
         transport.downloads = adopted.then(|| path.clone());
         format!("{path}/")
     };
+    let mut shared_files = BTreeMap::new();
     if let Some(original) = detector_original {
-        sources.push(detector_inputs(
-            c,
-            &d,
-            original,
-            &download_prefix,
-            report_limit,
-            transport,
-        )?);
+        let (detector_source, files) =
+            detector_inputs(c, &d, original, &download_prefix, report_limit, transport)?;
+        if d.required_units.is_empty() {
+            sources.push(detector_source);
+        } else {
+            shared_files = files;
+        }
     }
     // Parent jobs share a completed artifact inventory and immutable workflow
     // revision. Reuse those observations only within this one acquisition.
@@ -2002,6 +2004,12 @@ fn inner(
             event_head,
         )?;
         let destination = transport.download(id, repository, &artifact, &destination)?;
+        super::native_inputs::restore_shared_files(
+            root,
+            &destination,
+            &run["production"],
+            &shared_files,
+        )?;
         let downloaded = |input: &str| -> Result<String, String> {
             let relative = input
                 .strip_prefix(&w.artifact_directory)

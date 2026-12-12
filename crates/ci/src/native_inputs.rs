@@ -28,8 +28,8 @@ pub fn baseline_capture_scope(unit: &str, registered: bool) -> (scope: Option<&s
 
 #[cfg(not(verus_keep_ghost))]
 pub use native::{
-    capture_collection, capture_detector, capture_unit, compose_collection, composition_source,
-    detector_composition_source,
+    capture_collection, capture_detector, capture_detector_unit, capture_unit, compose_collection,
+    composition_source, detector_composition_source, restore_shared_files, shared_detector_files,
 };
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{detector_manifest_path, registered_output};
@@ -413,9 +413,19 @@ mod native {
     }
 
     pub fn capture_detector(root: &Path, c: &Config, context: &Value) -> Result<Original, String> {
+        capture_detector_unit(root, c, context, None).map(|(original, _)| original)
+    }
+
+    pub fn capture_detector_unit(
+        root: &Path,
+        c: &Config,
+        context: &Value,
+        unit: Option<&str>,
+    ) -> Result<(Original, BTreeMap<String, u64>), String> {
         let directory = detector_directory(c)?;
         let output = format!("{directory}native-inputs/pair.json");
-        capture_pair(root, c, Producer::Detector, context, &output)?;
+        capture_pair(root, c, Producer::Detector(unit), context, &output)?;
+        let mut shared = BTreeMap::new();
         let (base, candidate) = endpoints(context)?;
         let pair_bytes = fs::read(no_symlink_parents(root, &output)?).map_err(|e| e.to_string())?;
         let pair: Value = decode(&pair_bytes)?;
@@ -469,6 +479,7 @@ mod native {
                         return Err(format!("E_NATIVE_INPUTS: stage detector blob {blob}: {e}"));
                     }
                 }
+                shared.insert(digest.to_owned(), length);
                 artifacts.insert(blob.to_owned(), fact);
             }
         }
@@ -481,10 +492,85 @@ mod native {
         let bytes = serde_json::to_vec(&json!({"pair":output,"artifacts":artifacts}))
             .map_err(|e| e.to_string())?;
         write_file(root, &path, &bytes)?;
-        Ok(Original {
-            path,
-            sha256: crate::files::sha256(&bytes),
-        })
+        Ok((
+            Original {
+                path,
+                sha256: crate::files::sha256(&bytes),
+            },
+            shared,
+        ))
+    }
+
+    pub fn shared_detector_files(
+        root: &Path,
+        expected: &BTreeMap<String, u64>,
+        source: &Value,
+    ) -> Result<BTreeMap<String, std::path::PathBuf>, String> {
+        if expected.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let transport = &source["transport"];
+        let directory = transport["directory"]
+            .as_str()
+            .ok_or("missing detector download directory")?;
+        let prefix = transport["source_directory"]
+            .as_str()
+            .ok_or("missing detector upload directory")?;
+        let artifacts = source["artifacts"]
+            .as_object()
+            .ok_or("missing detector artifacts")?;
+        let mut files = BTreeMap::new();
+        for entry in artifacts.values() {
+            let digest = entry["sha256"].as_str().ok_or("missing detector digest")?;
+            let Some(length) = expected.get(digest) else {
+                continue;
+            };
+            let member = format!("native-inputs/blobs/{digest}");
+            if entry["storage"] != format!("{prefix}{member}") {
+                continue;
+            }
+            if entry["schema"] != "chrono-retained-blob/v1"
+                || entry["length"].as_u64() != Some(*length)
+            {
+                return Err(format!("detector descriptor differs for {digest}"));
+            }
+            let physical = no_symlink_parents(root, &format!("{directory}{member}"))?;
+            if file_identity(&physical)? != (digest.to_owned(), *length) {
+                return Err(format!("shared detector original differs for {digest}"));
+            }
+            files.insert(digest.to_owned(), physical);
+        }
+        if files.len() != expected.len() {
+            return Err("shared detector manifest is incomplete".into());
+        }
+        Ok(files)
+    }
+
+    pub fn restore_shared_files(
+        root: &Path,
+        destination: &str,
+        production: &Value,
+        files: &BTreeMap<String, std::path::PathBuf>,
+    ) -> Result<(), String> {
+        let Some(requested) = production.get("shared_blobs") else {
+            return Ok(());
+        };
+        for digest in requested
+            .as_array()
+            .ok_or("invalid shared blob projection")?
+        {
+            let digest = digest.as_str().ok_or("invalid shared blob digest")?;
+            let original = files
+                .get(digest)
+                .ok_or_else(|| format!("unit depends on missing detector original {digest}"))?;
+            let directory = no_symlink_parents(root, &format!("{destination}/blobs"))?;
+            fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+            let output = no_symlink_parents(root, &format!("{destination}/blobs/{digest}"))?;
+            // Both archives are in the same acquisition directory. Never replace an unexpected entry.
+            fs::hard_link(original, output)
+                .map_err(|e| format!("restore shared original {digest}: {e}"))?;
+        }
+        Ok(())
     }
 
     fn detector_directory(c: &Config) -> Result<&str, String> {
@@ -502,7 +588,7 @@ mod native {
     #[derive(Clone, Copy)]
     enum Producer<'a> {
         Unit(&'a str),
-        Detector,
+        Detector(Option<&'a str>),
         Collection,
     }
 
@@ -674,7 +760,7 @@ mod native {
                 let workflow = c.workflow(Some(unit))?;
                 (workflow.timeout_minutes, workflow.artifact_directory)
             }
-            Producer::Detector => (
+            Producer::Detector(_) => (
                 c.job_gating.detector.timeout_minutes,
                 detector_directory(c)?.to_owned(),
             ),
@@ -686,7 +772,8 @@ mod native {
         let evidence = format!("{directory}preparation/");
         let unit = match producer {
             Producer::Unit(unit) => Some(unit),
-            _ => None,
+            Producer::Detector(unit) => unit,
+            Producer::Collection => None,
         };
         let mut commands = Commands::new(root, c, &cfg, timeout, evidence)?;
         let inputs = commands.program("chrono-inputs")?;
@@ -772,13 +859,7 @@ mod native {
             scope
         };
         let archived = unit.and_then(|unit| {
-            c.full_contexts
-                .as_ref()?
-                .worktree_origin
-                .as_ref()?
-                .baseline_unit_originals
-                .get(unit)
-                .filter(|source| source.commit == base)
+            c.baseline_unit_original(unit, Some(base))
                 .map(|source| (unit, source))
         });
         if let Some((unit, source)) = archived {
