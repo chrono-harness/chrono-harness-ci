@@ -144,11 +144,12 @@
         "crates/ci-tests/tests/../../ci/src/artifact_source.rs",
         "crates/ci-tests/tests/../../ci/src/gather.rs",
         "crates/ci-tests/tests/active_publisher.rs",
-        "crates/ci-tests/tests/fixtures/mock_publisher_gh.rs"
+        "crates/ci-tests/tests/fixtures/mock_publisher_gh.rs",
+        "crates/ci-tests/tests/../../../.github/workflows/release.yml"
       ],
       "line": 55,
       "signal_line": 55,
-      "signal_command": "chrono-host-bootstrap check-compiler-sources proof \".chrono-harness/state/ci-proofs/$downloads_tests_operation.rlib\" \"$tests/verified_download.rs\" \"$include/verified_download.rs\" \"$include/observed.rs\" \"$include/requirements.rs\" \"$include/active_publisher.rs\" \"$include/publisher_transport.rs\" \"$include/artifact_source.rs\" \"$include/gather.rs\" \"$tests/active_publisher.rs\" \"$tests/fixtures/mock_publisher_gh.rs\""
+      "signal_command": "chrono-host-bootstrap check-compiler-sources proof \".chrono-harness/state/ci-proofs/$downloads_tests_operation.rlib\" \"$tests/verified_download.rs\" \"$include/verified_download.rs\" \"$include/observed.rs\" \"$include/requirements.rs\" \"$include/active_publisher.rs\" \"$include/publisher_transport.rs\" \"$include/artifact_source.rs\" \"$include/gather.rs\" \"$tests/active_publisher.rs\" \"$tests/fixtures/mock_publisher_gh.rs\" \"$tests/../../../.github/workflows/release.yml\""
     },
     {
       "artifact": ".chrono-harness/state/ci-proofs/verify.ci-literals-tests.rlib",
