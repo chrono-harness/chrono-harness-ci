@@ -78,6 +78,96 @@ pub(super) fn skip_json_space(bytes: &[u8], start: usize) -> (end: usize)
     i
 }
 
+pub open spec fn decimal_digit(b: u8) -> bool {
+    48 <= b <= 57
+}
+
+pub open spec fn digit_end(bytes: Seq<u8>, start: int) -> int
+    decreases bytes.len() - start,
+{
+    if 0 <= start < bytes.len() && decimal_digit(bytes[start]) {
+        digit_end(bytes, start + 1)
+    } else { start }
+}
+
+fn digits(bytes: &[u8], start: usize) -> (end: usize)
+    requires start <= bytes.len(),
+    ensures start <= end <= bytes.len(), end as int == digit_end(bytes@, start as int),
+{
+    let mut i = start;
+    while i < bytes.len()
+        invariant start <= i <= bytes.len(), digit_end(bytes@, start as int) == digit_end(bytes@, i as int),
+        decreases bytes.len() - i,
+    {
+        let b = bytes[i];
+        if b < 48 || b > 57 { return i; }
+        assert(digit_end(bytes@, i as int) == digit_end(bytes@, i as int + 1));
+        i += 1;
+    }
+    i
+}
+
+pub open spec fn numeric_integer(bytes: Seq<u8>, i: int) -> Option<int> {
+    if i < 0 || i >= bytes.len() { None }
+    else if bytes[i] == 48 { Some(i + 1) }
+    else if 49 <= bytes[i] <= 57 { Some(digit_end(bytes, i)) }
+    else { None }
+}
+
+pub open spec fn numeric_fraction(bytes: Seq<u8>, i: int) -> int {
+    if 0 <= i && i + 1 < bytes.len() && bytes[i] == 46 && decimal_digit(bytes[i+1]) {
+        digit_end(bytes, i+1)
+    } else { i }
+}
+
+pub open spec fn numeric_exponent(bytes: Seq<u8>, i: int) -> int {
+    if 0 <= i && i + 1 < bytes.len() && (bytes[i] == 69 || bytes[i] == 101) {
+        let first = if bytes[i+1] == 43 || bytes[i+1] == 45 { i+2 } else { i+1 };
+        if first < bytes.len() && decimal_digit(bytes[first]) { digit_end(bytes, first) } else { i }
+    } else { i }
+}
+
+pub open spec fn json_number_end(bytes: Seq<u8>, start: int) -> Option<int> {
+    let first = if 0 <= start < bytes.len() && bytes[start] == 45 { start+1 } else { start };
+    match numeric_integer(bytes, first) {
+        Some(end) => Some(numeric_exponent(bytes, numeric_fraction(bytes, end))),
+        None => None,
+    }
+}
+
+/// Consume precisely the numeric prefix used by the historical JSON error scanner.
+/// An incomplete fraction or exponent leaves its delimiter for the next diagnostic.
+pub fn scan_json_number(bytes: &[u8], start: usize) -> (end: Option<usize>)
+    requires start <= bytes.len(),
+    ensures (match end { Some(n) => Some(n as int), None => None }) == json_number_end(bytes@, start as int),
+        end.is_some() ==> start < end.unwrap() <= bytes.len(),
+{
+    let mut i = start;
+    if i < bytes.len() && bytes[i] == 45 { i += 1; }
+    if i == bytes.len() { return None; }
+    let b = bytes[i];
+    if b == 48 { i += 1; }
+    else if b >= 49 && b <= 57 {
+        let first = i;
+        i = digits(bytes, first + 1);
+        assert(digit_end(bytes@, first as int) == digit_end(bytes@, first as int + 1));
+    } else { return None; }
+    if bytes.len() - i >= 2 && bytes[i] == 46 {
+        let b = bytes[i+1];
+        if b >= 48 && b <= 57 { i = digits(bytes, i+1); }
+    }
+    let mantissa = i;
+    if bytes.len() - i >= 2 && (bytes[i] == 69 || bytes[i] == 101) {
+        i += 1;
+        if bytes[i] == 43 || bytes[i] == 45 { i += 1; }
+        if i < bytes.len() {
+            let b = bytes[i];
+            if b >= 48 && b <= 57 { return Some(digits(bytes, i)); }
+        }
+    }
+    Some(mantissa)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum JsonEscape { Simple, Unicode, Invalid, InvalidUnicode, Truncated }
 
@@ -706,17 +796,10 @@ mod native {
                         {
                             i += literal.len();
                         } else {
-                            static NUMBER: std::sync::LazyLock<regex::Regex> =
-                                std::sync::LazyLock::new(|| {
-                                    regex::Regex::new(
-                                        r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?",
-                                    )
-                                    .unwrap()
-                                });
-                            let Some(number) = NUMBER.find(&text[i..]) else {
+                            let Some(end) = scan_json_number(b, i) else {
                                 break ("Expecting value", i);
                             };
-                            i += number.end();
+                            i = end;
                         }
                     }
                 },

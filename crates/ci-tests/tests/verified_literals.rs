@@ -2887,6 +2887,45 @@ fn publication_transport_checks_native_identity_and_cursor_boundaries() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn json_number_end_matches_the_original_diagnostic_pattern() {
+    use chrono_ci::landed_report::scan_json_number;
+    let previous =
+        regex::Regex::new(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?").unwrap();
+    let alphabet = b"019eE.+- ";
+    let mut samples = vec![String::new()];
+    for _ in 0..4 {
+        let mut longer = Vec::new();
+        for prefix in &samples {
+            for &byte in alphabet {
+                let mut input = prefix.clone();
+                input.push(char::from(byte));
+                longer.push(input);
+            }
+        }
+        for input in &longer {
+            let expected = previous.find(input).map(|m| m.end());
+            assert_eq!(scan_json_number(input.as_bytes(), 0), expected, "{input:?}");
+            let nested = format!("λ[{input}]");
+            let start = "λ[".len();
+            assert_eq!(
+                scan_json_number(nested.as_bytes(), start),
+                expected.map(|n| n + start),
+                "{nested:?}"
+            );
+        }
+        samples = longer;
+    }
+    for input in ["", "-10.123E-245", "1.0e+3x", "099", "-0.0E+", "３.５"] {
+        assert_eq!(
+            scan_json_number(input.as_bytes(), 0),
+            previous.find(input).map(|m| m.end()),
+            "{input:?}"
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn report_path_spelling_matches_the_deployed_unix_path_contract() {
     use chrono_ci::landed_report::canonical_state_path;
     use std::path::{Component, Path, PathBuf};
