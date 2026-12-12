@@ -1355,15 +1355,15 @@ mod native {
             Self {
                 native: native.into(),
                 site: ReportSite::Unknown,
-                python: format!("KeyError: {}", python_string(key)),
+                python: format!("KeyError: {}", python_string(key, 0)),
             }
         }
 
-        fn file(path: &Path, error: std::io::Error) -> Self {
+        fn file(path: &Path, error: std::io::Error, minor: u32) -> Self {
             Self {
                 native: format!("{}: {error}", path.display()),
                 site: ReportSite::Unknown,
-                python: file_diagnostic(path, &error),
+                python: file_diagnostic(path, &error, minor),
             }
         }
     }
@@ -1496,6 +1496,7 @@ mod native {
 
     #[derive(Clone, Copy, Default)]
     struct ConfigLimits {
+        python_minor: u32,
         max_digits: usize,
         // Number of containers the original configuration loads call can open.
         max_depth: Option<usize>,
@@ -1508,6 +1509,7 @@ mod native {
         project_settings: bool,
     ) -> Result<Value, ReportError> {
         let ConfigLimits {
+            python_minor,
             max_digits,
             max_depth,
         } = limits;
@@ -1517,7 +1519,7 @@ mod native {
             ReportError {
                 native,
                 site: ReportSite::ConfigOpen(relative == Path::new(HOST_CONFIG)),
-                ..ReportError::file(relative, error)
+                ..ReportError::file(relative, error, python_minor)
             }
         })?;
         let utf8_signature = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
@@ -1635,7 +1637,29 @@ mod native {
         ))
     }
 
-    fn python_string(value: &str) -> String {
+    // CPython str.isprintable excludes separators and other characters except
+    // for ASCII space. The assigned set belongs to the invoking interpreter.
+    fn python_printable(c: char, minor: u32) -> bool {
+        if c.is_ascii() {
+            return c == ' ' || c.is_ascii_graphic();
+        }
+        use std::sync::OnceLock;
+        static PRINTABLE: [OnceLock<regex::Regex>; 5] = [const { OnceLock::new() }; 5];
+        let (slot, age) = match minor {
+            9 | 10 => (0, "13.0"),
+            11 => (1, "14.0"),
+            12 => (2, "15.0"),
+            13 => (3, "15.1"),
+            _ => (4, "16.0"),
+        };
+        let class = PRINTABLE[slot].get_or_init(|| {
+            regex::Regex::new(&format!(r"\A[[^\pC\pZ]&&\p{{age={age}}}]\z"))
+                .expect("registered Unicode age and general categories")
+        });
+        class.is_match(c.encode_utf8(&mut [0; 4]))
+    }
+
+    fn python_string(value: &str, minor: u32) -> String {
         use std::fmt::Write;
         let quote = if value.contains('\'') && !value.contains('"') {
             '"'
@@ -1653,7 +1677,7 @@ mod native {
                     result.push('\\');
                     result.push(c);
                 }
-                c if c.is_control() || (c != ' ' && c.is_whitespace()) => {
+                c if !python_printable(c, minor) => {
                     let n = c as u32;
                     if n < 256 {
                         write!(result, "\\x{n:02x}").unwrap();
@@ -1670,9 +1694,9 @@ mod native {
         result
     }
 
-    fn python_repr(value: &Value) -> String {
+    fn python_repr(value: &Value, minor: u32) -> String {
         match value {
-            Value::String(s) => python_string(s),
+            Value::String(s) => python_string(s, minor),
             Value::Null => "None".into(),
             Value::Bool(true) => "True".into(),
             Value::Bool(false) => "False".into(),
@@ -1681,7 +1705,7 @@ mod native {
                 "[{}]",
                 values
                     .iter()
-                    .map(python_repr)
+                    .map(|v| python_repr(v, minor))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -1689,14 +1713,18 @@ mod native {
                 "{{{}}}",
                 values
                     .iter()
-                    .map(|(key, val)| format!("{}: {}", python_string(key), python_repr(val)))
+                    .map(|(key, val)| format!(
+                        "{}: {}",
+                        python_string(key, minor),
+                        python_repr(val, minor)
+                    ))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
         }
     }
 
-    fn file_diagnostic(path: &Path, error: &std::io::Error) -> String {
+    fn file_diagnostic(path: &Path, error: &std::io::Error, minor: u32) -> String {
         use rustix::io::Errno;
         let Some(code) = error.raw_os_error() else {
             return format!("OSError: {error}");
@@ -1719,7 +1747,7 @@ mod native {
             .unwrap_or(&text);
         format!(
             "{kind}: [Errno {code}] {reason}: {}",
-            python_string(&path.to_string_lossy())
+            python_string(&path.to_string_lossy(), minor)
         )
     }
 
@@ -1818,8 +1846,8 @@ mod native {
         };
         format!(
             "subprocess.CalledProcessError: Command '[{}, {}]' {status}",
-            python_string(runner),
-            python_string(capability)
+            python_string(runner, 0),
+            python_string(capability, 0)
         )
     }
 
@@ -1952,6 +1980,7 @@ mod native {
         operation: &str,
         source: OriginalUse,
         remaining: &mut u64,
+        python_minor: u32,
         paths: &mut Vec<PathBuf>,
         read: &mut impl FnMut(Value) -> Result<Value, ReportError>,
     ) -> Result<Value, ReportError> {
@@ -1959,7 +1988,8 @@ mod native {
         paths.push(p.clone());
         let size = fs::metadata(root.join(&p))
             .map_err(|error| {
-                ReportError::file(&p, error).at(ReportSite::Retained(RetainedPhase::Stat, source))
+                ReportError::file(&p, error, python_minor)
+                    .at(ReportSite::Retained(RetainedPhase::Stat, source))
             })?
             .len();
         *remaining = charge_original(*remaining, size).ok_or_else(|| {
@@ -1974,11 +2004,12 @@ mod native {
         check: &Value,
         slot: &Path,
         mut limit: u64,
-        max_digits: usize,
+        limits: ConfigLimits,
         paths: &mut Vec<PathBuf>,
         read: &mut impl FnMut(Value) -> Result<Value, ReportError>,
     ) -> Result<(Value, Value), ReportError> {
         use RetainedPhase::*;
+        let max_digits = limits.max_digits;
         let stage = |phase| ReportSite::Retained(phase, OriginalUse::Report);
         if field(&check, "schema")? != "chrono-check-reference/v1" {
             return Err(
@@ -1997,6 +2028,7 @@ mod native {
                 "read-original",
                 OriginalUse::Report,
                 &mut limit,
+                limits.python_minor,
                 paths,
                 read,
             )?,
@@ -2057,6 +2089,7 @@ mod native {
                     OriginalUse::Stderr
                 },
                 &mut limit,
+                limits.python_minor,
                 paths,
                 read,
             )
@@ -2071,6 +2104,7 @@ mod native {
                 "verify-original",
                 OriginalUse::Launch,
                 &mut limit,
+                limits.python_minor,
                 paths,
                 read,
             )?;
@@ -2107,7 +2141,7 @@ mod native {
 
     fn full_report(
         root: &Path,
-        max_digits: usize,
+        limits: ConfigLimits,
         settings: &Value,
         base: &str,
         candidate: &str,
@@ -2168,8 +2202,8 @@ mod native {
             root,
             &registry,
             ConfigLimits {
-                max_digits,
                 max_depth: None,
+                ..limits
             },
             false,
         )?;
@@ -2296,9 +2330,7 @@ mod native {
         if let Some(settings) =
             settings.filter(|s| matches!(s["schema_version"].as_u64(), Some(3 | 4)))
         {
-            return full_report(
-                root, max_digits, settings, base, candidate, paths, &mut read,
-            );
+            return full_report(root, limits, settings, base, candidate, paths, &mut read);
         }
         let profile = read(json!({"operation":"scoped-check-profile","path":profile_file}))?;
         let slot = path(root, text(field(&profile, "report_path")?)?)?;
@@ -2307,7 +2339,7 @@ mod native {
         let policy = field(&settings, "policy")
             .map_err(|error| error.at(ReportSite::SettingsPolicy("settings[\"policy\"]")))?;
         let fields = settings_members(policy, "settings[\"policy\"].get")?;
-        let limits = fields
+        let collection_limits = fields
             .get("collection_limits")
             .map(|value| {
                 settings_members(
@@ -2316,7 +2348,7 @@ mod native {
                 )
             })
             .transpose()?;
-        let limit = match limits.and_then(|limits| limits.get("report_bytes")) {
+        let limit = match collection_limits.and_then(|limits| limits.get("report_bytes")) {
             None => 64 << 20,
             Some(limit) => limit.as_u64().ok_or("invalid report byte limit")?,
         };
@@ -2328,7 +2360,7 @@ mod native {
             .as_bool()
             .ok_or("missing retained_reference")?
         {
-            true => retained(root, &check, &slot, limit, max_digits, paths, &mut read)?,
+            true => retained(root, &check, &slot, limit, limits, paths, &mut read)?,
             false => {
                 if field(&check, "schema")? != "chrono-check-report/v1" {
                     return Err(ReportError::from("expected an inline check report")
@@ -2487,7 +2519,7 @@ mod native {
 
     fn retained_query(
         root: &Path,
-        max_digits: usize,
+        limits: ConfigLimits,
         runner: &str,
         input: Value,
         references: &mut ReferenceOrder,
@@ -2510,7 +2542,7 @@ mod native {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| ReportError::file(Path::new(runner), e))?;
+            .map_err(|e| ReportError::file(Path::new(runner), e, limits.python_minor))?;
         let ordered = input.get("original").and_then(|requested| {
             references
                 .pending
@@ -2536,7 +2568,7 @@ mod native {
                 python: child_diagnostic(runner, capability, code, &output.stdout, &output.stderr),
             });
         }
-        let reply = parse_json(&output.stdout, max_digits).map_err(|e| {
+        let reply = parse_json(&output.stdout, limits.max_digits).map_err(|e| {
             if e.python
                 .starts_with("json.decoder.JSONDecodeError: Expecting value:")
             {
@@ -2558,12 +2590,12 @@ mod native {
                 detail
                     .as_str()
                     .map(str::to_owned)
-                    .unwrap_or_else(|| python_repr(detail))
+                    .unwrap_or_else(|| python_repr(detail, limits.python_minor))
             ),
         })
     }
 
-    fn publish_paths(prefix: &str, paths: Vec<PathBuf>) -> Result<(), ReportError> {
+    fn publish_paths(prefix: &str, paths: Vec<PathBuf>, minor: u32) -> Result<(), ReportError> {
         if paths.is_empty() {
             return Ok(());
         }
@@ -2576,7 +2608,7 @@ mod native {
             .append(true)
             .create(true)
             .open(target)
-            .map_err(|e| ReportError::file(target, e).at(ReportSite::OutputOpen))?;
+            .map_err(|e| ReportError::file(target, e, minor).at(ReportSite::OutputOpen))?;
         let mut record = PathOutput::new();
         for path in paths {
             // Report paths are canonical UTF-8 names by the time they reach publication.
@@ -2584,7 +2616,7 @@ mod native {
         }
         output
             .write_all(&record.finish())
-            .map_err(|e| ReportError::file(target, e))
+            .map_err(|e| ReportError::file(target, e, minor))
     }
 
     fn run(
@@ -2605,7 +2637,7 @@ mod native {
             &mut paths,
             |input| {
                 if let Some(limits) = python_limits {
-                    retained_query(root, limits.max_digits, runner, input, &mut references)
+                    retained_query(root, limits, runner, input, &mut references)
                 } else {
                     crate::runtime_session::Session::query(
                         root,
@@ -2621,7 +2653,11 @@ mod native {
                     .map_err(Into::into)
             },
         );
-        let publication = publish_paths(prefix, paths);
+        let publication = publish_paths(
+            prefix,
+            paths,
+            python_limits.unwrap_or_default().python_minor,
+        );
         match final_result(result.is_ok(), publication.is_ok()) {
             PublicationResult::Success | PublicationResult::ReportFailed => result,
             PublicationResult::PublishFailed => publication,
@@ -3483,6 +3519,7 @@ mod native {
             None
         };
         let limits = ConfigLimits {
+            python_minor: minor,
             max_digits,
             max_depth,
         };
