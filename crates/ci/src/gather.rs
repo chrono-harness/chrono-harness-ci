@@ -2084,6 +2084,35 @@ fn detector_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub fn gathered_unit(
+    unit: &str,
+    run: &Value,
+    revision: &str,
+    source: &[u8],
+    report_sha256: &str,
+) -> Result<Value, String> {
+    let production = &run["production"];
+    if !original_field(production["report_sha256"].as_str(), report_sha256) {
+        return Err(format!(
+            "unit {unit} manifest digest differs from production"
+        ));
+    }
+    // A carried job has a new GitHub identity but still consumes the original upload.
+    Ok(json!({
+        "unit": unit,
+        "run": run["id"],
+        "attempt": run["run_attempt"],
+        "artifact": production["artifact"],
+        "report_sha256": report_sha256,
+        "latest_job_attempt": run["latest_job_attempt"],
+        "job_id": run["unit_job_id"],
+        "conclusion": run["conclusion"],
+        "workflow_source_revision": revision,
+        "workflow_sha256": sha256(source)
+    }))
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn inner(
     root: &Path,
     path: &str,
@@ -2316,7 +2345,9 @@ fn inner(
         }
         let source = workflow_source.as_ref().unwrap();
         let report_path = downloaded(&registered[&unit].report_path)?;
-        let mut input = json!({"unit":unit,"path":report_path,"sha256":file_identity(&no_symlink_parents(root,&report_path)?)?.0,
+        let report_sha256 = file_identity(&no_symlink_parents(root, &report_path)?)?.0;
+        let identity = gathered_unit(&unit, &run, revision, source, &report_sha256)?;
+        let mut input = json!({"unit":unit,"path":report_path,"sha256":report_sha256,
             "runner_sha256":unit_context["executables"]["runner_sha256"],"judge_sha256":unit_context["executables"]["judge_sha256"],
             "artifacts":{"source_directory":w.artifact_directory,"directory":format!("{destination}/")}});
         if c.schema == units::FULL_SCHEMA {
@@ -2400,7 +2431,7 @@ fn inner(
             .as_ref()
             .ok_or("artifact budget missing")?
             .remaining()?;
-        identities.push(json!({"unit":unit,"run":id,"attempt":attempt,"conclusion":run["conclusion"],"job_id":run["unit_job_id"],"workflow_source_revision":revision,"workflow_sha256":sha256(&source)}));
+        identities.push(identity);
     }
     if !identities.is_empty() {
         let fresh = transport.api(
@@ -2450,7 +2481,12 @@ fn inner(
         &fs::read(&manifest_path).map_err(|e| e.to_string())?
     )?);
     retained.close()?;
-    let mut result = json!({"status":"gathered-unjudged","base":context["base"],"candidate":candidate,"units":identities,"manifest_path":c.gather.manifest_path,"manifest_sha256":file_identity(&manifest_path)?.0,"manifest_original":manifest_original});
+    let mut result = json!({
+        "status": "gathered-unjudged", "base": context["base"], "candidate": candidate,
+        "run_attempt": context["native_run"]["run_attempt"], "units": identities,
+        "manifest_path": c.gather.manifest_path,
+        "manifest_sha256": file_identity(&manifest_path)?.0, "manifest_original": manifest_original
+    });
     if cross_platform {
         result["native_input_sources"] = json!(native_pairs);
     }
