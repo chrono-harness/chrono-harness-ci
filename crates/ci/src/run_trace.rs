@@ -110,6 +110,191 @@ mod native {
             .map_err(|e| ("transport", e))
     }
 
+    fn download(
+        read: &mut ReadGh<'_>,
+        repo: &str,
+        run: u64,
+        name: &str,
+    ) -> Result<tempfile::TempDir> {
+        let temp = tempfile::tempdir().map_err(|e| ("transport", e.to_string()))?;
+        read(&[
+            "run".into(),
+            "download".into(),
+            run.to_string(),
+            "--repo".into(),
+            repo.into(),
+            "--name".into(),
+            name.into(),
+            "--dir".into(),
+            temp.path()
+                .to_str()
+                .ok_or_else(|| conflict("non-UTF8 temporary directory"))?
+                .into(),
+        ])
+        .map_err(|e| ("transport", e))?;
+        Ok(temp)
+    }
+
+    fn single(
+        request: &Request,
+        read: &mut ReadGh<'_>,
+        project: &mut Process<'_>,
+        artifacts: &[&Value],
+        out: &mut Value,
+    ) -> Result<()> {
+        let (repo, run, attempt) = (&request.repository, request.run_id, request.attempt);
+        let endpoint = format!("runs/{run}/attempts/{attempt}");
+        let meta = api(read, repo, &endpoint, false)?;
+        if meta["id"] != run
+            || meta["run_attempt"] != attempt
+            || meta["repository"]["full_name"] != *repo
+        {
+            return Err(conflict("workflow identity"));
+        }
+        let head = meta["head_sha"]
+            .as_str()
+            .filter(|s| s.len() == 40 && s.bytes().all(|v| v.is_ascii_hexdigit()))
+            .ok_or_else(|| missing("workflow revision"))?;
+        let path = meta["path"]
+            .as_str()
+            .filter(|s| {
+                s.starts_with(".github/workflows/")
+                    && s.split('/').count() == 3
+                    && units::valid_id(s.split('/').next_back().unwrap_or(""))
+            })
+            .ok_or_else(|| conflict("workflow path"))?;
+        let workflow = read(&[
+            "api".into(),
+            format!("repos/{repo}/contents/{path}?ref={head}"),
+            "-H".into(),
+            "Accept: application/vnd.github.raw+json".into(),
+        ])
+        .map_err(|e| ("transport", e))?;
+        let spec: Value =
+            serde_yaml_ng::from_slice(&workflow).map_err(|e| conflict(&e.to_string()))?;
+        let mut declared = None;
+        for (id, job) in spec["jobs"]
+            .as_object()
+            .ok_or_else(|| missing("workflow jobs"))?
+        {
+            for step in job["steps"].as_array().into_iter().flatten() {
+                let Some(action) = step["uses"]
+                    .as_str()
+                    .filter(|s| s.starts_with("actions/upload-artifact@"))
+                else {
+                    continue;
+                };
+                let Some(name) = step["with"]["name"].as_str().filter(|s| units::valid_id(s))
+                else {
+                    continue;
+                };
+                let paths = step["with"]["path"].as_str().unwrap_or("");
+                if !paths
+                    .lines()
+                    .any(|line| line.trim() == ".chrono-harness/state/check.json")
+                {
+                    continue;
+                }
+                let job_name = job["name"].as_str().unwrap_or(id);
+                let step_name = step["name"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Run {action}"));
+                if declared.replace((name, job_name, step_name)).is_some() {
+                    return Err(conflict("multiple standalone uploads"));
+                }
+            }
+        }
+        let (name, job_name, step) =
+            declared.ok_or_else(|| missing("registered standalone report"))?;
+        let source = artifact(artifacts, name, run)?;
+        let created = source["created_at"]
+            .as_str()
+            .ok_or_else(|| missing("archive creation time"))?;
+        if source["workflow_run"]["head_sha"] != head {
+            return Err(conflict("archive revision"));
+        }
+        let jobs = api(read, repo, &format!("{endpoint}/jobs?per_page=100"), true)?;
+        let mut found = jobs
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|p| p["jobs"].as_array().into_iter().flatten())
+            .filter(|j| {
+                j["name"] == job_name
+                    && j["run_id"] == run
+                    && j["run_attempt"] == attempt
+                    && j["head_sha"] == head
+                    && j["steps"].as_array().into_iter().flatten().any(|s| {
+                        s["name"] == step
+                            && s["conclusion"] == "success"
+                            && s["started_at"].as_str().is_some_and(|t| t <= created)
+                            && j["completed_at"].as_str().is_some_and(|t| created <= t)
+                    })
+            });
+        let job = found
+            .next()
+            .ok_or_else(|| missing("matching upload job for this attempt"))?;
+        if found.next().is_some() {
+            return Err(conflict("ambiguous standalone upload job"));
+        }
+        if request.job_id.is_some_and(|j| job["id"] != j) || request.unit.is_some() {
+            return Err(missing("requested unit or job"));
+        }
+        let dir = download(read, repo, run, name)?;
+        let (doc, digest) = document(dir.path(), "check.json")?;
+        let req = &doc["request"];
+        let response = &doc["response"];
+        let evidence = &response["evidence"];
+        if doc["schema"] != "chrono-check-report/v1"
+            || req["request_id"].as_str().is_none()
+            || req["request_id"] != response["request_id"]
+            || req["candidate"].as_str().is_none()
+            || req["candidate"] != evidence["candidate"]
+            || req["base"] != evidence["base"]
+        {
+            return Err(conflict("standalone check identity"));
+        }
+        out["standalone"] = json!({"artifact":name,"artifact_id":source["id"],"workflow":path,"head_sha":head,"job_id":job["id"],"attempt":attempt,"report":"check.json","report_sha256":digest,"request_id":req["request_id"]});
+        out["judgment"] = json!({"candidate":req["candidate"],"base":req["base"],"status":response["status"],"results":response["results"]});
+        let mut ops = vec![];
+        for (index, execution) in evidence["executed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let op = execution["operation"]
+                .as_str()
+                .ok_or_else(|| missing("operation"))?;
+            let receipt = &execution["receipt"];
+            let mut rows = response["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["id"] == op);
+            let row = rows.next().ok_or_else(|| missing(op))?;
+            if rows.next().is_some() || receipt["operation"] != op {
+                return Err(conflict("operation identity"));
+            }
+            if request
+                .failure_id
+                .as_ref()
+                .is_some_and(|id| id != op || row["status"] == "passed")
+            {
+                continue;
+            }
+            let process = project(&receipt["process"])
+                .unwrap_or_else(|gap| json!({"state":"unknown","gap":gap}));
+            ops.push(json!({"operation":op,"status":row["status"],"cause":row["cause"],"exit_code":row["exit_code"],"process":process,"receipt":receipt["digest"],"plan":receipt["plan"],"source":format!("check.json#/response/evidence/executed/{index}")}));
+        }
+        if ops.is_empty() && request.failure_id.is_some() {
+            return Err(missing("failure_id"));
+        }
+        out["operations"] = json!(ops);
+        Ok(())
+    }
+
     fn locate(
         request: &Request,
         read: &mut ReadGh<'_>,
@@ -135,6 +320,9 @@ mod native {
                     .ok_or_else(|| conflict("artifact list"))?
                     .iter(),
             );
+        }
+        if !artifacts.iter().any(|a| a["name"] == name) {
+            return single(request, read, project, &artifacts, output);
         }
         let source = artifact(&artifacts, &name, run)?;
         output["collection"] = json!({"artifact":name,"id":source["id"],"digest":source["digest"],"gather":"gather.json","check":"check.json"});
@@ -167,6 +355,45 @@ mod native {
         output["collection"]["status"] = result["status"].clone();
         if !gather["error"].is_null() {
             output["collection"]["error"] = gather["error"].clone();
+            if let Some(unit) = gather["error"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("unit "))
+                .and_then(|s| s.split_once(':'))
+                .map(|(unit, _)| unit)
+                .filter(|u| units::valid_id(u) && request.unit.as_ref().is_none_or(|v| v == u))
+            {
+                let name = format!("chrono-unit-{unit}-{run}-{attempt}");
+                let original = artifact(&artifacts, &name, run)?;
+                let dir = download(read, repo, run, &name)?;
+                let mut ops = vec![];
+                let prep = files::no_symlink_parents(dir.path(), "preparation")
+                    .map_err(|e| conflict(&e))?;
+                for entry in fs::read_dir(prep).map_err(|_| missing("unit preparation"))? {
+                    let entry = entry.map_err(|e| ("transport", e.to_string()))?;
+                    let file = entry.file_name().to_string_lossy().into_owned();
+                    if !file.starts_with("acquisition-") || !file.ends_with(".json") {
+                        continue;
+                    }
+                    let path = format!("preparation/{file}");
+                    let (obs, sha) = document(dir.path(), &path)?;
+                    if file != format!("acquisition-{sha}.json") {
+                        return Err(conflict("acquisition digest"));
+                    }
+                    let op = &obs["action"]["operation"];
+                    if obs["process"]["exit_code"] == 0
+                        || request
+                            .failure_id
+                            .as_ref()
+                            .is_some_and(|id| op != id.as_str())
+                    {
+                        continue;
+                    }
+                    let process = project(&obs["process"])
+                        .unwrap_or_else(|gap| json!({"state":"unknown","gap":gap}));
+                    ops.push(json!({"operation":op,"status":"failed","exit_code":obs["process"]["exit_code"],"process":process,"source":path}));
+                }
+                output["units"] = json!([{"unit":unit,"artifact":name,"artifact_id":original["id"],"attempt":attempt,"operations":ops}]);
+            }
             return Err(missing("gather.json#/result"));
         }
         let manifest_path = result["manifest_path"]
