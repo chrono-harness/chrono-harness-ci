@@ -54,6 +54,81 @@ pub fn final_result(report_ok: bool, output_ok: bool) -> (result: PublicationRes
     }
 }
 
+pub open spec fn json_space(byte: u8) -> bool {
+    byte == 32 || byte == 9 || byte == 10 || byte == 13
+}
+
+/// The first byte after JSON whitespace, including the end of the document.
+pub(super) fn skip_json_space(bytes: &[u8], start: usize) -> (end: usize)
+    requires start <= bytes.len(),
+    ensures start <= end <= bytes.len(),
+        forall|i: int| start <= i < end ==> json_space(#[trigger] bytes@[i]),
+        end < bytes.len() ==> !json_space(bytes@[end as int]),
+{
+    let mut i = start;
+    while i < bytes.len()
+        invariant start <= i <= bytes.len(),
+            forall|j: int| start <= j < i ==> json_space(#[trigger] bytes@[j]),
+        decreases bytes.len() - i,
+    {
+        let byte = bytes[i];
+        if byte != 32 && byte != 9 && byte != 10 && byte != 13 { return i; }
+        i += 1;
+    }
+    i
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum JsonEscape { Simple, Unicode, Invalid, InvalidUnicode, Truncated }
+
+pub open spec fn json_hex(b: u8) -> bool {
+    48 <= b <= 57 || 65 <= b <= 70 || 97 <= b <= 102
+}
+
+pub open spec fn simple_json_escape(b: u8) -> bool {
+    b == 34 || b == 47 || b == 92 || b == 98 || b == 102 || b == 110 || b == 114 || b == 116
+}
+
+/// Classify a backslash's suffix and the number of bytes the diagnostic scanner may consume.
+pub(super) fn json_escape(bytes: &[u8], slash: usize) -> (kind: JsonEscape)
+    requires slash < bytes.len(), bytes@[slash as int] == 92,
+    ensures
+        (kind == JsonEscape::Truncated) == (slash as int + 1 == bytes.len()),
+        (kind == JsonEscape::Simple) == (slash as int + 1 < bytes.len()
+            && simple_json_escape(bytes@[slash as int + 1])),
+        (kind == JsonEscape::Unicode) == (slash as int + 6 <= bytes.len()
+            && bytes@[slash as int + 1] == 117
+            && forall|j: int| slash as int + 2 <= j < slash as int + 6 ==> json_hex(#[trigger] bytes@[j])),
+        (kind == JsonEscape::InvalidUnicode) == (slash as int + 1 < bytes.len()
+            && bytes@[slash as int + 1] == 117 && kind != JsonEscape::Unicode),
+        (kind == JsonEscape::Invalid) == (slash as int + 1 < bytes.len()
+            && bytes@[slash as int + 1] != 117 && !simple_json_escape(bytes@[slash as int + 1])),
+{
+    if slash + 1 == bytes.len() { return JsonEscape::Truncated; }
+    let suffix = bytes[slash + 1];
+    if suffix == 34 || suffix == 47 || suffix == 92 || suffix == 98
+        || suffix == 102 || suffix == 110 || suffix == 114 || suffix == 116
+    { return JsonEscape::Simple; }
+    if suffix != 117 { return JsonEscape::Invalid; }
+    if bytes.len() - slash < 6 { return JsonEscape::InvalidUnicode; }
+    let end = slash + 6;
+    let mut i = slash + 2;
+    while i < end
+        invariant slash + 2 <= i <= end, end == slash + 6, end <= bytes.len(),
+            bytes@[slash as int + 1] == 117,
+            forall|j: int| slash + 2 <= j < i ==> json_hex(#[trigger] bytes@[j]),
+        decreases end - i,
+    {
+        let b = bytes[i];
+        if !(48 <= b && b <= 57 || 65 <= b && b <= 70 || 97 <= b && b <= 102) {
+            assert(!json_hex(bytes@[i as int]));
+            return JsonEscape::InvalidUnicode;
+        }
+        i += 1;
+    }
+    JsonEscape::Unicode
+}
+
 /// Positions in the original command are Unicode character offsets and one-based line/column.
 pub open spec fn position_after(bytes: Seq<u8>, n: int) -> (int, int, int)
     recommends 0 <= n <= bytes.len()
@@ -553,12 +628,7 @@ mod native {
         let mut parents = Vec::new();
         let mut next = Next::Value;
         let (reason, offset) = 'scan: loop {
-            while b
-                .get(i)
-                .is_some_and(|c| matches!(c, b' ' | b'\n' | b'\r' | b'\t'))
-            {
-                i += 1;
-            }
+            i = skip_json_space(b, i);
             let token = b.get(i).copied();
             let start = i;
             match next {
@@ -590,12 +660,7 @@ mod native {
                     Some(b'{') | Some(b'[') => {
                         let object = token == Some(b'{');
                         i += 1;
-                        while b
-                            .get(i)
-                            .is_some_and(|c| matches!(c, b' ' | b'\n' | b'\r' | b'\t'))
-                        {
-                            i += 1;
-                        }
+                        i = skip_json_space(b, i);
                         if b.get(i) == Some(&(if object { b'}' } else { b']' })) {
                             i += 1;
                         } else {
@@ -613,21 +678,16 @@ mod native {
                                     break;
                                 }
                                 Some(0..=31) => break 'scan ("Invalid control character at", i),
-                                Some(b'\\') => match b.get(i + 1) {
-                                    Some(b'u') => {
-                                        if !b
-                                            .get(i + 2..i + 6)
-                                            .is_some_and(|v| v.iter().all(u8::is_ascii_hexdigit))
-                                        {
-                                            break 'scan ("Invalid \\uXXXX escape", i + 1);
-                                        }
-                                        i += 6;
+                                Some(b'\\') => match json_escape(b, i) {
+                                    JsonEscape::Simple => i += 2,
+                                    JsonEscape::Unicode => i += 6,
+                                    JsonEscape::Invalid => break 'scan ("Invalid \\escape", i),
+                                    JsonEscape::InvalidUnicode => {
+                                        break 'scan ("Invalid \\uXXXX escape", i + 1);
                                     }
-                                    Some(
-                                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't',
-                                    ) => i += 2,
-                                    Some(_) => break 'scan ("Invalid \\escape", i),
-                                    None => break 'scan ("Unterminated string starting at", start),
+                                    JsonEscape::Truncated => {
+                                        break 'scan ("Unterminated string starting at", start);
+                                    }
                                 },
                                 Some(_) => i += 1,
                                 None => break 'scan ("Unterminated string starting at", start),
