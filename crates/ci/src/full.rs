@@ -667,7 +667,7 @@ pub fn rewritten_publication(
             if !matches!(
                 row["activity_type"].as_str(),
                 Some("force_push" | "push" | "pr_merge" | "merge_queue_merge")
-            ) || time < birth.published_at
+            ) || time < birth.published_at.as_str()
             {
                 return Err("invalid source update in published branch history".into());
             }
