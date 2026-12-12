@@ -177,6 +177,9 @@ pub struct Detector {
     /// Explicit retained originals; omitted preserves the previous detector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_directory: Option<String>,
+    /// Capture this selected unit's inputs as shared detector originals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_input_unit: Option<String>,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -221,6 +224,20 @@ pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
             || !c.collection.include_hidden_files
         {
             return Err("detector evidence requires a literal host state directory and explicit hidden-file upload".into());
+        }
+    }
+    if let Some(unit) = &g.detector.shared_input_unit {
+        let provider = c
+            .units
+            .get(unit)
+            .ok_or("shared input unit is not registered")?;
+        if provider.runs_on != g.detector.runs_on
+            || provider.judge_config.is_some()
+            || g.detector.evidence_directory.is_none()
+            || crate::native_inputs::registered_output(c).is_none()
+            || c.collection.retention_delivery
+        {
+            return Err("shared detector inputs require co-located unit tools, a native input profile, and separate detector evidence".into());
         }
     }
     if g.detector.sparse_checkout.is_empty() {
@@ -388,6 +405,14 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
             shell(path),
             shell(unit.unwrap())
         );
+        if c.job_gating.detector.shared_input_unit.is_some() {
+            let directory = w.artifact_directory.replace("'", "''");
+            let path = format!("          path: {}", scalar(&w.artifact_directory));
+            let projected = format!(
+                "          path: ${{{{ steps.production.outputs.upload_paths || '{directory}' }}}}"
+            );
+            body = body.replacen(&path, &projected, 1);
+        }
         let step = format!(
             "      - name: Bind original unit artifact production\n        id: production\n        shell: bash\n        run: |\n          {command}\n"
         );
@@ -625,6 +650,8 @@ pub struct Detection {
     pub worktree_observation: Option<crate::full::OriginObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_original: Option<crate::preparation::Original>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared_blobs: BTreeMap<String, u64>,
     pub schema: String,
     pub repository: String,
     pub run_id: u64,
@@ -839,6 +866,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let mut detection = Detection {
         worktree_observation: None,
         input_original: None,
+        shared_blobs: BTreeMap::new(),
         schema: "chrono-ci-detection/v2".into(),
         repository,
         run_id: number("GITHUB_RUN_ID")?,
@@ -872,7 +900,12 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             root, &c, &facts, &detection, &payload,
         )?);
     }
-    if needs_detector_inputs(&c, &detection) {
+    if let Some(unit) = shared_unit(&c, &detection) {
+        let (original, blobs) =
+            crate::native_inputs::capture_detector_unit(root, &c, &context, Some(unit))?;
+        detection.input_original = Some(original);
+        detection.shared_blobs = blobs;
+    } else if needs_detector_inputs(&c, &detection) {
         detection.input_original =
             Some(crate::native_inputs::capture_detector(root, &c, &context)?);
     }
@@ -956,6 +989,19 @@ pub(crate) fn native_detection(
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn shared_unit<'a>(c: &'a units::Config, d: &Detection) -> Option<&'a str> {
+    c.job_gating
+        .detector
+        .shared_input_unit
+        .as_deref()
+        .filter(|unit| {
+            d.base.is_some()
+                && d.required_units.len() > 1
+                && d.required_units.iter().any(|selected| selected == *unit)
+        })
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn needs_detector_inputs(c: &units::Config, d: &Detection) -> bool {
     crate::native_inputs::detector_captures_inputs(
         crate::native_inputs::registered_output(c).is_some(),
@@ -968,7 +1014,15 @@ pub(crate) fn detector_input_original<'a>(
     c: &units::Config,
     d: &'a Detection,
 ) -> Result<Option<&'a crate::preparation::Original>, String> {
-    match (needs_detector_inputs(c, d), &d.input_original) {
+    let shared = shared_unit(c, d).is_some();
+    if (!shared && !d.shared_blobs.is_empty())
+        || d.shared_blobs
+            .keys()
+            .any(|digest| !crate::codec::is_digest(digest))
+    {
+        return Err("invalid detector shared input binding".into());
+    }
+    match (needs_detector_inputs(c, d) || shared, &d.input_original) {
         (false, None) => Ok(None),
         (true, Some(original))
             if c.job_gating
@@ -1004,6 +1058,8 @@ pub struct Production {
     pub artifact: String,
     pub context_sha256: String,
     pub report_sha256: String,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub shared_blobs: BTreeSet<String>,
 }
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn production(args: &[String]) -> Result<String, String> {
@@ -1034,7 +1090,40 @@ pub(crate) fn production(args: &[String]) -> Result<String, String> {
         return Err("original production identity differs from executing unit".into());
     }
     let report = units.get(unit).ok_or("production unit unregistered")?;
+    let report_path = no_symlink_parents(root, &report.report_path)?;
+    let mut shared_blobs = BTreeSet::new();
+    if c.job_gating.detector.shared_input_unit.is_some() {
+        let detection: Detection =
+            serde_json::from_value(context["detection"].clone()).map_err(|e| e.to_string())?;
+        detector_input_original(&c, &detection)?;
+        if !detection.shared_blobs.is_empty() {
+            let raw = fs::read(&report_path).map_err(|e| e.to_string())?;
+            let result: Value = decode(&raw)?;
+            for descriptor in result["artifacts"]
+                .as_object()
+                .ok_or("unit artifacts missing")?
+                .values()
+            {
+                let Some(digest) = descriptor["sha256"].as_str() else {
+                    continue;
+                };
+                let Some(length) = detection.shared_blobs.get(digest) else {
+                    continue;
+                };
+                let storage = format!("{}blobs/{digest}", w.artifact_directory);
+                if descriptor["storage"] == storage
+                    && descriptor["length"].as_u64() == Some(*length)
+                    && descriptor["schema"] == "chrono-retained-blob/v1"
+                    && file_identity(&no_symlink_parents(root, &storage)?)?
+                        == (digest.to_owned(), *length)
+                {
+                    shared_blobs.insert(digest.to_owned());
+                }
+            }
+        }
+    }
     let production = Production {
+        shared_blobs,
         schema: "chrono-ci-production/v1".into(),
         artifact: format!(
             "chrono-unit-{unit}-{}-{}",
@@ -1042,7 +1131,7 @@ pub(crate) fn production(args: &[String]) -> Result<String, String> {
         ),
         native_run,
         context_sha256: sha256(&context_raw),
-        report_sha256: file_identity(&no_symlink_parents(root, &report.report_path)?)?.0,
+        report_sha256: file_identity(&report_path)?.0,
     };
     let raw = serde_json::to_string(&production).map_err(|e| e.to_string())?;
     use std::io::Write;
@@ -1055,6 +1144,19 @@ pub(crate) fn production(args: &[String]) -> Result<String, String> {
                 .ok_or("production output missing")?,
         )
         .map_err(|e| e.to_string())?;
+    if !production.shared_blobs.is_empty() {
+        writeln!(
+            output,
+            "upload_paths<<CHRONO_SHARED_INPUTS\n{}",
+            w.artifact_directory
+        )
+        .map_err(|e| e.to_string())?;
+        for digest in &production.shared_blobs {
+            writeln!(output, "!{}blobs/{digest}", w.artifact_directory)
+                .map_err(|e| e.to_string())?;
+        }
+        writeln!(output, "CHRONO_SHARED_INPUTS").map_err(|e| e.to_string())?;
+    }
     writeln!(output, "production={raw}").map_err(|e| e.to_string())?;
     Ok(raw + "\n")
 }
