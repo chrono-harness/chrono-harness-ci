@@ -96,8 +96,8 @@ pub fn deployed_tool_installer() -> (source: &'static str) {
     concat!(include_str!("../install-tools.sh"), "\0", include_str!("../installer/request.json"))
 }
 
-pub fn deployed_ci_installer() -> (source: &'static str) {
-    include_str!("component.json")
+pub fn deployed_ci_installer() -> (&'static str, &'static str) {
+    (include_str!("install.sh"), include_str!("component.json"))
 }
 
 pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
@@ -142,7 +142,24 @@ mod native {
 
     #[test]
     fn hosted_check_uses_pinned_component_actions_and_mise_recipes() {
-        let install: serde_json::Value = serde_json::from_str(deployed_ci_installer()).unwrap();
+        let (launcher, recipe) = deployed_ci_installer();
+        for (platform, asset) in [
+            ("Linux x86_64", "chrono-host-bootstrap-linux-x86_64"),
+            ("Darwin arm64", "chrono-host-bootstrap-macos-aarch64"),
+        ] {
+            assert!(
+                launcher
+                    .lines()
+                    .any(|line| { line.trim() == format!("'{platform}') asset={asset} ;;") })
+            );
+        }
+        assert_eq!(
+            launcher.lines().last(),
+            Some(
+                r#"CHRONO_PUBLIC_SH_ENTRY=$0 exec "$directory/seeds/$asset" ci-install-component-v1 "$directory/component.json" "$@""#
+            )
+        );
+        let install: serde_json::Value = serde_json::from_str(recipe).unwrap();
         assert_eq!(install["recipe"], ".config/mise/conf.d/chrono-harness.toml");
         let tools = install["tools"].as_array().unwrap();
         for (command, variable) in [
