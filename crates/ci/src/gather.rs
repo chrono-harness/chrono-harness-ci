@@ -232,9 +232,11 @@ impl GatherOriginals {
         let (path, adopted) = create()?;
         self.paths.push(path.clone());
         let result = download(&path, adopted.then_some(path.as_str()));
-        if adopted && let Err(error) = complete(&path, &result) {
-            self.storage_error = Some(error.clone());
-            return result.and(Err(error));
+        if adopted {
+            if let Err(error) = complete(&path, &result) {
+                self.storage_error = Some(error.clone());
+                return result.and(Err(error));
+            }
         }
         result
     }
