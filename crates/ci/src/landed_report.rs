@@ -1095,6 +1095,15 @@ enum ConfigShape {
 }
 
 impl ConfigShape {
+    /// A failed string subscript or .get lookup depends on the receiver's
+    /// Python type, even for numbers or arrays that serde cannot represent.
+    fn type_only_receiver(self, first: u8) -> (type_only: bool)
+        ensures type_only == (first != 123 && (self == Self::Canonical
+            || self == Self::Policy || self == Self::Limits)),
+    {
+        first != b'{' && matches!(self, Self::Canonical | Self::Policy | Self::Limits)
+    }
+
     fn member(self, key: &str) -> (child: Option<Self>)
         ensures
             (child == Some(Self::Canonical)) == (self == Self::Host && key@ == "canonical_check"@),
@@ -1330,7 +1339,7 @@ mod native {
     }
 
     fn projected_config(bytes: &[u8], shape: ConfigShape) -> Option<Value> {
-        if matches!(shape, ConfigShape::Canonical) && bytes.first() != Some(&b'{') {
+        if shape.type_only_receiver(*bytes.first()?) {
             return Some(subscript_operand(bytes));
         }
         if let Ok(value) = serde_json::from_slice(bytes) {
