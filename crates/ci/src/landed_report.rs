@@ -1365,11 +1365,48 @@ impl PathOutput {
         }
     }
 
-    fn finish(mut self) -> (record: Vec<u8>)
-        ensures record@ == self.bytes@ + "LANDED_CHECK_PATHS\n".spec_bytes(),
+    spec fn partial_record(prefix: &str, paths: Seq<&str>, count: int)
+        -> (Set<Seq<char>>, Seq<u8>)
+        recommends 0 <= count <= paths.len()
+        decreases count,
     {
-        self.bytes.extend_from_slice("LANDED_CHECK_PATHS\n".as_bytes());
-        self.bytes
+        if count <= 0 {
+            (Set::empty(), "paths<<LANDED_CHECK_PATHS\n".spec_bytes())
+        } else {
+            let previous = Self::partial_record(prefix, paths, count - 1);
+            let path = paths[count - 1];
+            (previous.0.insert(path@), if previous.0.contains(path@) {
+                previous.1
+            } else {
+                previous.1 + prefix.spec_bytes() + seq![47u8] + path.spec_bytes() + seq![10u8]
+            })
+        }
+    }
+
+    fn encode(prefix: &str, paths: &[&str]) -> (record: Option<Vec<u8>>)
+        ensures match record {
+            None => paths.len() == 0,
+            Some(bytes) => paths.len() > 0 &&
+                bytes@ == Self::partial_record(prefix, paths@, paths.len() as int).1
+                    + "LANDED_CHECK_PATHS\n".spec_bytes(),
+        },
+    {
+        if paths.len() == 0 { return None; }
+        let mut out = Self::new();
+        let mut i = 0;
+        while i < paths.len()
+            invariant
+                0 < paths.len(), i <= paths.len(),
+                vstd::std_specs::hash::hash_set_inv(&out.seen),
+                (out.seen.deep_view(), out.bytes@) == Self::partial_record(prefix, paths@, i as int),
+            decreases paths.len() - i,
+        {
+            out.append(prefix, paths[i]);
+            assert((out.seen.deep_view(), out.bytes@) == Self::partial_record(prefix, paths@, i + 1));
+            i += 1;
+        }
+        out.bytes.extend_from_slice("LANDED_CHECK_PATHS\n".as_bytes());
+        Some(out.bytes)
     }
 }
 
@@ -2690,9 +2727,14 @@ mod native {
     }
 
     fn publish_paths(prefix: &str, paths: Vec<PathBuf>, minor: u32) -> Result<(), ReportError> {
-        if paths.is_empty() {
+        // Only validated artifact names and their parent directories reach publication.
+        let names: Vec<_> = paths
+            .iter()
+            .map(|path| path.to_str().expect("artifact names are UTF-8"))
+            .collect();
+        let Some(record) = PathOutput::encode(prefix, &names) else {
             return Ok(());
-        }
+        };
         let target = std::env::var_os("GITHUB_OUTPUT").ok_or_else(|| {
             ReportError::key("GITHUB_OUTPUT is required", "GITHUB_OUTPUT")
                 .at(ReportSite::OutputVariable)
@@ -2703,13 +2745,8 @@ mod native {
             .create(true)
             .open(target)
             .map_err(|e| ReportError::file(target, e, minor).at(ReportSite::OutputOpen))?;
-        let mut record = PathOutput::new();
-        for path in paths {
-            // Report paths are canonical UTF-8 names by the time they reach publication.
-            record.append(prefix, &path.to_string_lossy());
-        }
         output
-            .write_all(&record.finish())
+            .write_all(&record)
             .map_err(|e| ReportError::file(target, e, minor))
     }
 
