@@ -58,24 +58,121 @@ pub open spec fn json_space(byte: u8) -> bool {
     byte == 32 || byte == 9 || byte == 10 || byte == 13
 }
 
+spec fn whitespace_end(bytes: Seq<u8>, i: int) -> int
+    decreases bytes.len() - i,
+{
+    if 0 <= i < bytes.len() && json_space(bytes[i]) { whitespace_end(bytes, i + 1) } else { i }
+}
+
 /// The first byte after JSON whitespace, including the end of the document.
-pub(super) fn skip_json_space(bytes: &[u8], start: usize) -> (end: usize)
+fn skip_json_space(bytes: &[u8], start: usize) -> (end: usize)
     requires start <= bytes.len(),
-    ensures start <= end <= bytes.len(),
+    ensures start <= end <= bytes.len(), end as int == whitespace_end(bytes@, start as int),
         forall|i: int| start <= i < end ==> json_space(#[trigger] bytes@[i]),
         end < bytes.len() ==> !json_space(bytes@[end as int]),
 {
     let mut i = start;
     while i < bytes.len()
-        invariant start <= i <= bytes.len(),
+        invariant start <= i <= bytes.len(), whitespace_end(bytes@, start as int) == whitespace_end(bytes@, i as int),
             forall|j: int| start <= j < i ==> json_space(#[trigger] bytes@[j]),
         decreases bytes.len() - i,
     {
         let byte = bytes[i];
         if byte != 32 && byte != 9 && byte != 10 && byte != 13 { return i; }
+        assert(whitespace_end(bytes@, i as int) == whitespace_end(bytes@, i as int + 1));
         i += 1;
     }
     i
+}
+
+pub open spec fn decimal_digit(b: u8) -> bool {
+    48 <= b <= 57
+}
+
+pub open spec fn digit_end(bytes: Seq<u8>, start: int) -> int
+    decreases bytes.len() - start,
+{
+    if 0 <= start < bytes.len() && decimal_digit(bytes[start]) {
+        digit_end(bytes, start + 1)
+    } else { start }
+}
+
+fn digits(bytes: &[u8], start: usize) -> (end: usize)
+    requires start <= bytes.len(),
+    ensures start <= end <= bytes.len(), end as int == digit_end(bytes@, start as int),
+{
+    let mut i = start;
+    while i < bytes.len()
+        invariant start <= i <= bytes.len(), digit_end(bytes@, start as int) == digit_end(bytes@, i as int),
+        decreases bytes.len() - i,
+    {
+        let b = bytes[i];
+        if b < 48 || b > 57 { return i; }
+        assert(digit_end(bytes@, i as int) == digit_end(bytes@, i as int + 1));
+        i += 1;
+    }
+    i
+}
+
+pub open spec fn numeric_integer(bytes: Seq<u8>, i: int) -> Option<int> {
+    if i < 0 || i >= bytes.len() { None }
+    else if bytes[i] == 48 { Some(i + 1) }
+    else if 49 <= bytes[i] <= 57 { Some(digit_end(bytes, i)) }
+    else { None }
+}
+
+pub open spec fn numeric_fraction(bytes: Seq<u8>, i: int) -> int {
+    if 0 <= i && i + 1 < bytes.len() && bytes[i] == 46 && decimal_digit(bytes[i+1]) {
+        digit_end(bytes, i+1)
+    } else { i }
+}
+
+pub open spec fn numeric_exponent(bytes: Seq<u8>, i: int) -> int {
+    if 0 <= i && i + 1 < bytes.len() && (bytes[i] == 69 || bytes[i] == 101) {
+        let first = if bytes[i+1] == 43 || bytes[i+1] == 45 { i+2 } else { i+1 };
+        if first < bytes.len() && decimal_digit(bytes[first]) { digit_end(bytes, first) } else { i }
+    } else { i }
+}
+
+pub open spec fn json_number_end(bytes: Seq<u8>, start: int) -> Option<int> {
+    let first = if 0 <= start < bytes.len() && bytes[start] == 45 { start+1 } else { start };
+    match numeric_integer(bytes, first) {
+        Some(end) => Some(numeric_exponent(bytes, numeric_fraction(bytes, end))),
+        None => None,
+    }
+}
+
+/// Consume precisely the numeric prefix used by the historical JSON error scanner.
+/// An incomplete fraction or exponent leaves its delimiter for the next diagnostic.
+pub fn scan_json_number(bytes: &[u8], start: usize) -> (end: Option<usize>)
+    requires start <= bytes.len(),
+    ensures (match end { Some(n) => Some(n as int), None => None }) == json_number_end(bytes@, start as int),
+        end.is_some() ==> start < end.unwrap() <= bytes.len(),
+{
+    let mut i = start;
+    if i < bytes.len() && bytes[i] == 45 { i += 1; }
+    if i == bytes.len() { return None; }
+    let b = bytes[i];
+    if b == 48 { i += 1; }
+    else if b >= 49 && b <= 57 {
+        let first = i;
+        i = digits(bytes, first + 1);
+        assert(digit_end(bytes@, first as int) == digit_end(bytes@, first as int + 1));
+    } else { return None; }
+    if bytes.len() - i >= 2 && bytes[i] == 46 {
+        let b = bytes[i+1];
+        if b >= 48 && b <= 57 { i = digits(bytes, i+1); }
+    }
+    let mantissa = i;
+    if bytes.len() - i >= 2 && (bytes[i] == 69 || bytes[i] == 101) {
+        i += 1;
+        if bytes[i] == 43 || bytes[i] == 45 { i += 1; }
+        if i < bytes.len() {
+            let b = bytes[i];
+            if b >= 48 && b <= 57 { return Some(digits(bytes, i)); }
+        }
+    }
+    Some(mantissa)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -89,20 +186,20 @@ pub open spec fn simple_json_escape(b: u8) -> bool {
     b == 34 || b == 47 || b == 92 || b == 98 || b == 102 || b == 110 || b == 114 || b == 116
 }
 
+pub(super) open spec fn escape_kind(bytes: Seq<u8>, slash: int) -> JsonEscape {
+    if slash + 1 >= bytes.len() { JsonEscape::Truncated }
+    else if simple_json_escape(bytes[slash + 1]) { JsonEscape::Simple }
+    else if bytes[slash + 1] != 117 { JsonEscape::Invalid }
+    else if slash + 6 <= bytes.len()
+        && forall|j: int| slash + 2 <= j < slash + 6 ==> json_hex(#[trigger] bytes[j])
+    { JsonEscape::Unicode }
+    else { JsonEscape::InvalidUnicode }
+}
+
 /// Classify a backslash's suffix and the number of bytes the diagnostic scanner may consume.
 pub(super) fn json_escape(bytes: &[u8], slash: usize) -> (kind: JsonEscape)
     requires slash < bytes.len(), bytes@[slash as int] == 92,
-    ensures
-        (kind == JsonEscape::Truncated) == (slash as int + 1 == bytes.len()),
-        (kind == JsonEscape::Simple) == (slash as int + 1 < bytes.len()
-            && simple_json_escape(bytes@[slash as int + 1])),
-        (kind == JsonEscape::Unicode) == (slash as int + 6 <= bytes.len()
-            && bytes@[slash as int + 1] == 117
-            && forall|j: int| slash as int + 2 <= j < slash as int + 6 ==> json_hex(#[trigger] bytes@[j])),
-        (kind == JsonEscape::InvalidUnicode) == (slash as int + 1 < bytes.len()
-            && bytes@[slash as int + 1] == 117 && kind != JsonEscape::Unicode),
-        (kind == JsonEscape::Invalid) == (slash as int + 1 < bytes.len()
-            && bytes@[slash as int + 1] != 117 && !simple_json_escape(bytes@[slash as int + 1])),
+    ensures kind == escape_kind(bytes@, slash as int),
 {
     if slash + 1 == bytes.len() { return JsonEscape::Truncated; }
     let suffix = bytes[slash + 1];
@@ -127,6 +224,426 @@ pub(super) fn json_escape(bytes: &[u8], slash: usize) -> (kind: JsonEscape)
         i += 1;
     }
     JsonEscape::Unicode
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StringToken { Closed, Unterminated, Control, Escape, UnicodeEscape }
+
+/// Starting just inside a quoted value (or key), consume complete characters and escapes
+/// until a closing quote or the first malformed character.
+pub(super) open spec fn string_suffix(bytes: Seq<u8>, quote: int, i: int) -> (StringToken, int)
+    decreases bytes.len() - i,
+{
+    if i < 0 || i >= bytes.len() { (StringToken::Unterminated, quote) }
+    else if bytes[i] == 34 { (StringToken::Closed, i + 1) }
+    else if bytes[i] < 32 { (StringToken::Control, i) }
+    else if bytes[i] == 92 {
+        match escape_kind(bytes, i) {
+            JsonEscape::Simple => string_suffix(bytes, quote, i + 2),
+            JsonEscape::Unicode => string_suffix(bytes, quote, i + 6),
+            JsonEscape::Invalid => (StringToken::Escape, i),
+            JsonEscape::InvalidUnicode => (StringToken::UnicodeEscape, i + 1),
+            JsonEscape::Truncated => (StringToken::Unterminated, quote),
+        }
+    } else { string_suffix(bytes, quote, i + 1) }
+}
+
+pub(super) fn json_string(bytes: &[u8], quote: usize) -> (token: (StringToken, usize))
+    requires quote < bytes.len(), bytes@[quote as int] == 34,
+    ensures (token.0, token.1 as int) == string_suffix(bytes@, quote as int, quote as int + 1),
+        quote <= token.1 <= bytes.len(),
+        token.0 == StringToken::Closed ==> quote < token.1,
+{
+    let mut i = quote + 1;
+    while i < bytes.len()
+        invariant quote < i <= bytes.len(),
+            string_suffix(bytes@, quote as int, quote as int + 1) == string_suffix(bytes@, quote as int, i as int),
+        decreases bytes.len() - i,
+    {
+        let byte = bytes[i];
+        if byte == 34 { return (StringToken::Closed, i + 1); }
+        if byte < 32 { return (StringToken::Control, i); }
+        if byte == 92 {
+            match json_escape(bytes, i) {
+                JsonEscape::Truncated => return (StringToken::Unterminated, quote),
+                JsonEscape::Invalid => return (StringToken::Escape, i),
+                JsonEscape::InvalidUnicode => return (StringToken::UnicodeEscape, i + 1),
+                JsonEscape::Simple => { i += 2; }
+                JsonEscape::Unicode => { i += 6; }
+            }
+        } else { i += 1; }
+    }
+    (StringToken::Unterminated, quote)
+}
+
+pub open spec fn json_literal_width(bytes: Seq<u8>, start: int) -> nat {
+    if path_part(bytes, start, "true".spec_bytes()) { "true".spec_bytes().len() }
+    else if path_part(bytes, start, "false".spec_bytes()) { "false".spec_bytes().len() }
+    else if path_part(bytes, start, "null".spec_bytes()) { "null".spec_bytes().len() }
+    else if path_part(bytes, start, "NaN".spec_bytes()) { "NaN".spec_bytes().len() }
+    else if path_part(bytes, start, "Infinity".spec_bytes()) { "Infinity".spec_bytes().len() }
+    else if path_part(bytes, start, "-Infinity".spec_bytes()) { "-Infinity".spec_bytes().len() }
+    else { 0 }
+}
+
+/// Python accepts the three non-finite constants in addition to the standard literals.
+pub(super) fn literal_width(bytes: &[u8], start: usize) -> (width: usize)
+    requires start <= bytes.len(),
+    ensures width == json_literal_width(bytes@, start as int), start as int + width <= bytes.len(),
+{
+    proof { reveal(path_part); }
+    if has_part(bytes, start, "true".as_bytes()) { "true".len() }
+    else if has_part(bytes, start, "false".as_bytes()) { "false".len() }
+    else if has_part(bytes, start, "null".as_bytes()) { "null".len() }
+    else if has_part(bytes, start, "NaN".as_bytes()) { "NaN".len() }
+    else if has_part(bytes, start, "Infinity".as_bytes()) { "Infinity".len() }
+    else if has_part(bytes, start, "-Infinity".as_bytes()) { "-Infinity".len() }
+    else { 0 }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expect { Value, Key, Colon, After(bool), End }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonFailure {
+    Rejected, Extra, Comma, Colon, Key, Value, Unterminated, Control, Escape, UnicodeEscape,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn { Stop(JsonFailure), Value, Key, Colon, Comma(bool), Open(bool), Close }
+
+spec fn byte_at(bytes: Seq<u8>, i: int) -> u8 {
+    if 0 <= i < bytes.len() { bytes[i] } else { 0 }
+}
+
+fn peek(bytes: &[u8], i: usize) -> (b: u8)
+    ensures b == byte_at(bytes@, i as int),
+{
+    if i < bytes.len() { bytes[i] } else { 0 }
+}
+
+#[derive(Clone, Copy)]
+enum JsonEncoding { Utf8, Utf16Le, Utf16Be, Utf32Le, Utf32Be }
+
+/// CPython json.detect_encoding gives four-byte BOMs precedence over two-byte BOMs.
+spec fn detected_encoding(bytes: Seq<u8>) -> (JsonEncoding, int) {
+    let b0 = byte_at(bytes, 0); let b1 = byte_at(bytes, 1);
+    let b2 = byte_at(bytes, 2); let b3 = byte_at(bytes, 3);
+    if bytes.len() >= 4 && b0 == 255 && b1 == 254 && b2 == 0 && b3 == 0 { (JsonEncoding::Utf32Le, 4) }
+    else if bytes.len() >= 4 && b0 == 0 && b1 == 0 && b2 == 254 && b3 == 255 { (JsonEncoding::Utf32Be, 4) }
+    else if bytes.len() >= 2 && b0 == 255 && b1 == 254 { (JsonEncoding::Utf16Le, 2) }
+    else if bytes.len() >= 2 && b0 == 254 && b1 == 255 { (JsonEncoding::Utf16Be, 2) }
+    else if bytes.len() >= 3 && b0 == 239 && b1 == 187 && b2 == 191 { (JsonEncoding::Utf8, 3) }
+    else if bytes.len() >= 4 && b0 == 0 {
+        if b1 == 0 { (JsonEncoding::Utf32Be, 0) } else { (JsonEncoding::Utf16Be, 0) }
+    }
+    else if bytes.len() >= 4 && b1 == 0 {
+        if b2 == 0 && b3 == 0 { (JsonEncoding::Utf32Le, 0) } else { (JsonEncoding::Utf16Le, 0) }
+    }
+    else if bytes.len() == 2 && b0 == 0 { (JsonEncoding::Utf16Be, 0) }
+    else if bytes.len() == 2 && b1 == 0 { (JsonEncoding::Utf16Le, 0) }
+    else { (JsonEncoding::Utf8, 0) }
+}
+
+fn config_encoding(bytes: &[u8]) -> (encoding: (JsonEncoding, usize))
+    ensures (encoding.0, encoding.1 as int) == detected_encoding(bytes@), encoding.1 <= bytes.len(),
+{
+    let a = peek(bytes, 0); let b = peek(bytes, 1);
+    let c = peek(bytes, 2); let d = peek(bytes, 3);
+    if bytes.len() >= 4 {
+        if a == 255 && b == 254 && c == 0 && d == 0 { return (JsonEncoding::Utf32Le, 4); }
+        if a == 0 && b == 0 && c == 254 && d == 255 { return (JsonEncoding::Utf32Be, 4); }
+    }
+    if bytes.len() >= 2 {
+        if a == 255 && b == 254 { return (JsonEncoding::Utf16Le, 2); }
+        if a == 254 && b == 255 { return (JsonEncoding::Utf16Be, 2); }
+    }
+    if bytes.len() >= 3 && a == 239 && b == 187 && c == 191 { return (JsonEncoding::Utf8, 3); }
+    if bytes.len() >= 4 && a == 0 {
+        return if b == 0 { (JsonEncoding::Utf32Be, 0) } else { (JsonEncoding::Utf16Be, 0) };
+    }
+    if bytes.len() >= 4 && b == 0 {
+        return if c == 0 && d == 0 { (JsonEncoding::Utf32Le, 0) } else { (JsonEncoding::Utf16Le, 0) };
+    }
+    if bytes.len() == 2 && a == 0 { return (JsonEncoding::Utf16Be, 0); }
+    if bytes.len() == 2 && b == 0 { return (JsonEncoding::Utf16Le, 0); }
+    (JsonEncoding::Utf8, 0)
+}
+
+spec fn close_byte(object: bool) -> u8 { if object { 125 } else { 93 } }
+
+fn closing(object: bool) -> (b: u8)
+    ensures b == close_byte(object),
+{ if object { 125 } else { 93 } }
+
+/// One grammatical action at the first nonblank byte. Finishing a quoted key consumes
+/// the same token as a quoted value, but leaves its object expecting a colon.
+spec fn grammar_turn(bytes: Seq<u8>, i: int, expect: Expect) -> (Turn, int) {
+    let b = byte_at(bytes, i);
+    match expect {
+        Expect::End => (Turn::Stop(JsonFailure::Extra), i),
+        Expect::After(object) => {
+            if b == close_byte(object) { (Turn::Close, i + 1) }
+            else if b == 44 { (Turn::Comma(object), i + 1) }
+            else { (Turn::Stop(JsonFailure::Comma), i) }
+        }
+        Expect::Colon => if b == 58 { (Turn::Colon, i + 1) } else { (Turn::Stop(JsonFailure::Colon), i) },
+        _ => {
+            if expect == Expect::Key && b != 34 { (Turn::Stop(JsonFailure::Key), i) }
+            else if b == 123 || b == 91 {
+                let object = b == 123;
+                let first = whitespace_end(bytes, i + 1);
+                if byte_at(bytes, first) == close_byte(object) { (Turn::Value, first + 1) }
+                else { (Turn::Open(object), first) }
+            } else if b == 34 {
+                let (string, end) = string_suffix(bytes, i, i + 1);
+                let turn = match string {
+                    StringToken::Closed => if expect == Expect::Key { Turn::Key } else { Turn::Value },
+                    StringToken::Unterminated => Turn::Stop(JsonFailure::Unterminated),
+                    StringToken::Control => Turn::Stop(JsonFailure::Control),
+                    StringToken::Escape => Turn::Stop(JsonFailure::Escape),
+                    StringToken::UnicodeEscape => Turn::Stop(JsonFailure::UnicodeEscape),
+                };
+                (turn, end)
+            } else {
+                let width = json_literal_width(bytes, i);
+                if width > 0 { (Turn::Value, i + width) }
+                else {
+                    match json_number_end(bytes, i) {
+                        Some(end) => (Turn::Value, end),
+                        None => (Turn::Stop(JsonFailure::Value), i),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn read_turn(bytes: &[u8], i: usize, expect: Expect) -> (step: (Turn, usize))
+    requires i <= bytes.len(),
+    ensures (step.0, step.1 as int) == grammar_turn(bytes@, i as int, expect),
+        i <= step.1 <= bytes.len(),
+        !(step.0 is Stop) ==> i < step.1,
+{
+    let b = peek(bytes, i);
+    match expect {
+        Expect::End => (Turn::Stop(JsonFailure::Extra), i),
+        Expect::After(object) => {
+            if b == closing(object) { (Turn::Close, i + 1) }
+            else if b == 44 { (Turn::Comma(object), i + 1) }
+            else { (Turn::Stop(JsonFailure::Comma), i) }
+        }
+        Expect::Colon => {
+            if b == 58 { (Turn::Colon, i + 1) } else { (Turn::Stop(JsonFailure::Colon), i) }
+        }
+        _ => {
+            if matches!(expect, Expect::Key) && b != 34 { return (Turn::Stop(JsonFailure::Key), i); }
+            if b == 123 || b == 91 {
+                let object = b == 123;
+                let first = skip_json_space(bytes, i + 1);
+                if peek(bytes, first) == closing(object) { (Turn::Value, first + 1) }
+                else { (Turn::Open(object), first) }
+            } else if b == 34 {
+                let (string, end) = json_string(bytes, i);
+                let turn = match string {
+                    StringToken::Closed => if matches!(expect, Expect::Key) { Turn::Key } else { Turn::Value },
+                    StringToken::Unterminated => Turn::Stop(JsonFailure::Unterminated),
+                    StringToken::Control => Turn::Stop(JsonFailure::Control),
+                    StringToken::Escape => Turn::Stop(JsonFailure::Escape),
+                    StringToken::UnicodeEscape => Turn::Stop(JsonFailure::UnicodeEscape),
+                };
+                (turn, end)
+            } else {
+                let width = literal_width(bytes, i);
+                if width > 0 { (Turn::Value, i + width) }
+                else {
+                    match scan_json_number(bytes, i) {
+                        Some(end) => (Turn::Value, end),
+                        None => (Turn::Stop(JsonFailure::Value), i),
+                    }
+                }
+            }
+        }
+    }
+}
+
+spec fn finished(parents: Seq<bool>) -> Expect {
+    if parents.len() == 0 { Expect::End } else { Expect::After(parents.last()) }
+}
+
+spec fn expect_member(object: bool) -> Expect { if object { Expect::Key } else { Expect::Value } }
+
+/// The diagnostic returned by the first failed transition from this container stack.
+spec fn document_error(bytes: Seq<u8>, cursor: int, expect: Expect, parents: Seq<bool>, first_value: bool)
+    -> (JsonFailure, int)
+    decreases bytes.len() - cursor,
+{
+    if cursor < 0 || cursor > bytes.len() || (expect == Expect::End && (first_value || cursor == bytes.len())) {
+        (JsonFailure::Rejected, cursor)
+    } else {
+        let (turn, offset) = grammar_turn(bytes, whitespace_end(bytes, cursor), expect);
+        if turn is Stop { (turn->Stop_0, offset) }
+        else if offset <= cursor || offset > bytes.len() { (JsonFailure::Rejected, cursor) }
+        else {
+            match turn {
+                Turn::Value => document_error(bytes, offset, finished(parents), parents, first_value),
+                Turn::Key => document_error(bytes, offset, Expect::Colon, parents, first_value),
+                Turn::Colon => document_error(bytes, offset, Expect::Value, parents, first_value),
+                Turn::Comma(object) => document_error(bytes, offset, expect_member(object), parents, first_value),
+                Turn::Open(object) => document_error(bytes, offset, expect_member(object), parents.push(object), first_value),
+                Turn::Close => {
+                    let outer = parents.drop_last();
+                    document_error(bytes, offset, finished(outer), outer, first_value)
+                }
+                Turn::Stop(reason) => (reason, offset),
+            }
+        }
+    }
+}
+
+/// Run the grammar iteratively so deeply nested malformed reports use a bounded call stack.
+fn scan_json(bytes: &[u8], start: usize, first_value: bool) -> (result: (JsonFailure, usize))
+    requires start <= bytes.len(),
+    ensures start <= result.1 <= bytes.len(),
+        result.0 == JsonFailure::Rejected ==> start < result.1,
+        (result.0, result.1 as int) == document_error(bytes@, start as int, Expect::Value, Seq::empty(), first_value),
+{
+    let mut cursor = start;
+    let mut expect = Expect::Value;
+    let mut parents: Vec<bool> = Vec::new();
+    loop
+        invariant start <= cursor <= bytes.len(),
+            expect == Expect::End ==> start < cursor,
+            expect is After ==> parents.len() > 0,
+            document_error(bytes@, start as int, Expect::Value, Seq::empty(), first_value)
+                == document_error(bytes@, cursor as int, expect, parents@, first_value),
+        decreases bytes.len() - cursor,
+    {
+        if matches!(expect, Expect::End) && (first_value || cursor == bytes.len()) {
+            return (JsonFailure::Rejected, cursor);
+        }
+        let i = skip_json_space(bytes, cursor);
+        let (turn, offset) = read_turn(bytes, i, expect);
+        assert((turn, offset as int) == grammar_turn(bytes@, whitespace_end(bytes@, cursor as int), expect));
+        match turn {
+            Turn::Stop(reason) => return (reason, offset),
+            Turn::Open(object) => {
+                parents.push(object);
+                expect = if object { Expect::Key } else { Expect::Value };
+            }
+            Turn::Comma(object) => { expect = if object { Expect::Key } else { Expect::Value }; }
+            Turn::Key => { expect = Expect::Colon; }
+            Turn::Colon => { expect = Expect::Value; }
+            Turn::Value | Turn::Close => {
+                if matches!(turn, Turn::Close) {
+                    assert(expect is After);
+                    parents.pop();
+                }
+                expect = if parents.len() == 0 { Expect::End } else { Expect::After(parents[parents.len()-1]) };
+            }
+        }
+        cursor = offset;
+    }
+}
+
+fn scan_document(bytes: &[u8]) -> (result: (JsonFailure, usize))
+    ensures result.1 <= bytes.len(),
+        (result.0, result.1 as int) == document_error(bytes@, 0, Expect::Value, Seq::empty(), false),
+{
+    scan_json(bytes, 0, false)
+}
+
+/// Consume one complete value and leave the containing object's delimiter untouched.
+fn value_end(bytes: &[u8], start: usize) -> (end: Option<usize>)
+    requires start <= bytes.len(),
+    ensures end.is_some() ==> start < end.unwrap() <= bytes.len(),
+        end.is_some() == (document_error(bytes@, start as int, Expect::Value, Seq::empty(), true).0 == JsonFailure::Rejected),
+        end.is_some() ==> end.unwrap() as int == document_error(bytes@, start as int, Expect::Value, Seq::empty(), true).1,
+{
+    let (failure, end) = scan_json(bytes, start, true);
+    if matches!(failure, JsonFailure::Rejected) { Some(end) } else { None }
+}
+
+spec fn hex_character(n: int) -> u8 { if n < 10 { (48 + n) as u8 } else { (87 + n) as u8 } }
+
+fn hex_character_byte(n: u32) -> (b: u8)
+    requires n < 16,
+    ensures b == hex_character(n as int),
+{
+    if n < 10 { (48 + n) as u8 } else { (87 + n) as u8 }
+}
+
+/// Python's ensure_ascii encoder writes four lower-case digits for each UTF-16 unit.
+spec fn escaped_unit(unit: int) -> Seq<u8> {
+    seq![92u8, 117u8, hex_character(unit / 4096), hex_character(unit / 256 % 16),
+        hex_character(unit / 16 % 16), hex_character(unit % 16)]
+}
+
+fn append_unit(bytes: &mut Vec<u8>, unit: u32)
+    requires unit <= 65535,
+    ensures bytes@ == old(bytes)@ + escaped_unit(unit as int),
+{
+    bytes.push(92);
+    bytes.push(117);
+    bytes.push(hex_character_byte(unit / 4096));
+    bytes.push(hex_character_byte(unit / 256 % 16));
+    bytes.push(hex_character_byte(unit / 16 % 16));
+    bytes.push(hex_character_byte(unit % 16));
+    assert(bytes@ =~= old(bytes)@ + escaped_unit(unit as int));
+}
+
+spec fn escaped_character(c: char) -> Seq<u8> {
+    let n = c as int;
+    if n < 127 { seq![n as u8] }
+    else if n <= 65535 { escaped_unit(n) }
+    else {
+        let rest = n - 65536;
+        escaped_unit(55296 + rest / 1024) + escaped_unit(56320 + rest % 1024)
+    }
+}
+
+fn append_character(bytes: &mut Vec<u8>, c: char)
+    ensures bytes@ == old(bytes)@ + escaped_character(c),
+{
+    let n = c as u32;
+    if n < 127 { bytes.push(n as u8); }
+    else if n <= 65535 { append_unit(bytes, n); }
+    else {
+        let rest = n - 65536;
+        append_unit(bytes, 55296 + rest / 1024);
+        append_unit(bytes, 56320 + rest % 1024);
+    }
+    assert(bytes@ =~= old(bytes)@ + escaped_character(c));
+}
+
+spec fn wire_prefix(chars: Seq<char>, count: int) -> Seq<u8>
+    decreases count,
+{
+    if count <= 0 { Seq::empty() }
+    else { wire_prefix(chars, count - 1) + escaped_character(chars[count - 1]) }
+}
+
+/// The formatter has already escaped quotes and JSON control characters. Encode
+/// the remaining Unicode scalars into the ASCII transport used on runner stdin.
+fn python_wire_bytes(text: &str) -> (bytes: Vec<u8>)
+    ensures bytes@ == wire_prefix(text@, text@.len() as int),
+{
+    let mut bytes = Vec::new();
+    let mut chars = text.chars();
+    loop
+        invariant chars@.1 == text@, 0 <= chars@.0 <= text@.len(),
+            bytes@ == wire_prefix(text@, chars@.0),
+        decreases text@.len() - chars@.0,
+    {
+        let ghost count = chars@.0;
+        match chars.next() {
+            None => return bytes,
+            Some(c) => {
+                append_character(&mut bytes, c);
+                assert(wire_prefix(text@, count + 1) == wire_prefix(text@, count) + escaped_character(c));
+            }
+        }
+    }
 }
 
 /// Positions in the original command are Unicode character offsets and one-based line/column.
@@ -355,6 +872,154 @@ mod native {
         }
     }
 
+    /// The report reader only interprets these configuration fields. Keep the
+    /// selected member's source range, so unused Python JSON values never have
+    /// to fit in serde_json::Value.
+    #[derive(Clone, Copy)]
+    enum ConfigShape {
+        Host,
+        Canonical,
+        Policy,
+        Limits,
+        Registries,
+        Leaf,
+    }
+
+    impl ConfigShape {
+        fn member(self, key: &str) -> Option<Self> {
+            use ConfigShape::*;
+            match (self, key) {
+                (Host, "schema" | "schema_version") => Some(Leaf),
+                (Host, "canonical_check") => Some(Canonical),
+                (Host, "policy") => Some(Policy),
+                (Host, "registries") => Some(Registries),
+                (Canonical, "profile") | (Limits, "report_bytes") | (Registries, "judges") => {
+                    Some(Leaf)
+                }
+                (Policy, "collection_limits") => Some(Limits),
+                _ => None,
+            }
+        }
+    }
+
+    fn projected_config(bytes: &[u8], shape: ConfigShape) -> Option<Value> {
+        if let Ok(value) = serde_json::from_slice(bytes) {
+            return Some(value);
+        }
+        if bytes.first() != Some(&b'{') || matches!(shape, ConfigShape::Leaf) {
+            return None;
+        }
+        let mut retained = std::collections::BTreeMap::new();
+        let mut cursor = skip_json_space(bytes, 1);
+        while bytes.get(cursor) != Some(&b'}') {
+            if bytes.get(cursor) != Some(&b'"') {
+                return None;
+            }
+            let (token, key_end) = json_string(bytes, cursor);
+            if !matches!(token, StringToken::Closed) {
+                return None;
+            }
+            let key = serde_json::from_slice::<String>(&bytes[cursor..key_end]).ok();
+            let colon = skip_json_space(bytes, key_end);
+            if bytes.get(colon) != Some(&b':') {
+                return None;
+            }
+            let start = skip_json_space(bytes, colon + 1);
+            let end = value_end(bytes, start)?;
+            if let Some((key, child)) =
+                key.and_then(|key| shape.member(&key).map(|child| (key, child)))
+            {
+                retained.insert(key, (child, &bytes[start..end]));
+            }
+            cursor = skip_json_space(bytes, end);
+            match bytes.get(cursor)? {
+                b'}' => break,
+                b',' => cursor = skip_json_space(bytes, cursor + 1),
+                _ => return None,
+            }
+        }
+        let mut result = serde_json::Map::new();
+        for (key, (child, source)) in retained {
+            result.insert(key, projected_config(source, child)?);
+        }
+        Some(Value::Object(result))
+    }
+
+    fn legacy_host_json(bytes: &[u8], mut error: ReportError) -> Result<Value, ReportError> {
+        if std::str::from_utf8(bytes).is_err() {
+            return Err(error);
+        }
+        let start = skip_json_space(bytes, 0);
+        let Some(end) = bytes.iter().rposition(|b| !matches!(*b, 9 | 10 | 13 | 32)) else {
+            return Err(error);
+        };
+        let doc = &bytes[start..=end];
+        if !matches!(scan_document(doc).0, JsonFailure::Rejected) {
+            return Err(error);
+        }
+        if doc[0] == b'{' {
+            return projected_config(doc, ConfigShape::Host).ok_or(error);
+        }
+        // The first operation on the decoded root is subscripting with
+        // "canonical_check". Its diagnostic needs the scalar kind, never its magnitude.
+        let message = match doc[0] {
+            b'[' => "list indices must be integers or slices, not str",
+            b'"' => "string indices must be integers",
+            b'n' => "'NoneType' object is not subscriptable",
+            b't' | b'f' => "'bool' object is not subscriptable",
+            b'N' | b'I' => "'float' object is not subscriptable",
+            _ if doc == b"-Infinity" || doc.iter().any(|b| matches!(*b, b'.' | b'e' | b'E')) => {
+                "'float' object is not subscriptable"
+            }
+            _ => "'int' object is not subscriptable",
+        };
+        error.python = format!("TypeError: {message}");
+        error.site = ReportSite::ProfileKey(false);
+        Err(error)
+    }
+
+    fn config_text(bytes: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+        use std::borrow::Cow;
+        let (encoding, prefix) = config_encoding(bytes);
+        let source = &bytes[prefix..];
+        let text: String = match encoding {
+            JsonEncoding::Utf8 => return Some(Cow::Borrowed(source)),
+            JsonEncoding::Utf16Le | JsonEncoding::Utf16Be => {
+                let units = source.chunks_exact(2);
+                if !units.remainder().is_empty() {
+                    return None;
+                }
+                let decoded = units.map(|unit| {
+                    let word = [unit[0], unit[1]];
+                    if matches!(encoding, JsonEncoding::Utf16Le) {
+                        u16::from_le_bytes(word)
+                    } else {
+                        u16::from_be_bytes(word)
+                    }
+                });
+                char::decode_utf16(decoded).collect::<Result<_, _>>().ok()?
+            }
+            JsonEncoding::Utf32Le | JsonEncoding::Utf32Be => {
+                let units = source.chunks_exact(4);
+                if !units.remainder().is_empty() {
+                    return None;
+                }
+                units
+                    .map(|unit| {
+                        let word = [unit[0], unit[1], unit[2], unit[3]];
+                        let value = if matches!(encoding, JsonEncoding::Utf32Le) {
+                            u32::from_le_bytes(word)
+                        } else {
+                            u32::from_be_bytes(word)
+                        };
+                        char::from_u32(value)
+                    })
+                    .collect::<Option<_>>()?
+            }
+        };
+        Some(Cow::Owned(text.into_bytes()))
+    }
+
     fn read_json(root: &Path, path: &Path) -> Result<Value, ReportError> {
         let relative = path.strip_prefix(root).unwrap_or(path);
         let bytes = fs::read(path).map_err(|error| {
@@ -365,28 +1030,17 @@ mod native {
                 ..ReportError::file(relative, error)
             }
         })?;
-        // Python's config reader recognizes the non-finite scalar extensions.
-        // A root scalar cannot supply the canonical_check mapping.
-        let parsed = parse_json(&bytes).map_err(|e| {
-            let modern = trailing_comma_diagnostic(&bytes, &e.python);
+        let decoded = config_text(&bytes);
+        let bytes = decoded.as_deref().unwrap_or(&bytes);
+        let parsed = parse_json_contents(bytes).map_err(|e| {
+            let modern = trailing_comma_diagnostic(bytes, &e.python);
             e.at(ReportSite::ConfigJson(
                 relative == Path::new(HOST_CONFIG),
                 modern,
             ))
         });
         if relative == Path::new(HOST_CONFIG) {
-            if let Err(mut error) = parsed {
-                if std::str::from_utf8(&bytes).ok().is_some_and(|raw| {
-                    matches!(
-                        raw.trim_matches([' ', '\n', '\t', '\r']),
-                        "NaN" | "Infinity" | "-Infinity"
-                    )
-                }) {
-                    error.python = "TypeError: 'float' object is not subscriptable".into();
-                    error.site = ReportSite::ProfileKey(false);
-                }
-                return Err(error);
-            }
+            return parsed.or_else(|error| legacy_host_json(bytes, error));
         }
         parsed
     }
@@ -598,7 +1252,10 @@ mod native {
     }
 
     fn parse_json(bytes: &[u8]) -> Result<Value, ReportError> {
-        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+        parse_json_contents(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes))
+    }
+
+    fn parse_json_contents(bytes: &[u8]) -> Result<Value, ReportError> {
         serde_json::from_slice(bytes).map_err(|error| {
             let python = match std::str::from_utf8(bytes) {
                 Ok(text) => json_diagnostic(text),
@@ -615,116 +1272,20 @@ mod native {
     // On a syntax failure serde_json reports a byte position after scanning the token.
     // The original command reports the character where the Python JSON token began.
     fn json_diagnostic(text: &str) -> String {
-        #[derive(Clone, Copy)]
-        enum Next {
-            Value,
-            Key,
-            Colon,
-            AfterValue(bool),
-            End,
-        }
-        let b = text.as_bytes();
-        let mut i = 0;
-        let mut parents = Vec::new();
-        let mut next = Next::Value;
-        let (reason, offset) = 'scan: loop {
-            i = skip_json_space(b, i);
-            let token = b.get(i).copied();
-            let start = i;
-            match next {
-                Next::End => break ("Extra data", i),
-                Next::AfterValue(object) => {
-                    if token == Some(if object { b'}' } else { b']' }) {
-                        parents.pop();
-                    } else if token == Some(b',') {
-                        i += 1;
-                        next = if object { Next::Key } else { Next::Value };
-                        continue;
-                    } else {
-                        break ("Expecting ',' delimiter", i);
-                    }
-                    i += 1;
-                }
-                Next::Colon => {
-                    if token != Some(b':') {
-                        break ("Expecting ':' delimiter", i);
-                    }
-                    i += 1;
-                    next = Next::Value;
-                    continue;
-                }
-                Next::Key if token != Some(b'"') => {
-                    break ("Expecting property name enclosed in double quotes", i);
-                }
-                Next::Value | Next::Key => match token {
-                    Some(b'{') | Some(b'[') => {
-                        let object = token == Some(b'{');
-                        i += 1;
-                        i = skip_json_space(b, i);
-                        if b.get(i) == Some(&(if object { b'}' } else { b']' })) {
-                            i += 1;
-                        } else {
-                            parents.push(object);
-                            next = if object { Next::Key } else { Next::Value };
-                            continue;
-                        }
-                    }
-                    Some(b'"') => {
-                        i += 1;
-                        loop {
-                            match b.get(i) {
-                                Some(b'"') => {
-                                    i += 1;
-                                    break;
-                                }
-                                Some(0..=31) => break 'scan ("Invalid control character at", i),
-                                Some(b'\\') => match json_escape(b, i) {
-                                    JsonEscape::Simple => i += 2,
-                                    JsonEscape::Unicode => i += 6,
-                                    JsonEscape::Invalid => break 'scan ("Invalid \\escape", i),
-                                    JsonEscape::InvalidUnicode => {
-                                        break 'scan ("Invalid \\uXXXX escape", i + 1);
-                                    }
-                                    JsonEscape::Truncated => {
-                                        break 'scan ("Unterminated string starting at", start);
-                                    }
-                                },
-                                Some(_) => i += 1,
-                                None => break 'scan ("Unterminated string starting at", start),
-                            }
-                        }
-                        if matches!(next, Next::Key) {
-                            next = Next::Colon;
-                            continue;
-                        }
-                    }
-                    _ => {
-                        if let Some(literal) =
-                            ["true", "false", "null", "NaN", "Infinity", "-Infinity"]
-                                .into_iter()
-                                .find(|v| text[i..].starts_with(v))
-                        {
-                            i += literal.len();
-                        } else {
-                            static NUMBER: std::sync::LazyLock<regex::Regex> =
-                                std::sync::LazyLock::new(|| {
-                                    regex::Regex::new(
-                                        r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?",
-                                    )
-                                    .unwrap()
-                                });
-                            let Some(number) = NUMBER.find(&text[i..]) else {
-                                break ("Expecting value", i);
-                            };
-                            i += number.end();
-                        }
-                    }
-                },
-            }
-            next = parents.last().copied().map_or(Next::End, Next::AfterValue);
-            if matches!(next, Next::End) && i == b.len() {
+        let (failure, offset) = scan_document(text.as_bytes());
+        let reason = match failure {
+            JsonFailure::Rejected => {
                 return "ValueError: the installed reader rejected this JSON document".into();
             }
+            JsonFailure::Extra => "Extra data",
+            JsonFailure::Comma => "Expecting ',' delimiter",
+            JsonFailure::Colon => "Expecting ':' delimiter",
+            JsonFailure::Key => "Expecting property name enclosed in double quotes",
+            JsonFailure::Value => "Expecting value",
+            JsonFailure::Unterminated => "Unterminated string starting at",
+            JsonFailure::Control => "Invalid control character at",
+            JsonFailure::Escape => "Invalid \\escape",
+            JsonFailure::UnicodeEscape => "Invalid \\uXXXX escape",
         };
         let (line, column, character) = diagnostic_position(&text.as_bytes()[..offset]);
         format!(
@@ -1253,7 +1814,6 @@ mod native {
     }
 
     fn python_request(input: &Value, original: Option<serde_yaml_ng::Value>) -> Vec<u8> {
-        use std::fmt::Write;
         let fields = ["operation", "path", "limit", "original"]
             .iter()
             .filter_map(|&key| {
@@ -1266,17 +1826,7 @@ mod native {
                 })
             })
             .collect::<Vec<_>>();
-        let mut escaped = String::new();
-        for c in format!("{{{}}}\n", fields.join(", ")).chars() {
-            if (c as u32) < 0x7f {
-                escaped.push(c);
-            } else {
-                for unit in c.encode_utf16(&mut [0; 2]) {
-                    write!(escaped, "\\u{unit:04x}").unwrap();
-                }
-            }
-        }
-        escaped.into_bytes()
+        python_wire_bytes(&format!("{{{}}}\n", fields.join(", ")))
     }
 
     fn retained_query(

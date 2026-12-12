@@ -2888,6 +2888,45 @@ fn publication_transport_checks_native_identity_and_cursor_boundaries() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn json_number_end_matches_the_original_diagnostic_pattern() {
+    use chrono_ci::landed_report::scan_json_number;
+    let previous =
+        regex::Regex::new(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?").unwrap();
+    let alphabet = b"019eE.+- ";
+    let mut samples = vec![String::new()];
+    for _ in 0..4 {
+        let mut longer = Vec::new();
+        for prefix in &samples {
+            for &byte in alphabet {
+                let mut input = prefix.clone();
+                input.push(char::from(byte));
+                longer.push(input);
+            }
+        }
+        for input in &longer {
+            let expected = previous.find(input).map(|m| m.end());
+            assert_eq!(scan_json_number(input.as_bytes(), 0), expected, "{input:?}");
+            let nested = format!("λ[{input}]");
+            let start = "λ[".len();
+            assert_eq!(
+                scan_json_number(nested.as_bytes(), start),
+                expected.map(|n| n + start),
+                "{nested:?}"
+            );
+        }
+        samples = longer;
+    }
+    for input in ["", "-10.123E-245", "1.0e+3x", "099", "-0.0E+", "３.５"] {
+        assert_eq!(
+            scan_json_number(input.as_bytes(), 0),
+            previous.find(input).map(|m| m.end()),
+            "{input:?}"
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn report_path_spelling_matches_the_deployed_unix_path_contract() {
     use chrono_ci::landed_report::canonical_state_path;
     use std::path::{Component, Path, PathBuf};
@@ -3211,7 +3250,136 @@ fn python_landing_command_reports_original_argument_file_and_document_errors() {
         python_command(root, &args),
         Err("json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)".into())
     );
+    let doc = r#"{"中🌱": 1}"#;
+    for little in [true, false] {
+        let utf16: Vec<_> = doc
+            .encode_utf16()
+            .flat_map(|unit| {
+                if little {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                }
+            })
+            .collect();
+        let utf32: Vec<_> = doc
+            .chars()
+            .flat_map(|c| {
+                if little {
+                    (c as u32).to_le_bytes()
+                } else {
+                    (c as u32).to_be_bytes()
+                }
+            })
+            .collect();
+        let utf16_bom = if little {
+            u16::to_le_bytes(0xfeff)
+        } else {
+            u16::to_be_bytes(0xfeff)
+        };
+        let utf32_bom = if little {
+            u32::to_le_bytes(0xfeff)
+        } else {
+            u32::to_be_bytes(0xfeff)
+        };
+        for (bom, body) in [
+            (utf16_bom.as_slice(), utf16.as_slice()),
+            (utf32_bom.as_slice(), utf32.as_slice()),
+        ] {
+            for prefix in [&[][..], bom] {
+                std::fs::write(root.join(host), [prefix, body].concat()).unwrap();
+                assert_eq!(
+                    python_command(root, &args),
+                    Err("KeyError: 'canonical_check'".into())
+                );
+            }
+        }
+    }
+    for (document, diagnostic) in [
+        (
+            format!("{}0{}", "[".repeat(130), "]".repeat(130)),
+            "TypeError: list indices must be integers or slices, not str",
+        ),
+        (
+            "9".repeat(401),
+            "TypeError: 'int' object is not subscriptable",
+        ),
+        (r#"{"x":NaN}"#.into(), "KeyError: 'canonical_check'"),
+        (r#"{"x":"\ud800"}"#.into(), "KeyError: 'canonical_check'"),
+        (
+            r#"{"x":{"canonical_check":[]},"y":[NaN]}"#.into(),
+            "KeyError: 'canonical_check'",
+        ),
+        (
+            r#"{"canonical_check":false,"x":"\ud800","canonical\u005fcheck":{"x":Infinity}}"#
+                .into(),
+            "KeyError: 'profile'",
+        ),
+    ] {
+        std::fs::write(root.join(host), document).unwrap();
+        assert_eq!(python_command(root, &args), Err(diagnostic.into()));
+    }
     for (invalid, diagnostic) in [
+        (
+            "[\"é\\q\"]",
+            "json.decoder.JSONDecodeError: Invalid \\escape: line 1 column 4 (char 3)",
+        ),
+        (
+            "[\"\\u0Zfa\"]",
+            "json.decoder.JSONDecodeError: Invalid \\uXXXX escape: line 1 column 4 (char 3)",
+        ),
+        (
+            "[ \"abc\\",
+            "json.decoder.JSONDecodeError: Unterminated string starting at: line 1 column 3 (char 2)",
+        ),
+        (
+            "[\"x\n\"]",
+            "json.decoder.JSONDecodeError: Invalid control character at: line 1 column 4 (char 3)",
+        ),
+        (
+            "[\"\\\"\",!]",
+            "json.decoder.JSONDecodeError: Expecting value: line 1 column 7 (char 6)",
+        ),
+        (
+            "[\"\\udDDD\",!]",
+            "json.decoder.JSONDecodeError: Expecting value: line 1 column 11 (char 10)",
+        ),
+        (
+            "[trueX]",
+            "json.decoder.JSONDecodeError: Expecting ',' delimiter: line 1 column 6 (char 5)",
+        ),
+        (
+            "[-Infinity!]",
+            "json.decoder.JSONDecodeError: Expecting ',' delimiter: line 1 column 11 (char 10)",
+        ),
+        (
+            "[nul]",
+            "json.decoder.JSONDecodeError: Expecting value: line 1 column 2 (char 1)",
+        ),
+        (
+            "[{\"a\":[{\"k\":null},false]},]",
+            "json.decoder.JSONDecodeError: Expecting value: line 1 column 27 (char 26)",
+        ),
+        (
+            "{\"a\" 1}",
+            "json.decoder.JSONDecodeError: Expecting ':' delimiter: line 1 column 6 (char 5)",
+        ),
+        (
+            "[[],{\"a\":{}},42 {}]",
+            "json.decoder.JSONDecodeError: Expecting ',' delimiter: line 1 column 17 (char 16)",
+        ),
+        (
+            "{\"a\":[1,2}",
+            "json.decoder.JSONDecodeError: Expecting ',' delimiter: line 1 column 10 (char 9)",
+        ),
+        (
+            " {} \n [] ",
+            "json.decoder.JSONDecodeError: Extra data: line 2 column 2 (char 6)",
+        ),
+        (
+            "[ { },[ ],\n {\"é\":1, x:0}]",
+            "json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 2 column 10 (char 20)",
+        ),
         ("null", "TypeError: 'NoneType' object is not subscriptable"),
         ("42", "TypeError: 'int' object is not subscriptable"),
         ("NaN", "TypeError: 'float' object is not subscriptable"),
