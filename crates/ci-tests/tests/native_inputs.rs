@@ -537,7 +537,7 @@ mod native {
                     assert_eq!(fs::read(path).unwrap(), b"unit pair");
                 }
                 "archive-attempt" => assert!(result.unwrap_err().contains("event or unit differs")),
-                "archive-profile" => {
+                "archive-profile" | "archive-platform" => {
                     assert!(result.unwrap_err().contains("effective profile differs"))
                 }
                 "archive-corrupt" => assert!(result.unwrap_err().contains("baseline blob differs")),
