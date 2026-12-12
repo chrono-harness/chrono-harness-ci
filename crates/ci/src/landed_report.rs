@@ -1748,6 +1748,7 @@ fn local_profile(version: Option<u64>) -> (full: bool)
 fn report_limit(setting: Option<Option<u64>>) -> (limit: Option<u64>)
     ensures match setting { None => limit == Some(67108864u64), Some(n) => limit == n },
 {
+    assert((64u64 << 20) == 67108864u64) by (bit_vector);
     match setting { None => Some(64u64 << 20), Some(n) => n }
 }
 
