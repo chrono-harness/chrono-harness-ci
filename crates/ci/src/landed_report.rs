@@ -1146,16 +1146,10 @@ mod native {
         }
     }
 
-    fn projected_config(bytes: &[u8], shape: ConfigShape) -> Option<Value> {
-        if let Ok(value) = serde_json::from_slice(bytes) {
-            return Some(value);
-        }
-        if matches!(shape, ConfigShape::Canonical) && bytes.first() != Some(&b'{') {
-            return Some(subscript_operand(bytes));
-        }
-        if bytes.first() != Some(&b'{') || matches!(shape, ConfigShape::Leaf) {
-            return None;
-        }
+    fn config_members(
+        bytes: &[u8],
+        shape: ConfigShape,
+    ) -> Option<std::collections::BTreeMap<String, (ConfigShape, &[u8])>> {
         let mut retained = std::collections::BTreeMap::new();
         let mut cursor = skip_json_space(bytes, 1);
         while bytes.get(cursor) != Some(&b'}') {
@@ -1185,6 +1179,20 @@ mod native {
                 _ => return None,
             }
         }
+        Some(retained)
+    }
+
+    fn projected_config(bytes: &[u8], shape: ConfigShape) -> Option<Value> {
+        if matches!(shape, ConfigShape::Canonical) && bytes.first() != Some(&b'{') {
+            return Some(subscript_operand(bytes));
+        }
+        if let Ok(value) = serde_json::from_slice(bytes) {
+            return Some(value);
+        }
+        if bytes.first() != Some(&b'{') || matches!(shape, ConfigShape::Leaf) {
+            return None;
+        }
+        let retained = config_members(bytes, shape)?;
         let mut result = serde_json::Map::new();
         for (key, (child, source)) in retained {
             result.insert(key, projected_config(source, child)?);
@@ -1317,7 +1325,23 @@ mod native {
             ))
         });
         if relative == Path::new(HOST_CONFIG) {
-            return parsed.or_else(|error| legacy_host_json(bytes, error, max_digits));
+            // A successfully decoded serde number can still represent a Python integer
+            // (a rounded large integer or negative zero). Only its token fixes its type.
+            return match parsed {
+                Ok(mut value) => {
+                    if value.is_f64() {
+                        return Ok(subscript_operand(bytes.trim_ascii()));
+                    }
+                    if let Some(operand) = value.get_mut("canonical_check").filter(|v| v.is_f64())
+                        && let Some(mut members) = config_members(bytes.trim_ascii(), ConfigShape::Host)
+                        && let Some((_, source)) = members.remove("canonical_check")
+                    {
+                        *operand = subscript_operand(source);
+                    }
+                    Ok(value)
+                }
+                Err(error) => legacy_host_json(bytes, error, max_digits),
+            };
         }
         parsed
     }
