@@ -1600,6 +1600,115 @@ impl PathOutput {
 #[derive(Clone, Copy)]
 enum RangeField { Base, Candidate, RequestId, JudgeExit, PublicationExit, Failure, Joined, Status }
 
+impl RangeField {
+    fn keys(self) -> (pair: (&'static str, &'static str))
+        ensures (pair.0@,pair.1@) == match self {
+            RangeField::Base => ("request"@, "base"@),
+            RangeField::Candidate => ("request"@, "candidate"@),
+            RangeField::RequestId => ("request"@, "request_id"@),
+            RangeField::JudgeExit => ("judge"@, "exit_code"@),
+            RangeField::PublicationExit => ("publication"@, "exit_code"@),
+            RangeField::Failure => ("judge"@, "failure"@),
+            RangeField::Joined => ("judge"@, "owned_work_joined"@),
+            RangeField::Status => (""@, "status"@),
+        },
+    {
+        use RangeField::*;
+        match self {
+            Base => ("request", "base"),
+            Candidate => ("request", "candidate"),
+            RequestId => ("request", "request_id"),
+            JudgeExit => ("judge", "exit_code"),
+            PublicationExit => ("publication", "exit_code"),
+            Failure => ("judge", "failure"),
+            Joined => ("judge", "owned_work_joined"),
+            Status => ("", "status"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Markers { Hidden, Carets, Calls }
+
+fn trace_markers(minor: u32, ranges: &str) -> (markers: Option<Markers>)
+    ensures markers == if ranges@ == "0"@ || minor == 9 || minor == 10 {
+        Some(Markers::Hidden)
+    } else if ranges@ == "1"@ && (minor == 11 || minor == 12) {
+        Some(Markers::Carets)
+    } else if ranges@ == "1"@ && (minor == 13 || minor == 14) {
+        Some(Markers::Calls)
+    } else { None },
+{
+    match (minor, ranges) {
+        (_, "0") | (9 | 10, _) => Some(Markers::Hidden),
+        (11 | 12, "1") => Some(Markers::Carets),
+        (13 | 14, "1") => Some(Markers::Calls),
+        _ => None,
+    }
+}
+
+// CPython 3.9 enters the script, landed_report, loads, decode and raw_decode
+// before the C scanner consumes the next container.
+fn scanner_depth(minor: u32, recursion: Option<usize>) -> (depth: Option<usize>)
+    ensures match recursion {
+        Some(n) if minor == 9 => depth == Some(if n < 6 {0usize} else {(n-6) as usize}),
+        _ => depth.is_none(),
+    },
+{
+    match recursion {
+        Some(n) if minor == 9 => Some(if n < 6 {0} else {n-6}),
+        _ => None,
+    }
+}
+
+fn trace_text(color: bool, code: &str, text: &str) -> (out: String)
+    ensures out@ == if color && text@.len() > 0 {
+        "\x1b["@ + code@ + "m"@ + text@ + "\x1b[0m"@
+    } else { text@ },
+{
+    if !color || text.is_empty() { return text.to_owned(); }
+    let mut out = "\x1b[".to_owned();
+    out.push_str(code);
+    out.push_str("m");
+    out.push_str(text);
+    out.push_str("\x1b[0m");
+    out
+}
+
+fn chained_diagnostic(cause: &str, publication: &str) -> (out: String)
+    ensures out@ == cause@ + "\n\nDuring handling of the above exception, another exception occurred:\n\n"@
+        + publication@,
+{
+    let mut out = cause.to_owned();
+    out.push_str("\n\nDuring handling of the above exception, another exception occurred:\n\n");
+    out.push_str(publication);
+    out
+}
+
+fn trace_header(out: &mut String, file: &str, line: &str, function: &str)
+    ensures final(out)@ == old(out)@ + "  File "@ + file@ + ", line "@ + line@
+        + ", in "@ + function@ + "\n"@,
+{
+    out.push_str("  File ");
+    out.push_str(file);
+    out.push_str(", line ");
+    out.push_str(line);
+    out.push_str(", in ");
+    out.push_str(function);
+    out.push_str("\n");
+}
+
+fn trace_source(out: &mut String, before: &str, prefix: &str, body: &str, after: &str)
+    ensures final(out)@ == old(out)@ + "    "@ + before@ + prefix@ + body@ + after@ + "\n"@,
+{
+    out.push_str("    ");
+    out.push_str(before);
+    out.push_str(prefix);
+    out.push_str(body);
+    out.push_str(after);
+    out.push_str("\n");
+}
+
 spec fn range_fields() -> Seq<RangeField> {
     use RangeField::*;
     seq![Base, Candidate, RequestId, JudgeExit, PublicationExit, Failure, Joined, Status]
@@ -1743,22 +1852,6 @@ mod native {
         Container,
         Value,
         ResponseId,
-    }
-
-    impl RangeField {
-        fn keys(self) -> (&'static str, &'static str) {
-            use RangeField::*;
-            match self {
-                Base => ("request", "base"),
-                Candidate => ("request", "candidate"),
-                RequestId => ("request", "request_id"),
-                JudgeExit => ("judge", "exit_code"),
-                PublicationExit => ("publication", "exit_code"),
-                Failure => ("judge", "failure"),
-                Joined => ("judge", "owned_work_joined"),
-                Status => ("", "status"),
-            }
-        }
     }
 
     enum ReportSite {
@@ -3096,10 +3189,7 @@ mod native {
                 };
                 Err(ReportError {
                     native: publication.native.clone(),
-                    python: format!(
-                        "{}\n\nDuring handling of the above exception, another exception occurred:\n\n{}",
-                        cause.python, publication.python
-                    ),
+                    python: chained_diagnostic(&cause.python, &publication.python),
                     site: ReportSite::During(Box::new(cause), Box::new(publication)),
                 })
             }
@@ -3143,13 +3233,6 @@ mod native {
         python_report(root, args, ConfigLimits::default()).map_err(|error| error.python)
     }
 
-    #[derive(Clone, Copy)]
-    enum Markers {
-        Hidden,
-        Carets,
-        Calls,
-    }
-
     struct Trace<'a> {
         script: &'a str,
         pathlib: &'a str,
@@ -3163,23 +3246,16 @@ mod native {
 
     impl Trace<'_> {
         fn styled(&self, code: &str, text: &str) -> String {
-            if self.color && !text.is_empty() {
-                format!("\x1b[{code}m{text}\x1b[0m")
-            } else {
-                text.to_owned()
-            }
+            trace_text(self.color, code, text)
         }
 
         fn header(&self, out: &mut String, filename: &str, line: usize, function: &str) {
-            use std::fmt::Write;
-            writeln!(
+            trace_header(
                 out,
-                "  File {}, line {}, in {}",
-                self.styled("35", &format!("\"{filename}\"")),
-                self.styled("35", &line.to_string()),
-                self.styled("35", function)
-            )
-            .unwrap();
+                &self.styled("35", &format!("\"{filename}\"")),
+                &self.styled("35", &line.to_string()),
+                &self.styled("35", function),
+            );
         }
 
         fn frame(
@@ -3191,7 +3267,6 @@ mod native {
             source: &str,
             expression: &str,
         ) {
-            use std::fmt::Write;
             self.header(out, filename, line, function);
             let Some(start) = frame_offset(
                 matches!(self.markers, Markers::Hidden),
@@ -3200,7 +3275,7 @@ mod native {
                 expression == source,
                 source.find(expression),
             ) else {
-                writeln!(out, "    {source}").unwrap();
+                trace_source(out, source, "", "", "");
                 return;
             };
             let prefix = traceback_marker_prefix(
@@ -3218,24 +3293,20 @@ mod native {
             expression: &str,
             prefix: usize,
         ) {
-            use std::fmt::Write;
-            writeln!(
+            trace_source(
                 out,
-                "    {}{}{}{}",
                 &source[..start],
-                self.styled("31", &expression[..prefix]),
-                self.styled("1;31", &expression[prefix..]),
-                &source[start + expression.len()..]
-            )
-            .unwrap();
-            writeln!(
+                &self.styled("31", &expression[..prefix]),
+                &self.styled("1;31", &expression[prefix..]),
+                &source[start + expression.len()..],
+            );
+            trace_source(
                 out,
-                "    {}{}{}",
-                " ".repeat(start),
-                self.styled("31", &"~".repeat(prefix)),
-                self.styled("1;31", &"^".repeat(expression.len() - prefix))
-            )
-            .unwrap();
+                &" ".repeat(start),
+                &self.styled("31", &"~".repeat(prefix)),
+                &self.styled("1;31", &"^".repeat(expression.len() - prefix)),
+                "",
+            );
         }
 
         fn script_start(&self, out: &mut String) {
@@ -3712,10 +3783,9 @@ mod native {
         fn failure(&self, error: &ReportError, arity: bool) -> String {
             use ReportSite::*;
             if let During(cause, publication) = &error.site {
-                return format!(
-                    "{}\n\nDuring handling of the above exception, another exception occurred:\n\n{}",
-                    self.failure(cause, false),
-                    self.failure(publication, false)
+                return chained_diagnostic(
+                    &self.failure(cause, false),
+                    &self.failure(publication, false),
                 );
             }
             let path_diagnostic;
@@ -4059,23 +4129,14 @@ mod native {
         if settings.next().is_some() {
             return Err("invalid Python diagnostic settings".into());
         }
-        // CPython 3.9 enters the original script, landed_report, loads, decode and
-        // raw_decode before its C scanner can consume the next container.
-        let max_depth = if minor == 9 {
-            recursion.map(|limit| limit.saturating_sub(6))
-        } else {
-            None
-        };
+        let max_depth = scanner_depth(minor, recursion);
         let limits = ConfigLimits {
             python_minor: minor,
             max_digits,
             max_depth,
         };
-        let markers = match (minor, ranges) {
-            (_, "0") | (9 | 10, _) => Markers::Hidden,
-            (11 | 12, "1") => Markers::Carets,
-            (13 | 14, "1") => Markers::Calls,
-            _ => return python_command(root, args),
+        let Some(markers) = trace_markers(minor, ranges) else {
+            return python_command(root, args);
         };
         let trace = Trace {
             minor,
