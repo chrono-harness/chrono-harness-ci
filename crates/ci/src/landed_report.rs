@@ -1514,37 +1514,81 @@ spec fn range_fields() -> Seq<RangeField> {
     seq![Base, Candidate, RequestId, JudgeExit, PublicationExit, Failure, Joined, Status]
 }
 
-fn ordered_range_verdict<E, F: Fn(RangeField) -> Result<bool, E>>(check: F) -> (result: Result<bool, E>)
-    requires forall|field: RangeField| check.requires((field,)),
-    ensures
-        if result == Ok(true) {
-            forall|i: int| 0 <= i < 8 ==> check.ensures((#[trigger] range_fields()[i],), Ok(true))
-        } else {
-            exists|i: int| 0 <= i < 8
-                && check.ensures((#[trigger] range_fields()[i],), result)
-                && forall|j: int| 0 <= j < i ==> check.ensures((#[trigger] range_fields()[j],), Ok(true))
-        },
+#[verifier::prophetic]
+spec fn first_verdict<A, E, F: Fn(A) -> Result<bool, E>>(
+    fields: Seq<A>, check: F, result: Result<bool, E>,
+) -> bool {
+    if result == Ok(true) {
+        forall|i: int| 0 <= i < fields.len() ==> check.ensures((#[trigger] fields[i],), Ok(true))
+    } else {
+        exists|i: int| 0 <= i < fields.len()
+            && check.ensures((#[trigger] fields[i],), result)
+            && forall|j: int| 0 <= j < i ==> check.ensures((#[trigger] fields[j],), Ok(true))
+    }
+}
+
+fn ordered_fields<A: Copy, E, F: Fn(A) -> Result<bool, E>>(fields: &[A], check: F)
+    -> (result: Result<bool, E>)
+    requires forall|field: A| check.requires((field,)),
+    ensures first_verdict(fields@, check, result),
 {
-    use RangeField::*;
-    let fields = [Base, Candidate, RequestId, JudgeExit, PublicationExit, Failure, Joined, Status];
-    assert(fields@ =~= range_fields());
     let mut i = 0;
     while i < fields.len()
-        invariant i <= 8, fields@ == range_fields(),
-            forall|field: RangeField| check.requires((field,)),
-            forall|j: int| 0 <= j < i ==> check.ensures((#[trigger] range_fields()[j],), Ok(true)),
-        decreases 8 - i,
+        invariant i <= fields.len(),
+            forall|field: A| check.requires((field,)),
+            forall|j: int| 0 <= j < i ==> check.ensures((#[trigger] fields@[j],), Ok(true)),
+        decreases fields.len() - i,
     {
         let outcome = check(fields[i]);
         match outcome {
             Ok(true) => i += 1,
             _ => {
-                assert(check.ensures((range_fields()[i as int],), outcome));
+                assert(check.ensures((fields@[i as int],), outcome));
                 return outcome;
             }
         }
     }
     Ok(true)
+}
+
+fn ordered_range_verdict<E, F: Fn(RangeField) -> Result<bool, E>>(check: F) -> (result: Result<bool, E>)
+    requires forall|field: RangeField| check.requires((field,)),
+    ensures first_verdict(range_fields(), check, result),
+{
+    use RangeField::*;
+    let fields = [Base, Candidate, RequestId, JudgeExit, PublicationExit, Failure, Joined, Status];
+    assert(fields@ =~= range_fields());
+    ordered_fields(&fields, check)
+}
+
+#[derive(Clone, Copy)]
+enum PublicationField { Schema, Source, NoInlineResponse, Slot }
+
+fn retained_publication<E, F: Fn(PublicationField) -> Result<bool, E>>(check: F)
+    -> (result: Result<bool, E>)
+    requires forall|field: PublicationField| check.requires((field,)),
+    ensures first_verdict(seq![PublicationField::Schema, PublicationField::Source,
+        PublicationField::NoInlineResponse, PublicationField::Slot], check, result),
+{
+    use PublicationField::*;
+    let fields = [Schema, Source, NoInlineResponse, Slot];
+    assert(fields@ =~= seq![Schema, Source, NoInlineResponse, Slot]);
+    ordered_fields(&fields, check)
+}
+
+fn stream_complete<E, F: FnOnce() -> Result<bool, E>>(complete: bool, digest_matches: F)
+    -> (result: Result<bool, E>)
+    requires complete ==> digest_matches.requires(()),
+    ensures if complete { digest_matches.ensures((), result) } else { result == Ok(false) },
+{
+    if complete { digest_matches() } else { Ok(false) }
+}
+
+fn references_only(stdout: bool, stderr: bool, stdout_bytes: bool, stderr_bytes: bool)
+    -> (accepted: bool)
+    ensures accepted == !(stdout || stderr || stdout_bytes || stderr_bytes),
+{
+    !stdout && !stderr && !stdout_bytes && !stderr_bytes
 }
 
 pub fn confirms_range(base: bool, candidate: bool, request: bool, judge: bool,
@@ -2326,11 +2370,16 @@ mod native {
             )?,
         )
         .map_err(|e| e.at(stage(ReportJson)))?;
-        if field(&report, "schema")? != "chrono-check-report/v2"
-            || field(&report, "retained_report")? != &json!(source)
-            || report.get("response").is_some()
-            || field(field(&report, "publication")?, "slot")? != &json!(slot)
-        {
+        let published = retained_publication(|kind| -> Result<bool, ReportError> {
+            use PublicationField::*;
+            Ok(match kind {
+                Schema => field(&report, "schema")? == "chrono-check-report/v2",
+                Source => field(&report, "retained_report")? == &json!(source),
+                NoInlineResponse => report.get("response").is_none(),
+                Slot => field(field(&report, "publication")?, "slot")? == &json!(slot),
+            })
+        })?;
+        if !published {
             return Err(
                 ReportError::from("unexpected retained check publication").at(stage(Publication))
             );
@@ -2352,10 +2401,12 @@ mod native {
             }
         }
         let judge = field(&report, "judge")?;
-        if ["stdout", "stderr", "stdout_bytes", "stderr_bytes"]
-            .iter()
-            .any(|key| judge.get(key).is_some())
-        {
+        if !references_only(
+            judge.get("stdout").is_some(),
+            judge.get("stderr").is_some(),
+            judge.get("stdout_bytes").is_some(),
+            judge.get("stderr_bytes").is_some(),
+        ) {
             return Err(ReportError::from(
                 "retained process contains a second stream representation",
             )
@@ -2363,9 +2414,10 @@ mod native {
         }
         let mut stream = |name: &str, operation: &str| {
             let reference = field(judge, &format!("{name}_original"))?;
-            if field(judge, &format!("{name}_complete"))? != true
-                || field(reference, "sha256")? != field(judge, &format!("{name}_sha256"))?
-            {
+            let complete = field(judge, &format!("{name}_complete"))? == true;
+            if !stream_complete(complete, || -> Result<bool, ReportError> {
+                Ok(field(reference, "sha256")? == field(judge, &format!("{name}_sha256"))?)
+            })? {
                 return Err(
                     ReportError::from(format!("incomplete or mismatched judge {name}"))
                         .at(stage(Incomplete)),

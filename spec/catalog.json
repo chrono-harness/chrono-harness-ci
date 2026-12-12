@@ -20,11 +20,18 @@
       "title": "收集原字节报告及不可变引用",
       "behavior": "CI 通过 check --collect 取得与固定 run、attempt 和单元匹配的上传内容。下载后保留报告原字节；采用 retained-reference/v2 的宿主在发布时引用原件并保留失败的 native 与 transport 证据。",
       "acceptance": [
-        "下载的原报告与生产者发布时的字节一致，旧内联报告可直接读取。",
+        "下载的单元报告与生产者发布的原报告字节一致。",
+        "旧内联报告可直接读取。",
         "汇总按 detector 和每个单元分别保管已取得的原件。各自满足宿主单项容量上限时可以合并验收；单项超额或下载失败时，报告指出原错并引用已经创建的各项原件。",
         "引用目标不可取得或传输失败时，可从返回结果区分缺少原件和传输失败并找到现有原始回执。"
       ],
-      "requires": []
+      "requires": [],
+      "details": "在同一仓库、候选和运行内，核对最新作业终态，再按单元和原生产尝试定位上传的 check.json。用汇总包 gather.json 中的 manifest_sha256 核对 manifest.json，再按 reports 中的路径和 SHA-256 比对下载副本与原单元报告。摘要不符时拒绝副本。历史原件已不可读时，字节一致性无法重新核实。gathered-unjudged 仅表示收集完成，汇总判定另查汇总包顶层的 check.json。\nexample #814 核对运行 48983451344 第 1 次尝试中 harness 的同次收集。CI #75 记录了另一运行的跨尝试复用。两例均不覆盖旧内联读取或异常诊断。",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-example/actions/runs/48983451344/attempts/1",
+        "https://github.com/chrono-harness/chrono-harness-example/issues/814",
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/75#issuecomment-7240389595"
+      ]
     },
     {
       "id": "ci/batch-allowances",
