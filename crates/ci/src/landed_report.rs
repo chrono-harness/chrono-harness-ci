@@ -663,25 +663,75 @@ spec fn wire_prefix(chars: Seq<char>, count: int) -> Seq<u8>
 
 /// The formatter has already escaped quotes and JSON control characters. Encode
 /// the remaining Unicode scalars into the ASCII transport used on runner stdin.
-fn python_wire_bytes(text: &str) -> (bytes: Vec<u8>)
-    ensures bytes@ == wire_prefix(text@, text@.len() as int),
+fn append_wire_text(bytes: &mut Vec<u8>, text: &str)
+    ensures bytes@ == old(bytes)@ + wire_prefix(text@, text@.len() as int),
 {
-    let mut bytes = Vec::new();
     let mut chars = text.chars();
     loop
         invariant chars@.1 == text@, 0 <= chars@.0 <= text@.len(),
-            bytes@ == wire_prefix(text@, chars@.0),
+            bytes@ == old(bytes)@ + wire_prefix(text@, chars@.0),
         decreases text@.len() - chars@.0,
     {
         let ghost count = chars@.0;
         match chars.next() {
-            None => return bytes,
+            None => return,
             Some(c) => {
-                append_character(&mut bytes, c);
+                append_character(bytes, c);
                 assert(wire_prefix(text@, count + 1) == wire_prefix(text@, count) + escaped_character(c));
+                assert(bytes@ =~= old(bytes)@ + wire_prefix(text@, count + 1));
             }
         }
     }
+}
+
+spec fn wire_text(text: &str) -> Seq<u8> {
+    wire_prefix(text@, text@.len() as int)
+}
+
+spec fn request_field(prefix: Seq<u8>, key: &str, json: Option<&str>) -> Seq<u8> {
+    match json {
+        None => prefix,
+        Some(value) => prefix + (if prefix.len() == 1 { seq![] } else { seq![44u8, 32u8] })
+            + wire_text(key) + wire_text(value),
+    }
+}
+
+fn append_field(bytes: &mut Vec<u8>, key: &str, json: Option<&str>)
+    ensures bytes@ == request_field(old(bytes)@, key, json),
+{
+    if let Some(value) = json {
+        if bytes.len() != 1 {
+            bytes.push(44);
+            bytes.push(32);
+        }
+        append_wire_text(bytes, key);
+        append_wire_text(bytes, value);
+        assert(bytes@ =~= request_field(old(bytes)@, key, json));
+    }
+}
+
+/// Optional members follow the original runner protocol order. Each supplied
+/// value is already JSON text formatted with Python's comma and colon spacing.
+fn request_bytes(operation: Option<&str>, path: Option<&str>, limit: Option<&str>, original: Option<&str>)
+    -> (bytes: Vec<u8>)
+    ensures ({
+        let operation_fields = request_field(seq![123u8], "\"operation\": ", operation);
+        let path_fields = request_field(operation_fields, "\"path\": ", path);
+        let limit_fields = request_field(path_fields, "\"limit\": ", limit);
+        bytes@ == request_field(limit_fields, "\"original\": ", original) + seq![125u8, 10u8]
+    }),
+{
+    let mut bytes = Vec::new();
+    bytes.push(123);
+    append_field(&mut bytes, "\"operation\": ", operation);
+    append_field(&mut bytes, "\"path\": ", path);
+    append_field(&mut bytes, "\"limit\": ", limit);
+    append_field(&mut bytes, "\"original\": ", original);
+    let ghost fields = bytes@;
+    bytes.push(125);
+    bytes.push(10);
+    assert(bytes@ =~= fields + seq![125u8, 10u8]);
+    bytes
 }
 
 /// Positions in the original command are Unicode character offsets and one-based line/column.
@@ -1884,19 +1934,17 @@ mod native {
     }
 
     fn python_request(input: &Value, original: Option<serde_yaml_ng::Value>) -> Vec<u8> {
-        let fields = ["operation", "path", "limit", "original"]
-            .iter()
-            .filter_map(|&key| {
-                input.get(key).map(|value| {
-                    let json = match (key, original.as_ref()) {
-                        ("original", Some(reference)) => python_json(reference),
-                        _ => python_json(value),
-                    };
-                    format!("\"{key}\": {json}")
-                })
-            })
-            .collect::<Vec<_>>();
-        python_wire_bytes(&format!("{{{}}}\n", fields.join(", ")))
+        let field = |name: &str| input.get(name).map(python_json);
+        let original_json = input.get("original").map(|value| match original.as_ref() {
+            Some(reference) => python_json(reference),
+            None => python_json(value),
+        });
+        request_bytes(
+            field("operation").as_deref(),
+            field("path").as_deref(),
+            field("limit").as_deref(),
+            original_json.as_deref(),
+        )
     }
 
     fn retained_query(
