@@ -890,8 +890,13 @@
         }
       ],
       "verification": {
-        "role": "data",
-        "roots": []
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/ci-tests/tests/verified_download.rs",
+            "operation": "verify.ci-downloads-tests"
+          }
+        ]
       }
     },
     {
