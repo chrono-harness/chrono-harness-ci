@@ -693,6 +693,72 @@ fn append_character(bytes: &mut Vec<u8>, c: char)
     assert(bytes@ =~= old(bytes)@ + escaped_character(c));
 }
 
+spec fn short_escape(c: char) -> Option<u8> {
+    match c as u32 {
+        8 => Some(98), 9 => Some(116), 10 => Some(110), 12 => Some(102),
+        13 => Some(114), 34 => Some(34), 92 => Some(92), _ => None,
+    }
+}
+
+spec fn json_string_character(c: char) -> Seq<u8> {
+    match short_escape(c) {
+        Some(code) => seq![92u8, code],
+        None if (c as int) < 32 => escaped_unit(c as int),
+        None => escaped_character(c),
+    }
+}
+
+fn append_json_string_character(bytes: &mut Vec<u8>, c: char)
+    ensures bytes@ == old(bytes)@ + json_string_character(c),
+{
+    let short: Option<u8> = match c as u32 {
+        8 => Some(98), 9 => Some(116), 10 => Some(110), 12 => Some(102),
+        13 => Some(114), 34 => Some(34), 92 => Some(92), _ => None,
+    };
+    if let Some(code) = short {
+        bytes.push(92);
+        bytes.push(code);
+    } else if (c as u32) < 32 {
+        append_unit(bytes, c as u32);
+    } else {
+        append_character(bytes, c);
+    }
+    assert(bytes@ =~= old(bytes)@ + json_string_character(c));
+}
+
+spec fn json_string_prefix(chars: Seq<char>, count: int) -> Seq<u8>
+    decreases count,
+{
+    if count <= 0 { seq![34u8] }
+    else { json_string_prefix(chars, count - 1) + json_string_character(chars[count - 1]) }
+}
+
+fn quoted_json_string(text: &str) -> (bytes: Vec<u8>)
+    ensures bytes@ == json_string_prefix(text@, text@.len() as int) + seq![34u8],
+{
+    let mut bytes = Vec::new();
+    bytes.push(34);
+    let mut chars = text.chars();
+    loop
+        invariant chars@.1 == text@, 0 <= chars@.0 <= text@.len(),
+            bytes@ == json_string_prefix(text@, chars@.0),
+        decreases text@.len() - chars@.0,
+    {
+        let ghost count = chars@.0;
+        match chars.next() {
+            None => {
+                bytes.push(34);
+                assert(bytes@ =~= json_string_prefix(text@, count) + seq![34u8]);
+                return bytes;
+            }
+            Some(c) => {
+                append_json_string_character(&mut bytes, c);
+                assert(json_string_prefix(text@, count + 1) == json_string_prefix(text@, count) + json_string_character(c));
+            }
+        }
+    }
+}
+
 spec fn wire_prefix(chars: Seq<char>, count: int) -> Seq<u8>
     decreases count,
 {
@@ -2023,7 +2089,14 @@ mod native {
     }
 
     fn python_request(input: &Value, original: Option<serde_yaml_ng::Value>) -> Vec<u8> {
-        let field = |name: &str| input.get(name).map(python_json);
+        let field = |name: &str| {
+            input.get(name).map(|value| match value.as_str() {
+                Some(text) => {
+                    String::from_utf8(quoted_json_string(text)).expect("JSON-quoted ASCII")
+                }
+                None => python_json(value),
+            })
+        };
         let original_json = input.get("original").map(|value| match original.as_ref() {
             Some(reference) => python_json(reference),
             None => python_json(value),
