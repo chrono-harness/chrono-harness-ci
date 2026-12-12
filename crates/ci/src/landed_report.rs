@@ -1140,6 +1140,84 @@ pub fn charge_original(remaining: u64, size: u64) -> (left: Option<u64>)
     if size > remaining { None } else { Some(remaining - size) }
 }
 
+// Values are rendered recursively at the serde boundary. Keep the original
+// insertion order and use CPython's repr separators inside nested messages.
+spec fn joined_parts(values: Seq<String>, n: int) -> Seq<char>
+    decreases n,
+{
+    if n <= 0 || n > values.len() { Seq::empty() }
+    else if n == 1 { values[0]@ }
+    else { joined_parts(values, n-1) + ", "@ + values[n-1]@ }
+}
+
+fn repr_container(object: bool, values: &[String]) -> (out: String)
+    ensures out@ == (if object { "{"@ } else { "["@ }) + joined_parts(values@, values.len() as int)
+        + (if object { "}"@ } else { "]"@ }),
+{
+    let opening = if object { "{" } else { "[" };
+    let mut body = opening.to_owned();
+    let mut i = 0;
+    while i < values.len()
+        invariant i <= values.len(), body@ == opening@ + joined_parts(values@, i as int),
+        decreases values.len() - i,
+    {
+        if i > 0 { body.push_str(", "); }
+        body.push_str(values[i].as_str());
+        assert(body@ =~= opening@ + joined_parts(values@, i + 1)) by {
+            reveal_with_fuel(joined_parts, 2);
+        }
+        i += 1;
+    }
+    body.push_str(if object { "}" } else { "]" });
+    body
+}
+
+fn repr_member(mut key: String, value: &str) -> (member: String)
+    ensures member@ == key@ + ": "@ + value@,
+{
+    key.push_str(": ");
+    key.push_str(value);
+    key
+}
+
+fn unicode_version(minor: u32) -> (version: (usize, &'static str))
+    ensures version.0 < 5,
+        (version.0, version.1@) == match minor {
+            9 | 10 => (0usize, "13.0"@),
+            11 => (1usize, "14.0"@),
+            12 => (2usize, "15.0"@),
+            13 => (3usize, "15.1"@),
+            _ => (4usize, "16.0"@),
+        },
+{
+    match minor {
+        9 | 10 => (0, "13.0"),
+        11 => (1, "14.0"),
+        12 => (2, "15.0"),
+        13 => (3, "15.1"),
+        _ => (4, "16.0"),
+    }
+}
+
+fn decode_reason(truncated: bool, lead: u8) -> (message: &'static str)
+    ensures message@ == if truncated { "unexpected end of data"@ }
+        else if 194 <= lead <= 244 { "invalid continuation byte"@ }
+        else { "invalid start byte"@ },
+{
+    if truncated { "unexpected end of data" }
+    else if lead >= 0xc2 && lead <= 0xf4 { "invalid continuation byte" }
+    else { "invalid start byte" }
+}
+
+fn select_trailing_comma(token: char, value_error: bool, key_error: bool) -> (kind: Option<&'static str>)
+    ensures kind.is_some() == ((token == ']' && value_error) || (token == '}' && key_error)),
+        kind.is_some() ==> kind.unwrap()@ == (if token == ']' { "array"@ } else { "object"@ }),
+{
+    if token == ']' && value_error { Some("array") }
+    else if token == '}' && key_error { Some("object") }
+    else { None }
+}
+
 // The path is evidence even if metadata cannot be read. A failed runner
 // request still consumes the bytes already observed by stat.
 fn read_charged<P,V,E,S,B,R>(
@@ -2238,13 +2316,11 @@ mod native {
         let source =
             std::str::from_utf8(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes)).ok()?;
         let (end, token) = source.char_indices().nth(offset)?;
-        let kind = match token {
-            ']' if reason.starts_with("Expecting value:") => "array",
-            '}' if reason.starts_with("Expecting property name enclosed in double quotes:") => {
-                "object"
-            }
-            _ => return None,
-        };
+        let kind = select_trailing_comma(
+            token,
+            reason.starts_with("Expecting value:"),
+            reason.starts_with("Expecting property name enclosed in double quotes:"),
+        )?;
         let prefix = source[..end]
             .trim_end_matches([' ', '\n', '\r', '\t'])
             .strip_suffix(',')?;
@@ -2262,13 +2338,7 @@ mod native {
         }
         use std::sync::OnceLock;
         static PRINTABLE: [OnceLock<regex::Regex>; 5] = [const { OnceLock::new() }; 5];
-        let (slot, age) = match minor {
-            9 | 10 => (0, "13.0"),
-            11 => (1, "14.0"),
-            12 => (2, "15.0"),
-            13 => (3, "15.1"),
-            _ => (4, "16.0"),
-        };
+        let (slot, age) = unicode_version(minor);
         let class = PRINTABLE[slot].get_or_init(|| {
             regex::Regex::new(&format!(r"\A[[^\pC\pZ]&&\p{{age={age}}}]\z"))
                 .expect("registered Unicode age and general categories")
@@ -2287,25 +2357,21 @@ mod native {
             Value::Bool(true) => "True".into(),
             Value::Bool(false) => "False".into(),
             Value::Number(n) => n.to_string(),
-            Value::Array(values) => format!(
-                "[{}]",
-                values
+            Value::Array(values) => repr_container(
+                false,
+                &values
                     .iter()
                     .map(|v| python_repr(v, minor))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                    .collect::<Vec<_>>(),
             ),
-            Value::Object(values) => format!(
-                "{{{}}}",
-                values
+            Value::Object(values) => repr_container(
+                true,
+                &values
                     .iter()
-                    .map(|(key, val)| format!(
-                        "{}: {}",
-                        python_string(key, minor),
-                        python_repr(val, minor)
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                    .map(|(key, val)| {
+                        repr_member(python_string(key, minor), &python_repr(val, minor))
+                    })
+                    .collect::<Vec<_>>(),
             ),
         }
     }
@@ -2340,13 +2406,7 @@ mod native {
     fn invalid_utf8(bytes: &[u8], error: std::str::Utf8Error) -> String {
         let first = error.valid_up_to();
         let last = first + error.error_len().unwrap_or(bytes.len() - first) - 1;
-        let reason = if error.error_len().is_none() {
-            "unexpected end of data"
-        } else if (0xc2..=0xf4).contains(&bytes[first]) {
-            "invalid continuation byte"
-        } else {
-            "invalid start byte"
-        };
+        let reason = decode_reason(error.error_len().is_none(), bytes[first]);
         unicode_decode_error(bytes, "utf-8", first, last + 1, reason)
     }
 
