@@ -776,6 +776,131 @@ fn hex_character_byte(n: u32) -> (b: u8)
 }
 
 /// Python's ensure_ascii encoder writes four lower-case digits for each UTF-16 unit.
+spec fn repr_hex(value: int, width: nat) -> Seq<char>
+    decreases width,
+{
+    if width == 0 { Seq::empty() }
+    else { repr_hex(value / 16, (width - 1) as nat).push(hex_character(value % 16) as char) }
+}
+
+fn push_repr_hex(out: &mut String, value: u32, width: u8)
+    requires width <= 8,
+    ensures final(out)@ == old(out)@ + repr_hex(value as int, width as nat),
+    decreases width,
+{
+    if width > 0 {
+        push_repr_hex(out, value / 16, width - 1);
+        out.push(hex_character_byte(value % 16) as char);
+        assert(out@ =~= old(out)@ + repr_hex(value as int, width as nat));
+    }
+}
+
+spec fn repr_scalar(c: char, quote: char, printable: bool) -> Seq<char> {
+    match c {
+        '\n' => seq!['\\', 'n'],
+        '\r' => seq!['\\', 'r'],
+        '\t' => seq!['\\', 't'],
+        _ if c == '\\' || c == quote => seq!['\\', c],
+        _ if printable => seq![c],
+        _ if (c as int) < 256 => seq!['\\', 'x'] + repr_hex(c as int, 2),
+        _ if (c as int) < 65536 => seq!['\\', 'u'] + repr_hex(c as int, 4),
+        _ => seq!['\\', 'U'] + repr_hex(c as int, 8),
+    }
+}
+
+fn push_repr_scalar(out: &mut String, c: char, quote: char, printable: bool)
+    ensures final(out)@ == old(out)@ + repr_scalar(c, quote, printable),
+{
+    let short = match c {
+        '\n' => Some('n'), '\r' => Some('r'), '\t' => Some('t'),
+        _ if c == '\\' || c == quote => Some(c),
+        _ => None,
+    };
+    if let Some(code) = short {
+        out.push('\\');
+        out.push(code);
+    } else if printable {
+        out.push(c);
+    } else {
+        let n = c as u32;
+        let (code, width) = if n < 256 { ('x', 2u8) }
+            else if n < 65536 { ('u', 4u8) } else { ('U', 8u8) };
+        out.push('\\');
+        out.push(code);
+        push_repr_hex(out, n, width);
+    }
+    assert(out@ =~= old(out)@ + repr_scalar(c, quote, printable));
+}
+
+spec fn repr_delimiter(bytes: Seq<u8>) -> char {
+    if bytes.contains(39u8) && !bytes.contains(34u8) { '"' } else { '\'' }
+}
+
+spec fn repr_body(chars: Seq<char>, quote: char, observations: Seq<bool>, count: int) -> Seq<char>
+    decreases count,
+{
+    if count <= 0 { seq![quote] } else {
+        repr_body(chars, quote, observations.take(count - 1), count - 1)
+            + repr_scalar(chars[count - 1], quote, observations[count - 1])
+    }
+}
+
+/// The Unicode database classifies each scalar. Quoting, escaping and the
+/// order of the diagnostic characters are verified for every such observation.
+fn quoted_python_string<F: Fn(char) -> bool>(text: &str, printable: F) -> (out: String)
+    requires forall|c: char| printable.requires((c,)),
+    ensures exists|seen: Seq<bool>| {
+        &&& seen.len() == text@.len()
+        &&& forall|i: int| 0 <= i < seen.len() ==> printable.ensures((text@[i],), #[trigger] seen[i])
+        &&& out@ == (#[trigger] repr_body(text@, repr_delimiter(text.spec_bytes()), seen, text@.len() as int)).push(repr_delimiter(text.spec_bytes()))
+    },
+{
+    let bytes = text.as_bytes();
+    let quote = if bytes.contains(&39u8) && !bytes.contains(&34u8) { '"' } else { '\'' };
+    assert(quote == repr_delimiter(text.spec_bytes()));
+    let mut out = String::new();
+    out.push(quote);
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    let mut chars = text.chars();
+    let ghost mut seen = Seq::<bool>::empty();
+    loop
+        invariant
+            forall|c: char| printable.requires((c,)),
+            seen.len() <= text@.len(),
+            chars.remaining() == text@.skip(seen.len() as int),
+            forall|i: int| 0 <= i < seen.len() ==> printable.ensures((text@[i],), #[trigger] seen[i]),
+            out@ == repr_body(text@, quote, seen, seen.len() as int),
+            quote == repr_delimiter(text.spec_bytes()),
+        decreases text@.len() - seen.len(),
+    {
+        match chars.next() {
+            None => {
+                out.push(quote);
+                return out;
+            }
+            Some(c) => {
+                let yes = printable(c);
+                push_repr_scalar(&mut out, c, quote, yes);
+                proof {
+                    let count = seen.len() as int;
+                    assert(c == text@[count]);
+                    text@.lemma_seq_skip_skip(count);
+                    let next = seen.push(yes);
+                    assert(next.take(count) =~= seen);
+                    assert forall|i: int| 0 <= i < next.len() implies
+                        printable.ensures((text@[i],), #[trigger] next[i]) by {
+                        if i < count { assert(next[i] == seen[i]); }
+                    }
+                    assert(repr_body(text@, quote, next, count+1)
+                        == repr_body(text@, quote, seen, count) + repr_scalar(c, quote, yes));
+                    seen = next;
+                }
+            }
+        }
+    }
+}
+
 spec fn escaped_unit(unit: int) -> Seq<u8> {
     seq![92u8, 117u8, hex_character(unit / 4096), hex_character(unit / 256 % 16),
         hex_character(unit / 16 % 16), hex_character(unit % 16)]
@@ -1660,38 +1785,7 @@ mod native {
     }
 
     fn python_string(value: &str, minor: u32) -> String {
-        use std::fmt::Write;
-        let quote = if value.contains('\'') && !value.contains('"') {
-            '"'
-        } else {
-            '\''
-        };
-        let mut result = String::from(quote);
-        for c in value.chars() {
-            match c {
-                '\n' => result.push_str("\\n"),
-                '\r' => result.push_str("\\r"),
-                '\t' => result.push_str("\\t"),
-                '\\' => result.push_str("\\\\"),
-                c if c == quote => {
-                    result.push('\\');
-                    result.push(c);
-                }
-                c if !python_printable(c, minor) => {
-                    let n = c as u32;
-                    if n < 256 {
-                        write!(result, "\\x{n:02x}").unwrap();
-                    } else if n < 65536 {
-                        write!(result, "\\u{n:04x}").unwrap();
-                    } else {
-                        write!(result, "\\U{n:08x}").unwrap();
-                    }
-                }
-                c => result.push(c),
-            }
-        }
-        result.push(quote);
-        result
+        quoted_python_string(value, |c| python_printable(c, minor))
     }
 
     fn python_repr(value: &Value, minor: u32) -> String {
