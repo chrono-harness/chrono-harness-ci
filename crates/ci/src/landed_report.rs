@@ -2013,12 +2013,17 @@ mod native {
                 };
                 Err(ReportError {
                     native: "expected a JSON string".into(),
-                    python: format!("TypeError: expected str, bytes or os.PathLike object, not {name}"),
+                    python: format!(
+                        "TypeError: expected str, bytes or os.PathLike object, not {name}"
+                    ),
                     site: ReportSite::ProfilePath(name),
                 })
             }
         };
-        let settings = other.as_ref().ok().map(|value| value.as_ref().unwrap_or(&host));
+        let settings = other
+            .as_ref()
+            .ok()
+            .map(|value| value.as_ref().unwrap_or(&host));
         if let Some(settings) =
             settings.filter(|s| matches!(s["schema_version"].as_u64(), Some(3 | 4)))
         {
@@ -2874,7 +2879,9 @@ mod native {
             let path_diagnostic;
             let diagnostic = match &error.site {
                 ProfilePath(name) if self.minor >= 12 => {
-                    path_diagnostic = format!("TypeError: argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{name}'");
+                    path_diagnostic = format!(
+                        "TypeError: argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{name}'"
+                    );
                     &path_diagnostic
                 }
                 ConfigJson(_, Some(modern)) if self.minor >= 13 => modern,
@@ -3026,8 +3033,14 @@ mod native {
         fn invalid_profile_frames(&self, out: &mut String) -> Option<()> {
             use std::fmt::Write;
             let line = self.config_line + 5;
-            self.frame(out, self.script, line, "landed_report",
-                "settings = json.loads(Path(profile_path).read_bytes())", "Path(profile_path)");
+            self.frame(
+                out,
+                self.script,
+                line,
+                "landed_report",
+                "settings = json.loads(Path(profile_path).read_bytes())",
+                "Path(profile_path)",
+            );
             let source = fs::read_to_string(self.pathlib).ok()?;
             let lines: Vec<_> = source.lines().collect();
             let locate = |statement: &str| lines.iter().position(|s| s.trim() == statement);
@@ -3041,16 +3054,37 @@ mod native {
                 }
             } else {
                 if let Some(index) = locate("super().__init__(*args)") {
-                    self.frame(out, self.pathlib, index + 1, "__init__", lines[index].trim(), "");
+                    self.frame(
+                        out,
+                        self.pathlib,
+                        index + 1,
+                        "__init__",
+                        lines[index].trim(),
+                        "",
+                    );
                 }
                 let start = lines.windows(2).position(|pair| {
-                    pair[0].trim() == "raise TypeError(" && pair[1].contains("argument should be a str")
+                    pair[0].trim() == "raise TypeError("
+                        && pair[1].contains("argument should be a str")
                 })?;
-                self.frame(out, self.pathlib, start + 1, "__init__", lines[start].trim(), "");
+                self.frame(
+                    out,
+                    self.pathlib,
+                    start + 1,
+                    "__init__",
+                    lines[start].trim(),
+                    "",
+                );
                 if matches!(self.markers, Markers::Calls) {
-                    let end = lines[start + 1..].iter().position(|s| s.trim_end().ends_with(')'))? + start + 1;
+                    let end = lines[start + 1..]
+                        .iter()
+                        .position(|s| s.trim_end().ends_with(')'))?
+                        + start
+                        + 1;
                     let count = end - start - 1;
-                    if count > 0 { writeln!(out, "    ...<{count} lines>...").unwrap(); }
+                    if count > 0 {
+                        writeln!(out, "    ...<{count} lines>...").unwrap();
+                    }
                     let indent = lines[start].len() - lines[start].trim_start().len();
                     writeln!(out, "    {}", &lines[end][indent..]).unwrap();
                 }

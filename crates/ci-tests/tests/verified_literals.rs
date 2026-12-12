@@ -3105,23 +3105,41 @@ fn invalid_profile_is_sent_to_the_runner_before_its_slot_and_deferred_path_error
     let tmp = tempfile::tempdir().unwrap();
     fs::create_dir(tmp.path().join(".chrono-harness")).unwrap();
     let slot = ".chrono-harness/state/local/check.json";
-    for profile in [Value::Null, json!(false), json!(0), json!(0.5), json!([]), json!({})] {
+    for profile in [
+        Value::Null,
+        json!(false),
+        json!(0),
+        json!(0.5),
+        json!([]),
+        json!({}),
+    ] {
         fs::write(
             tmp.path().join(".chrono-harness/config.json"),
             json!({"canonical_check": {"profile": profile}}).to_string(),
-        ).unwrap();
+        )
+        .unwrap();
         for accepted in [false, true] {
             let mut paths = Vec::new();
             let mut calls = Vec::new();
-            let result = collect(tmp.path(), "base", "head", &mut paths, |request| {
-                calls.push(request);
-                if accepted {
-                    Ok(json!({"report_path": slot}))
-                } else {
-                    Err("runner rejected path".into())
-                }
-            }, |_| panic!("selected an external config"));
-            assert_eq!(calls, vec![json!({"operation": "scoped-check-profile", "path": profile})]);
+            let result = collect(
+                tmp.path(),
+                "base",
+                "head",
+                &mut paths,
+                |request| {
+                    calls.push(request);
+                    if accepted {
+                        Ok(json!({"report_path": slot}))
+                    } else {
+                        Err("runner rejected path".into())
+                    }
+                },
+                |_| panic!("selected an external config"),
+            );
+            assert_eq!(
+                calls,
+                vec![json!({"operation": "scoped-check-profile", "path": profile})]
+            );
             if accepted {
                 assert_eq!(result.unwrap_err(), "expected a JSON string");
                 assert_eq!(paths, vec![PathBuf::from(".chrono-harness/state/local")]);
