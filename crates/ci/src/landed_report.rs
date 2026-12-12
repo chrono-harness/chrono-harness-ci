@@ -709,7 +709,7 @@ spec fn json_string_character(c: char) -> Seq<u8> {
 }
 
 fn append_json_string_character(bytes: &mut Vec<u8>, c: char)
-    ensures bytes@ == old(bytes)@ + json_string_character(c),
+    ensures final(bytes)@ == old(bytes)@ + json_string_character(c),
 {
     let short: Option<u8> = match c as u32 {
         8 => Some(98), 9 => Some(116), 10 => Some(110), 12 => Some(102),
@@ -738,13 +738,15 @@ fn quoted_json_string(text: &str) -> (bytes: Vec<u8>)
 {
     let mut bytes = Vec::new();
     bytes.push(34);
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
     let mut chars = text.chars();
+    let ghost mut count = 0int;
     loop
-        invariant chars@.1 == text@, 0 <= chars@.0 <= text@.len(),
-            bytes@ == json_string_prefix(text@, chars@.0),
-        decreases text@.len() - chars@.0,
+        invariant chars.remaining() == text@.skip(count), 0 <= count <= text@.len(),
+            bytes@ == json_string_prefix(text@, count),
+        decreases text@.len() - count,
     {
-        let ghost count = chars@.0;
         match chars.next() {
             None => {
                 bytes.push(34);
@@ -754,6 +756,10 @@ fn quoted_json_string(text: &str) -> (bytes: Vec<u8>)
             Some(c) => {
                 append_json_string_character(&mut bytes, c);
                 assert(json_string_prefix(text@, count + 1) == json_string_prefix(text@, count) + json_string_character(c));
+                proof {
+                    text@.lemma_seq_skip_skip(count);
+                    count = count + 1;
+                }
             }
         }
     }
