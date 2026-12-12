@@ -131,8 +131,6 @@ mod active_publisher;
 #[cfg(not(verus_keep_ghost))]
 mod artifact_source;
 #[cfg(not(verus_keep_ghost))]
-pub mod run_trace;
-#[cfg(not(verus_keep_ghost))]
 pub mod cache;
 #[cfg(not(verus_keep_ghost))]
 mod cache_action;
@@ -163,6 +161,8 @@ mod preparation;
 pub mod release;
 #[cfg(not(verus_keep_ghost))]
 mod requirements;
+#[cfg(not(verus_keep_ghost))]
+pub mod run_trace;
 #[cfg(not(verus_keep_ghost))]
 mod runtime_session;
 #[cfg(not(verus_keep_ghost))]
