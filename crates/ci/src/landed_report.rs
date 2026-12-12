@@ -179,20 +179,20 @@ pub open spec fn simple_json_escape(b: u8) -> bool {
     b == 34 || b == 47 || b == 92 || b == 98 || b == 102 || b == 110 || b == 114 || b == 116
 }
 
+pub(super) open spec fn escape_kind(bytes: Seq<u8>, slash: int) -> JsonEscape {
+    if slash + 1 >= bytes.len() { JsonEscape::Truncated }
+    else if simple_json_escape(bytes[slash + 1]) { JsonEscape::Simple }
+    else if bytes[slash + 1] != 117 { JsonEscape::Invalid }
+    else if slash + 6 <= bytes.len()
+        && forall|j: int| slash + 2 <= j < slash + 6 ==> json_hex(#[trigger] bytes[j])
+    { JsonEscape::Unicode }
+    else { JsonEscape::InvalidUnicode }
+}
+
 /// Classify a backslash's suffix and the number of bytes the diagnostic scanner may consume.
 pub(super) fn json_escape(bytes: &[u8], slash: usize) -> (kind: JsonEscape)
     requires slash < bytes.len(), bytes@[slash as int] == 92,
-    ensures
-        (kind == JsonEscape::Truncated) == (slash as int + 1 == bytes.len()),
-        (kind == JsonEscape::Simple) == (slash as int + 1 < bytes.len()
-            && simple_json_escape(bytes@[slash as int + 1])),
-        (kind == JsonEscape::Unicode) == (slash as int + 6 <= bytes.len()
-            && bytes@[slash as int + 1] == 117
-            && forall|j: int| slash as int + 2 <= j < slash as int + 6 ==> json_hex(#[trigger] bytes@[j])),
-        (kind == JsonEscape::InvalidUnicode) == (slash as int + 1 < bytes.len()
-            && bytes@[slash as int + 1] == 117 && kind != JsonEscape::Unicode),
-        (kind == JsonEscape::Invalid) == (slash as int + 1 < bytes.len()
-            && bytes@[slash as int + 1] != 117 && !simple_json_escape(bytes@[slash as int + 1])),
+    ensures kind == escape_kind(bytes@, slash as int),
 {
     if slash + 1 == bytes.len() { return JsonEscape::Truncated; }
     let suffix = bytes[slash + 1];
@@ -217,6 +217,81 @@ pub(super) fn json_escape(bytes: &[u8], slash: usize) -> (kind: JsonEscape)
         i += 1;
     }
     JsonEscape::Unicode
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StringToken { Closed, Unterminated, Control, Escape, UnicodeEscape }
+
+/// Starting just inside a quoted value (or key), consume complete characters and escapes
+/// until a closing quote or the first malformed character.
+pub(super) open spec fn string_suffix(bytes: Seq<u8>, quote: int, i: int) -> (StringToken, int)
+    decreases bytes.len() - i,
+{
+    if i < 0 || i >= bytes.len() { (StringToken::Unterminated, quote) }
+    else if bytes[i] == 34 { (StringToken::Closed, i + 1) }
+    else if bytes[i] < 32 { (StringToken::Control, i) }
+    else if bytes[i] == 92 {
+        match escape_kind(bytes, i) {
+            JsonEscape::Simple => string_suffix(bytes, quote, i + 2),
+            JsonEscape::Unicode => string_suffix(bytes, quote, i + 6),
+            JsonEscape::Invalid => (StringToken::Escape, i),
+            JsonEscape::InvalidUnicode => (StringToken::UnicodeEscape, i + 1),
+            JsonEscape::Truncated => (StringToken::Unterminated, quote),
+        }
+    } else { string_suffix(bytes, quote, i + 1) }
+}
+
+pub(super) fn json_string(bytes: &[u8], quote: usize) -> (token: (StringToken, usize))
+    requires quote < bytes.len(), bytes@[quote as int] == 34,
+    ensures (token.0, token.1 as int) == string_suffix(bytes@, quote as int, quote as int + 1),
+        quote <= token.1 <= bytes.len(),
+        token.0 == StringToken::Closed ==> quote < token.1,
+{
+    let mut i = quote + 1;
+    while i < bytes.len()
+        invariant quote < i <= bytes.len(),
+            string_suffix(bytes@, quote as int, quote as int + 1) == string_suffix(bytes@, quote as int, i as int),
+        decreases bytes.len() - i,
+    {
+        let byte = bytes[i];
+        if byte == 34 { return (StringToken::Closed, i + 1); }
+        if byte < 32 { return (StringToken::Control, i); }
+        if byte == 92 {
+            match json_escape(bytes, i) {
+                JsonEscape::Truncated => return (StringToken::Unterminated, quote),
+                JsonEscape::Invalid => return (StringToken::Escape, i),
+                JsonEscape::InvalidUnicode => return (StringToken::UnicodeEscape, i + 1),
+                JsonEscape::Simple => { i += 2; }
+                JsonEscape::Unicode => { i += 6; }
+            }
+        } else { i += 1; }
+    }
+    (StringToken::Unterminated, quote)
+}
+
+pub open spec fn json_literal_width(bytes: Seq<u8>, start: int) -> nat {
+    if path_part(bytes, start, "true".spec_bytes()) { "true".spec_bytes().len() }
+    else if path_part(bytes, start, "false".spec_bytes()) { "false".spec_bytes().len() }
+    else if path_part(bytes, start, "null".spec_bytes()) { "null".spec_bytes().len() }
+    else if path_part(bytes, start, "NaN".spec_bytes()) { "NaN".spec_bytes().len() }
+    else if path_part(bytes, start, "Infinity".spec_bytes()) { "Infinity".spec_bytes().len() }
+    else if path_part(bytes, start, "-Infinity".spec_bytes()) { "-Infinity".spec_bytes().len() }
+    else { 0 }
+}
+
+/// Python accepts the three non-finite constants in addition to the standard literals.
+pub(super) fn literal_width(bytes: &[u8], start: usize) -> (width: usize)
+    requires start <= bytes.len(),
+    ensures width == json_literal_width(bytes@, start as int), start as int + width <= bytes.len(),
+{
+    proof { reveal(path_part); }
+    if has_part(bytes, start, "true".as_bytes()) { "true".len() }
+    else if has_part(bytes, start, "false".as_bytes()) { "false".len() }
+    else if has_part(bytes, start, "null".as_bytes()) { "null".len() }
+    else if has_part(bytes, start, "NaN".as_bytes()) { "NaN".len() }
+    else if has_part(bytes, start, "Infinity".as_bytes()) { "Infinity".len() }
+    else if has_part(bytes, start, "-Infinity".as_bytes()) { "-Infinity".len() }
+    else { 0 }
 }
 
 /// Positions in the original command are Unicode character offsets and one-based line/column.
@@ -717,10 +792,9 @@ mod native {
         let mut i = 0;
         let mut parents = Vec::new();
         let mut next = Next::Value;
-        let (reason, offset) = 'scan: loop {
+        let (reason, offset) = loop {
             i = skip_json_space(b, i);
             let token = b.get(i).copied();
-            let start = i;
             match next {
                 Next::End => break ("Extra data", i),
                 Next::AfterValue(object) => {
@@ -760,28 +834,15 @@ mod native {
                         }
                     }
                     Some(b'"') => {
-                        i += 1;
-                        loop {
-                            match b.get(i) {
-                                Some(b'"') => {
-                                    i += 1;
-                                    break;
-                                }
-                                Some(0..=31) => break 'scan ("Invalid control character at", i),
-                                Some(b'\\') => match json_escape(b, i) {
-                                    JsonEscape::Simple => i += 2,
-                                    JsonEscape::Unicode => i += 6,
-                                    JsonEscape::Invalid => break 'scan ("Invalid \\escape", i),
-                                    JsonEscape::InvalidUnicode => {
-                                        break 'scan ("Invalid \\uXXXX escape", i + 1);
-                                    }
-                                    JsonEscape::Truncated => {
-                                        break 'scan ("Unterminated string starting at", start);
-                                    }
-                                },
-                                Some(_) => i += 1,
-                                None => break 'scan ("Unterminated string starting at", start),
+                        let (token, offset) = json_string(b, i);
+                        match token {
+                            StringToken::Closed => i = offset,
+                            StringToken::Unterminated => {
+                                break ("Unterminated string starting at", offset);
                             }
+                            StringToken::Control => break ("Invalid control character at", offset),
+                            StringToken::Escape => break ("Invalid \\escape", offset),
+                            StringToken::UnicodeEscape => break ("Invalid \\uXXXX escape", offset),
                         }
                         if matches!(next, Next::Key) {
                             next = Next::Colon;
@@ -789,12 +850,9 @@ mod native {
                         }
                     }
                     _ => {
-                        if let Some(literal) =
-                            ["true", "false", "null", "NaN", "Infinity", "-Infinity"]
-                                .into_iter()
-                                .find(|v| text[i..].starts_with(v))
-                        {
-                            i += literal.len();
+                        let width = literal_width(b, i);
+                        if width > 0 {
+                            i += width;
                         } else {
                             let Some(end) = scan_json_number(b, i) else {
                                 break ("Expecting value", i);
