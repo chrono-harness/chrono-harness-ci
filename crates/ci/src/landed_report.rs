@@ -1140,7 +1140,7 @@ mod native {
         ConfigDecode(bool, Option<&'static str>),
         ProfileKey(bool),
         ProfilePath(&'static str),
-        SettingsPolicy,
+        SettingsPolicy(&'static str),
         Retained(RetainedPhase, OriginalUse),
         InlineSchema,
         Response,
@@ -1294,10 +1294,11 @@ mod native {
         Some(Value::Object(result))
     }
 
-    fn legacy_host_json(
+    fn legacy_config_json(
         bytes: &[u8],
         mut error: ReportError,
         max_digits: usize,
+        host: bool,
     ) -> Result<Value, ReportError> {
         if std::str::from_utf8(bytes).is_err() {
             return Err(error);
@@ -1319,6 +1320,9 @@ mod native {
         // The first operation on the decoded root is subscripting with
         // "canonical_check". Its diagnostic needs the scalar kind, never its magnitude.
         let operand = subscript_operand(doc);
+        if !host {
+            return Ok(operand);
+        }
         error.python = field(&operand, "canonical_check").unwrap_err().python;
         error.site = ReportSite::ProfileKey(false);
         Err(error)
@@ -1373,7 +1377,12 @@ mod native {
         max_depth: Option<usize>,
     }
 
-    fn read_json(root: &Path, path: &Path, limits: ConfigLimits) -> Result<Value, ReportError> {
+    fn read_json(
+        root: &Path,
+        path: &Path,
+        limits: ConfigLimits,
+        project_settings: bool,
+    ) -> Result<Value, ReportError> {
         let ConfigLimits {
             max_digits,
             max_depth,
@@ -1447,7 +1456,8 @@ mod native {
                 modern,
             ))
         });
-        if relative == Path::new(HOST_CONFIG) {
+        let host = relative == Path::new(HOST_CONFIG);
+        if host || project_settings {
             // A successfully decoded serde number can still represent a Python integer
             // (a rounded large integer or negative zero). Only its token fixes its type.
             return match parsed {
@@ -1455,7 +1465,10 @@ mod native {
                     if value.is_f64() {
                         return Ok(subscript_operand(bytes.trim_ascii()));
                     }
-                    if let Some(operand) = value.get_mut("canonical_check").filter(|v| v.is_f64()) {
+                    if let Some(operand) = value
+                        .get_mut("canonical_check")
+                        .filter(|v| host && v.is_f64())
+                    {
                         let source = config_members(bytes.trim_ascii(), ConfigShape::Host)
                             .and_then(|mut members| members.remove("canonical_check"));
                         if let Some((_, source)) = source {
@@ -1464,7 +1477,7 @@ mod native {
                     }
                     Ok(value)
                 }
-                Err(error) => legacy_host_json(bytes, error, max_digits),
+                Err(error) => legacy_config_json(bytes, error, max_digits, host),
             };
         }
         parsed
@@ -1761,6 +1774,32 @@ mod native {
         })
     }
 
+    fn python_type(value: &Value) -> &'static str {
+        match value {
+            Value::Null => "NoneType",
+            Value::Bool(_) => "bool",
+            Value::Number(n) if n.is_f64() => "float",
+            Value::Number(_) => "int",
+            Value::Array(_) => "list",
+            Value::Object(_) => "dict",
+            Value::String(_) => "str",
+        }
+    }
+
+    fn settings_members<'a>(
+        value: &'a Value,
+        expression: &'static str,
+    ) -> Result<&'a serde_json::Map<String, Value>, ReportError> {
+        value.as_object().ok_or_else(|| ReportError {
+            native: "invalid report byte limit".into(),
+            python: format!(
+                "AttributeError: '{}' object has no attribute 'get'",
+                python_type(value)
+            ),
+            site: ReportSite::SettingsPolicy(expression),
+        })
+    }
+
     fn text(value: &Value) -> Result<&str, String> {
         value
             .as_str()
@@ -2008,6 +2047,7 @@ mod native {
                 max_digits,
                 max_depth: None,
             },
+            false,
         )?;
         let bindings = bindings["judges"]
             .as_array()
@@ -2087,7 +2127,12 @@ mod native {
     ) -> Result<(), ReportError> {
         let max_digits = limits.max_digits;
         let mut config = |file: &str| {
-            let raw = read_json(root, &crate::files::no_symlink_parents(root, file)?, limits)?;
+            let raw = read_json(
+                root,
+                &crate::files::no_symlink_parents(root, file)?,
+                limits,
+                true,
+            )?;
             if raw["schema"]
                 .as_str()
                 .is_some_and(|id| id.starts_with("chrono-git-configs/"))
@@ -2110,15 +2155,7 @@ mod native {
             ProfileFile::Current => Ok(None),
             ProfileFile::Named(file) => config(file).map(Some),
             ProfileFile::Invalid => {
-                let name = match profile_file {
-                    Value::Null => "NoneType",
-                    Value::Bool(_) => "bool",
-                    Value::Number(n) if n.is_f64() => "float",
-                    Value::Number(_) => "int",
-                    Value::Array(_) => "list",
-                    Value::Object(_) => "dict",
-                    Value::String(_) => unreachable!("string profiles are files"),
-                };
+                let name = python_type(profile_file);
                 Err(ReportError {
                     native: "expected a JSON string".into(),
                     python: format!(
@@ -2143,12 +2180,19 @@ mod native {
         let slot = path(root, text(field(&profile, "report_path")?)?)?;
         paths.push(slot.parent().unwrap().into());
         let settings = other?.unwrap_or(host);
-        let policy =
-            field(&settings, "policy").map_err(|error| error.at(ReportSite::SettingsPolicy))?;
-        let limit = match policy
+        let policy = field(&settings, "policy")
+            .map_err(|error| error.at(ReportSite::SettingsPolicy("settings[\"policy\"]")))?;
+        let fields = settings_members(policy, "settings[\"policy\"].get")?;
+        let limits = fields
             .get("collection_limits")
-            .and_then(|limits| limits.get("report_bytes"))
-        {
+            .map(|value| {
+                settings_members(
+                    value,
+                    "settings[\"policy\"].get(\"collection_limits\", {}).get",
+                )
+            })
+            .transpose()?;
+        let limit = match limits.and_then(|limits| limits.get("report_bytes")) {
             None => 64 << 20,
             Some(limit) => limit.as_u64().ok_or("invalid report byte limit")?,
         };
@@ -2572,7 +2616,7 @@ mod native {
             let start = start.expect("marker is in the source");
             let prefix = if expression.ends_with(']') {
                 expression.rfind('[').unwrap_or(0)
-            } else if matches!(self.markers, Markers::Calls) {
+            } else if matches!(self.markers, Markers::Calls) && expression.ends_with(')') {
                 {
                     let mut depth = 0u32;
                     expression
@@ -3104,10 +3148,10 @@ mod native {
                             "host[\"canonical_check\"]"
                         },
                     )),
-                    SettingsPolicy => Some((
+                    SettingsPolicy(expression) => Some((
                         if registration { 37 } else { 43 },
                         "limit = settings[\"policy\"].get(\"collection_limits\", {}).get(\"report_bytes\", 64 << 20)",
-                        "settings[\"policy\"]",
+                        expression,
                     )),
                     InlineSchema => Some((
                         if registration { 81 } else { 94 },
