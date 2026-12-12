@@ -144,6 +144,7 @@ mod projection {
                 source: None,
                 retained_inputs: "inputs.json".into(),
                 baseline_tool_recipe: None,
+                baseline_unit_originals: Default::default(),
                 integration_evidence: None,
                 initial_publication: Some(policy.clone()),
                 promotions: Default::default(),
@@ -374,6 +375,7 @@ mod projection {
             Some(chrono_ci::units::NativeOriginInputs {
                 source: None,
                 baseline_tool_recipe: None,
+                baseline_unit_originals: Default::default(),
                 retained_inputs: ".chrono-harness/state/inputs/retained.json".into(),
                 integration_evidence: None,
                 initial_publication: None,
@@ -673,6 +675,7 @@ mod projection {
             worktree_origin: Some(chrono_ci::units::NativeOriginInputs {
                 source: None,
                 baseline_tool_recipe: None,
+                baseline_unit_originals: Default::default(),
                 retained_inputs: ".chrono-harness/state/inputs/retained.json".into(),
                 integration_evidence: None,
                 initial_publication: None,

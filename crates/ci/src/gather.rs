@@ -726,6 +726,115 @@ fn record_pull_number(previous: &mut Option<u64>, current: u64) -> Result<(), St
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(crate) fn qualify_baseline_unit(
+    root: &Path,
+    config: &units::Config,
+    repository: &str,
+    unit: &str,
+    source: &units::BaselineUnitOriginal,
+) -> Result<(), String> {
+    let directory = config
+        .job_gating
+        .detector
+        .evidence_directory
+        .as_deref()
+        .ok_or("protected baseline detector evidence directory missing")?;
+    let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let mut transport = Transport::new(&root, &config.collection.runner, &config.gather)?;
+    let result = qualify_baseline_source(&mut transport, config, repository, unit, source);
+    let report = json!({"schema":"chrono-ci-baseline-acquisition/v1","unit":unit,"source":source,
+        "processes":transport.observations,"error":result.as_ref().err()});
+    let saved = write_file(
+        &root,
+        &format!("{directory}baseline-{unit}.json"),
+        &serde_json::to_vec(&report).map_err(|e| e.to_string())?,
+    );
+    let closed = transport.storage.close();
+    match (result, saved.and(closed)) {
+        (Err(error), Err(retention)) => {
+            Err(format!("{error}; protected baseline evidence: {retention}"))
+        }
+        (Ok(()), Err(error)) | (Err(error), Ok(())) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn qualify_baseline_source(
+    transport: &mut Transport<'_>,
+    config: &units::Config,
+    repository: &str,
+    unit: &str,
+    source: &units::BaselineUnitOriginal,
+) -> Result<(), String> {
+    transport.begin_artifact()?;
+    let branch = transport.api(
+        &format!(
+            "repos/{repository}/branches/{}",
+            crate::artifact_source::github_path_segment(&source.branch)
+        ),
+        false,
+    )?;
+    let run = transport.api(
+        &format!(
+            "repos/{repository}/actions/runs/{}/attempts/{}",
+            source.run, source.attempt
+        ),
+        false,
+    )?;
+    let repository_id = run["repository"]["id"]
+        .as_u64()
+        .filter(|id| *id != 0)
+        .ok_or("protected baseline repository ID missing")?;
+    if branch["protected"] != true
+        || branch["name"] != source.branch
+        || run["head_repository"]["id"].as_u64() != Some(repository_id)
+        || run["repository"]["full_name"] != repository
+        || run["head_repository"]["full_name"] != repository
+        || run["id"] != source.run
+        || run["run_attempt"] != source.attempt
+        || run["event"] != "push"
+        || run["path"] != config.run_workflow()
+        || run["head_branch"] != source.branch
+        || run["head_sha"] != source.commit
+        || run["status"] != "completed"
+        || run["conclusion"] != "success"
+    {
+        return Err("protected baseline push identity or conclusion differs".into());
+    }
+    let tip = branch["commit"]["sha"]
+        .as_str()
+        .filter(|sha| crate::full_oid(sha))
+        .ok_or("protected baseline branch tip missing")?;
+    if !transport.ancestry(repository, &source.commit, tip)? {
+        return Err("baseline commit is outside current protected history".into());
+    }
+    let artifact = transport.api(
+        &format!(
+            "repos/{repository}/actions/artifacts/{}",
+            source.artifact_id
+        ),
+        false,
+    )?;
+    let name = format!("chrono-unit-{unit}-{}-{}", source.run, source.attempt);
+    let expected = format!("sha256:{}", source.archive_sha256);
+    if artifact["id"] != source.artifact_id
+        || artifact["digest"] != expected
+        || artifact["workflow_run"]["repository_id"] != run["repository"]["id"]
+        || artifact["workflow_run"]["head_repository_id"] != run["repository"]["id"]
+    {
+        return Err("protected baseline artifact digest or repository differs".into());
+    }
+    Transport::artifact_metadata(
+        &json!([{"artifacts":[artifact]}]),
+        source.run,
+        repository,
+        &name,
+        &source.commit,
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn worktree_observation(
     root: &Path,
     c: &units::Config,
@@ -1753,7 +1862,7 @@ fn detector_inputs(
     download_prefix: &str,
     limit: u64,
     transport: &mut Transport<'_>,
-) -> Result<Value, String> {
+) -> Result<(Value, BTreeMap<String, std::path::PathBuf>), String> {
     let directory = c
         .job_gating
         .detector
@@ -1789,13 +1898,15 @@ fn detector_inputs(
             "source_directory":directory,"directory":format!("{destination}/")
         }),
     )?;
+    let files =
+        super::native_inputs::shared_detector_files(transport.root, &d.shared_blobs, &source)?;
     transport
         .acquisition
         .as_ref()
         .ok_or("artifact budget missing")?
         .remaining()?;
     transport.acquisition = None;
-    Ok(source)
+    Ok((source, files))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1888,15 +1999,15 @@ fn inner(
         transport.downloads = adopted.then(|| path.clone());
         format!("{path}/")
     };
+    let mut shared_files = BTreeMap::new();
     if let Some(original) = detector_original {
-        sources.push(detector_inputs(
-            c,
-            &d,
-            original,
-            &download_prefix,
-            report_limit,
-            transport,
-        )?);
+        let (detector_source, files) =
+            detector_inputs(c, &d, original, &download_prefix, report_limit, transport)?;
+        if d.required_units.is_empty() {
+            sources.push(detector_source);
+        } else {
+            shared_files = files;
+        }
     }
     // Parent jobs share a completed artifact inventory and immutable workflow
     // revision. Reuse those observations only within this one acquisition.
@@ -1929,6 +2040,12 @@ fn inner(
             event_head,
         )?;
         let destination = transport.download(id, repository, &artifact, &destination)?;
+        super::native_inputs::restore_shared_files(
+            root,
+            &destination,
+            &run["production"],
+            &shared_files,
+        )?;
         let downloaded = |input: &str| -> Result<String, String> {
             let relative = input
                 .strip_prefix(&w.artifact_directory)

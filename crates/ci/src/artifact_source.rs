@@ -67,7 +67,7 @@ mod native {
         1
     }
 
-    fn encode(value: &str) -> String {
+    pub(crate) fn encode(value: &str) -> String {
         use std::fmt::Write;
         let mut out = String::new();
         for ch in value.bytes() {
@@ -430,3 +430,6 @@ mod native {
 pub(crate) fn run(parent: &str) -> Result<String, String> {
     native::acquire(std::path::Path::new(parent)).map_err(|e| e.to_string())
 }
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::encode as github_path_segment;

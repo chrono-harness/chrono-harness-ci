@@ -138,6 +138,9 @@ pub struct NativeOriginInputs {
     /// Fixed baseline mise HTTP recipe for direct executable inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_tool_recipe: Option<String>,
+    /// A protected push may supply its measured candidate inputs for a later toolchain migration.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub baseline_unit_originals: BTreeMap<String, BaselineUnitOriginal>,
     pub integration_evidence: Option<String>,
     /// Registered GitHub identities for the first publication on a generated repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,6 +148,19 @@ pub struct NativeOriginInputs {
     /// Stable target -> development source for verified repository promotions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub promotions: BTreeMap<String, String>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaselineUnitOriginal {
+    pub commit: String,
+    pub branch: String,
+    pub run: u64,
+    pub attempt: u64,
+    pub artifact_id: u64,
+    pub archive_sha256: String,
+    pub download_action: String,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -418,6 +434,20 @@ impl Config {
         let (target, source) = branches.get_key_value(target)?;
         (event == "push" || pr["head"]["ref"] == source.as_str()).then_some((target, source))
     }
+    pub(crate) fn baseline_unit_original(
+        &self,
+        unit: &str,
+        base: Option<&str>,
+    ) -> Option<&BaselineUnitOriginal> {
+        self.full_contexts
+            .as_ref()?
+            .worktree_origin
+            .as_ref()?
+            .baseline_unit_originals
+            .get(unit)
+            .filter(|source| Some(source.commit.as_str()) == base)
+    }
+
     pub fn run_workflow(&self) -> &str {
         self.reusable_caller
             .as_ref()
@@ -515,6 +545,24 @@ pub fn validate(c: &Config) -> Result<(), String> {
                 artifact_path(&origin.retained_inputs)?;
                 if let Some(recipe) = &origin.baseline_tool_recipe {
                     crate::files::relative_path(recipe)?;
+                }
+                for (unit, source) in &origin.baseline_unit_originals {
+                    if !c.units.contains_key(unit)
+                        || !super::full_oid(&source.commit)
+                        || !c.collection.push_branches.contains(&source.branch)
+                        || source.run == 0
+                        || source.attempt == 0
+                        || source.artifact_id == 0
+                        || !crate::codec::is_digest(&source.archive_sha256)
+                        || !source
+                            .download_action
+                            .strip_prefix("actions/download-artifact@")
+                            .is_some_and(|pin| pin.len() == 40 && super::full_oid(pin))
+                    {
+                        return Err(format!(
+                            "invalid protected baseline artifact for unit {unit}"
+                        ));
+                    }
                 }
                 if let Some(policy) = &origin.initial_publication {
                     if let Some(path) = &policy.registration_path {
