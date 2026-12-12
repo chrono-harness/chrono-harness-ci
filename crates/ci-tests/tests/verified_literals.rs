@@ -3505,6 +3505,31 @@ fn python_landing_command_reports_original_argument_file_and_document_errors() {
 }
 
 #[test]
+fn traced_configuration_honors_the_cpython39_recursion_boundary() {
+    use chrono_ci::landed_report::traced_python_command;
+    let dir = tempfile::tempdir().unwrap();
+    let harness = dir.path().join(".chrono-harness");
+    std::fs::create_dir(&harness).unwrap();
+    let args = [
+        "copier", "landed_report.py", "no-pathlib.py", "3.9.6",
+        "0/0/128", "no-os.py", "plain", "base", "candidate",
+    ].map(str::to_owned);
+    let check = |input: &str| {
+        std::fs::write(harness.join("config.json"), input).unwrap();
+        traced_python_command(dir.path(), &args).unwrap_err()
+    };
+    let array = |n| format!("{}0{}", "[".repeat(n), "]".repeat(n));
+    assert!(check(&array(122)).ends_with("TypeError: list indices must be integers or slices, not str"));
+    let array_error = "RecursionError: maximum recursion depth exceeded while decoding a JSON array from a unicode string";
+    assert!(check(&array(123)).ends_with(array_error));
+    assert!(check(&format!("{}[]{}", "[".repeat(122), "]".repeat(122))).ends_with(array_error));
+    assert!(check(&format!("{}{{}}{}", "[".repeat(122), "]".repeat(122))).ends_with(
+        "RecursionError: maximum recursion depth exceeded while decoding a JSON object from a unicode string"
+    ));
+    assert!(check(&format!("[?,{}]", array(123))).contains("Expecting value"));
+}
+
+#[test]
 fn traced_report_attributes_arity_to_each_historical_launcher() {
     use chrono_ci::landed_report::traced_python_command;
     let root = tempfile::tempdir().unwrap();
