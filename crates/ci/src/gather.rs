@@ -213,6 +213,35 @@ impl AcquisitionBudget<Instant> {
     }
 }
 
+/// The gather report retains each opened artifact, including failed acquisitions.
+#[cfg(not(verus_keep_ghost))]
+#[derive(Default)]
+pub struct GatherOriginals {
+    pub paths: Vec<String>,
+    pub storage_error: Option<String>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl GatherOriginals {
+    pub fn acquire(
+        &mut self,
+        create: impl FnOnce() -> Result<(String, bool), String>,
+        download: impl FnOnce(&str, Option<&str>) -> Result<String, String>,
+        complete: impl FnOnce(&str, &Result<String, String>) -> Result<(), String>,
+    ) -> Result<String, String> {
+        let (path, adopted) = create()?;
+        self.paths.push(path.clone());
+        let result = download(&path, adopted.then_some(path.as_str()));
+        if adopted {
+            if let Err(error) = complete(&path, &result) {
+                self.storage_error = Some(error.clone());
+                return result.and(Err(error));
+            }
+        }
+        result
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 struct Transport<'a> {
     root: &'a Path,
@@ -221,9 +250,7 @@ struct Transport<'a> {
     executable: String,
     digest: String,
     observations: Vec<Value>,
-    acquisition_path: Option<String>,
     runner: std::path::PathBuf,
-    downloads: Option<String>,
     storage: crate::storage::Storage,
     acquisition: Option<AcquisitionBudget<Instant>>,
 }
@@ -250,9 +277,7 @@ impl<'a> Transport<'a> {
             executable: exe.to_str().ok_or("non UTF-8 transport")?.into(),
             digest: file_identity(&exe)?.0,
             observations: vec![],
-            acquisition_path: None,
             runner: root.join(runner),
-            downloads: None,
             storage: crate::storage::Storage::open(
                 root,
                 &units::installed_runner_path(root, runner)?,
@@ -374,12 +399,45 @@ impl<'a> Transport<'a> {
         })
     }
 
+    fn gather_artifact(
+        &mut self,
+        originals: &mut GatherOriginals,
+        repository: &str,
+        run: u64,
+        artifact: &str,
+        member: &str,
+        restore: impl FnOnce(&Path, &str) -> Result<(), String>,
+    ) -> Result<String, String> {
+        let parent = no_symlink_parents(self.root, &self.config.download_directory)?;
+        fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+        let parent = parent
+            .strip_prefix(self.root)
+            .map_err(|e| e.to_string())?
+            .to_str()
+            .ok_or("download parent UTF-8")?;
+        let storage = self.storage.clone();
+        originals.acquire(
+            || storage.start(parent, "gather-", Some("publication-recheck"),
+                json!({"kind":"native-acquisition","artifact":artifact,"outcome":"not-established"})),
+            |path, publication| {
+                let destination = self.download(run, repository, artifact, &format!("{path}/{member}"), publication)?;
+                restore(self.root, &destination)?;
+                Ok(destination)
+            },
+            |path, result| storage.publication(json!({
+                "kind":"complete","path":path,"outcome":{"kind":"native-acquisition",
+                "artifact":artifact,"result":result.as_ref().ok(),"error":result.as_ref().err(),"completion":"not-established"}
+            })),
+        )
+    }
+
     fn download(
         &mut self,
         run: u64,
         repository: &str,
         artifact: &str,
         directory: &str,
+        publication: Option<&str>,
     ) -> Result<String, String> {
         let deadline = if let Some(budget) = &self.acquisition {
             budget.deadline
@@ -392,8 +450,7 @@ impl<'a> Transport<'a> {
         if absolute.exists() {
             return Err("artifact download destination exists; retain original acquisition".into());
         }
-        self.storage
-            .directory(self.root, self.downloads.as_deref(), directory)?;
+        self.storage.directory(self.root, publication, directory)?;
         let policy = self.config.download_retry.clone();
         let attempts = policy.as_ref().map_or(1, |p| p.max_attempts);
         let mut stdout_remaining = self.config.output_limit_bytes;
@@ -401,8 +458,7 @@ impl<'a> Transport<'a> {
         for attempt in 1..=attempts {
             let destination = if policy.is_some() {
                 let path = format!("{directory}/attempt-{attempt}");
-                self.storage
-                    .directory(self.root, self.downloads.as_deref(), &path)?;
+                self.storage.directory(self.root, publication, &path)?;
                 path
             } else {
                 directory.into()
@@ -694,6 +750,7 @@ impl Transport<'_> {
             repo,
             &artifact,
             &format!("{directory}prior-{run}-{attempt}"),
+            None,
         )?;
         let receipt: PullOriginReceipt = decode(
             &fs::read(no_symlink_parents(
@@ -1974,7 +2031,7 @@ fn detector_inputs(
     c: &units::Config,
     d: &super::gating::Detection,
     original: &crate::preparation::Original,
-    download_prefix: &str,
+    originals: &mut GatherOriginals,
     limit: u64,
     transport: &mut Transport<'_>,
 ) -> Result<(Value, BTreeMap<String, std::path::PathBuf>), String> {
@@ -1997,11 +2054,13 @@ fn detector_inputs(
         true,
     )?;
     Transport::artifact_metadata(&pages, id, repository, &artifact, &d.event_head)?;
-    let destination = transport.download(
-        id,
+    let destination = transport.gather_artifact(
+        originals,
         repository,
+        id,
         &artifact,
-        &format!("{download_prefix}detect/{id}/{attempt}"),
+        &format!("detect/{id}/{attempt}"),
+        |_, _| Ok(()),
     )?;
     let manifest: String = transport.storage.call(json!({
         "operation":"read-bounded-text", "path":format!("{destination}/{member}"), "limit":limit
@@ -2031,6 +2090,7 @@ fn inner(
     c: &units::Config,
     repository: &str,
     transport: &mut Transport<'_>,
+    originals: &mut GatherOriginals,
 ) -> Result<Value, String> {
     units::generate(root, path, c, true)?;
     let context: Value = decode(
@@ -2096,28 +2156,10 @@ fn inner(
     let mut cross_platform = false;
     let mut reports = vec![];
     let mut identities = vec![];
-    let download_prefix = {
-        let parent = no_symlink_parents(root, &c.gather.download_directory)?;
-        fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
-        let parent = parent
-            .strip_prefix(root)
-            .map_err(|e| e.to_string())?
-            .to_str()
-            .ok_or("download parent UTF-8")?;
-        let (path, adopted) = transport.storage.start(
-            parent,
-            "gather-",
-            Some("publication-recheck"),
-            json!({"kind":"native-acquisition","outcome":"not-established"}),
-        )?;
-        transport.acquisition_path = Some(path.clone());
-        transport.downloads = adopted.then(|| path.clone());
-        format!("{path}/")
-    };
     let mut shared_files = BTreeMap::new();
     if let Some(original) = detector_original {
         let (detector_source, files) =
-            detector_inputs(c, &d, original, &download_prefix, report_limit, transport)?;
+            detector_inputs(c, &d, original, originals, report_limit, transport)?;
         if d.required_units.is_empty() {
             sources.push(detector_source);
         } else {
@@ -2135,7 +2177,6 @@ fn inner(
             .filter(|n| *n > 0)
             .ok_or("unit run attempt missing")?;
         let w = &c.units[&unit];
-        let destination = format!("{download_prefix}{unit}/{id}/{attempt}");
         let artifact = run["production"]["artifact"]
             .as_str()
             .ok_or("original artifact name missing")?
@@ -2154,12 +2195,20 @@ fn inner(
             &artifact,
             event_head,
         )?;
-        let destination = transport.download(id, repository, &artifact, &destination)?;
-        super::native_inputs::restore_shared_files(
-            root,
-            &destination,
-            &run["production"],
-            &shared_files,
+        let destination = transport.gather_artifact(
+            originals,
+            repository,
+            id,
+            &artifact,
+            &format!("{unit}/{id}/{attempt}"),
+            |root, destination| {
+                super::native_inputs::restore_shared_files(
+                    root,
+                    destination,
+                    &run["production"],
+                    &shared_files,
+                )
+            },
         )?;
         let downloaded = |input: &str| -> Result<String, String> {
             let relative = input
@@ -2426,10 +2475,9 @@ pub(super) fn gather(
         return Err("repository must be explicit owner/name".into());
     }
     let mut transport = Transport::new(root, &c.collection.runner, &c.gather)?;
-    let result = inner(root, path, c, repository, &mut transport);
-    let acquisition_path = transport.acquisition_path.take();
-    let storage_result = transport.downloads.take().map(|path|transport.storage.publication::<()>(json!({"kind":"complete","path":path,"outcome":{"kind":"native-acquisition","result":result.as_ref().ok(),"error":result.as_ref().err(),"completion":"not-established"}}))).transpose();
-    let mut report = json!({"schema":"chrono-ci-gather/v1","repository":repository,"result":result.as_ref().ok(),"error":result.as_ref().err(),"storage_error":storage_result.as_ref().err(),"processes":transport.observations});
+    let mut originals = GatherOriginals::default();
+    let result = inner(root, path, c, repository, &mut transport, &mut originals);
+    let mut report = json!({"schema":"chrono-ci-gather/v1","repository":repository,"result":result.as_ref().ok(),"error":result.as_ref().err(),"storage_error":originals.storage_error,"processes":transport.observations});
     let mut retained = crate::preparation::Originals::open(root, &c.collection.runner)?;
     let gather_original = retained
         .retain(
@@ -2440,12 +2488,12 @@ pub(super) fn gather(
         .path;
     retained.close()?;
     report["retained_report"] = json!(gather_original);
-    if (result.is_err() || storage_result.is_err()) && transport.storage.adopted()? {
+    if result.is_err() && transport.storage.adopted()? {
         transport
             .storage
             .publication::<()>(json!({"kind":"retain-diagnostic","path":gather_original}))?;
     }
-    transport.storage.publication::<()>(json!({"kind":"reference","slot":c.gather.report_path,"path":gather_original,"inputs":acquisition_path.into_iter().collect::<Vec<_>>()}))?;
+    transport.storage.publication::<()>(json!({"kind":"reference","slot":c.gather.report_path,"path":gather_original,"inputs":originals.paths}))?;
     write_file(
         root,
         &c.gather.report_path,
@@ -2457,6 +2505,5 @@ pub(super) fn gather(
     if let Err(error) = result {
         return Err(format!("{error}; original gather: {gather_original}"));
     }
-    storage_result?;
     Ok(serde_json::to_string(&report).map_err(|e| e.to_string())? + "\n")
 }

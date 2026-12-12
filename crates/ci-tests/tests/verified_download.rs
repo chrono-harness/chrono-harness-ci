@@ -557,3 +557,75 @@ esac
     bad["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
     assert_eq!(check(true, "ahead", job, bad), (0, data.len() as u64));
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn gather_retains_independent_unit_archives_and_checks_each_limit() {
+    let mut originals = policy::GatherOriginals::default();
+    let limit = 1_073_741_824_u64;
+    for (artifact, bytes) in [
+        ("macos", 775_962_232),
+        ("linux", 330_905_677),
+        ("oversized", limit + 1),
+    ] {
+        let result = originals.acquire(
+            || Ok((artifact.into(), true)),
+            |directory, publication| {
+                assert_eq!(directory, artifact);
+                assert_eq!(publication, Some(artifact));
+                Ok(format!("{directory}/contents"))
+            },
+            |publication, downloaded| {
+                assert_eq!(publication, artifact);
+                assert_eq!(
+                    downloaded.as_ref().unwrap(),
+                    &format!("{artifact}/contents")
+                );
+                if bytes > limit {
+                    Err("original over limit".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result.is_ok(), bytes <= limit);
+    }
+    assert_eq!(originals.paths, ["macos", "linux", "oversized"]);
+    assert_eq!(
+        originals.storage_error.as_deref(),
+        Some("original over limit")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn gather_retains_failed_originals_and_separates_download_and_storage_errors() {
+    let mut originals = policy::GatherOriginals::default();
+    let unmanaged = originals.acquire(
+        || Ok(("unmanaged".into(), false)),
+        |directory, publication| {
+            assert_eq!(publication, None);
+            Ok(format!("{directory}/contents"))
+        },
+        |_, _| panic!("unmanaged output has no publication to complete"),
+    );
+    assert_eq!(unmanaged.unwrap(), "unmanaged/contents");
+    let failed = originals.acquire(
+        || Ok(("last-unit".into(), true)),
+        |_, _| Err("transport failed".into()),
+        |path, outcome| {
+            assert_eq!(path, "last-unit");
+            assert_eq!(outcome.as_ref().unwrap_err(), "transport failed");
+            Err("close failed".into())
+        },
+    );
+    assert_eq!(failed.unwrap_err(), "transport failed");
+    assert_eq!(originals.storage_error.as_deref(), Some("close failed"));
+    let create_failure = originals.acquire(
+        || Err("cannot create".into()),
+        |_, _| panic!("no acquisition exists"),
+        |_, _| panic!("no publication exists"),
+    );
+    assert_eq!(create_failure.unwrap_err(), "cannot create");
+    assert_eq!(originals.paths, ["unmanaged", "last-unit"]);
+}
