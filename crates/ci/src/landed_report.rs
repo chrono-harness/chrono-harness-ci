@@ -351,7 +351,7 @@ enum Expect { Value, Key, Colon, After(bool), End }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JsonFailure {
-    Rejected, Extra, Comma, Colon, Key, Value, Unterminated, Control, Escape, UnicodeEscape, IntegerLimit(usize),
+    Rejected, Extra, Comma, Colon, Key, Value, Unterminated, Control, Escape, UnicodeEscape, IntegerLimit(usize), Recursion(bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -595,40 +595,52 @@ spec fn finished(parents: Seq<bool>) -> Expect {
 
 spec fn expect_member(object: bool) -> Expect { if object { Expect::Key } else { Expect::Value } }
 
+spec fn depth_error(bytes: Seq<u8>, i: int, expect: Expect, depth: int, limit: Option<usize>) -> bool {
+    &&& expect == Expect::Value
+    &&& limit is Some
+    &&& depth >= limit.unwrap() as int
+    &&& (byte_at(bytes, i) == 91 || byte_at(bytes, i) == 123)
+}
+
 /// The diagnostic returned by the first failed transition from this container stack.
-spec fn document_error(bytes: Seq<u8>, cursor: int, expect: Expect, parents: Seq<bool>, first_value: bool, max_digits: usize)
+spec fn document_error(bytes: Seq<u8>, cursor: int, expect: Expect, parents: Seq<bool>, first_value: bool, max_digits: usize, max_depth: Option<usize>)
     -> (JsonFailure, int)
     decreases bytes.len() - cursor,
 {
     if cursor < 0 || cursor > bytes.len() || (expect == Expect::End && (first_value || cursor == bytes.len())) {
         (JsonFailure::Rejected, cursor)
     } else {
-        let (turn, offset) = grammar_turn(bytes, whitespace_end(bytes, cursor), expect, max_digits);
-        if turn is Stop { (turn->Stop_0, offset) }
-        else if offset <= cursor || offset > bytes.len() { (JsonFailure::Rejected, cursor) }
-        else {
-            match turn {
-                Turn::Value => document_error(bytes, offset, finished(parents), parents, first_value, max_digits),
-                Turn::Key => document_error(bytes, offset, Expect::Colon, parents, first_value, max_digits),
-                Turn::Colon => document_error(bytes, offset, Expect::Value, parents, first_value, max_digits),
-                Turn::Comma(object) => document_error(bytes, offset, expect_member(object), parents, first_value, max_digits),
-                Turn::Open(object) => document_error(bytes, offset, expect_member(object), parents.push(object), first_value, max_digits),
-                Turn::Close => {
-                    let outer = parents.drop_last();
-                    document_error(bytes, offset, finished(outer), outer, first_value, max_digits)
+        let i = whitespace_end(bytes, cursor);
+        if depth_error(bytes, i, expect, parents.len() as int, max_depth) {
+            (JsonFailure::Recursion(byte_at(bytes, i) == 123), i)
+        } else {
+            let (turn, offset) = grammar_turn(bytes, i, expect, max_digits);
+            if turn is Stop { (turn->Stop_0, offset) }
+            else if offset <= cursor || offset > bytes.len() { (JsonFailure::Rejected, cursor) }
+            else {
+                match turn {
+                    Turn::Value => document_error(bytes, offset, finished(parents), parents, first_value, max_digits, max_depth),
+                    Turn::Key => document_error(bytes, offset, Expect::Colon, parents, first_value, max_digits, max_depth),
+                    Turn::Colon => document_error(bytes, offset, Expect::Value, parents, first_value, max_digits, max_depth),
+                    Turn::Comma(object) => document_error(bytes, offset, expect_member(object), parents, first_value, max_digits, max_depth),
+                    Turn::Open(object) => document_error(bytes, offset, expect_member(object), parents.push(object), first_value, max_digits, max_depth),
+                    Turn::Close => {
+                        let outer = parents.drop_last();
+                        document_error(bytes, offset, finished(outer), outer, first_value, max_digits, max_depth)
+                    }
+                    Turn::Stop(reason) => (reason, offset),
                 }
-                Turn::Stop(reason) => (reason, offset),
             }
         }
     }
 }
 
 /// Run the grammar iteratively so deeply nested malformed reports use a bounded call stack.
-fn scan_json(bytes: &[u8], start: usize, first_value: bool, max_digits: usize) -> (result: (JsonFailure, usize))
+fn scan_json(bytes: &[u8], start: usize, first_value: bool, max_digits: usize, max_depth: Option<usize>) -> (result: (JsonFailure, usize))
     requires start <= bytes.len(),
     ensures start <= result.1 <= bytes.len(),
         result.0 == JsonFailure::Rejected ==> start < result.1,
-        (result.0, result.1 as int) == document_error(bytes@, start as int, Expect::Value, Seq::empty(), first_value, max_digits),
+        (result.0, result.1 as int) == document_error(bytes@, start as int, Expect::Value, Seq::empty(), first_value, max_digits, max_depth),
 {
     let mut cursor = start;
     let mut expect = Expect::Value;
@@ -637,14 +649,20 @@ fn scan_json(bytes: &[u8], start: usize, first_value: bool, max_digits: usize) -
         invariant start <= cursor <= bytes.len(),
             expect == Expect::End ==> start < cursor,
             expect is After ==> parents.len() > 0,
-            document_error(bytes@, start as int, Expect::Value, Seq::empty(), first_value, max_digits)
-                == document_error(bytes@, cursor as int, expect, parents@, first_value, max_digits),
+            document_error(bytes@, start as int, Expect::Value, Seq::empty(), first_value, max_digits, max_depth)
+                == document_error(bytes@, cursor as int, expect, parents@, first_value, max_digits, max_depth),
         decreases bytes.len() - cursor,
     {
         if matches!(expect, Expect::End) && (first_value || cursor == bytes.len()) {
             return (JsonFailure::Rejected, cursor);
         }
         let i = skip_json_space(bytes, cursor);
+        if let Some(limit) = max_depth {
+            if parents.len() >= limit && matches!(expect, Expect::Value) {
+                let b = peek(bytes, i);
+                if b == 91 || b == 123 { return (JsonFailure::Recursion(b == 123), i); }
+            }
+        }
         let (turn, offset) = read_turn(bytes, i, expect, max_digits);
         assert((turn, offset as int) == grammar_turn(bytes@, whitespace_end(bytes@, cursor as int), expect, max_digits));
         match turn {
@@ -670,19 +688,19 @@ fn scan_json(bytes: &[u8], start: usize, first_value: bool, max_digits: usize) -
 
 fn scan_document(bytes: &[u8]) -> (result: (JsonFailure, usize))
     ensures result.1 <= bytes.len(),
-        (result.0, result.1 as int) == document_error(bytes@, 0, Expect::Value, Seq::empty(), false, 0),
+        (result.0, result.1 as int) == document_error(bytes@, 0, Expect::Value, Seq::empty(), false, 0, None),
 {
-    scan_json(bytes, 0, false, 0)
+    scan_json(bytes, 0, false, 0, None)
 }
 
 /// Consume one complete value and leave the containing object's delimiter untouched.
 fn value_end(bytes: &[u8], start: usize) -> (end: Option<usize>)
     requires start <= bytes.len(),
     ensures end.is_some() ==> start < end.unwrap() <= bytes.len(),
-        end.is_some() == (document_error(bytes@, start as int, Expect::Value, Seq::empty(), true, 0).0 == JsonFailure::Rejected),
-        end.is_some() ==> end.unwrap() as int == document_error(bytes@, start as int, Expect::Value, Seq::empty(), true, 0).1,
+        end.is_some() == (document_error(bytes@, start as int, Expect::Value, Seq::empty(), true, 0, None).0 == JsonFailure::Rejected),
+        end.is_some() ==> end.unwrap() as int == document_error(bytes@, start as int, Expect::Value, Seq::empty(), true, 0, None).1,
 {
-    let (failure, end) = scan_json(bytes, start, true, 0);
+    let (failure, end) = scan_json(bytes, start, true, 0, None);
     if matches!(failure, JsonFailure::Rejected) { Some(end) } else { None }
 }
 
@@ -1235,7 +1253,7 @@ mod native {
         };
         let doc = &bytes[start..=end];
         if !matches!(
-            scan_json(doc, 0, false, max_digits).0,
+            scan_json(doc, 0, false, max_digits, None).0,
             JsonFailure::Rejected
         ) {
             return Err(error);
@@ -1293,7 +1311,18 @@ mod native {
         Some(Cow::Owned(text.into_bytes()))
     }
 
-    fn read_json(root: &Path, path: &Path, max_digits: usize) -> Result<Value, ReportError> {
+    #[derive(Clone, Copy, Default)]
+    struct ConfigLimits {
+        max_digits: usize,
+        // Number of containers the original configuration loads call can open.
+        max_depth: Option<usize>,
+    }
+
+    fn read_json(root: &Path, path: &Path, limits: ConfigLimits) -> Result<Value, ReportError> {
+        let ConfigLimits {
+            max_digits,
+            max_depth,
+        } = limits;
         let relative = path.strip_prefix(root).unwrap_or(path);
         let bytes = fs::read(path).map_err(|error| {
             let native = format!("{}: {error}", path.display());
@@ -1332,6 +1361,24 @@ mod native {
             }
         }
         let bytes = decoded.as_deref().unwrap_or(&bytes);
+        if let Some(depth) = max_depth {
+            // The interpreter decodes the entire byte input before entering its JSON scanner.
+            if bytes.len() > depth && std::str::from_utf8(bytes).is_ok() {
+                if let (JsonFailure::Recursion(object), _) =
+                    scan_json(bytes, 0, false, max_digits, Some(depth))
+                {
+                    let container = if object { "object" } else { "array" };
+                    let native = format!(
+                        "maximum recursion depth exceeded while decoding a JSON {container} from a unicode string"
+                    );
+                    return Err(ReportError {
+                        python: format!("RecursionError: {native}"),
+                        native,
+                        site: ReportSite::ConfigJson(relative == Path::new(HOST_CONFIG), None),
+                    });
+                }
+            }
+        }
         let parsed = parse_json_contents(bytes, max_digits).map_err(|e| {
             if e.python.starts_with("UnicodeDecodeError: ") {
                 return e.at(ReportSite::ConfigDecode(
@@ -1593,7 +1640,9 @@ mod native {
 
     fn parse_json_contents(bytes: &[u8], max_digits: usize) -> Result<Value, ReportError> {
         if max_digits > 0 && bytes.len() > max_digits && std::str::from_utf8(bytes).is_ok() {
-            if let (JsonFailure::IntegerLimit(width), _) = scan_json(bytes, 0, false, max_digits) {
+            if let (JsonFailure::IntegerLimit(width), _) =
+                scan_json(bytes, 0, false, max_digits, None)
+            {
                 return Err(format!("Exceeds the limit ({max_digits} digits) for integer string conversion: value has {width} digits; use sys.set_int_max_str_digits() to increase the limit").into());
             }
         }
@@ -1618,7 +1667,7 @@ mod native {
             JsonFailure::Rejected => {
                 return "ValueError: the installed reader rejected this JSON document".into();
             }
-            JsonFailure::IntegerLimit(_) => {
+            JsonFailure::IntegerLimit(_) | JsonFailure::Recursion(_) => {
                 unreachable!("syntax diagnostics use the unbounded scanner")
             }
             JsonFailure::Extra => "Extra data",
@@ -1897,7 +1946,14 @@ mod native {
         }
         let registry =
             crate::files::no_symlink_parents(root, text(&settings["registries"]["judges"])?)?;
-        let bindings = read_json(root, &registry, max_digits)?;
+        let bindings = read_json(
+            root,
+            &registry,
+            ConfigLimits {
+                max_digits,
+                max_depth: None,
+            },
+        )?;
         let bindings = bindings["judges"]
             .as_array()
             .ok_or("expected configured judges")?;
@@ -1955,7 +2011,7 @@ mod native {
     ) -> Result<(), String> {
         collect_report(
             root,
-            0,
+            ConfigLimits::default(),
             base,
             candidate,
             paths,
@@ -1967,19 +2023,16 @@ mod native {
 
     fn collect_report(
         root: &Path,
-        max_digits: usize,
+        limits: ConfigLimits,
         base: &str,
         candidate: &str,
         paths: &mut Vec<PathBuf>,
         mut read: impl FnMut(Value) -> Result<Value, ReportError>,
         mut select: impl FnMut(&str) -> Result<Value, ReportError>,
     ) -> Result<(), ReportError> {
+        let max_digits = limits.max_digits;
         let mut config = |file: &str| {
-            let raw = read_json(
-                root,
-                &crate::files::no_symlink_parents(root, file)?,
-                max_digits,
-            )?;
+            let raw = read_json(root, &crate::files::no_symlink_parents(root, file)?, limits)?;
             if raw["schema"]
                 .as_str()
                 .is_some_and(|id| id.starts_with("chrono-git-configs/"))
@@ -2319,19 +2372,19 @@ mod native {
         candidate: &str,
         runner: &str,
         prefix: &str,
-        python_max_digits: Option<usize>,
+        python_limits: Option<ConfigLimits>,
     ) -> Result<(), ReportError> {
         let mut references = ReferenceOrder::default();
         let mut paths = vec![];
         let result = collect_report(
             root,
-            python_max_digits.unwrap_or(0),
+            python_limits.unwrap_or_default(),
             base,
             candidate,
             &mut paths,
             |input| {
-                if let Some(max_digits) = python_max_digits {
-                    retained_query(root, max_digits, runner, input, &mut references)
+                if let Some(limits) = python_limits {
+                    retained_query(root, limits.max_digits, runner, input, &mut references)
                 } else {
                     crate::runtime_session::Session::query(
                         root,
@@ -2367,7 +2420,11 @@ mod native {
         }
     }
 
-    fn python_report(root: &Path, args: &[String], max_digits: usize) -> Result<(), ReportError> {
+    fn python_report(
+        root: &Path,
+        args: &[String],
+        limits: ConfigLimits,
+    ) -> Result<(), ReportError> {
         let message = match python_arguments(args.len()) {
             PythonArguments::MissingBoth => {
                 "landed_report() missing 2 required positional arguments: 'base' and 'candidate'"
@@ -2385,7 +2442,7 @@ mod native {
                     &args[1],
                     ".chrono-harness/bin/chrono-harness",
                     "host",
-                    Some(max_digits),
+                    Some(limits),
                 );
             }
         };
@@ -2397,7 +2454,7 @@ mod native {
     }
 
     pub fn python_command(root: &Path, args: &[String]) -> Result<(), String> {
-        python_report(root, args, 0).map_err(|error| error.python)
+        python_report(root, args, ConfigLimits::default()).map_err(|error| error.python)
     }
 
     #[derive(Clone, Copy)]
@@ -2828,7 +2885,9 @@ mod native {
                     false,
                 );
             }
-            let reason = if diagnostic.starts_with("ValueError: Exceeds the limit (") {
+            let reason = if diagnostic.starts_with("ValueError: Exceeds the limit (")
+                || diagnostic.starts_with("RecursionError: ")
+            {
                 diagnostic
             } else {
                 diagnostic.strip_prefix("json.decoder.JSONDecodeError: ")?
@@ -3197,14 +3256,31 @@ mod native {
             .nth(1)
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        let (ranges, max_digits) = match ranges.split_once('/') {
-            Some((ranges, digits)) => (
-                ranges,
-                digits
-                    .parse::<usize>()
-                    .map_err(|_| "invalid Python integer limit")?,
-            ),
-            None => (ranges.as_str(), 0),
+        let mut settings = ranges.split('/');
+        let ranges = settings.next().unwrap_or_default();
+        let max_digits = settings
+            .next()
+            .unwrap_or("0")
+            .parse::<usize>()
+            .map_err(|_| "invalid Python integer limit")?;
+        let recursion = settings
+            .next()
+            .map(str::parse::<usize>)
+            .transpose()
+            .map_err(|_| "invalid Python recursion limit")?;
+        if settings.next().is_some() {
+            return Err("invalid Python diagnostic settings".into());
+        }
+        // CPython 3.9 enters the original script, landed_report, loads, decode and
+        // raw_decode before its C scanner can consume the next container.
+        let max_depth = if minor == 9 {
+            recursion.map(|limit| limit.saturating_sub(6))
+        } else {
+            None
+        };
+        let limits = ConfigLimits {
+            max_digits,
+            max_depth,
         };
         let markers = match (minor, ranges) {
             (_, "0") | (9 | 10, _) => Markers::Hidden,
@@ -3222,8 +3298,7 @@ mod native {
             config_line,
             markers,
         };
-        python_report(root, args, max_digits)
-            .map_err(|error| trace.failure(&error, args.len() != 2))
+        python_report(root, args, limits).map_err(|error| trace.failure(&error, args.len() != 2))
     }
 
     pub fn command(args: &[String]) -> Result<String, String> {
