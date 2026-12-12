@@ -75,6 +75,39 @@ mod native {
     }
 
     #[test]
+    fn standalone_requires_the_actual_workflow_and_attempt() {
+        for attempt in [2, 3] {
+            let sha = "b".repeat(40);
+            let response=query(&request().to_string(),|args|{
+            let endpoint=&args[1];
+            let v=if endpoint.contains("/artifacts?"){
+                json!([{"artifacts":[{"name":"report","id":1,"expired":false,"created_at":"04","workflow_run":{"id":92,"head_sha":sha}}]}])
+            }else if endpoint.contains("/contents/"){
+                assert!(endpoint.contains(&sha));
+                json!({"jobs":{"check":{"steps":[{"uses":"actions/upload-artifact@abc","with":{"name":"report","path":".chrono-harness/state/check.json"}}]}}})
+            }else if endpoint.contains("/jobs?"){
+                json!([{"jobs":[{"id":77,"run_id":92,"run_attempt":attempt,"name":"check","head_sha":sha,"completed_at":"05","steps":[{"name":"Run actions/upload-artifact@abc","conclusion":"success","started_at":"02","completed_at":"03"}]}]}])
+            }else if endpoint=="download"{
+                write(Path::new(args.last().unwrap()),"check.json",json!({"schema":"chrono-check-report/v1","request":{"request_id":"r","candidate":sha},"response":{"request_id":"r","status":"failed","results":[{"id":"x","status":"failed","exit_code":2}],"evidence":{"candidate":sha,"executed":[{"operation":"x","receipt":{"operation":"x","process":{"exit_code":2}}}]}}}));
+                return Ok(vec![])
+            }else{
+                json!({"id":92,"run_attempt":3,"repository":{"full_name":"org/host"},"head_sha":sha,"path":".github/workflows/check.yml"})
+            };
+            Ok(v.to_string().into_bytes())
+        },|proc|Ok(proc.clone())).unwrap();
+            if attempt == 3 {
+                assert_eq!(
+                    response["operations"][0]["process"]["exit_code"], 2,
+                    "{response}"
+                );
+                assert!(response["collection"].is_null());
+            } else {
+                assert_eq!(response["status"], "missing");
+            }
+        }
+    }
+
+    #[test]
     fn separates_attempts_and_preserves_rejections() {
         assert!(ordered(1, 2, 3));
         assert!(!ordered(2, 1, 3));
