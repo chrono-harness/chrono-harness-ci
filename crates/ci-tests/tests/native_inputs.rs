@@ -866,10 +866,10 @@ mod native {
         )
         .unwrap();
         fs::write(root.join("profileé.json"), r#"{"policy":{}}"#).unwrap();
-        let run = || {
+        let run = |target: &Path| {
             Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
                 .current_dir(root)
-                .env("GITHUB_OUTPUT", root)
+                .env("GITHUB_OUTPUT", target)
                 .args([
                     "landed-report-python-trace",
                     "registration",
@@ -885,7 +885,7 @@ mod native {
                 .output()
                 .unwrap()
         };
-        let output = run();
+        let output = run(root);
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         let expected = format!(
@@ -896,13 +896,26 @@ mod native {
         fs::write(root.join("ordered-reference"), b"").unwrap();
         fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
         fs::write(root.join(".chrono-harness/state/original"), b"").unwrap();
-        let ordered = run();
+        let target = root.join("output");
+        fs::write(&target, b"previous=value\n").unwrap();
+        let ordered = run(&target);
         assert_eq!(ordered.status.code(), Some(1));
         let diagnostic = String::from_utf8(ordered.stderr).unwrap();
         assert!(
             diagnostic.contains("ValueError: observed ordered reference"),
             "{diagnostic}"
         );
+        let expected = b"previous=value\npaths<<LANDED_CHECK_PATHS\nhost/.chrono-harness/state\nhost/.chrono-harness/state/original\nLANDED_CHECK_PATHS\n";
+        assert_eq!(fs::read(&target).unwrap(), expected);
+        fs::write(root.join(".chrono-harness/config.json"), b"{}").unwrap();
+        let missing = run(&target);
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(
+            String::from_utf8(missing.stderr)
+                .unwrap()
+                .contains("KeyError: 'canonical_check'")
+        );
+        assert_eq!(fs::read(&target).unwrap(), expected);
     }
 
     fn protected_registration_qualifies_only_its_declared_default_baseline() {
