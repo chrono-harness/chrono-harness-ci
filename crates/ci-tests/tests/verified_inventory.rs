@@ -13,11 +13,15 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
+#[cfg(verus_keep_ghost)]
+use vstd::view::DeepView;
 
 #[cfg(verus_keep_ghost)]
 use vstd::vpanic as panic;
 
 verus! {
+
+broadcast use policy::group_inventory_names;
 
 fn expect_true(actual: bool)
     requires actual,
@@ -118,10 +122,12 @@ fn inventory_set_equality_checks_members_not_only_counts() {
     expect_true(!policy::inventory_members_empty(&first));
     expect_true(policy::same_inventory_members(&empty, &empty));
     expect_true(policy::same_inventory_members(&first, &same));
+    proof { assert(first.deep_view().contains(usize::MAX)); assert(!changed.deep_view().contains(usize::MAX)); }
     expect_true(!policy::same_inventory_members(&first, &changed));
     expect_true(!policy::same_inventory_members(&first, &empty));
     expect_true(!policy::same_inventory_members(&empty, &first));
     expect_true(policy::disjoint_inventory_members(&first, &empty));
+    proof { assert(first.deep_view().contains(0usize)); assert(same.deep_view().contains(0usize)); }
     expect_true(!policy::disjoint_inventory_members(&first, &same));
     let mut separate = BTreeSet::new();
     separate.insert(1usize);
@@ -162,6 +168,7 @@ fn inventory_requires_complete_and_every_group_to_be_nonempty() {
 fn inventory_group_merge_preserves_full_text_and_rejected_state()
     requires vstd::laws_cmp::obeys_cmp::<String>(),
 {
+    proof { policy::string_comparison_uses_text(); }
     let alpha = "a\0\n".to_owned();
     let beta = "中".to_owned();
     let gamma = "a".to_owned();
@@ -190,9 +197,15 @@ fn inventory_group_merge_preserves_full_text_and_rejected_state()
     }
     expect_true(policy::same_inventory_members(&union, &expected));
     let before = union.clone();
+    proof { assert(before@ == union@); }
     let mut conflict = BTreeSet::new();
     conflict.insert(alpha.clone());
     conflict.insert("unseen".to_owned());
+    proof {
+        assert(union.deep_view().contains(alpha@));
+        assert(conflict.deep_view().contains(alpha@));
+        assert(!union.deep_view().disjoint(conflict.deep_view()));
+    }
     expect_true(!policy::merge_disjoint_inventory_group(&mut union, &conflict));
     expect_true(policy::same_inventory_members(&union, &before));
     let mut initially_empty = BTreeSet::new();
@@ -209,6 +222,7 @@ verus! {
 fn partition_rejects_ignored_before_empty_and_empty_before_coverage()
     requires vstd::laws_cmp::obeys_cmp::<String>(),
 {
+    proof { policy::string_comparison_uses_text(); }
     let empty: BTreeSet<String> = BTreeSet::new();
     let mut ignored = BTreeSet::new();
     ignored.insert("ignored\0中".to_owned());
@@ -250,6 +264,7 @@ fn partition_rejects_ignored_before_empty_and_empty_before_coverage()
 fn partition_single_group_preserves_success_omission_addition_and_diagnostic_members()
     requires vstd::laws_cmp::obeys_cmp::<String>(),
 {
+    proof { policy::string_comparison_uses_text(); }
     let alpha = "a\0中".to_owned();
     let beta = "b".to_owned();
     let id = "group\0\n中".to_owned();
@@ -302,6 +317,7 @@ fn partition_single_group_preserves_success_omission_addition_and_diagnostic_mem
 fn partition_overlap_precedes_coverage_and_later_empty_group_precedes_overlap()
     requires vstd::laws_cmp::obeys_cmp::<String>(),
 {
+    proof { policy::string_comparison_uses_text(); }
     let name = "shared\0中".to_owned();
     let first = "a".to_owned();
     let second = "long\0中".to_owned();
@@ -335,6 +351,9 @@ fn partition_overlap_precedes_coverage_and_later_empty_group_precedes_overlap()
         }
         assert(policy::inventory_all_members(groups@) =~= set![name]);
         assert(!groups@[first]@.disjoint(groups@[second]@));
+        assert(groups@[first].deep_view().contains(name@));
+        assert(groups@[second].deep_view().contains(name@));
+        assert(!groups@[first].deep_view().disjoint(groups@[second].deep_view()));
         assert(!policy::inventory_groups_disjoint(groups@));
         assert(policy::nonempty_inventory(complete@, groups@));
     }
@@ -379,6 +398,7 @@ fn format_partition_difference(_items: BTreeSet<String>) -> (text: String)
 fn partition_response_keeps_fixed_errors_full_payload_and_success()
     requires vstd::laws_cmp::obeys_cmp::<String>(),
 {
+    proof { policy::string_comparison_uses_text(); }
     match policy::inventory_partition_result(policy::InventoryPartitionDecision::Ignored,
         format_partition_difference, &render_partition_detail) {
         Err(message) => expect_true(policy::same_name_sequence(&[message],
