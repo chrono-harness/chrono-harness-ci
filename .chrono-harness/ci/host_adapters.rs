@@ -96,7 +96,7 @@ pub fn deployed_tool_installer() -> (source: &'static str) {
 }
 
 pub fn deployed_ci_installer() -> (source: &'static str) {
-    include_str!("install.sh")
+    include_str!("component.json")
 }
 
 pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
@@ -141,7 +141,9 @@ mod native {
 
     #[test]
     fn hosted_check_uses_pinned_component_actions_and_mise_recipes() {
-        let source = deployed_ci_installer();
+        let install: serde_json::Value = serde_json::from_str(deployed_ci_installer()).unwrap();
+        assert_eq!(install["recipe"], ".config/mise/conf.d/chrono-harness.toml");
+        let tools = install["tools"].as_array().unwrap();
         for (command, variable) in [
             (
                 "chrono-host-bootstrap",
@@ -160,14 +162,23 @@ mod native {
             ),
             ("chrono-judge-filemap", "CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE"),
         ] {
-            assert!(source.contains(&format!("{command}) executable=${{{variable}:?")));
+            let binding = format!("{command}={variable}");
+            assert!(tools.iter().any(|item| item == &binding));
         }
-        assert!(
-            source.contains(r#""$RUNNER_TEMP"/chrono-component.*/"$tool") test -x "$executable""#)
+        assert_eq!(
+            install["filter"]["tools"],
+            serde_json::json!([
+                "verus",
+                "chrono-ci",
+                "chrono-inputs",
+                "chrono-harness",
+                "chrono-judge-routes",
+                "chrono-judge-cost",
+                "chrono-judge-mixed",
+                "chrono-judge-workflow"
+            ])
         );
-        assert!(source.contains(r#""$stage/mise.toml""#));
-        assert!(source.contains("verus|chrono-ci|chrono-inputs|chrono-harness|chrono-judge-routes|chrono-judge-cost|chrono-judge-mixed|chrono-judge-workflow"));
-        assert!(source.contains("?request="));
+        assert!(install["coreutils_line"].is_u64());
     }
 
     fn when_selected(condition: &str, installed: &str, pinned: &str) -> String {
