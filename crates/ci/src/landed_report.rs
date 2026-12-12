@@ -564,6 +564,88 @@ fn value_end(bytes: &[u8], start: usize) -> (end: Option<usize>)
     if matches!(failure, JsonFailure::Rejected) { Some(end) } else { None }
 }
 
+spec fn hex_character(n: int) -> u8 { if n < 10 { (48 + n) as u8 } else { (87 + n) as u8 } }
+
+fn hex_character_byte(n: u32) -> (b: u8)
+    requires n < 16,
+    ensures b == hex_character(n as int),
+{
+    if n < 10 { (48 + n) as u8 } else { (87 + n) as u8 }
+}
+
+/// Python's ensure_ascii encoder writes four lower-case digits for each UTF-16 unit.
+spec fn escaped_unit(unit: int) -> Seq<u8> {
+    seq![92u8, 117u8, hex_character(unit / 4096), hex_character(unit / 256 % 16),
+        hex_character(unit / 16 % 16), hex_character(unit % 16)]
+}
+
+fn append_unit(bytes: &mut Vec<u8>, unit: u32)
+    requires unit <= 65535,
+    ensures bytes@ == old(bytes)@ + escaped_unit(unit as int),
+{
+    bytes.push(92);
+    bytes.push(117);
+    bytes.push(hex_character_byte(unit / 4096));
+    bytes.push(hex_character_byte(unit / 256 % 16));
+    bytes.push(hex_character_byte(unit / 16 % 16));
+    bytes.push(hex_character_byte(unit % 16));
+    assert(bytes@ =~= old(bytes)@ + escaped_unit(unit as int));
+}
+
+spec fn escaped_character(c: char) -> Seq<u8> {
+    let n = c as int;
+    if n < 127 { seq![n as u8] }
+    else if n <= 65535 { escaped_unit(n) }
+    else {
+        let rest = n - 65536;
+        escaped_unit(55296 + rest / 1024) + escaped_unit(56320 + rest % 1024)
+    }
+}
+
+fn append_character(bytes: &mut Vec<u8>, c: char)
+    ensures bytes@ == old(bytes)@ + escaped_character(c),
+{
+    let n = c as u32;
+    if n < 127 { bytes.push(n as u8); }
+    else if n <= 65535 { append_unit(bytes, n); }
+    else {
+        let rest = n - 65536;
+        append_unit(bytes, 55296 + rest / 1024);
+        append_unit(bytes, 56320 + rest % 1024);
+    }
+    assert(bytes@ =~= old(bytes)@ + escaped_character(c));
+}
+
+spec fn wire_prefix(chars: Seq<char>, count: int) -> Seq<u8>
+    decreases count,
+{
+    if count <= 0 { Seq::empty() }
+    else { wire_prefix(chars, count - 1) + escaped_character(chars[count - 1]) }
+}
+
+/// The formatter has already escaped quotes and JSON control characters. Encode
+/// the remaining Unicode scalars into the ASCII transport used on runner stdin.
+fn python_wire_bytes(text: &str) -> (bytes: Vec<u8>)
+    ensures bytes@ == wire_prefix(text@, text@.len() as int),
+{
+    let mut bytes = Vec::new();
+    let mut chars = text.chars();
+    loop
+        invariant chars@.1 == text@, 0 <= chars@.0 <= text@.len(),
+            bytes@ == wire_prefix(text@, chars@.0),
+        decreases text@.len() - chars@.0,
+    {
+        let ghost count = chars@.0;
+        match chars.next() {
+            None => return bytes,
+            Some(c) => {
+                append_character(&mut bytes, c);
+                assert(wire_prefix(text@, count + 1) == wire_prefix(text@, count) + escaped_character(c));
+            }
+        }
+    }
+}
+
 /// Positions in the original command are Unicode character offsets and one-based line/column.
 pub open spec fn position_after(bytes: Seq<u8>, n: int) -> (int, int, int)
     recommends 0 <= n <= bytes.len()
@@ -1732,7 +1814,6 @@ mod native {
     }
 
     fn python_request(input: &Value, original: Option<serde_yaml_ng::Value>) -> Vec<u8> {
-        use std::fmt::Write;
         let fields = ["operation", "path", "limit", "original"]
             .iter()
             .filter_map(|&key| {
@@ -1745,17 +1826,7 @@ mod native {
                 })
             })
             .collect::<Vec<_>>();
-        let mut escaped = String::new();
-        for c in format!("{{{}}}\n", fields.join(", ")).chars() {
-            if (c as u32) < 0x7f {
-                escaped.push(c);
-            } else {
-                for unit in c.encode_utf16(&mut [0; 2]) {
-                    write!(escaped, "\\u{unit:04x}").unwrap();
-                }
-            }
-        }
-        escaped.into_bytes()
+        python_wire_bytes(&format!("{{{}}}\n", fields.join(", ")))
     }
 
     fn retained_query(
