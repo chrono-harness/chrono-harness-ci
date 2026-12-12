@@ -688,7 +688,7 @@ mod projection {
         let event = |pull: &Value| json!({"repository":{"full_name":repo},"pull_request":pull});
         let runs = |head: &str| {
             format!(
-                "repos/{repo}/actions/workflows/check.yml/runs?branch=dev&event=push&head_sha={head}&status=success&per_page=1"
+                "repos/{repo}/actions/workflows/check.yml/runs?branch=dev&event=push&head_sha={head}&per_page=100"
             )
         };
         let jobs = format!("repos/{repo}/actions/runs/38/jobs?filter=all&per_page=100");
@@ -698,8 +698,8 @@ mod projection {
             "head_sha":head,"head_branch":"dev","path":WORKFLOW,"event":"push","status":"completed","conclusion":"success"})
         };
         let success_job = |head: &str| json!({"id":302,"name":config.collection.name,"run_id":38,"run_attempt":1,"head_sha":head,"status":"completed","conclusion":"success"});
-        let empty = json!({"total_count":0,"workflow_runs":[]});
-        let page = |run: Value| json!({"total_count":1,"workflow_runs":[run]});
+        let empty = json!([{"total_count":0,"workflow_runs":[]}]);
+        let page = |run: Value| json!([{"total_count":1,"workflow_runs":[run]}]);
         let job_page = |row: Value| json!([{"jobs":[row]}]);
         let decide = |event: &str,
                       payload: &Value,
@@ -725,7 +725,7 @@ mod projection {
         };
         let accepted = |head: &str| {
             vec![
-                (runs(head), false, page(successful_run(head))),
+                (runs(head), true, page(successful_run(head))),
                 (jobs.clone(), true, job_page(success_job(head))),
             ]
         };
@@ -747,7 +747,7 @@ mod projection {
                 "push",
                 &push,
                 &different_parents,
-                vec![(runs(&after), false, empty.clone())]
+                vec![(runs(&after), true, empty.clone())]
             )
             .is_err()
         );
@@ -756,7 +756,7 @@ mod projection {
         merged["merge_commit_sha"] = json!(after);
         let merge_query = |pull: &Value| {
             vec![
-                (runs(&after), false, empty.clone()),
+                (runs(&after), true, empty.clone()),
                 (pulls.clone(), true, json!([[], [pull]])),
             ]
         };
@@ -774,6 +774,38 @@ mod projection {
         let mut foreign = pr.clone();
         foreign["head"]["repo"]["full_name"] = json!("another/host");
         assert!(decide("pull_request", &event(&foreign), &parents, vec![]).is_err());
+        let mut failed = successful_run(&after);
+        failed["conclusion"] = json!("failure");
+        let prior_success = json!([
+            {"total_count":2,"workflow_runs":[failed.clone()]},
+            {"total_count":2,"workflow_runs":[successful_run(&after)]}
+        ]);
+        let result = decide(
+            "push",
+            &push,
+            &different_parents,
+            vec![
+                (runs(&after), true, prior_success),
+                (jobs.clone(), true, job_page(success_job(&after))),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["development"]["run"], 38);
+        for observed in [
+            page(failed),
+            json!([{"total_count":2,"workflow_runs":[successful_run(&after)]}]),
+        ] {
+            assert!(
+                decide(
+                    "push",
+                    &push,
+                    &different_parents,
+                    vec![(runs(&after), true, observed)],
+                )
+                .is_err()
+            );
+        }
         let mut forged = successful_run(&after);
         forged["head_repository"]["full_name"] = json!("another/host");
         assert!(
@@ -781,7 +813,7 @@ mod projection {
                 "push",
                 &push,
                 &parents,
-                vec![(runs(&after), false, page(forged))]
+                vec![(runs(&after), true, page(forged))]
             )
             .is_err()
         );
@@ -793,7 +825,7 @@ mod projection {
                 &push,
                 &parents,
                 vec![
-                    (runs(&after), false, page(successful_run(&after))),
+                    (runs(&after), true, page(successful_run(&after))),
                     (jobs, true, job_page(skipped))
                 ]
             )

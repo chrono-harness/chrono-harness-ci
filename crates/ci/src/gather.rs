@@ -1418,27 +1418,44 @@ fn development_check(
         .next()
         .ok_or("promotion workflow name missing")?;
     let endpoint = format!(
-        "repos/{repo}/actions/workflows/{name}/runs?branch={development}&event=push&head_sha={head}&status=success&per_page=1"
+        "repos/{repo}/actions/workflows/{name}/runs?branch={development}&event=push&head_sha={head}&per_page=100"
     );
-    let page = api(&endpoint, false)?;
-    let runs = page["workflow_runs"]
+    let pages = api(&endpoint, true)?;
+    let pages = pages
         .as_array()
-        .ok_or("promotion source workflow runs missing")?;
-    if page["total_count"] == 0 && runs.is_empty() {
-        return Ok(None);
+        .filter(|pages| !pages.is_empty())
+        .ok_or("promotion source workflow pages missing")?;
+    let mut count = 0;
+    let mut selected = None;
+    let total = pages[0]["total_count"]
+        .as_u64()
+        .ok_or("promotion source workflow count missing")?;
+    for page in pages {
+        let runs = page["workflow_runs"]
+            .as_array()
+            .ok_or("promotion source workflow runs missing")?;
+        if page["total_count"].as_u64() != Some(total) {
+            return Err("inconsistent promotion source workflow count".into());
+        }
+        count += runs.len() as u64;
+        if selected.is_none() {
+            selected = runs
+                .iter()
+                .find(|run| run["status"] == "completed" && run["conclusion"] == "success");
+        }
     }
-    let [run] = runs.as_slice() else {
+    if count != total {
         return Err("incomplete promotion source workflow runs".into());
+    }
+    let Some(run) = selected else {
+        return Ok(None);
     };
-    if !page["total_count"].as_u64().is_some_and(|count| count > 0)
-        || run["head_sha"] != head
+    if run["head_sha"] != head
         || run["head_branch"] != development
         || run["repository"]["full_name"] != repo
         || run["head_repository"]["full_name"] != repo
         || run["event"] != "push"
         || run["path"] != workflow
-        || run["status"] != "completed"
-        || run["conclusion"] != "success"
     {
         return Err("accepted promotion source differs from declared development check".into());
     }
