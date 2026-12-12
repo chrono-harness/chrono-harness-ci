@@ -581,7 +581,7 @@ spec fn escaped_unit(unit: int) -> Seq<u8> {
 
 fn append_unit(bytes: &mut Vec<u8>, unit: u32)
     requires unit <= 65535,
-    ensures bytes@ == old(bytes)@ + escaped_unit(unit as int),
+    ensures final(bytes)@ == old(bytes)@ + escaped_unit(unit as int),
 {
     bytes.push(92);
     bytes.push(117);
@@ -603,7 +603,7 @@ spec fn escaped_character(c: char) -> Seq<u8> {
 }
 
 fn append_character(bytes: &mut Vec<u8>, c: char)
-    ensures bytes@ == old(bytes)@ + escaped_character(c),
+    ensures final(bytes)@ == old(bytes)@ + escaped_character(c),
 {
     let n = c as u32;
     if n < 127 { bytes.push(n as u8); }
@@ -629,18 +629,24 @@ fn python_wire_bytes(text: &str) -> (bytes: Vec<u8>)
     ensures bytes@ == wire_prefix(text@, text@.len() as int),
 {
     let mut bytes = Vec::new();
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
     let mut chars = text.chars();
+    let ghost mut count = 0int;
     loop
-        invariant chars@.1 == text@, 0 <= chars@.0 <= text@.len(),
-            bytes@ == wire_prefix(text@, chars@.0),
-        decreases text@.len() - chars@.0,
+        invariant chars.remaining() == text@.skip(count), 0 <= count <= text@.len(),
+            bytes@ == wire_prefix(text@, count),
+        decreases text@.len() - count,
     {
-        let ghost count = chars@.0;
         match chars.next() {
             None => return bytes,
             Some(c) => {
                 append_character(&mut bytes, c);
                 assert(wire_prefix(text@, count + 1) == wire_prefix(text@, count) + escaped_character(c));
+                proof {
+                    text@.lemma_seq_skip_skip(count);
+                    count = count + 1;
+                }
             }
         }
     }
