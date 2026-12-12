@@ -58,21 +58,28 @@ pub open spec fn json_space(byte: u8) -> bool {
     byte == 32 || byte == 9 || byte == 10 || byte == 13
 }
 
+spec fn whitespace_end(bytes: Seq<u8>, i: int) -> int
+    decreases bytes.len() - i,
+{
+    if 0 <= i < bytes.len() && json_space(bytes[i]) { whitespace_end(bytes, i + 1) } else { i }
+}
+
 /// The first byte after JSON whitespace, including the end of the document.
-pub(super) fn skip_json_space(bytes: &[u8], start: usize) -> (end: usize)
+fn skip_json_space(bytes: &[u8], start: usize) -> (end: usize)
     requires start <= bytes.len(),
-    ensures start <= end <= bytes.len(),
+    ensures start <= end <= bytes.len(), end as int == whitespace_end(bytes@, start as int),
         forall|i: int| start <= i < end ==> json_space(#[trigger] bytes@[i]),
         end < bytes.len() ==> !json_space(bytes@[end as int]),
 {
     let mut i = start;
     while i < bytes.len()
-        invariant start <= i <= bytes.len(),
+        invariant start <= i <= bytes.len(), whitespace_end(bytes@, start as int) == whitespace_end(bytes@, i as int),
             forall|j: int| start <= j < i ==> json_space(#[trigger] bytes@[j]),
         decreases bytes.len() - i,
     {
         let byte = bytes[i];
         if byte != 32 && byte != 9 && byte != 10 && byte != 13 { return i; }
+        assert(whitespace_end(bytes@, i as int) == whitespace_end(bytes@, i as int + 1));
         i += 1;
     }
     i
@@ -179,20 +186,20 @@ pub open spec fn simple_json_escape(b: u8) -> bool {
     b == 34 || b == 47 || b == 92 || b == 98 || b == 102 || b == 110 || b == 114 || b == 116
 }
 
+pub(super) open spec fn escape_kind(bytes: Seq<u8>, slash: int) -> JsonEscape {
+    if slash + 1 >= bytes.len() { JsonEscape::Truncated }
+    else if simple_json_escape(bytes[slash + 1]) { JsonEscape::Simple }
+    else if bytes[slash + 1] != 117 { JsonEscape::Invalid }
+    else if slash + 6 <= bytes.len()
+        && forall|j: int| slash + 2 <= j < slash + 6 ==> json_hex(#[trigger] bytes[j])
+    { JsonEscape::Unicode }
+    else { JsonEscape::InvalidUnicode }
+}
+
 /// Classify a backslash's suffix and the number of bytes the diagnostic scanner may consume.
 pub(super) fn json_escape(bytes: &[u8], slash: usize) -> (kind: JsonEscape)
     requires slash < bytes.len(), bytes@[slash as int] == 92,
-    ensures
-        (kind == JsonEscape::Truncated) == (slash as int + 1 == bytes.len()),
-        (kind == JsonEscape::Simple) == (slash as int + 1 < bytes.len()
-            && simple_json_escape(bytes@[slash as int + 1])),
-        (kind == JsonEscape::Unicode) == (slash as int + 6 <= bytes.len()
-            && bytes@[slash as int + 1] == 117
-            && forall|j: int| slash as int + 2 <= j < slash as int + 6 ==> json_hex(#[trigger] bytes@[j])),
-        (kind == JsonEscape::InvalidUnicode) == (slash as int + 1 < bytes.len()
-            && bytes@[slash as int + 1] == 117 && kind != JsonEscape::Unicode),
-        (kind == JsonEscape::Invalid) == (slash as int + 1 < bytes.len()
-            && bytes@[slash as int + 1] != 117 && !simple_json_escape(bytes@[slash as int + 1])),
+    ensures kind == escape_kind(bytes@, slash as int),
 {
     if slash + 1 == bytes.len() { return JsonEscape::Truncated; }
     let suffix = bytes[slash + 1];
@@ -217,6 +224,275 @@ pub(super) fn json_escape(bytes: &[u8], slash: usize) -> (kind: JsonEscape)
         i += 1;
     }
     JsonEscape::Unicode
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StringToken { Closed, Unterminated, Control, Escape, UnicodeEscape }
+
+/// Starting just inside a quoted value (or key), consume complete characters and escapes
+/// until a closing quote or the first malformed character.
+pub(super) open spec fn string_suffix(bytes: Seq<u8>, quote: int, i: int) -> (StringToken, int)
+    decreases bytes.len() - i,
+{
+    if i < 0 || i >= bytes.len() { (StringToken::Unterminated, quote) }
+    else if bytes[i] == 34 { (StringToken::Closed, i + 1) }
+    else if bytes[i] < 32 { (StringToken::Control, i) }
+    else if bytes[i] == 92 {
+        match escape_kind(bytes, i) {
+            JsonEscape::Simple => string_suffix(bytes, quote, i + 2),
+            JsonEscape::Unicode => string_suffix(bytes, quote, i + 6),
+            JsonEscape::Invalid => (StringToken::Escape, i),
+            JsonEscape::InvalidUnicode => (StringToken::UnicodeEscape, i + 1),
+            JsonEscape::Truncated => (StringToken::Unterminated, quote),
+        }
+    } else { string_suffix(bytes, quote, i + 1) }
+}
+
+pub(super) fn json_string(bytes: &[u8], quote: usize) -> (token: (StringToken, usize))
+    requires quote < bytes.len(), bytes@[quote as int] == 34,
+    ensures (token.0, token.1 as int) == string_suffix(bytes@, quote as int, quote as int + 1),
+        quote <= token.1 <= bytes.len(),
+        token.0 == StringToken::Closed ==> quote < token.1,
+{
+    let mut i = quote + 1;
+    while i < bytes.len()
+        invariant quote < i <= bytes.len(),
+            string_suffix(bytes@, quote as int, quote as int + 1) == string_suffix(bytes@, quote as int, i as int),
+        decreases bytes.len() - i,
+    {
+        let byte = bytes[i];
+        if byte == 34 { return (StringToken::Closed, i + 1); }
+        if byte < 32 { return (StringToken::Control, i); }
+        if byte == 92 {
+            match json_escape(bytes, i) {
+                JsonEscape::Truncated => return (StringToken::Unterminated, quote),
+                JsonEscape::Invalid => return (StringToken::Escape, i),
+                JsonEscape::InvalidUnicode => return (StringToken::UnicodeEscape, i + 1),
+                JsonEscape::Simple => { i += 2; }
+                JsonEscape::Unicode => { i += 6; }
+            }
+        } else { i += 1; }
+    }
+    (StringToken::Unterminated, quote)
+}
+
+pub open spec fn json_literal_width(bytes: Seq<u8>, start: int) -> nat {
+    if path_part(bytes, start, "true".spec_bytes()) { "true".spec_bytes().len() }
+    else if path_part(bytes, start, "false".spec_bytes()) { "false".spec_bytes().len() }
+    else if path_part(bytes, start, "null".spec_bytes()) { "null".spec_bytes().len() }
+    else if path_part(bytes, start, "NaN".spec_bytes()) { "NaN".spec_bytes().len() }
+    else if path_part(bytes, start, "Infinity".spec_bytes()) { "Infinity".spec_bytes().len() }
+    else if path_part(bytes, start, "-Infinity".spec_bytes()) { "-Infinity".spec_bytes().len() }
+    else { 0 }
+}
+
+/// Python accepts the three non-finite constants in addition to the standard literals.
+pub(super) fn literal_width(bytes: &[u8], start: usize) -> (width: usize)
+    requires start <= bytes.len(),
+    ensures width == json_literal_width(bytes@, start as int), start as int + width <= bytes.len(),
+{
+    proof { reveal(path_part); }
+    if has_part(bytes, start, "true".as_bytes()) { "true".len() }
+    else if has_part(bytes, start, "false".as_bytes()) { "false".len() }
+    else if has_part(bytes, start, "null".as_bytes()) { "null".len() }
+    else if has_part(bytes, start, "NaN".as_bytes()) { "NaN".len() }
+    else if has_part(bytes, start, "Infinity".as_bytes()) { "Infinity".len() }
+    else if has_part(bytes, start, "-Infinity".as_bytes()) { "-Infinity".len() }
+    else { 0 }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expect { Value, Key, Colon, After(bool), End }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonFailure {
+    Rejected, Extra, Comma, Colon, Key, Value, Unterminated, Control, Escape, UnicodeEscape,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn { Stop(JsonFailure), Value, Key, Colon, Comma(bool), Open(bool), Close }
+
+spec fn byte_at(bytes: Seq<u8>, i: int) -> u8 {
+    if 0 <= i < bytes.len() { bytes[i] } else { 0 }
+}
+
+fn peek(bytes: &[u8], i: usize) -> (b: u8)
+    ensures b == byte_at(bytes@, i as int),
+{
+    if i < bytes.len() { bytes[i] } else { 0 }
+}
+
+spec fn close_byte(object: bool) -> u8 { if object { 125 } else { 93 } }
+
+fn closing(object: bool) -> (b: u8)
+    ensures b == close_byte(object),
+{ if object { 125 } else { 93 } }
+
+/// One grammatical action at the first nonblank byte. Finishing a quoted key consumes
+/// the same token as a quoted value, but leaves its object expecting a colon.
+spec fn grammar_turn(bytes: Seq<u8>, i: int, expect: Expect) -> (Turn, int) {
+    let b = byte_at(bytes, i);
+    match expect {
+        Expect::End => (Turn::Stop(JsonFailure::Extra), i),
+        Expect::After(object) => {
+            if b == close_byte(object) { (Turn::Close, i + 1) }
+            else if b == 44 { (Turn::Comma(object), i + 1) }
+            else { (Turn::Stop(JsonFailure::Comma), i) }
+        }
+        Expect::Colon => if b == 58 { (Turn::Colon, i + 1) } else { (Turn::Stop(JsonFailure::Colon), i) },
+        _ => {
+            if expect == Expect::Key && b != 34 { (Turn::Stop(JsonFailure::Key), i) }
+            else if b == 123 || b == 91 {
+                let object = b == 123;
+                let first = whitespace_end(bytes, i + 1);
+                if byte_at(bytes, first) == close_byte(object) { (Turn::Value, first + 1) }
+                else { (Turn::Open(object), first) }
+            } else if b == 34 {
+                let (string, end) = string_suffix(bytes, i, i + 1);
+                let turn = match string {
+                    StringToken::Closed => if expect == Expect::Key { Turn::Key } else { Turn::Value },
+                    StringToken::Unterminated => Turn::Stop(JsonFailure::Unterminated),
+                    StringToken::Control => Turn::Stop(JsonFailure::Control),
+                    StringToken::Escape => Turn::Stop(JsonFailure::Escape),
+                    StringToken::UnicodeEscape => Turn::Stop(JsonFailure::UnicodeEscape),
+                };
+                (turn, end)
+            } else {
+                let width = json_literal_width(bytes, i);
+                if width > 0 { (Turn::Value, i + width) }
+                else {
+                    match json_number_end(bytes, i) {
+                        Some(end) => (Turn::Value, end),
+                        None => (Turn::Stop(JsonFailure::Value), i),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn read_turn(bytes: &[u8], i: usize, expect: Expect) -> (step: (Turn, usize))
+    requires i <= bytes.len(),
+    ensures (step.0, step.1 as int) == grammar_turn(bytes@, i as int, expect),
+        i <= step.1 <= bytes.len(),
+        !(step.0 is Stop) ==> i < step.1,
+{
+    let b = peek(bytes, i);
+    match expect {
+        Expect::End => (Turn::Stop(JsonFailure::Extra), i),
+        Expect::After(object) => {
+            if b == closing(object) { (Turn::Close, i + 1) }
+            else if b == 44 { (Turn::Comma(object), i + 1) }
+            else { (Turn::Stop(JsonFailure::Comma), i) }
+        }
+        Expect::Colon => {
+            if b == 58 { (Turn::Colon, i + 1) } else { (Turn::Stop(JsonFailure::Colon), i) }
+        }
+        _ => {
+            if matches!(expect, Expect::Key) && b != 34 { return (Turn::Stop(JsonFailure::Key), i); }
+            if b == 123 || b == 91 {
+                let object = b == 123;
+                let first = skip_json_space(bytes, i + 1);
+                if peek(bytes, first) == closing(object) { (Turn::Value, first + 1) }
+                else { (Turn::Open(object), first) }
+            } else if b == 34 {
+                let (string, end) = json_string(bytes, i);
+                let turn = match string {
+                    StringToken::Closed => if matches!(expect, Expect::Key) { Turn::Key } else { Turn::Value },
+                    StringToken::Unterminated => Turn::Stop(JsonFailure::Unterminated),
+                    StringToken::Control => Turn::Stop(JsonFailure::Control),
+                    StringToken::Escape => Turn::Stop(JsonFailure::Escape),
+                    StringToken::UnicodeEscape => Turn::Stop(JsonFailure::UnicodeEscape),
+                };
+                (turn, end)
+            } else {
+                let width = literal_width(bytes, i);
+                if width > 0 { (Turn::Value, i + width) }
+                else {
+                    match scan_json_number(bytes, i) {
+                        Some(end) => (Turn::Value, end),
+                        None => (Turn::Stop(JsonFailure::Value), i),
+                    }
+                }
+            }
+        }
+    }
+}
+
+spec fn finished(parents: Seq<bool>) -> Expect {
+    if parents.len() == 0 { Expect::End } else { Expect::After(parents.last()) }
+}
+
+spec fn expect_member(object: bool) -> Expect { if object { Expect::Key } else { Expect::Value } }
+
+/// The diagnostic returned by the first failed transition from this container stack.
+spec fn document_error(bytes: Seq<u8>, cursor: int, expect: Expect, parents: Seq<bool>)
+    -> (JsonFailure, int)
+    decreases bytes.len() - cursor,
+{
+    if cursor < 0 || cursor > bytes.len() || (expect == Expect::End && cursor == bytes.len()) {
+        (JsonFailure::Rejected, cursor)
+    } else {
+        let (turn, offset) = grammar_turn(bytes, whitespace_end(bytes, cursor), expect);
+        if turn is Stop { (turn->Stop_0, offset) }
+        else if offset <= cursor || offset > bytes.len() { (JsonFailure::Rejected, cursor) }
+        else {
+            match turn {
+                Turn::Value => document_error(bytes, offset, finished(parents), parents),
+                Turn::Key => document_error(bytes, offset, Expect::Colon, parents),
+                Turn::Colon => document_error(bytes, offset, Expect::Value, parents),
+                Turn::Comma(object) => document_error(bytes, offset, expect_member(object), parents),
+                Turn::Open(object) => document_error(bytes, offset, expect_member(object), parents.push(object)),
+                Turn::Close => {
+                    let outer = parents.drop_last();
+                    document_error(bytes, offset, finished(outer), outer)
+                }
+                Turn::Stop(reason) => (reason, offset),
+            }
+        }
+    }
+}
+
+/// Run the grammar iteratively so deeply nested malformed reports use a bounded call stack.
+fn scan_document(bytes: &[u8]) -> (result: (JsonFailure, usize))
+    ensures result.1 <= bytes.len(),
+        (result.0, result.1 as int) == document_error(bytes@, 0, Expect::Value, Seq::empty()),
+{
+    let mut cursor: usize = 0;
+    let mut expect = Expect::Value;
+    let mut parents: Vec<bool> = Vec::new();
+    loop
+        invariant cursor <= bytes.len(),
+            expect is After ==> parents.len() > 0,
+            document_error(bytes@, 0, Expect::Value, Seq::empty())
+                == document_error(bytes@, cursor as int, expect, parents@),
+        decreases bytes.len() - cursor,
+    {
+        if matches!(expect, Expect::End) && cursor == bytes.len() {
+            return (JsonFailure::Rejected, cursor);
+        }
+        let i = skip_json_space(bytes, cursor);
+        let (turn, offset) = read_turn(bytes, i, expect);
+        assert((turn, offset as int) == grammar_turn(bytes@, whitespace_end(bytes@, cursor as int), expect));
+        match turn {
+            Turn::Stop(reason) => return (reason, offset),
+            Turn::Open(object) => {
+                parents.push(object);
+                expect = if object { Expect::Key } else { Expect::Value };
+            }
+            Turn::Comma(object) => { expect = if object { Expect::Key } else { Expect::Value }; }
+            Turn::Key => { expect = Expect::Colon; }
+            Turn::Colon => { expect = Expect::Value; }
+            Turn::Value | Turn::Close => {
+                if matches!(turn, Turn::Close) {
+                    assert(expect is After);
+                    parents.pop();
+                }
+                expect = if parents.len() == 0 { Expect::End } else { Expect::After(parents[parents.len()-1]) };
+            }
+        }
+        cursor = offset;
+    }
 }
 
 /// Positions in the original command are Unicode character offsets and one-based line/column.
@@ -705,109 +981,20 @@ mod native {
     // On a syntax failure serde_json reports a byte position after scanning the token.
     // The original command reports the character where the Python JSON token began.
     fn json_diagnostic(text: &str) -> String {
-        #[derive(Clone, Copy)]
-        enum Next {
-            Value,
-            Key,
-            Colon,
-            AfterValue(bool),
-            End,
-        }
-        let b = text.as_bytes();
-        let mut i = 0;
-        let mut parents = Vec::new();
-        let mut next = Next::Value;
-        let (reason, offset) = 'scan: loop {
-            i = skip_json_space(b, i);
-            let token = b.get(i).copied();
-            let start = i;
-            match next {
-                Next::End => break ("Extra data", i),
-                Next::AfterValue(object) => {
-                    if token == Some(if object { b'}' } else { b']' }) {
-                        parents.pop();
-                    } else if token == Some(b',') {
-                        i += 1;
-                        next = if object { Next::Key } else { Next::Value };
-                        continue;
-                    } else {
-                        break ("Expecting ',' delimiter", i);
-                    }
-                    i += 1;
-                }
-                Next::Colon => {
-                    if token != Some(b':') {
-                        break ("Expecting ':' delimiter", i);
-                    }
-                    i += 1;
-                    next = Next::Value;
-                    continue;
-                }
-                Next::Key if token != Some(b'"') => {
-                    break ("Expecting property name enclosed in double quotes", i);
-                }
-                Next::Value | Next::Key => match token {
-                    Some(b'{') | Some(b'[') => {
-                        let object = token == Some(b'{');
-                        i += 1;
-                        i = skip_json_space(b, i);
-                        if b.get(i) == Some(&(if object { b'}' } else { b']' })) {
-                            i += 1;
-                        } else {
-                            parents.push(object);
-                            next = if object { Next::Key } else { Next::Value };
-                            continue;
-                        }
-                    }
-                    Some(b'"') => {
-                        i += 1;
-                        loop {
-                            match b.get(i) {
-                                Some(b'"') => {
-                                    i += 1;
-                                    break;
-                                }
-                                Some(0..=31) => break 'scan ("Invalid control character at", i),
-                                Some(b'\\') => match json_escape(b, i) {
-                                    JsonEscape::Simple => i += 2,
-                                    JsonEscape::Unicode => i += 6,
-                                    JsonEscape::Invalid => break 'scan ("Invalid \\escape", i),
-                                    JsonEscape::InvalidUnicode => {
-                                        break 'scan ("Invalid \\uXXXX escape", i + 1);
-                                    }
-                                    JsonEscape::Truncated => {
-                                        break 'scan ("Unterminated string starting at", start);
-                                    }
-                                },
-                                Some(_) => i += 1,
-                                None => break 'scan ("Unterminated string starting at", start),
-                            }
-                        }
-                        if matches!(next, Next::Key) {
-                            next = Next::Colon;
-                            continue;
-                        }
-                    }
-                    _ => {
-                        if let Some(literal) =
-                            ["true", "false", "null", "NaN", "Infinity", "-Infinity"]
-                                .into_iter()
-                                .find(|v| text[i..].starts_with(v))
-                        {
-                            i += literal.len();
-                        } else {
-                            let Some(end) = scan_json_number(b, i) else {
-                                break ("Expecting value", i);
-                            };
-                            i = end;
-                        }
-                    }
-                },
-            }
-            next = parents.last().copied().map_or(Next::End, Next::AfterValue);
-            if matches!(next, Next::End) && i == b.len() {
+        let (failure, offset) = scan_document(text.as_bytes());
+        let reason = match failure {
+            JsonFailure::Rejected => {
                 return "ValueError: the installed reader rejected this JSON document".into();
             }
+            JsonFailure::Extra => "Extra data",
+            JsonFailure::Comma => "Expecting ',' delimiter",
+            JsonFailure::Colon => "Expecting ':' delimiter",
+            JsonFailure::Key => "Expecting property name enclosed in double quotes",
+            JsonFailure::Value => "Expecting value",
+            JsonFailure::Unterminated => "Unterminated string starting at",
+            JsonFailure::Control => "Invalid control character at",
+            JsonFailure::Escape => "Invalid \\escape",
+            JsonFailure::UnicodeEscape => "Invalid \\uXXXX escape",
         };
         let (line, column, character) = diagnostic_position(&text.as_bytes()[..offset]);
         format!(

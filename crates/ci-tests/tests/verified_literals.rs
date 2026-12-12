@@ -3251,6 +3251,66 @@ fn python_landing_command_reports_original_argument_file_and_document_errors() {
         Err("json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)".into())
     );
     for (invalid, diagnostic) in [
+        (
+            "[\"é\\q\"]",
+            "json.decoder.JSONDecodeError: Invalid \\escape: line 1 column 4 (char 3)",
+        ),
+        (
+            "[\"\\u0Zfa\"]",
+            "json.decoder.JSONDecodeError: Invalid \\uXXXX escape: line 1 column 4 (char 3)",
+        ),
+        (
+            "[ \"abc\\",
+            "json.decoder.JSONDecodeError: Unterminated string starting at: line 1 column 3 (char 2)",
+        ),
+        (
+            "[\"x\n\"]",
+            "json.decoder.JSONDecodeError: Invalid control character at: line 1 column 4 (char 3)",
+        ),
+        (
+            "[\"\\\"\",!]",
+            "json.decoder.JSONDecodeError: Expecting value: line 1 column 7 (char 6)",
+        ),
+        (
+            "[\"\\udDDD\",!]",
+            "json.decoder.JSONDecodeError: Expecting value: line 1 column 11 (char 10)",
+        ),
+        (
+            "[trueX]",
+            "json.decoder.JSONDecodeError: Expecting ',' delimiter: line 1 column 6 (char 5)",
+        ),
+        (
+            "[-Infinity!]",
+            "json.decoder.JSONDecodeError: Expecting ',' delimiter: line 1 column 11 (char 10)",
+        ),
+        (
+            "[nul]",
+            "json.decoder.JSONDecodeError: Expecting value: line 1 column 2 (char 1)",
+        ),
+        (
+            "[{\"a\":[{\"k\":null},false]},]",
+            "json.decoder.JSONDecodeError: Expecting value: line 1 column 27 (char 26)",
+        ),
+        (
+            "{\"a\" 1}",
+            "json.decoder.JSONDecodeError: Expecting ':' delimiter: line 1 column 6 (char 5)",
+        ),
+        (
+            "[[],{\"a\":{}},42 {}]",
+            "json.decoder.JSONDecodeError: Expecting ',' delimiter: line 1 column 17 (char 16)",
+        ),
+        (
+            "{\"a\":[1,2}",
+            "json.decoder.JSONDecodeError: Expecting ',' delimiter: line 1 column 10 (char 9)",
+        ),
+        (
+            " {} \n [] ",
+            "json.decoder.JSONDecodeError: Extra data: line 2 column 2 (char 6)",
+        ),
+        (
+            "[ { },[ ],\n {\"é\":1, x:0}]",
+            "json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 2 column 10 (char 20)",
+        ),
         ("null", "TypeError: 'NoneType' object is not subscriptable"),
         ("42", "TypeError: 'int' object is not subscriptable"),
         ("NaN", "TypeError: 'float' object is not subscriptable"),
