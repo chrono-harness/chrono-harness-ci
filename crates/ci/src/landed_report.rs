@@ -1086,6 +1086,7 @@ mod native {
         ConfigDecode(bool, Option<&'static str>),
         ProfileKey(bool),
         ProfilePath(&'static str),
+        SettingsPolicy,
         Retained(RetainedPhase, OriginalUse),
         InlineSchema,
         Response,
@@ -2088,7 +2089,8 @@ mod native {
         let slot = path(root, text(field(&profile, "report_path")?)?)?;
         paths.push(slot.parent().unwrap().into());
         let settings = other?.unwrap_or(host);
-        let policy = field(&settings, "policy")?;
+        let policy =
+            field(&settings, "policy").map_err(|error| error.at(ReportSite::SettingsPolicy))?;
         let limit = match policy
             .get("collection_limits")
             .and_then(|limits| limits.get("report_bytes"))
@@ -3050,6 +3052,11 @@ mod native {
                         } else {
                             "host[\"canonical_check\"]"
                         },
+                    )),
+                    SettingsPolicy => Some((
+                        if registration { 37 } else { 43 },
+                        "limit = settings[\"policy\"].get(\"collection_limits\", {}).get(\"report_bytes\", 64 << 20)",
+                        "settings[\"policy\"]",
                     )),
                     InlineSchema => Some((
                         if registration { 81 } else { 94 },
