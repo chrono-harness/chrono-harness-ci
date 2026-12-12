@@ -1258,15 +1258,119 @@ fn read_charged<P,V,E,S,B,R>(
     }
 }
 
-// Only files outside the slot directory need a separate upload entry.
-fn record_publication<P>(
-    paths: &mut Vec<P>, path: P, exists: bool, under_slot: bool,
-) -> (ok: bool)
-    ensures ok == exists,
-        final(paths)@ == if exists && !under_slot { old(paths)@.push(path) } else { old(paths)@ },
+fn first_name(seen: &mut std::collections::HashSet<String>, name: &str) -> (new: bool)
+    requires vstd::std_specs::hash::hash_set_inv(old(seen)),
+    ensures vstd::std_specs::hash::hash_set_inv(final(seen)),
+        final(seen).deep_view() == old(seen).deep_view().insert(name@),
+        new == !old(seen).deep_view().contains(name@),
 {
-    if exists && !under_slot { paths.push(path); }
-    exists
+    let key = name.to_owned();
+    assert(key@ == name@);
+    let inserted = seen.insert(key);
+    proof {
+        reveal(vstd::laws_eq::obeys_deep_eq);
+        vstd::std_specs::hash::lemma_hash_set_insert_ensures_if_obeys_deep_eq(
+            old(seen), seen, key, inserted);
+    }
+    inserted
+}
+
+// A successful step either skips an already inspected full-report name, or
+// inspects one original. Files inside the uploaded slot add no separate entry.
+#[verifier::prophetic]
+spec fn publication_step<'a, P, E, N: Fn(usize) -> Result<&'a str,E>,
+    O: Fn(&'a str) -> Result<(P,bool),E>>(
+    unique: bool, name: N, observe: O, i: usize,
+    prev: (Set<Seq<char>>, Seq<P>), next: (Set<Seq<char>>, Seq<P>),
+) -> bool {
+    exists|s: &'a str| #[trigger] name.ensures((i,), Ok(s)) &&
+        next.0 == (if unique { prev.0.insert(s@) } else { prev.0 }) &&
+        (if unique && prev.0.contains(s@) { next.1 == prev.1 } else {
+            exists|p: P, covered: bool| #[trigger] observe.ensures((s,), Ok((p, covered))) &&
+                next.1 == if covered { prev.1 } else { prev.1.push(p) }
+        })
+}
+
+#[verifier::prophetic]
+spec fn publication_prefix<'a, P, E, N: Fn(usize) -> Result<&'a str,E>,
+    O: Fn(&'a str) -> Result<(P,bool),E>>(
+    unique: bool, name: N, observe: O, n: usize, initial: Seq<P>,
+    states: Seq<(Set<Seq<char>>, Seq<P>)>, output: Seq<P>,
+) -> bool {
+    states.len() == n + 1 && states[0] == (Set::<Seq<char>>::empty(), initial)
+        && states[n as int].1 == output
+        && forall|j: usize| j < n ==> #[trigger] publication_step(unique, name, observe,
+            j, states[j as int], states[j + 1])
+}
+
+// Full reports inspect distinct names. Scoped references must recheck every
+// occurrence, including a path whose previous metadata observation succeeded.
+fn publication_paths<'a, P, E, N: Fn(usize) -> Result<&'a str,E>,
+    O: Fn(&'a str) -> Result<(P,bool),E>>(
+    paths: &mut Vec<P>, count: usize, unique: bool, name: N, observe: O,
+) -> (result: Result<(),E>)
+    requires forall|i: usize| i < count ==> name.requires((i,)),
+        forall|s: &'a str| observe.requires((s,)),
+    ensures exists|n: usize, states: Seq<(Set<Seq<char>>, Seq<P>)>|
+        #[trigger] publication_prefix(unique, name, observe, n, old(paths)@, states, final(paths)@)
+        && match result {
+            Ok(()) => n == count,
+            Err(e) => n < count && (name.ensures((n,), Err(e)) ||
+                exists|s: &'a str| #[trigger] name.ensures((n,), Ok(s)) &&
+                    (!unique || !states[n as int].0.contains(s@)) && observe.ensures((s,), Err(e))),
+        },
+{
+    let mut seen = std::collections::HashSet::<String>::new();
+    assert(seen.deep_view() == Set::<Seq<char>>::empty());
+    let mut i = 0usize;
+    let ghost mut states = seq![(seen.deep_view(), paths@)];
+    assert(states[0] == (Set::<Seq<char>>::empty(), old(paths)@));
+    assert(publication_prefix(unique, name, observe, i, old(paths)@, states, paths@));
+    while i < count
+        invariant
+            i <= count,
+            forall|j: usize| j < count ==> name.requires((j,)),
+            forall|s: &'a str| observe.requires((s,)),
+            vstd::std_specs::hash::hash_set_inv(&seen),
+            states[i as int].0 == seen.deep_view(),
+            publication_prefix(unique, name, observe, i, old(paths)@, states, paths@),
+        decreases count - i,
+    {
+        let s = match name(i) {
+            Err(e) => {
+                assert(name.ensures((i,), Err(e)));
+                return Err(e);
+            }
+            Ok(s) => s,
+        };
+        assert(name.ensures((i,), Ok(s)));
+        if !unique || first_name(&mut seen, s) {
+            match observe(s) {
+                Err(e) => {
+                    assert(observe.ensures((s,), Err(e)));
+                    return Err(e);
+                }
+                Ok((p, covered)) => {
+                    assert(observe.ensures((s,), Ok((p, covered))));
+                    if !covered { paths.push(p); }
+                }
+            }
+        }
+        proof {
+            let next = (seen.deep_view(), paths@);
+            assert(publication_step(unique, name, observe, i, states[i as int], next));
+            let extended = states.push(next);
+            assert forall|j: usize| j < i + 1 implies #[trigger] publication_step(
+                unique, name, observe, j, extended[j as int], extended[j + 1]) by {
+                if j < i {
+                    assert(publication_step(unique, name, observe, j, states[j as int], states[j + 1]));
+                }
+            }
+            states = extended;
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 // Python communicates through a pipe and ignores EPIPE. Waiting for the
@@ -1610,15 +1714,7 @@ impl PathOutput {
                     + path.spec_bytes() + seq![10u8]
             },
     {
-        let key = path.to_owned();
-        assert(key@ == path@);
-        let ghost before = self.seen;
-        let inserted = self.seen.insert(key);
-        proof {
-            reveal(vstd::laws_eq::obeys_deep_eq);
-            vstd::std_specs::hash::lemma_hash_set_insert_ensures_if_obeys_deep_eq(&before, &self.seen, key, inserted);
-        }
-        if inserted {
+        if first_name(&mut self.seen, path) {
             self.bytes.extend_from_slice(prefix.as_bytes());
             self.bytes.push(b'/');
             self.bytes.extend_from_slice(path.as_bytes());
@@ -1941,6 +2037,55 @@ fn stream_complete<E, F: FnOnce() -> Result<bool, E>>(complete: bool, digest_mat
     if complete { digest_matches() } else { Ok(false) }
 }
 
+#[derive(Clone, Copy)]
+enum JudgeStream { Stdout, Stderr, Launch }
+
+// Pass the same evidence, budget and reader through the successful prefix.
+// A failed observation returns the state it produced and stops the traversal.
+fn retained_streams<S,V,E,F>(state: S, launch: bool, visit: F) -> (out: (S, Result<V,E>))
+    where F: Fn(S, JudgeStream, &'static str) -> (S,Result<V,E>),
+    requires forall|s:S, stream:JudgeStream, op:&'static str| visit.requires((s,stream,op)),
+    ensures exists|s:S, first:Result<V,E>|
+        #[trigger] visit.ensures((state,JudgeStream::Stdout,"read-original"), (s,first)) &&
+        match first {
+            Err(_) => out == (s,first),
+            Ok(_) => exists|t:S, second:Result<V,E>|
+                #[trigger] visit.ensures((s,JudgeStream::Stderr,"verify-original"), (t,second)) &&
+                match second {
+                    Err(_) => out == (t,second),
+                    Ok(_) => if launch {
+                        exists|u:S, third:Result<V,E>|
+                            #[trigger] visit.ensures((t,JudgeStream::Launch,"verify-original"), (u,third))
+                            && out == (u, if third is Err { third } else { first })
+                    } else { out == (t,first) },
+                },
+        },
+{
+    let (s, first) = visit(state, JudgeStream::Stdout, "read-original");
+    assert(visit.ensures((state, JudgeStream::Stdout, "read-original"), (s,first)));
+    let response = match first {
+        Err(e) => return (s,Err(e)),
+        Ok(value) => value,
+    };
+    assert(visit.ensures((state, JudgeStream::Stdout, "read-original"), (s,Ok(response))));
+    let (t, second) = visit(s, JudgeStream::Stderr, "verify-original");
+    assert(visit.ensures((s, JudgeStream::Stderr, "verify-original"), (t,second)));
+    match second {
+        Err(e) => return (t,Err(e)),
+        Ok(_v) => assert(visit.ensures((s, JudgeStream::Stderr, "verify-original"), (t,Ok(_v)))),
+    }
+    if !launch { return (t,Ok(response)); }
+    let (u, third) = visit(t, JudgeStream::Launch, "verify-original");
+    assert(visit.ensures((t, JudgeStream::Launch, "verify-original"), (u,third)));
+    match third {
+        Err(e) => (u,Err(e)),
+        Ok(_v) => {
+            assert(visit.ensures((t, JudgeStream::Launch, "verify-original"), (u,Ok(_v))));
+            (u,Ok(response))
+        }
+    }
+}
+
 fn references_only(stdout: bool, stderr: bool, stdout_bytes: bool, stderr_bytes: bool)
     -> (accepted: bool)
     ensures accepted == !(stdout || stderr || stdout_bytes || stderr_bytes),
@@ -1956,6 +2101,27 @@ pub fn confirms_range(base: bool, candidate: bool, request: bool, judge: bool,
 }
 
 /// Full owner reports allow an advisory verdict after all scheduled judges have joined.
+fn confirm_judge(
+    executed: &mut std::collections::HashSet<String>, warning: &mut bool,
+    id: &str, warns: bool, binding: bool, response: bool, ran: bool, confirmed: bool,
+) -> (ok: bool)
+    requires vstd::std_specs::hash::hash_set_inv(old(executed)),
+    ensures vstd::std_specs::hash::hash_set_inv(final(executed)),
+        final(executed).deep_view() == old(executed).deep_view().insert(id@),
+        *final(warning) == (*old(warning) || warns),
+        ok == (!old(executed).deep_view().contains(id@) && binding && response && ran && confirmed),
+{
+    *warning = *warning || warns;
+    first_name(executed, id) && binding && response && ran && confirmed
+}
+
+fn all_judges(executed: &std::collections::HashSet<String>, scheduled: usize) -> (ok: bool)
+    requires vstd::std_specs::hash::hash_set_inv(executed),
+    ensures ok == (scheduled > 0 && executed@.len() == scheduled),
+{
+    executed.len() > 0 && executed.len() == scheduled
+}
+
 pub fn full_verdict(warning: bool, passed: bool, observed_warning: bool, complete: bool) -> (ok: bool)
     ensures ok == (complete && ((observed_warning && warning) || (!observed_warning && passed))),
 {
@@ -2714,21 +2880,26 @@ mod native {
                 ReportError::from("unexpected retained check publication").at(stage(Publication))
             );
         }
-        for name in field(field(&report, "publication")?, "originals")?
+        let names = field(field(&report, "publication")?, "originals")?
             .as_array()
-            .ok_or("expected publication originals")?
-        {
-            let name = text(name)?;
-            let p = path(root, name)?;
-            let exists = root.join(&p).is_file();
-            let covered = exists && p.starts_with(slot.parent().unwrap());
-            if !record_publication(paths, p, exists, covered) {
-                return Err(
-                    ReportError::from(format!("missing publication original: {name}"))
-                        .at(stage(MissingOriginal)),
-                );
-            }
-        }
+            .ok_or("expected publication originals")?;
+        publication_paths(
+            paths,
+            names.len(),
+            false,
+            |i| text(&names[i]).map_err(ReportError::from),
+            |name| {
+                let p = path(root, name)?;
+                if !root.join(&p).is_file() {
+                    return Err(
+                        ReportError::from(format!("missing publication original: {name}"))
+                            .at(stage(MissingOriginal)),
+                    );
+                }
+                let covered = p.starts_with(slot.parent().unwrap());
+                Ok((p, covered))
+            },
+        )?;
         let judge = field(&report, "judge")?;
         if !references_only(
             judge.get("stdout").is_some(),
@@ -2741,48 +2912,59 @@ mod native {
             )
             .at(stage(StreamCopy)));
         }
-        let mut stream = |name: &str, operation: &str| {
-            let reference = field(judge, &format!("{name}_original"))?;
-            let complete = field(judge, &format!("{name}_complete"))? == true;
-            if !stream_complete(complete, || -> Result<bool, ReportError> {
-                Ok(field(reference, "sha256")? == field(judge, &format!("{name}_sha256"))?)
-            })? {
-                return Err(
-                    ReportError::from(format!("incomplete or mismatched judge {name}"))
-                        .at(stage(Incomplete)),
-                );
-            }
-            original(
-                root,
-                reference,
-                operation,
-                if name == "stdout" {
-                    OriginalUse::Stdout
-                } else {
-                    OriginalUse::Stderr
-                },
-                &mut limit,
-                limits.python_minor,
-                paths,
-                read,
-            )
-        };
-        let response = decode(max_digits, stream("stdout", "read-original")?)
-            .map_err(|e| e.at(stage(ResponseJson)))?;
-        stream("stderr", "verify-original")?;
-        if let Some(launch) = judge.get("launch_original").filter(|v| !v.is_null()) {
-            original(
-                root,
-                launch,
-                "verify-original",
-                OriginalUse::Launch,
-                &mut limit,
-                limits.python_minor,
-                paths,
-                read,
-            )?;
-        }
-        Ok((report, response))
+        let launch = judge.get("launch_original").filter(|v| !v.is_null());
+        let (_, response) = retained_streams(
+            (paths, &mut limit, read),
+            launch.is_some(),
+            |(paths, remaining, read), stream, operation| {
+                let value = (|| {
+                    let (name, source) = match stream {
+                        JudgeStream::Stdout => ("stdout", OriginalUse::Stdout),
+                        JudgeStream::Stderr => ("stderr", OriginalUse::Stderr),
+                        JudgeStream::Launch => {
+                            return original(
+                                root,
+                                launch.expect("only scheduled when present"),
+                                operation,
+                                OriginalUse::Launch,
+                                remaining,
+                                limits.python_minor,
+                                paths,
+                                read,
+                            );
+                        }
+                    };
+                    let reference = field(judge, &format!("{name}_original"))?;
+                    let complete = field(judge, &format!("{name}_complete"))? == true;
+                    if !stream_complete(complete, || -> Result<bool, ReportError> {
+                        Ok(field(reference, "sha256")? == field(judge, &format!("{name}_sha256"))?)
+                    })? {
+                        return Err(ReportError::from(format!(
+                            "incomplete or mismatched judge {name}"
+                        ))
+                        .at(stage(Incomplete)));
+                    }
+                    let value = original(
+                        root,
+                        reference,
+                        operation,
+                        source,
+                        remaining,
+                        limits.python_minor,
+                        paths,
+                        read,
+                    )?;
+                    match stream {
+                        JudgeStream::Stdout => {
+                            decode(max_digits, value).map_err(|e| e.at(stage(ResponseJson)))
+                        }
+                        _ => Ok(value),
+                    }
+                })();
+                ((paths, remaining, read), value)
+            },
+        );
+        Ok((report, response?))
     }
 
     // The local, unscoped runner publishes one slot. CI unit and collection reports
@@ -2846,31 +3028,32 @@ mod native {
         read(
             json!({"operation":"verify-original","original":{"path":original,"sha256":crate::files::sha256(raw.as_bytes())}}),
         )?;
-        let mut seen = HashSet::new();
-        for name in receipt["originals"]
+        let names = receipt["originals"]
             .as_array()
-            .ok_or("expected publication originals")?
-        {
-            let name = text(name)?;
-            if !seen.insert(name) {
-                continue;
-            }
-            let p = path(root, name)?;
-            let target = root.join(&p);
-            if target.is_dir() {
-                if !snapshot_directory(
-                    json!(target) == report["base_snapshot"],
-                    report["base_snapshot"] == request["base"]["root"],
-                    p == Path::new(".chrono-harness/state"),
-                ) {
-                    return Err(format!("unexpected publication directory: {name}").into());
+            .ok_or("expected publication originals")?;
+        publication_paths(
+            paths,
+            names.len(),
+            true,
+            |i| text(&names[i]).map_err(ReportError::from),
+            |name| {
+                let p = path(root, name)?;
+                let target = root.join(&p);
+                if target.is_dir() {
+                    if !snapshot_directory(
+                        json!(target) == report["base_snapshot"],
+                        report["base_snapshot"] == request["base"]["root"],
+                        p == Path::new(".chrono-harness/state"),
+                    ) {
+                        return Err(format!("unexpected publication directory: {name}").into());
+                    }
+                    snapshot_contents(&target)?;
+                } else if !target.is_file() {
+                    return Err(format!("missing publication original: {name}").into());
                 }
-                snapshot_contents(&target)?;
-            } else if !target.is_file() {
-                return Err(format!("missing publication original: {name}").into());
-            }
-            paths.push(p);
-        }
+                Ok((p, false))
+            },
+        )?;
         let registry =
             crate::files::no_symlink_parents(root, text(&settings["registries"]["judges"])?)?;
         let bindings = read_json(
@@ -2895,14 +3078,17 @@ mod native {
             let process = &judge["process"];
             let id = text(&judge["id"])?;
             let verdict = text(&response["status"])?;
-            warning |= verdict == "warn";
-            if !executed.insert(id)
-                || !bindings
+            if !confirm_judge(
+                &mut executed,
+                &mut warning,
+                id,
+                verdict == "warn",
+                bindings
                     .iter()
-                    .any(|b| b["id"] == id && b == &judge["binding"])
-                || response["judge_id"] != id
-                || judge["state"] != "executed"
-                || !confirms_range(
+                    .any(|b| b["id"] == id && b == &judge["binding"]),
+                response["judge_id"] == id,
+                judge["state"] == "executed",
+                confirms_range(
                     report["base"] == base && request["base"]["commit"] == base,
                     report["candidate"] == candidate && request["candidate"]["commit"] == candidate,
                     judge["request_id"].is_string()
@@ -2913,8 +3099,8 @@ mod native {
                     process.get("failure") == Some(&Value::Null),
                     process["owned_work_joined"] == true,
                     matches!(verdict, "pass" | "warn"),
-                )
-            {
+                ),
+            ) {
                 return Err(format!("full check does not confirm landed judge {id}").into());
             }
         }
@@ -2922,7 +3108,7 @@ mod native {
             report["status"] == "warn",
             report["status"] == "pass",
             warning,
-            !judges.is_empty() && executed.len() == bindings.len(),
+            all_judges(&executed, bindings.len()),
         ) {
             return Err("full check does not confirm the configured verdict".into());
         }

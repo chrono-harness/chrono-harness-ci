@@ -3151,6 +3151,31 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
         assert_eq!(requests, operations[..queries]);
         fs::write(root.join(missing), b"x").unwrap();
     }
+    let mut partial = retained.clone();
+    let covered = format!("{state}/local/covered");
+    fs::create_dir_all(root.join(state).join("local")).unwrap();
+    fs::write(root.join(&covered), b"covered").unwrap();
+    partial["publication"]["originals"] = json!([
+        stdout,
+        covered,
+        stdout,
+        format!("{state}/absent"),
+        stderr,
+        null
+    ]);
+    let (result, paths, requests) = execute(true, 4, "head", &partial);
+    assert_eq!(
+        result.unwrap_err(),
+        format!("missing publication original: {state}/absent")
+    );
+    assert_eq!(paths, [&expected[..4], &expected[3..4]].concat());
+    assert_eq!(requests, operations[..3]);
+    let mut no_launch = retained.clone();
+    no_launch["judge"]["launch_original"] = Value::Null;
+    let (result, paths, requests) = execute(true, 4, "head", &no_launch);
+    assert!(result.is_ok());
+    assert_eq!(paths, expected[..7]);
+    assert_eq!(requests, operations[..5]);
     let mut hidden = retained.clone();
     hidden["publication"]["originals"] = json!([format!("{state}/absent"), stdout]);
     let (result, paths, requests) = execute(true, 4, "head", &hidden);
@@ -3415,6 +3440,45 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
     let (result, paths) = run(&report, false);
     assert_eq!(result.unwrap_err(), "original mismatch");
     assert_eq!(paths, receipt_paths);
+    let mut duplicate = report.clone();
+    duplicate["judges"] = json!([report["judges"][0], report["judges"][0]]);
+    assert_eq!(
+        run(&duplicate, true).0.unwrap_err(),
+        "full check does not confirm landed judge cost"
+    );
+    fs::write(
+        root.join("judges.json"),
+        json!({"judges":[binding, {"id":"other"}]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&report, true).0.unwrap_err(),
+        "full check does not confirm the configured verdict"
+    );
+    fs::write(
+        root.join("judges.json"),
+        json!({"judges":[binding]}).to_string(),
+    )
+    .unwrap();
+    let mut partial = report.clone();
+    let extra = format!("{state}/extra");
+    fs::write(root.join(&extra), b"extra").unwrap();
+    partial["publication"]["originals"] =
+        json!([snapshot, extra, snapshot, format!("{state}/absent"), null]);
+    let (result, paths) = run(&partial, true);
+    assert_eq!(
+        result.unwrap_err(),
+        format!("missing publication original: {state}/absent")
+    );
+    assert_eq!(
+        paths,
+        [
+            PathBuf::from(&slot),
+            PathBuf::from(&original),
+            PathBuf::from(&snapshot),
+            PathBuf::from(&extra)
+        ]
+    );
     for (pointer, replacement) in [
         ("/request/base/commit", json!("another")),
         ("/candidate", json!("another")),
