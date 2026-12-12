@@ -40,6 +40,38 @@ fn requirements_only_decode_complete_success<'a>(original: &'a str, exit: i32,
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn gathered_unit_keeps_the_producer_and_latest_job_distinct() {
+    use serde_json::json;
+
+    let digest = "a".repeat(64);
+    for (producer, latest, artifact) in [
+        (2, 2, "chrono-unit-build-9-2"),
+        (1, 2, "chrono-unit-build-9-1"),
+    ] {
+        let binding = json!({
+            "id": 9, "run_attempt": producer,
+            "unit_job_id": 34, "latest_job_attempt": latest, "conclusion": "success",
+            "production": {"artifact": artifact, "report_sha256": digest}
+        });
+        let unit = policy::gathered_unit("build", &binding, "rev", b"workflow", &digest).unwrap();
+        assert_eq!(unit["unit"], "build");
+        assert_eq!(unit["run"], 9);
+        assert_eq!(unit["attempt"], producer);
+        assert_eq!(unit["latest_job_attempt"], latest);
+        assert_eq!(unit["job_id"], 34);
+        assert_eq!(unit["conclusion"], "success");
+        assert_eq!(unit["artifact"], artifact);
+        assert_eq!(unit["report_sha256"], digest);
+        let changed = policy::gathered_unit("build", &binding, "rev", b"workflow", &"b".repeat(64));
+        assert_eq!(
+            changed.unwrap_err(),
+            "unit build manifest digest differs from production"
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn requirements_use_the_original_streams_after_successful_capture() {
     use policy::{Reply, capture_error, query_reply};
     let stdout = br#"{"required_units":[]}"#;
