@@ -839,6 +839,8 @@ mod native {
                 if retained {
                     let doc = r#"{"schema":"chrono-check-reference/v1","original":{"sha256":"abcd","path":".chrono-harness/state/original"}}"#;
                     println!("{}", json!({"Ok":doc}));
+                } else if let Ok(inline) = fs::read_to_string("verdict-report.json") {
+                    println!("{}", json!({"Ok":inline}));
                 } else {
                     println!("{}", json!({"Err":"runner rejected report"}));
                 }
@@ -852,6 +854,81 @@ mod native {
             }
             other => panic!("unexpected report operation {other:?}"),
         }
+    }
+
+    fn check_missing_verdict_tracebacks(root: &Path) {
+        // These stdout/stderr expectations come from each original workflow
+        // script. Normalize only the absolute directory containing that script.
+        let directory = root.canonicalize().unwrap();
+        let script = directory.join("reader.py");
+        let output_path = root.join("verdict-output");
+        let report_path = root.join("verdict-report.json");
+        for (origin, version, color, section, key, expected) in [
+            (
+                "copier",
+                "3.14.3",
+                "color",
+                "request",
+                "request_id",
+                "db3478fa3a558fdbe3d0200684e7cf450e510cd4f8b689c0db80795dfc95319e",
+            ),
+            (
+                "registration",
+                "3.12.16",
+                "plain",
+                "response",
+                "status",
+                "b5f025ebb11f0882833ec657da73bceae796bb02522b0f5d001aff192aa5a05e",
+            ),
+            (
+                "copier",
+                "3.9.6",
+                "plain",
+                "response",
+                "status",
+                "911b5aeb35af6cdcd54be8c4946388943ec7d3f90a681978ae48c2e6577acea9",
+            ),
+        ] {
+            let mut report = json!({"schema":"chrono-check-report/v1",
+                "request":{"base":"base","candidate":"candidate","request_id":"id"},
+                "judge":{"exit_code":0,"failure":null,"owned_work_joined":true},
+                "publication":{"exit_code":0}, "response":{"request_id":"id","status":"passed"}});
+            report[section].as_object_mut().unwrap().remove(key);
+            fs::write(&report_path, report.to_string()).unwrap();
+            fs::write(&output_path, "").unwrap();
+            let output = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
+                .current_dir(root)
+                .env("GITHUB_OUTPUT", &output_path)
+                .args([
+                    "landed-report-python-trace",
+                    origin,
+                    script.to_str().unwrap(),
+                    "/unused/pathlib.py",
+                    version,
+                    "1/4300/1000",
+                    "/unused/os.py",
+                    color,
+                    "base",
+                    "candidate",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let trace = String::from_utf8(output.stderr)
+                .unwrap()
+                .replace(directory.to_str().unwrap(), "/workflow");
+            assert_eq!(
+                digest(trace.as_bytes()),
+                expected,
+                "{origin} {version}: {trace}"
+            );
+            assert_eq!(
+                fs::read(&output_path).unwrap(),
+                b"paths<<LANDED_CHECK_PATHS\nhost/.chrono-harness/state\nLANDED_CHECK_PATHS\n"
+            );
+        }
+        fs::remove_file(report_path).unwrap();
     }
 
     fn check_traced_report_boundary() {
@@ -885,6 +962,7 @@ mod native {
                 .output()
                 .unwrap()
         };
+        check_missing_verdict_tracebacks(root);
         let output = run(root);
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());

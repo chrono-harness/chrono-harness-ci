@@ -3073,6 +3073,40 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
     assert!(ok.is_ok(), "{ok:?}");
     assert_eq!(paths, [directory.clone()]);
     assert_eq!(operations.len(), 2);
+    let verdict_fields = [
+        ("request", "base", json!("other")),
+        ("request", "candidate", json!("other")),
+        ("request", "request_id", json!("other")),
+        ("judge", "exit_code", json!(1)),
+        ("publication", "exit_code", json!(1)),
+        ("judge", "failure", json!("timeout")),
+        ("judge", "owned_work_joined", json!(false)),
+        ("response", "status", json!("failed")),
+    ];
+    for (i, (section, key, mismatch)) in verdict_fields.iter().enumerate() {
+        let mut incomplete = inline.clone();
+        for (later_section, later_key, _) in &verdict_fields[i..] {
+            incomplete[later_section]
+                .as_object_mut()
+                .unwrap()
+                .remove(*later_key);
+        }
+        let (first_missing, _, _) = execute(false, 4, "head", &incomplete);
+        assert_eq!(
+            first_missing.unwrap_err(),
+            "missing report field",
+            "{section}.{key}"
+        );
+        incomplete[section][key] = mismatch.clone();
+        let (first_false, published, operations) = execute(false, 4, "head", &incomplete);
+        assert_eq!(
+            first_false.unwrap_err(),
+            "check result does not confirm the selected landed range",
+            "{section}.{key}"
+        );
+        assert_eq!(published, [directory.clone()]);
+        assert_eq!(operations.len(), 2);
+    }
     let (wrong, paths, _) = execute(false, 4, "different", &inline);
     assert_eq!(
         wrong.unwrap_err(),

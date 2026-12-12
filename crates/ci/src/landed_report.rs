@@ -1504,6 +1504,49 @@ impl PathOutput {
     }
 }
 
+// The legacy report readers observe these fields from left to right. A false
+// verdict or lookup failure stops before any later, potentially missing field.
+#[derive(Clone, Copy)]
+enum RangeField { Base, Candidate, RequestId, JudgeExit, PublicationExit, Failure, Joined, Status }
+
+spec fn range_fields() -> Seq<RangeField> {
+    use RangeField::*;
+    seq![Base, Candidate, RequestId, JudgeExit, PublicationExit, Failure, Joined, Status]
+}
+
+fn ordered_range_verdict<E, F: Fn(RangeField) -> Result<bool, E>>(check: F) -> (result: Result<bool, E>)
+    requires forall|field: RangeField| check.requires((field,)),
+    ensures
+        if result == Ok(true) {
+            forall|i: int| 0 <= i < 8 ==> check.ensures((#[trigger] range_fields()[i],), Ok(true))
+        } else {
+            exists|i: int| 0 <= i < 8
+                && check.ensures((#[trigger] range_fields()[i],), result)
+                && forall|j: int| 0 <= j < i ==> check.ensures((#[trigger] range_fields()[j],), Ok(true))
+        },
+{
+    use RangeField::*;
+    let fields = [Base, Candidate, RequestId, JudgeExit, PublicationExit, Failure, Joined, Status];
+    assert(fields@ =~= range_fields());
+    let mut i = 0;
+    while i < fields.len()
+        invariant i <= 8, fields@ == range_fields(),
+            forall|field: RangeField| check.requires((field,)),
+            forall|j: int| 0 <= j < i ==> check.ensures((#[trigger] range_fields()[j],), Ok(true)),
+        decreases 8 - i,
+    {
+        let outcome = check(fields[i]);
+        match outcome {
+            Ok(true) => i += 1,
+            _ => {
+                assert(check.ensures((range_fields()[i as int],), outcome));
+                return outcome;
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub fn confirms_range(base: bool, candidate: bool, request: bool, judge: bool,
     publication: bool, no_failure: bool, joined: bool, passed: bool) -> (ok: bool)
     ensures ok == (base && candidate && request && judge && publication && no_failure && joined && passed),
@@ -1560,6 +1603,29 @@ mod native {
         Launch,
     }
 
+    #[derive(Clone, Copy)]
+    enum RangeLookup {
+        Container,
+        Value,
+        ResponseId,
+    }
+
+    impl RangeField {
+        fn keys(self) -> (&'static str, &'static str) {
+            use RangeField::*;
+            match self {
+                Base => ("request", "base"),
+                Candidate => ("request", "candidate"),
+                RequestId => ("request", "request_id"),
+                JudgeExit => ("judge", "exit_code"),
+                PublicationExit => ("publication", "exit_code"),
+                Failure => ("judge", "failure"),
+                Joined => ("judge", "owned_work_joined"),
+                Status => ("", "status"),
+            }
+        }
+    }
+
     enum ReportSite {
         Unknown,
         ConfigOpen(bool),
@@ -1571,6 +1637,7 @@ mod native {
         Retained(RetainedPhase, OriginalUse),
         InlineSchema,
         Response,
+        RangeLookup(RangeField, RangeLookup),
         Range,
         OutputOpen,
         OutputVariable,
@@ -2597,27 +2664,29 @@ mod native {
                 (check, response)
             }
         };
-        // Python's ordered conjunction stops before looking up the next missing field.
-        let q = field(&report, "request")?;
-        let base_ok = field(q, "base")? == base;
-        let candidate_ok = base_ok && field(q, "candidate")? == candidate;
-        let linked = candidate_ok && field(q, "request_id")? == field(&response, "request_id")?;
-        let judge_ok = linked && field(field(&report, "judge")?, "exit_code")?.as_i64() == Some(0);
-        let published =
-            judge_ok && field(field(&report, "publication")?, "exit_code")?.as_i64() == Some(0);
-        let completed = published && field(field(&report, "judge")?, "failure")?.is_null();
-        let joined = completed && field(field(&report, "judge")?, "owned_work_joined")? == true;
-        let passed = joined && field(&response, "status")? == "passed";
-        if !confirms_range(
-            base_ok,
-            candidate_ok,
-            linked,
-            judge_ok,
-            published,
-            completed,
-            joined,
-            passed,
-        ) {
+        let confirmed = ordered_range_verdict(|kind| -> Result<bool, ReportError> {
+            use RangeField::*;
+            let (group, key) = kind.keys();
+            let at = |part| move |e: ReportError| e.at(ReportSite::RangeLookup(kind, part));
+            let parent = if group.is_empty() {
+                &response
+            } else {
+                field(&report, group).map_err(at(RangeLookup::Container))?
+            };
+            let value = field(parent, key).map_err(at(RangeLookup::Value))?;
+            Ok(match kind {
+                Base => value == base,
+                Candidate => value == candidate,
+                RequestId => {
+                    value == field(&response, "request_id").map_err(at(RangeLookup::ResponseId))?
+                }
+                JudgeExit | PublicationExit => value.as_i64() == Some(0),
+                Failure => value.is_null(),
+                Joined => value == true,
+                Status => value == "passed",
+            })
+        })?;
+        if !confirmed {
             return Err(ReportError::from(
                 "check result does not confirm the selected landed range",
             )
@@ -2988,6 +3057,18 @@ mod native {
                 expression.as_bytes(),
                 matches!(self.markers, Markers::Calls),
             );
+            self.mark_line(out, source, start, expression, prefix);
+        }
+
+        fn mark_line(
+            &self,
+            out: &mut String,
+            source: &str,
+            start: usize,
+            expression: &str,
+            prefix: usize,
+        ) {
+            use std::fmt::Write;
             writeln!(
                 out,
                 "    {}{}{}{}",
@@ -3069,6 +3150,107 @@ mod native {
                 }
             }
             None
+        }
+
+        fn range_lookup_frames(
+            &self,
+            out: &mut String,
+            field: RangeField,
+            part: RangeLookup,
+        ) -> Option<()> {
+            use RangeField::*;
+            use std::fmt::Write;
+            let (group, key) = field.keys();
+            let parent = if group.is_empty() {
+                "response".to_owned()
+            } else {
+                format!("report[\"{group}\"]")
+            };
+            let marked = match part {
+                RangeLookup::Container => parent,
+                RangeLookup::Value => format!("{parent}[\"{key}\"]"),
+                RangeLookup::ResponseId => "response[\"request_id\"]".to_owned(),
+            };
+            if self.main_line == 95 {
+                let (line, source) = match field {
+                    Base | Candidate => (
+                        84,
+                        r#"if (report["request"]["base"] != base or report["request"]["candidate"] != candidate"#,
+                    ),
+                    RequestId => (
+                        85,
+                        r#"or report["request"]["request_id"] != response["request_id"]"#,
+                    ),
+                    JudgeExit | PublicationExit => (
+                        86,
+                        r#"or report["judge"]["exit_code"] != 0 or report["publication"]["exit_code"] != 0"#,
+                    ),
+                    Failure | Joined => (
+                        87,
+                        r#"or report["judge"]["failure"] is not None or not report["judge"]["owned_work_joined"]"#,
+                    ),
+                    Status => (88, r#"or response["status"] != "passed"):"#),
+                };
+                self.frame(out, self.script, line, "landed_report", source, &marked);
+                return Some(());
+            }
+
+            // Fixed lines from the Copier report and its delivery_decisions module.
+            let predicates = [
+                ("base", r#"lambda: report["request"]["base"] == base,"#),
+                (
+                    "candidate",
+                    r#"lambda: report["request"]["candidate"] == candidate,"#,
+                ),
+                (
+                    "request",
+                    r#"lambda: report["request"]["request_id"] == response["request_id"],"#,
+                ),
+                ("judge", r#"lambda: report["judge"]["exit_code"] == 0,"#),
+                (
+                    "publication",
+                    r#"lambda: report["publication"]["exit_code"] == 0,"#,
+                ),
+                (
+                    "no_failure",
+                    r#"lambda: report["judge"]["failure"] is None,"#,
+                ),
+                ("joined", r#"lambda: report["judge"]["owned_work_joined"],"#),
+                ("passed", r#"lambda: response["status"] == "passed","#),
+            ];
+            let call = "decide.report_passed(";
+            let statement = "if not decide.report_passed(";
+            if matches!(self.markers, Markers::Calls) {
+                self.header(out, self.script, 97, "landed_report");
+                self.mark_line(out, statement, 7, call, call.len() - 1);
+                let continuation = |out: &mut String, predicate: &str| {
+                    self.mark_line(out, &format!("    {predicate}"), 4, predicate, 0)
+                };
+                continuation(out, predicates[0].1);
+                writeln!(out, "    ...<6 lines>...").ok()?;
+                continuation(out, predicates[7].1);
+                self.mark_line(out, "):", 0, ")", 0);
+            } else {
+                self.frame(out, self.script, 97, "landed_report", statement, call);
+            }
+            let i = field as usize;
+            let (name, lambda) = predicates[i];
+            let decisions = Path::new(self.script)
+                .parent()?
+                .canonicalize()
+                .ok()?
+                .join("delivery_decisions.py");
+            let check = format!("{name}()");
+            self.frame(
+                out,
+                decisions.to_str()?,
+                126 + i * 2,
+                "report_passed",
+                &format!("if not {check}:"),
+                &check,
+            );
+            self.frame(out, self.script, 98 + i, "<lambda>", lambda, &marked);
+            Some(())
         }
 
         fn runner_frames(
@@ -3511,6 +3693,12 @@ mod native {
                         "response = report[\"response\"]",
                         "report[\"response\"]",
                     )),
+                    RangeLookup(kind, part) => {
+                        if self.range_lookup_frames(&mut out, kind, part).is_none() {
+                            return diagnostic.to_owned();
+                        }
+                        None
+                    }
                     Range => Some((
                         if registration { 89 } else { 107 },
                         "raise ValueError(\"check result does not confirm the selected landed range\")",
