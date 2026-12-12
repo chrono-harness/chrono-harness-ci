@@ -7,7 +7,7 @@ autotests = false
 
 [dependencies]
 chrono-ci = { path = "../ci" }
-verus_builtin_macros = "=0.0.0-2026-04-20-1748"
+verus_builtin_macros = "=0.0.0-2026-12-06-0432"
 
 [[test]]
 name = "verified_download"

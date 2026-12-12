@@ -1,7 +1,6 @@
 //! Project registered caches around a host's own build inside an existing workflow.
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -33,7 +32,7 @@ pub fn registration(schema: &str, path: &[u8]) -> (valid: bool)
     ensures valid == (schema@ == "chrono-github-cache-actions/v1"@
         && path_part(path@, 0, ".chrono-harness/ci/".spec_bytes())),
 {
-    <&str>::exec_eq(schema,"chrono-github-cache-actions/v1")
+    str::eq(schema,"chrono-github-cache-actions/v1")
         && has_part(path, 0, ".chrono-harness/ci/".as_bytes())
 }
 
@@ -49,7 +48,7 @@ pub fn matching_jobs(native: &[&str], caches: &[&str]) -> (valid: bool)
             forall|j: int| 0 <= j < i ==> native@[j]@ == caches@[j]@,
         decreases native.len() - i,
     {
-        if !<&str>::exec_eq(native[i], caches[i]) { return false; }
+        if !str::eq(native[i], caches[i]) { return false; }
         i += 1;
     }
     true

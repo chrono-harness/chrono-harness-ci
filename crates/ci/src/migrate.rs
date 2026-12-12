@@ -1,21 +1,14 @@
 //! Migrate explicit owned projections while preserving the host's next configuration.
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
-use vstd::view::DeepView;
 
 verus! {
 pub fn previous_bytes_match(actual: &[u8], expected: &[u8]) -> (matches: bool)
     ensures matches == (actual@ == expected@),
 {
-    proof {
-        assert(actual.deep_view() =~= actual@);
-        assert(expected.deep_view() =~= expected@);
-    }
-    <&[u8]>::exec_eq(actual,expected)
+    super::incremental_receipts::equal_bytes(actual, expected)
 }
 }
 #[cfg(not(verus_keep_ghost))]

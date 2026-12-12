@@ -154,7 +154,6 @@ impl EventGit {
 use super::{full_oid, object_id};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_literals::full_oid;
-use vstd::contrib::exec_spec::ExecSpecEq;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
@@ -172,7 +171,7 @@ pub fn pull_request_base<'a>(parents: &'a [String], head: &str) -> (base: Option
 {
     if parents.len() != 2 { return None; }
     let base = parents[0].as_str();
-    if full_oid(base) && full_oid(head) && <&str>::exec_eq(parents[1].as_str(), head) {
+    if full_oid(base) && full_oid(head) && str::eq(parents[1].as_str(), head) {
         Some(base)
     } else {
         None
