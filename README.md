@@ -30,7 +30,7 @@
 
 完整判官宿主可在 `full_contexts.worktree_origin` 登记 `retained_inputs` 和交付时使用的 `integration_evidence` 路径，同时在 `job_gating.detector.evidence_directory` 登记上传目录。在带有实际本地工作树上下文的分支上，`chrono-ci worktree-origin --context .chrono-harness/state/local/context.json` 输出可放到 PR 正文首行的来源记录。它保留工作树分支、起点、出生时间、角色和来源摘要。各 GitHub 作业从本次 detector 取得统一观察时间，读取自己登记的输入路径。普通合并推送从原 PR 检查的 detector 产物恢复来源。两父关系不符、产物已过期或来源冲突时，报错和 GitHub 命令回执写在 detector 的上传目录。
 
-从 GitHub 首次发布分支核对来源的宿主，可在上述登记中选择 `full_contexts.worktree_origin.source = "github-branch-publication"`。检测器分别读取 PR 源仓和目标仓的分支活动，按来源分支筛选创建活动并确认其唯一，再沿 GitHub 游标读取目标提交，直到确认发布前最后一次更新的时间没有歧义，并用 GitHub 的固定提交比较核对共同祖先。缺少活动、同秒目标更新、来源错配或提交不在祖先链上都会报错。宿主在这个入口运行集成检查，原生上下文的 `github_branch_publication` 保留远端的仓库、分支、首次提交、时间和活动 ID。工作流判官仍使用宿主登记的分支类别和新鲜度阈值。作者本机的工作树创建时间与角色由已有的本地工作树入口提供。
+从 GitHub 首次发布分支核对来源的宿主，可在上述登记中选择 `full_contexts.worktree_origin.source = "github-branch-publication"`。检测器分别读取 PR 源仓和目标仓的分支活动，按来源分支筛选创建活动并确认其唯一，再沿 GitHub 游标读取目标提交，直到确认发布前最后一次更新的时间没有歧义，并用 GitHub 的固定提交比较核对共同祖先。缺少活动、同秒目标更新、来源错配或无法证明提交历史时会报错。机器人强推重建分支时，检测器从本次固定 head 沿原生分支活动的 after/before 逐项追溯至同一创建记录，核对原分叉点仍是当前 head 的祖先。在 PR 检测回执中保留这条链，合并后即使源分支已删除，也可按原观察时间验收。宿主在这个入口运行集成检查，原生上下文的 `github_branch_publication` 保留远端的仓库、分支、首次提交、时间和活动 ID。工作流判官仍使用宿主登记的分支类别和新鲜度阈值。作者本机的工作树创建时间与角色由已有的本地工作树入口提供。
 
 生成宿主的发布服务可在 `full_contexts.worktree_origin.initial_publication` 登记三个 GitHub 数字 ID。Lean4Human 的 `owner_id` 为 363726305，`template_id` 为 1479728351，`actor_id` 为 363727369。登记须已存在于无父的首提交。如果登记必须引用首次发布的 SHA，可加上唯一的登记文件路径，如 `"registration_path":"lean/targets.json"`。检查器只在下一次活动是同一发布者对该文件的直接单亲推送时选中第二个范围。检测器核对仓库所属组织和源模板，读取默认分支最早的两条活动，确认该服务创建分支并将首提交直接推进至唯一子提交。汇总作业随后使用已登记的 `standalone_profile` 检查推送的完整 before/after 范围，输入包含原始活动 ID。[首次发布需求](https://github.com/chrono-harness/chrono-harness-ci/issues/189)
 

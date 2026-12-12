@@ -3308,3 +3308,46 @@ fn traced_report_uses_the_failing_profile_lookup_and_interpreter_message() {
         );
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn rewritten_branch_requires_native_creation_and_every_intervening_source_update() {
+    use chrono_ci::full::{GithubBranchPublication, rewritten_publication};
+    use serde_json::{Value, json};
+    let oid = |n: &str| n.repeat(40);
+    let birth: GithubBranchPublication = serde_json::from_value(json!({
+        "repository":"org/repo","target_repository":"org/repo","source_ref":"bot/dep","target_ref":"dev",
+        "publication_activity":10,"first_remote_commit":oid("1"),"published_at":"2026-12-11T12:00:00Z",
+        "target_activity":9,"target_commit":oid("a")
+    })).unwrap();
+    let row = |id: i32, kind: &str, before: &str, after: &str, minute: i32| {
+        json!({"id":id,"ref":"refs/heads/bot/dep","activity_type":kind,"timestamp":format!("2026-12-11T12:{minute:02}:00Z"),
+          "before":oid(before),"after":oid(after)})
+    };
+    let created = row(10, "branch_creation", "0", "1", 0);
+    let rewrite = row(11, "force_push", "1", "2", 1);
+    let pushed = row(12, "push", "2", "3", 2);
+    let later = row(13, "push", "3", "4", 4);
+    let accept =
+        |pages: Value| rewritten_publication(&birth, &oid("3"), "2026-12-11T12:03:00Z", &pages);
+    let receipt = accept(json!([[later, pushed], [rewrite, created]])).unwrap();
+    assert_eq!(
+        receipt,
+        vec![pushed.clone(), rewrite.clone(), created.clone()]
+    );
+    assert_eq!(accept(json!([receipt])).unwrap(), receipt);
+    let mut wrong_ref = rewrite.clone();
+    wrong_ref["ref"] = json!("refs/heads/other");
+    for bad in [
+        json!([[pushed, created]]),
+        json!([[pushed, rewrite]]),
+        json!([[pushed, wrong_ref, created]]),
+        json!([[rewrite, pushed, created]]),
+        json!([[pushed, row(11, "push", "1", "2", 1), created]]),
+        json!([[pushed, row(11, "branch_deletion", "1", "2", 1), created]]),
+        json!([[pushed, row(12, "force_push", "1", "2", 1), created]]),
+        json!([[pushed, rewrite, row(20, "branch_creation", "0", "1", 0)]]),
+    ] {
+        assert!(accept(bad).is_err());
+    }
+}
