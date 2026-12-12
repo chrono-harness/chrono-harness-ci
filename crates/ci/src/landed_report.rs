@@ -2590,7 +2590,13 @@ mod native {
                     "read({\"operation\": \"read-bounded-text\", \"path\": str(slot), \"limit\": limit})",
                 )
             };
-            self.frame(out, self.script, line, "landed_report", source, call);
+            let marked = if self.minor >= 14 && profile && matches!(issue, RunnerFailure::Rejected)
+            {
+                ""
+            } else {
+                call
+            };
+            self.frame(out, self.script, line, "landed_report", source, marked);
             let shift = if standalone { 2 } else { 0 };
             match issue {
                 RunnerFailure::Exit => {
