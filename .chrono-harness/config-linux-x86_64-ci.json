@@ -153,7 +153,7 @@
         "id": "chrono-worktree",
         "location": ".chrono-harness/bin/chrono-worktree",
         "presence": "present",
-        "sha256": "5cdca6251c567bfad790fea8683e2fec9c3a5b7dee4708df62fe3e0fc9a5b2a9"
+        "sha256": "b3d187ee3b06daafc1316c387223b4ba3f0d88775bb7ab4aa0e8e48ebc4b0e2c"
       },
       {
         "id": "chrono-inputs",
@@ -1165,7 +1165,7 @@
       "version_argv": [
         "--version"
       ],
-      "expected_version": "chrono-worktree 0.1.32"
+      "expected_version": "chrono-worktree 0.1.33"
     },
     {
       "id": "chrono-inputs",
