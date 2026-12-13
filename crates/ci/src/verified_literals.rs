@@ -51,6 +51,9 @@ pub mod native_inputs;
 #[path = "path_units.rs"]
 pub mod path_units;
 #[cfg(verus_keep_ghost)]
+#[path = "release_inputs.rs"]
+pub mod release_inputs;
+#[cfg(verus_keep_ghost)]
 #[path = "release.rs"]
 pub mod release_projection;
 #[cfg(verus_keep_ghost)]

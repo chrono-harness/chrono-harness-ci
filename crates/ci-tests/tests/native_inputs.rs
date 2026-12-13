@@ -5,6 +5,14 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn release_member_length_contract(declared: u64, actual: u64) {
+    use super::policy::release_inputs::release_member_length_matches;
+    let unspecified = release_member_length_matches(None, actual);
+    let equal = release_member_length_matches(Some(actual), actual);
+    let checked = release_member_length_matches(Some(declared), actual);
+    assert(unspecified && equal && (checked == (declared == actual)));
+}
+
 fn native_retained_inputs_scope() {
     let registered = super::policy::native_inputs::baseline_capture_scope("setup", true);
     let migration = super::policy::native_inputs::baseline_capture_scope("setup", false);

@@ -1,21 +1,49 @@
 //! Read selected baseline data from verified compiler distribution archives.
+#[cfg(not(verus_keep_ghost))]
+use verus_builtin_macros::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+
+pub(crate) fn release_member_length_matches(expected: Option<u64>, size: u64) -> (matches: bool)
+    ensures matches == (expected is None || expected == Some(size)),
+{
+    match expected {
+        Some(length) => length == size,
+        None => true,
+    }
+}
+
+}
+
+#[cfg(not(verus_keep_ghost))]
 use crate::files::{copy_hashed, no_symlink_parents};
+#[cfg(not(verus_keep_ghost))]
 use crate::{Value, codec};
+#[cfg(not(verus_keep_ghost))]
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(verus_keep_ghost))]
 use std::fs::{self, File};
+#[cfg(not(verus_keep_ghost))]
 use std::io::Read;
+#[cfg(not(verus_keep_ghost))]
 use std::path::{Path, PathBuf};
 
+#[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, String>;
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Clone, PartialEq, Eq)]
 struct Member {
     digest: String,
     length: Option<u64>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 type Members = BTreeMap<String, Member>;
 
+#[cfg(not(verus_keep_ghost))]
 fn pin(row: &Value) -> Result<Member> {
     let digest = row["sha256"]
         .as_str()
@@ -27,6 +55,7 @@ fn pin(row: &Value) -> Result<Member> {
     })
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn select(members: &mut Members, name: &str, row: &Value) -> Result<()> {
     crate::files::relative_path(name)?;
     if name.split('/').any(|part| part.is_empty() || part == ".") {
@@ -42,8 +71,9 @@ fn select(members: &mut Members, name: &str, row: &Value) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn extract(root: &Path, name: &str, expected: &Member, size: u64, input: impl Read) -> Result<()> {
-    if expected.length.is_some_and(|len| len != size) {
+    if !release_member_length_matches(expected.length, size) {
         return Err(format!("release member length differs: {name}"));
     }
     let path = no_symlink_parents(root, name)?;
@@ -57,6 +87,7 @@ fn extract(root: &Path, name: &str, expected: &Member, size: u64, input: impl Re
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn unzip(archive: &Path, root: &Path, members: &Members) -> Result<()> {
     let input = File::open(archive).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(input).map_err(|e| e.to_string())?;
@@ -89,6 +120,7 @@ fn unzip(archive: &Path, root: &Path, members: &Members) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn verus(
     recipe: &toml::Table,
     platform: &str,
@@ -150,6 +182,7 @@ pub(crate) fn verus(
     Ok(root.join("verus"))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn unpack_component(
     archive: &Path,
     root: &Path,
@@ -177,6 +210,7 @@ fn unpack_component(
 }
 
 /// Return tool links for native rustc and a directory containing all selected sysroots.
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn rust(
     baseline: &Value,
     directory: &Path,
