@@ -4,7 +4,7 @@ runs:
   using: composite
   steps:
     - id: host-bootstrap
-      uses: chrono-harness/chrono-harness-host-bootstrap@e0a17c622d1fdd497cc244a1541f06daed29cff0
+      uses: chrono-harness/chrono-harness-host-bootstrap@2dcaa6dee860d469a62687502001c35b29fa8610
     - id: worktree
       uses: chrono-harness/chrono-harness-worktree@f0d5c2b3d8e5490296099c5cae858454c678f0d0
     - id: diagnostics
@@ -12,7 +12,7 @@ runs:
     - id: judge-ci
       uses: chrono-harness/chrono-harness-judge-ci@2e40592399b281d1a4a83ee34522e67c31b489d2
     - id: judge-registration
-      uses: chrono-harness/chrono-harness-judge-registration@44eb926fb19b46d3b517e1aa01bf8b169e5aff53
+      uses: chrono-harness/chrono-harness-judge-registration@98a7c8061da1905d958aacb39f6df7d029bb2544
     - id: judge-projects
       uses: chrono-harness/chrono-harness-judge-projects@39c0330f50b7a49b04ec38f68251c4077f954e37
     - id: judge-filemap
