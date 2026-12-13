@@ -108,6 +108,10 @@
   {"requirement":"ci/deterministic-parity","criterion":"d81ce74f35ff5094acbade09e2a0fc867e5c7dda","kind":"rule","rule":"delta.local-ci","repository":"chrono-harness/chrono-harness-instructions","sha256":"0e9079e5b39d5ecc1ea1a51dca346d69116bbfc7b0a2bc40619c3b94afce5c02"},
   {"requirement":"ci/deterministic-parity","criterion":"d81ce74f35ff5094acbade09e2a0fc867e5c7dda","kind":"source","path":"crates/ci/src/check_inputs.rs","owner":"ci"},
   {"requirement":"ci/deterministic-parity","criterion":"d81ce74f35ff5094acbade09e2a0fc867e5c7dda","kind":"document","path":"README.md","owner":"host"},
+  {"requirement":"ci/github-event-inputs","criterion":"dfed42ebda5ee2db2661f0c208bb285028e1ea27","kind":"source","path":"crates/ci/src/native_inputs.rs","owner":"ci"},
+  {"requirement":"ci/github-event-inputs","criterion":"dfed42ebda5ee2db2661f0c208bb285028e1ea27","kind":"source","path":"crates/ci/src/release_inputs.rs","owner":"ci"},
+  {"requirement":"ci/github-event-inputs","criterion":"dfed42ebda5ee2db2661f0c208bb285028e1ea27","kind":"test","path":"crates/ci-tests/tests/native_inputs.rs","owner":"ci-tests"},
+
   {"requirement":"ci/github-event-inputs","criterion":"9822feb4a27000c25a25a68549fb944a7b53d45d","kind":"source","path":"crates/ci/src/units.rs","owner":"ci"},
   {"requirement":"ci/github-event-inputs","criterion":"9822feb4a27000c25a25a68549fb944a7b53d45d","kind":"source","path":"crates/ci/src/lib.rs","owner":"ci"},
   {"requirement":"ci/github-event-inputs","criterion":"9822feb4a27000c25a25a68549fb944a7b53d45d","kind":"proof","path":"crates/ci/src/verified_literals.rs","owner":"ci"},
