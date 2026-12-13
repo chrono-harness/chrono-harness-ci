@@ -12,7 +12,7 @@ runs:
     - id: judge-ci
       uses: chrono-harness/chrono-harness-judge-ci@2e40592399b281d1a4a83ee34522e67c31b489d2
     - id: judge-registration
-      uses: chrono-harness/chrono-harness-judge-registration@f2583d40f3257b19a7fd6a6c462e68baa7b1364c
+      uses: chrono-harness/chrono-harness-judge-registration@44eb926fb19b46d3b517e1aa01bf8b169e5aff53
     - id: judge-projects
       uses: chrono-harness/chrono-harness-judge-projects@39c0330f50b7a49b04ec38f68251c4077f954e37
     - id: judge-filemap
