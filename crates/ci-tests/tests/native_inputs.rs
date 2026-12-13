@@ -76,6 +76,48 @@ mod native {
         fs::write(path, bytes).unwrap();
     }
 
+    const VERUS_URL: &str =
+        "https://github.com/verus-lang/verus/releases/download/fixture/verus.zip";
+    const MANIFEST_URL: &str = "https://static.rust-lang.org/dist/channel-rust-1.95.0.toml";
+    const RUST_URL: &str = "https://static.rust-lang.org/dist/fixture/rustc.tar.gz";
+
+    fn release_target() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "aarch64-apple-darwin"
+        } else {
+            "x86_64-unknown-linux-gnu"
+        }
+    }
+
+    fn release_zip() -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("verus-release/verus", options).unwrap();
+        writer.write_all(BASE_TOOL).unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn release_tar() -> Vec<u8> {
+        let out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(out);
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(BLOB.len() as u64);
+        header.set_cksum();
+        tar.append_data(&mut header, "rust-distribution/rustc/lib/proof.rlib", BLOB)
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn release_manifest() -> String {
+        format!(
+            "[pkg.rustc.target.{}]\nurl = \"{RUST_URL}\"\nhash = \"{}\"\n",
+            release_target(),
+            digest(&release_tar())
+        )
+    }
+
     fn frame(kind: u8, bytes: &[u8]) {
         let mut out = std::io::stdout().lock();
         out.write_all(&[kind]).unwrap();
@@ -113,6 +155,7 @@ mod native {
                     commit == CANDIDATE
                         || script == "ordinary"
                         || script.starts_with("native-cargo-")
+                        || script.starts_with("release-data-")
                 );
                 if script.starts_with("archive-") {
                     assert_eq!(commit, CANDIDATE, "archived compiler must remain data");
@@ -127,6 +170,23 @@ mod native {
                         "selection":{"platform":"macos-aarch64"}}))
                         .unwrap(),
                     );
+                } else if script.starts_with("release-data-") {
+                    if commit == BASE {
+                        assert_eq!(get("--base"), BASE);
+                        assert_eq!(get("--candidate"), CANDIDATE);
+                        let data = Path::new(get("--release-toolchains"));
+                        assert_eq!(
+                            fs::read(
+                                data.join(format!("1.95.0-{}/lib/proof.rlib", release_target()))
+                            )
+                            .unwrap(),
+                            BLOB
+                        );
+                        assert_eq!(fs::read(".chrono-harness/bin/verus").unwrap(), BASE_TOOL);
+                    } else {
+                        assert!(!args.iter().any(|arg| arg == "--release-toolchains"));
+                    }
+                    publish(Path::new(get("--output")), commit.as_bytes());
                 } else if script.starts_with("native-cargo-") {
                     assert!(!Path::new(CARGO).exists());
                     if commit == BASE && script == "native-cargo-required" {
@@ -202,6 +262,13 @@ mod native {
                 );
                 assert_eq!(args[6], BASE);
                 fs::create_dir(&args[5]).unwrap();
+                if script.starts_with("release-data-") {
+                    let hash = digest(&release_zip());
+                    let recipe = format!(
+                        "[tools.\"http:verus\"]\nstrip_components = 1\nbin_path = \".\"\n[tools.\"http:verus\".platforms]\nlinux-x64 = {{ url = \"{VERUS_URL}\", checksum = \"sha256:{hash}\" }}\nmacos-arm64 = {{ url = \"{VERUS_URL}\", checksum = \"sha256:{hash}\" }}\n"
+                    );
+                    publish(&Path::new(&args[5]).join(RECIPE), recipe.as_bytes());
+                }
                 if script.starts_with("native-cargo-") {
                     publish(
                         &Path::new(&args[5]).join(RECIPE),
@@ -219,6 +286,29 @@ mod native {
                     );
                     publish(&Path::new(&args[5]).join(RECIPE), recipe.as_bytes());
                 }
+            }
+            "--disable" if script.starts_with("release-data-") => {
+                assert!(command["program"].as_str().unwrap().ends_with("/curl"));
+                assert!(!env.contains_key("BASE_SECRET"));
+                assert_eq!(get("--proto"), "=https");
+                assert_eq!(get("--proto-redir"), "=https");
+                let url = args.last().unwrap().as_str();
+                let manifest = release_manifest();
+                let bytes = if url == format!("{MANIFEST_URL}.sha256") {
+                    format!(
+                        "{}  channel-rust-1.95.0.toml\n",
+                        digest(manifest.as_bytes())
+                    )
+                    .into_bytes()
+                } else if url == MANIFEST_URL {
+                    manifest.into_bytes()
+                } else if url == VERUS_URL {
+                    release_zip()
+                } else {
+                    assert_eq!(url, RUST_URL);
+                    release_tar()
+                };
+                publish(Path::new(get("--output")), &bytes);
             }
             "--disable" => {
                 assert!(matches!(script, "tool-upgrade" | "tool-corrupt"));
@@ -450,6 +540,26 @@ mod native {
             cfg["execution_units"] = json!({"units":{"ci":{}}});
         }
         let case = env::var("MOCK_CASE").unwrap();
+        if case.starts_with("release-data-") {
+            let base = env::current_dir().unwrap().ends_with("checkout");
+            let version = if base { "1.95.0" } else { "1.99.1" };
+            let verus = digest(if base { BASE_TOOL } else { NEW_TOOL });
+            let rust = digest(if base && case == "release-data-mismatch" {
+                NEW_TOOL
+            } else {
+                BLOB
+            });
+            cfg["execution_units"] = json!({"units":{"ci":{}}});
+            cfg["tools"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":"verus","program":".chrono-harness/bin/verus"}));
+            cfg["environment"] = json!({"inputs":[
+                {"id":"verus","relative_to_tool":"verus","location":"verus","presence":"present","sha256":verus},
+                {"id":"verus-launcher","location":".chrono-harness/bin/verus","presence":"present","sha256":verus},
+                {"id":"std","location":"lib/proof.rlib","presence":"present","sha256":rust,"length":BLOB.len(),"relative_to_sysroot":{"tool":"verus","toolchain":format!("{version}-{}",release_target()),"target":release_target()}}
+            ]});
+        }
         if case.starts_with("native-cargo-") {
             cfg["execution_units"] = json!({"units":{"ci":{}}});
             cfg["tools"]
@@ -484,6 +594,10 @@ mod native {
         config["full_contexts"] = json!({"worktree_origin":{"retained_inputs":PAIR},
         "collection":".chrono-harness/state/collection/full.json","units":{"ci":".chrono-harness/state/ci/full.json"}});
         config["job_gating"]["detector"]["evidence_directory"] = json!(DETECTOR);
+        if case.starts_with("release-data-") {
+            config["full_contexts"]["worktree_origin"]["baseline_tool_recipe"] = json!(RECIPE);
+            publish(Path::new(".chrono-harness/bin/verus"), NEW_TOOL);
+        }
         if case.starts_with("native-cargo-") {
             config["full_contexts"]["worktree_origin"]["baseline_tool_recipe"] = json!(RECIPE);
         }
@@ -621,6 +735,21 @@ mod native {
                 }
                 "archive-corrupt" => assert!(result.unwrap_err().contains("baseline blob differs")),
                 _ => unreachable!(),
+            }
+            return;
+        }
+        if case.starts_with("release-data-") {
+            let result = capture_unit(&root, &config, "ci", &context);
+            if case == "release-data-mismatch" {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .contains("release member digest or length differs")
+                );
+                assert!(!path.exists());
+            } else {
+                result.unwrap();
+                assert_eq!(fs::read(path).unwrap(), b"unit pair");
             }
             return;
         }
@@ -1189,6 +1318,8 @@ mod native {
                     "archive-profile",
                     "archive-platform",
                     "archive-corrupt",
+                    "release-data-valid",
+                    "release-data-mismatch",
                     "native-cargo-unselected",
                     "native-cargo-required",
                     "tool-upgrade",

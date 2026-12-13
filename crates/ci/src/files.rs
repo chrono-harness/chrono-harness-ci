@@ -55,7 +55,10 @@ pub fn sha256(data: &[u8]) -> String {
     digest_text(Sha256::digest(data).into())
 }
 #[cfg(not(verus_keep_ghost))]
-fn copy_hashed(mut input: impl Read, mut output: impl Write) -> Result<(String, u64), String> {
+pub(crate) fn copy_hashed(
+    mut input: impl Read,
+    mut output: impl Write,
+) -> Result<(String, u64), String> {
     let mut buffer = [0; 65536];
     let mut hash = Sha256::new();
     let mut total = 0u64;
