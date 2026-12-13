@@ -10,11 +10,11 @@ runs:
     - id: diagnostics
       uses: chrono-harness/chrono-harness-diagnostics@8ae158300cf76402585229d8d07f8c1b46bed1f0
     - id: judge-ci
-      uses: chrono-harness/chrono-harness-judge-ci@737c6412b66e3c5f8a0d45692e4837a35e8401e4
+      uses: chrono-harness/chrono-harness-judge-ci@2e40592399b281d1a4a83ee34522e67c31b489d2
     - id: judge-registration
-      uses: chrono-harness/chrono-harness-judge-registration@d4273641e62f3a0248a3dc4c88ea8efbb80e0efd
+      uses: chrono-harness/chrono-harness-judge-registration@f2583d40f3257b19a7fd6a6c462e68baa7b1364c
     - id: judge-projects
-      uses: chrono-harness/chrono-harness-judge-projects@300545207e50be1b9ddb5dc695cc92cb10e80754
+      uses: chrono-harness/chrono-harness-judge-projects@39c0330f50b7a49b04ec38f68251c4077f954e37
     - id: judge-filemap
       uses: chrono-harness/chrono-harness-judge-filemap@bc8af3c70f6bec0772062f8518c92bb56491d954
     - shell: bash
