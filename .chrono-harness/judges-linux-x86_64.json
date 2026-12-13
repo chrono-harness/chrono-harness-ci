@@ -93,7 +93,7 @@
     {
       "id": "mixed",
       "executable": ".chrono-harness/bin/chrono-judge-mixed",
-      "version": "0.1.12",
+      "version": "0.1.13",
       "sha256": "6a6bc7058062105fe014fdbcc81a01869c69d981235dde800618c6842627a0c0",
       "argv": [
         "--protocol",
