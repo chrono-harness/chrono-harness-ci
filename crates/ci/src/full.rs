@@ -1033,21 +1033,27 @@ pub fn verify_unit_judges(
         .as_str()
         .filter(|v| crate::codec::is_digest(v))
         .ok_or("unit Git executable digest missing")?;
-    let chosen = platform_row["configurations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|row| row["path"] == config_path && row["sha256"] == expected_git)
-        .count();
-    if selector["schema"] != "chrono-git-configs/v2"
+    let selected = match selector["schema"].as_str() {
+        Some("chrono-git-configs/v1") => platform_row == config_path,
+        Some("chrono-git-configs/v2") => {
+            binding["program"] == platform_row["program"]
+                && platform_row["configurations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|row| row["path"] == config_path && row["sha256"] == expected_git)
+                    .count()
+                    == 1
+        }
+        _ => false,
+    };
+    if !selected
         || selection["schema"] != "chrono-git-config-selection/v1"
         || selection["path"] != selector_path
         || selection["sha256"] != sha256(&selector_bytes)
         || selection["config_path"] != config_path
         || facts["config_path"] != config_path
-        || binding["program"].as_str().is_none()
-        || binding["program"] != platform_row["program"]
-        || chosen != 1
+        || binding["program"].as_str().is_none_or(str::is_empty)
     {
         return Err("native unit selection differs from its registered judge_config".into());
     }
@@ -1095,26 +1101,34 @@ pub fn verify_native_pair(
             ));
         }
         let config: Value = decode(&blob(oid, entry)?)?;
-        let policy = if config["schema"] == "chrono-git-configs/v2" {
+        let policy = if matches!(
+            config["schema"].as_str(),
+            Some("chrono-git-configs/v1" | "chrono-git-configs/v2")
+        ) {
             let selected = snapshot["effective_config_path"]
                 .as_str()
                 .ok_or("native input policy path missing")?;
             relative_path(selected)?;
             let selection = json!({"schema":"chrono-registry-selection/v1","path":entry,"platform":platform,"config_path":selected});
-            let rows = config["platforms"][platform]["configurations"]
-                .as_array()
-                .ok_or("native platform policies missing")?;
-            let registered = rows
-                .iter()
-                .filter(|row| row["sha256"] == git)
-                .collect::<Vec<_>>();
-            let admitted = match registered.as_slice() {
-                [row] => row["path"] == selected,
-                [] if role == "base" => {
-                    selected == native_facts["config_path"]
-                        && rows.iter().any(|row| row["path"] == selected)
+            let platform_row = &config["platforms"][platform];
+            let admitted = if config["schema"] == "chrono-git-configs/v1" {
+                platform_row == selected
+            } else {
+                let rows = platform_row["configurations"]
+                    .as_array()
+                    .ok_or("native platform policies missing")?;
+                let registered = rows
+                    .iter()
+                    .filter(|row| row["sha256"] == git)
+                    .collect::<Vec<_>>();
+                match registered.as_slice() {
+                    [row] => row["path"] == selected,
+                    [] if role == "base" => {
+                        selected == native_facts["config_path"]
+                            && rows.iter().any(|row| row["path"] == selected)
+                    }
+                    _ => false,
                 }
-                _ => false,
             };
             if snapshot["selection"] != selection
                 || !admitted
