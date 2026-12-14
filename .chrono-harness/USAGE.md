@@ -18,6 +18,8 @@
 
 产品位于 [`crates/ci`](../crates/ci)。原生测试位于 [`crates/ci-tests`](../crates/ci-tests)。在仓库根目录运行 `mise exec -- ./check.sh` 按 Git 变更检查下载准入、库存和工作流生成的证明与原生消费者。汇总读取固定候选的单元原件。
 
+检查配置按操作系统和架构选择，并记录实际运行的工具。CI 的 Git 修订解析需要 Git 2.30 起提供的 `rev-parse --end-of-options`。检查入口支持 macOS 自带的 Bash 3。Rust 与 Verus 的配方继续选择能一起构建和验证的工具链，并校验发行下载。组织的依赖准入决定见 [chrono-harness-main#278](https://github.com/chrono-harness/chrono-harness-main/pull/278)。
+
 ## 单元工作流的 Actions 依赖
 
 宿主可以在 `.chrono-harness/ci/units.json` 顶层指定 `"actions_lock": ".github/workflows/actions.lock"`，并删除 `collection.checkout_action` 和 `collection.upload_artifact_action`。使用 GitHub 的 `gh actions-lock` 生成锁文件，将该文件与工作流一起提交。生成器读取该工作流在 v0.0.3 锁中的 GitHub.com checkout 和 upload-artifact 引用，并核对仓库身份及提交摘要。CI 检测器从事件固定提交读取同一个路径。直接指定这两个 Action 的完整提交 SHA 仍是可选配置。
