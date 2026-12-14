@@ -1773,21 +1773,22 @@ fn observe_worktree(
         .filter(|s| !s.is_empty())
         .ok_or("native attempt start time missing")?
         .to_owned();
+    let selected = c
+        .full_contexts
+        .as_ref()
+        .and_then(|ctx| ctx.worktree_origin.as_ref())
+        .and_then(|input| input.source);
     let (origin, head, mut receipt, pull_admission, retained_updates) =
         match detection.event.as_str() {
             "pull_request" => {
                 let pr = &payload["pull_request"];
-                let selected = c
-                    .full_contexts
-                    .as_ref()
-                    .and_then(|ctx| ctx.worktree_origin.as_ref())
-                    .and_then(|input| input.source);
                 let origin = match selected {
-                    Some(units::BranchSource::GithubBranchPublication) => {
-                        crate::full::github_pull_publication(repo, pr, &metadata, |args| {
-                            access.run(args)
-                        })?
-                    }
+                    Some(
+                        units::BranchSource::GithubBranchPublication
+                        | units::BranchSource::GithubFixedHeadPublication,
+                    ) => crate::full::github_pull_publication(repo, pr, &metadata, |args| {
+                        access.run(args)
+                    })?,
                     None => crate::full::WorktreeOrigin::from_pull_request(
                         pr["body"].as_str().ok_or("missing pull request body")?,
                     )?,
@@ -1880,48 +1881,34 @@ fn observe_worktree(
             }
             _ => return Err("unsupported event for automatic worktree origin".into()),
         };
-    if !access.ancestry(repo, &origin.source_head, &head)? {
-        let birth = origin
-            .publication
-            .as_ref()
-            .ok_or("worktree origin is outside the native Git history")?;
-        if let Some(receipt) = &mut receipt {
-            let mut args = crate::full::activity(&birth.repository, &birth.source_ref, None);
-            args.extend([
-                "-f".into(),
-                "per_page=100".into(),
-                "--paginate".into(),
-                "--slurp".into(),
-            ]);
-            let pages = crate::codec::json(&access.run(&args)?)?;
-            receipt.source_updates =
-                crate::full::rewritten_publication(birth, &head, &observed_at, &pages)?;
-        } else {
-            let admission = pull_admission
-                .as_ref()
-                .ok_or("missing original rewritten PR admission")?;
-            // The successful original detector retained these exact update identities. The source
-            // branch may have been deleted on merge, so replay them against that PR observation.
-            crate::full::rewritten_publication(
-                birth,
-                &head,
-                &admission.range.observed_at,
-                &json!([retained_updates]),
-            )?;
-        }
+    let descendant = access.ancestry(repo, &origin.source_head, &head)?;
+    if !descendant {
         access.shared_history(repo, &origin.fork_point, &head)?;
     }
     access.shared_history(repo, &origin.fork_point, &origin.source_head)?;
     access.shared_history(repo, &origin.fork_point, base)?;
+    let mut observation = crate::full::OriginObservation {
+        origin,
+        observed_at,
+        pull_admission,
+    };
+    let updates = observation.bind_source_history(
+        selected,
+        base,
+        &head,
+        descendant,
+        receipt.is_none().then_some(retained_updates.as_slice()),
+        |args| access.run(args),
+    )?;
+    if let Some(pr) = &mut receipt {
+        pr.source_updates = updates;
+        pr.origin = observation.origin.clone();
+    }
     if let Some(receipt) = receipt {
         let raw = serde_json::to_vec(&receipt).map_err(|error| error.to_string())?;
         write_file(access.root, &format!("{dir}worktree-origin.json"), &raw)?;
     }
-    Ok(crate::full::OriginObservation {
-        origin,
-        observed_at,
-        pull_admission,
-    })
+    Ok(observation)
 }
 
 #[cfg(not(verus_keep_ghost))]

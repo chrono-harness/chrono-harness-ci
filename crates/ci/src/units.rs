@@ -94,6 +94,7 @@ pub const FULL_SCHEMA: &str = "chrono-github-units/v2";
 #[serde(rename_all = "kebab-case")]
 pub enum BranchSource {
     GithubBranchPublication,
+    GithubFixedHeadPublication,
 }
 
 /// Locate the configured runner, including a file linked to the host's package manager.

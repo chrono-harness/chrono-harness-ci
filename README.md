@@ -50,6 +50,8 @@
 
 从 GitHub 首次发布分支核对来源的宿主，可在上述登记中选择 `full_contexts.worktree_origin.source = "github-branch-publication"`。检测器分别读取 PR 源仓和目标仓的分支活动，按来源分支筛选创建活动并确认其唯一，再沿 GitHub 游标读取目标提交，直到确认发布前最后一次更新的时间没有歧义，并用 GitHub 的固定提交比较核对共同祖先。缺少活动、同秒目标更新、来源错配或无法证明提交历史时会报错。机器人强推重建分支时，检测器从本次固定 head 沿原生分支活动的 after/before 逐项追溯至同一创建记录，核对原分叉点仍是当前 head 的祖先。在 PR 检测回执中保留这条链，合并后即使源分支已删除，也可按原观察时间验收。宿主在这个入口运行集成检查，原生上下文的 `github_branch_publication` 保留远端的仓库、分支、首次提交、时间和活动 ID。工作流判官仍使用宿主登记的分支类别和新鲜度阈值。作者本机的工作树创建时间与角色由已有的本地工作树入口提供。
 
+在固定目标上反复修订投稿的宿主，可选择 `full_contexts.worktree_origin.source = "github-fixed-head-publication"`。同仓 PR 的基线、分叉点与分支创建时的目标提交必须一致。head 与首次发布提交不同时，检测器从 GitHub 取得该分支的活动，沿当前 head 追溯到原始创建记录。在 `github_branch_publication.head_publication` 保留 `head`、`activity` 和 `published_at`，首次发布时间和分支起点保持原值。重复发布同一 head、活动断链或时间冲突会导致检查失败。落地重放原 PR 接纳时的活动，工作流判官据此核对输入年龄。[固定目标上的证明修订](https://github.com/chrono-harness/chrono-harness-ci/issues/388)
+
 生成宿主的发布服务可在 `full_contexts.worktree_origin.initial_publication` 登记三个 GitHub 数字 ID。Lean4Human 的 `owner_id` 为 363726305，`template_id` 为 1479728351，`actor_id` 为 363727369。登记须已存在于无父的首提交。如果登记必须引用首次发布的 SHA，可加上唯一的登记文件路径，如 `"registration_path":"lean/targets.json"`。检查器只在下一次活动是同一发布者对该文件的直接单亲推送时选中第二个范围。检测器核对仓库所属组织和源模板，读取默认分支最早的两条活动，确认该服务创建分支并将首提交直接推进至唯一子提交。汇总作业随后使用已登记的 `standalone_profile` 检查推送的完整 before/after 范围，输入包含原始活动 ID。[首次发布需求](https://github.com/chrono-harness/chrono-harness-ci/issues/189)
 
 如需在宿主生成内容后校正一份已有数据文件，在同一 `initial_publication` 中选择 `"correction_path":"problem.json"`。路径不能与登记文件相同。基线和候选须使用同一声明。仅当原发布者在默认分支直接推送一个签名有效、由该 Bot 编写的单亲提交，且两个固定树之间只修改该普通文件的内容时，检测器才为这次校正选择完整 `standalone_profile` 检查。回执绑定路径、签名提交和父提交。数据格式和允许校正的业务状态由宿主验证。[校正需求](https://github.com/chrono-harness/chrono-harness-ci/issues/352)

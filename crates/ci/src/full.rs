@@ -621,16 +621,28 @@ pub struct GithubBranchPublication {
     pub published_at: String,
     pub target_activity: u64,
     pub target_commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_publication: Option<HeadPublication>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeadPublication {
+    pub head: String,
+    pub activity: u64,
+    pub published_at: String,
 }
 
 /// Return the native source updates from creation through the fixed PR head. Pages and rows
 /// follow GitHub's descending order. Updates strictly after this observation are irrelevant.
 #[cfg(not(verus_keep_ghost))]
-pub fn rewritten_publication(
+pub fn publication_updates(
     birth: &GithubBranchPublication,
     head: &str,
     observed: &str,
     pages: &Value,
+    require_force: bool,
 ) -> Result<Vec<Value>, String> {
     let mut updates = Vec::new();
     let mut expected = head;
@@ -654,7 +666,7 @@ pub fn rewritten_publication(
             updates.push(json!({"id":id,"ref":row["ref"],"timestamp":time,
                 "activity_type":row["activity_type"],"before":row["before"],"after":row["after"]}));
             if id == birth.publication_activity {
-                if forced
+                if (!require_force || forced)
                     && time == birth.published_at
                     && row["activity_type"] == "branch_creation"
                     && row["before"] == "0000000000000000000000000000000000000000"
@@ -796,6 +808,7 @@ pub fn github_pull_publication(
         published_at: published_at.into(),
         target_activity: prior["id"].as_u64().unwrap(),
         target_commit: target_commit.into(),
+        head_publication: None,
     };
     Ok(WorktreeOrigin {
         source_context_sha256: crate::codec::digest(&publication)?,
@@ -952,6 +965,88 @@ pub struct OriginObservation {
 
 #[cfg(not(verus_keep_ghost))]
 impl OriginObservation {
+    /// The original detector binds the push to the publication digest. A landing
+    /// must recover the same update chain even after the source branch is gone.
+    pub fn bind_source_history(
+        &mut self,
+        source: Option<units::BranchSource>,
+        base: &str,
+        head: &str,
+        descendant: bool,
+        retained: Option<&[Value]>,
+        mut request: impl FnMut(&[String]) -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<Value>, String> {
+        let Some(birth) = &self.origin.publication else {
+            return if descendant {
+                Ok(Vec::new())
+            } else {
+                Err("worktree origin is outside the native Git history".into())
+            };
+        };
+        let admission = self.pull_admission.as_ref();
+        let fixed = source == Some(units::BranchSource::GithubFixedHeadPublication)
+            && crate::verified_literals::fixed_publication_candidate(
+                birth.repository == birth.target_repository,
+                admission.map_or(base, |pr| &pr.range.base),
+                &birth.target_commit,
+                &self.origin.fork_point,
+                head,
+                &birth.first_remote_commit,
+            );
+        if birth.head_publication.is_some() && !fixed {
+            return Err("unexpected fixed head publication".into());
+        }
+        if descendant && !fixed {
+            return Ok(Vec::new());
+        }
+        let (observed, pages) = match retained {
+            Some(rows) => {
+                let pr = admission.ok_or("missing original PR admission")?;
+                if pr.head != head {
+                    return Err("source history differs from the admitted head".into());
+                }
+                self.origin.validate()?;
+                (&pr.range.observed_at, json!([rows]))
+            }
+            None => {
+                let mut args = activity(&birth.repository, &birth.source_ref, None);
+                args.extend([
+                    "-f".into(),
+                    "per_page=100".into(),
+                    "--paginate".into(),
+                    "--slurp".into(),
+                ]);
+                (&self.observed_at, crate::codec::json(&request(&args)?)?)
+            }
+        };
+        let updates = publication_updates(birth, head, observed, &pages, !descendant)?;
+        if fixed {
+            let push = updates.first().ok_or("missing fixed head activity")?;
+            if !matches!(push["activity_type"].as_str(), Some("push" | "force_push"))
+                || updates.iter().skip(1).any(|row| row["after"] == head)
+            {
+                return Err("missing or ambiguous fixed head push".into());
+            }
+            let publication = HeadPublication {
+                head: head.into(),
+                activity: push["id"]
+                    .as_u64()
+                    .ok_or("missing fixed head activity ID")?,
+                published_at: activity_time(push, &birth.source_ref)?.into(),
+            };
+            if retained.is_some() {
+                if birth.head_publication.as_ref() != Some(&publication) {
+                    return Err("retained head publication differs from the PR activity".into());
+                }
+            } else {
+                let birth = self.origin.publication.as_mut().unwrap();
+                birth.head_publication = Some(publication);
+                self.origin.source_context_sha256 = crate::codec::digest(birth)?;
+            }
+        }
+        Ok(updates)
+    }
+
     pub fn context(
         &self,
         base: &str,
@@ -978,6 +1073,11 @@ impl OriginObservation {
             "retained_inputs":inputs.retained_inputs, "integration_evidence":inputs.integration_evidence
         });
         if let Some(publication) = &self.origin.publication {
+            if publication.head_publication.is_some()
+                && inputs.source != Some(units::BranchSource::GithubFixedHeadPublication)
+            {
+                return Err("head publication requires the fixed head source".into());
+            }
             ctx["github_branch_publication"] = json!(publication);
         }
         Ok(ctx)

@@ -166,6 +166,12 @@ pub fn published_branch_ids(before: &str, after: &str) -> (valid: bool)
     str::eq(before, "0000000000000000000000000000000000000000") && full_oid(after)
 }
 
+pub fn fixed_publication_candidate(same_repo: bool, base: &str, target: &str, fork: &str, head: &str, first: &str) -> (eligible: bool)
+    ensures eligible == (same_repo && base@ == target@ && base@ == fork@ && head@ != first@),
+{
+    same_repo && str::eq(base, target) && str::eq(base, fork) && !str::eq(head, first)
+}
+
 pub fn valid_admission_range(base: &str, candidate: &str, observed_at: &str) -> (valid: bool)
     ensures valid == (object_id(base.spec_bytes()) && object_id(candidate.spec_bytes()) && observed_at@ != ""@),
 {
