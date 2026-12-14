@@ -179,6 +179,7 @@ mod native {
                 "CHRONO_CI_JUDGE_PROJECTS_EXECUTABLE",
             ),
             ("chrono-judge-filemap", "CHRONO_CI_JUDGE_FILEMAP_EXECUTABLE"),
+            ("chrono-judge-routes", "CHRONO_CI_JUDGE_ROUTES_EXECUTABLE"),
         ] {
             let binding = format!("{command}={variable}");
             assert!(tools.iter().any(|item| item == &binding));
@@ -190,7 +191,6 @@ mod native {
                 "chrono-ci",
                 "chrono-inputs",
                 "chrono-harness",
-                "chrono-judge-routes",
                 "chrono-judge-cost",
                 "chrono-judge-mixed",
                 "chrono-judge-workflow"
