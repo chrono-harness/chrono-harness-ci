@@ -2740,6 +2740,11 @@
     },
     {
       "kind": "runtime-input",
+      "from": "input:proof-verus-launcher",
+      "to": "project:ci"
+    },
+    {
+      "kind": "runtime-input",
       "from": "environment:PATH",
       "to": "project:ci"
     },
@@ -2756,6 +2761,11 @@
     {
       "kind": "runtime-input",
       "from": "tool:verus",
+      "to": "project:ci-tests"
+    },
+    {
+      "kind": "runtime-input",
+      "from": "input:proof-verus-launcher",
       "to": "project:ci-tests"
     },
     {
