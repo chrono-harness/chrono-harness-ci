@@ -4071,7 +4071,7 @@ fn fixed_head_publication_uses_native_push_and_replays_the_original_receipt() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn rewritten_branch_requires_native_creation_and_every_intervening_source_update() {
-    use chrono_ci::full::{GithubBranchPublication, rewritten_publication};
+    use chrono_ci::full::{GithubBranchPublication, publication_updates};
     use serde_json::{Value, json};
     let oid = |n: &str| n.repeat(40);
     let birth: GithubBranchPublication = serde_json::from_value(json!({
@@ -4088,7 +4088,7 @@ fn rewritten_branch_requires_native_creation_and_every_intervening_source_update
     let pushed = row(12, "push", "2", "3", 2);
     let later = row(13, "push", "3", "4", 4);
     let accept =
-        |pages: Value| rewritten_publication(&birth, &oid("3"), "2026-12-11T12:03:00Z", &pages);
+        |pages: Value| publication_updates(&birth, &oid("3"), "2026-12-11T12:03:00Z", &pages, true);
     let receipt = accept(json!([[later, pushed], [rewrite, created]])).unwrap();
     assert_eq!(
         receipt,
