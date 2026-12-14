@@ -3927,6 +3927,149 @@ fn traced_report_uses_the_failing_profile_lookup_and_interpreter_message() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn fixed_head_publication_uses_native_push_and_replays_the_original_receipt() {
+    use chrono_ci::full::OriginObservation;
+    use chrono_ci::units::BranchSource;
+    use serde_json::{Value, json};
+    let oid = |n: &str| n.repeat(40);
+    let published = "2026-12-12T19:23:16Z";
+    let submitted = "2026-12-14T15:29:51Z";
+    let observed = "2026-12-14T15:29:58Z";
+    let birth = json!({"id":10,"ref":"refs/heads/feat/proof","activity_type":"branch_creation",
+        "timestamp":published,"before":oid("0"),"after":oid("1")});
+    let pushed = json!({"id":11,"ref":"refs/heads/feat/proof","activity_type":"push",
+        "timestamp":submitted,"before":oid("1"),"after":oid("2")});
+    let initial: OriginObservation = serde_json::from_value(json!({
+        "observed_at":observed,"origin":{"branch_ref":"feat/proof","branch_started_at":published,
+        "fork_point":oid("a"),"source_head":oid("1"),"run_kind":"integration",
+        "source_context_sha256":"0".repeat(64),
+        "publication":{"repository":"org/repo","target_repository":"org/repo",
+        "source_ref":"feat/proof","target_ref":"main","publication_activity":10,
+        "first_remote_commit":oid("1"),"published_at":published,"target_activity":9,"target_commit":oid("a")}}
+    })).unwrap();
+    let source: Option<BranchSource> =
+        serde_json::from_value(json!("github-fixed-head-publication")).unwrap();
+    let resolve = |pages: Value| {
+        let mut round = initial.clone();
+        let mut requests = 0;
+        let updates =
+            round.bind_source_history(source, &oid("a"), &oid("2"), true, None, |args| {
+                requests += 1;
+                assert_eq!(
+                    args,
+                    [
+                        "api",
+                        "--method",
+                        "GET",
+                        "repos/org/repo/activity",
+                        "-f",
+                        "ref=refs/heads/feat/proof",
+                        "-f",
+                        "direction=desc",
+                        "-f",
+                        "per_page=100",
+                        "--paginate",
+                        "--slurp"
+                    ]
+                );
+                Ok(serde_json::to_vec(&pages).unwrap())
+            })?;
+        assert_eq!(requests, 1);
+        Ok::<_, String>((round, updates))
+    };
+    let (mut round, updates) = resolve(json!([[pushed], [birth]])).unwrap();
+    let origin = &round.origin;
+    let publication = serde_json::to_value(&origin.publication).unwrap();
+    assert_eq!(
+        publication["head_publication"],
+        json!({"head":oid("2"),"activity":11,"published_at":submitted})
+    );
+    assert_eq!(publication["published_at"], published);
+    assert_eq!(origin.branch_started_at, published);
+    assert_eq!(origin.source_head, oid("1"));
+    assert_ne!(
+        origin.source_context_sha256,
+        initial.origin.source_context_sha256
+    );
+    round.observed_at = "2026-12-16T00:00:00Z".into();
+    round.pull_admission = Some(
+        serde_json::from_value(json!({
+            "range":{"base":oid("a"),"candidate":oid("c"),"observed_at":observed},
+            "pull_number":2,"head":oid("2"),"target_ref":"main","run":22,"attempt":1
+        }))
+        .unwrap(),
+    );
+    let replay = |mut saved: OriginObservation, rows: &[Value]| {
+        saved.bind_source_history(source, &oid("b"), &oid("2"), true, Some(rows), |_| {
+            panic!("queried deleted branch")
+        })
+    };
+    assert_eq!(replay(round.clone(), &updates).unwrap(), updates);
+    let mut changed = updates.clone();
+    changed[0]["timestamp"] = json!("2026-12-14T15:29:50Z");
+    assert!(replay(round.clone(), &changed).is_err());
+    round.origin.source_context_sha256 = "0".repeat(64);
+    assert!(replay(round, &updates).is_err());
+    for (mode, repo, base, head) in [
+        (
+            Some(BranchSource::GithubBranchPublication),
+            "org/repo",
+            "a",
+            "2",
+        ),
+        (source, "org/fork", "a", "2"),
+        (source, "org/repo", "b", "2"),
+        (source, "org/repo", "a", "1"),
+    ] {
+        let mut round = initial.clone();
+        round.origin.publication.as_mut().unwrap().repository = repo.into();
+        assert!(
+            round
+                .bind_source_history(mode, &oid(base), &oid(head), true, None, |_| panic!(
+                    "unexpected lookup"
+                ))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(round.origin.publication.unwrap().head_publication.is_none());
+    }
+    let mut stale = pushed.clone();
+    stale["timestamp"] = json!("2026-12-12T19:25:00Z");
+    let (old, _) = resolve(json!([[stale, birth]])).unwrap();
+    assert_eq!(
+        old.origin
+            .publication
+            .unwrap()
+            .head_publication
+            .unwrap()
+            .published_at,
+        "2026-12-12T19:25:00Z"
+    );
+    for (field, value) in [
+        ("after", json!(oid("3"))),
+        ("before", json!(oid("3"))),
+        ("id", json!(10)),
+        ("timestamp", json!("2026-12-14T15:29:59Z")),
+        ("timestamp", json!("2026-12-12T19:23:15Z")),
+        ("ref", json!("refs/heads/other")),
+        ("activity_type", json!("branch_deletion")),
+    ] {
+        let mut bad = pushed.clone();
+        bad[field] = value;
+        assert!(resolve(json!([[bad, birth]])).is_err(), "{field}");
+    }
+    let mut back = pushed.clone();
+    back["before"] = json!(oid("2"));
+    back["after"] = json!(oid("1"));
+    back["id"] = json!(12);
+    back["activity_type"] = json!("force_push");
+    let mut repeat = pushed.clone();
+    repeat["id"] = json!(13);
+    assert!(resolve(json!([[repeat, back, pushed, birth]])).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn rewritten_branch_requires_native_creation_and_every_intervening_source_update() {
     use chrono_ci::full::{GithubBranchPublication, rewritten_publication};
     use serde_json::{Value, json};
