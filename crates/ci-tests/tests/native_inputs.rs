@@ -950,6 +950,58 @@ mod native {
         assert!(check(&ctx, &duplicate, CONFIG, &linux).is_err());
         assert!(check(&ctx, &json!([]), CONFIG, &linux).is_err());
         assert!(check(&ctx, &mac, CONFIG, &duplicate).is_err());
+
+        let platform =
+            json!({"schema":"chrono-git-configs/v1","platforms":{"linux-x86_64":CONFIG}});
+        let mut observed = ctx.clone();
+        observed["git_facts"]["selection"]["sha256"] = json!(digest(&bytes(&platform)));
+        observed["git_facts"]["binding"] = json!({"program":"git","sha256":digest(b"other build")});
+        let verify = |context: &Value| {
+            verify_unit_judges(CONFIG, ROOT, context, &mac, |path| match path {
+                ROOT => Ok(bytes(&platform)),
+                CONFIG => Ok(bytes(&cfg)),
+                JUDGES => Ok(bytes(&json!({"judges":linux}))),
+                _ => Err(format!("unregistered candidate blob {path}")),
+            })
+        };
+        verify(&observed).unwrap();
+        for (pointer, replacement) in [
+            ("/git_facts/selection/platform", json!("macos-aarch64")),
+            ("/git_facts/selection/config_path", json!(ROOT)),
+            ("/git_facts/binding/sha256", Value::Null),
+            ("/git_facts/binding/program", Value::Null),
+            ("/executables/judge_sha256", json!(git)),
+        ] {
+            let mut bad = observed.clone();
+            *bad.pointer_mut(pointer).unwrap() = replacement;
+            assert!(verify(&bad).is_err(), "{pointer}");
+        }
+        let mut migrated = pair.clone();
+        migrated["base"] = migrated["candidate"].clone();
+        migrated["base"]["commit"] = json!(BASE);
+        for baseline in [&selector, &platform] {
+            let validate = |inputs: &Value| {
+                chrono_ci::full::verify_native_pair(
+                    inputs,
+                    ROOT,
+                    &observed["git_facts"],
+                    BASE,
+                    CANDIDATE,
+                    |oid, path| match (oid, path) {
+                        (BASE, ROOT) => Ok(bytes(baseline)),
+                        (CANDIDATE, ROOT) => Ok(bytes(&platform)),
+                        (_, CONFIG) => Ok(bytes(&cfg)),
+                        _ => Err("unregistered endpoint path".into()),
+                    },
+                )
+            };
+            validate(&migrated).unwrap();
+            for role in ["base", "candidate"] {
+                let mut bad = migrated.clone();
+                bad[role]["selection"]["platform"] = json!("macos-aarch64");
+                assert!(validate(&bad).is_err());
+            }
+        }
     }
 
     // Exercise the public reader and its subprocess protocol with this Rust test
