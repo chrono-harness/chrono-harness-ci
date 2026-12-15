@@ -2619,14 +2619,17 @@ fn actions_can_reassociate_a_successful_run_to_a_later_head_on_the_same_branch()
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
-fn squash_origin_uses_the_unique_merged_pr_for_the_pushed_commit() {
+fn landing_origin_uses_the_unique_merged_pr_for_the_pushed_commit() {
     use chrono_ci::full::{landed_pull, landed_worktree_head};
-    use serde_json::json;
+    use serde_json::{Value, json};
     let landed = "a".repeat(40);
     let head = "b".repeat(40);
     let pr = json!({"number":299,"merged_at":"2026-12-03T13:17:29Z","merge_commit_sha":landed,
                     "base":{"repo":{"full_name":"o/books"},"ref":"main"},"head":{"sha":head}});
-    let pages = json!([[], [pr]]);
+    let mut predecessor = pr.clone();
+    predecessor["number"] = json!(298);
+    predecessor["merged_at"] = Value::Null;
+    let pages = json!([[predecessor], [pr]]);
     let base = "c".repeat(40);
     let resolve = |parents: &[String], can_query: bool| {
         landed_worktree_head(parents, &base, &landed, "o/books", "main", |endpoint| {
@@ -2652,8 +2655,8 @@ fn squash_origin_uses_the_unique_merged_pr_for_the_pushed_commit() {
         (head.clone(), Some(299))
     );
     assert_eq!(
-        resolve(&[base.clone(), head.clone()], false).unwrap(),
-        (head.clone(), None)
+        resolve(&[base.clone(), head.clone()], true).unwrap(),
+        (head.clone(), Some(299))
     );
     assert!(resolve(std::slice::from_ref(&head), false).is_err());
     assert!(resolve(&[head.clone(), base.clone()], false).is_err());
