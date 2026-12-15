@@ -400,7 +400,7 @@ pub fn detector_upload_attempt(latest: &Value, jobs: &[&Value]) -> Result<u64, S
         _ => Err("carried detector execution has no unique original job".into()),
     }
 }
-/// Recover the submitted head without treating a squash commit as its own source.
+/// Bind the pushed commit to the merged PR before recovering its original receipt.
 #[cfg(not(verus_keep_ghost))]
 pub fn landed_worktree_head(
     parents: &[String],
@@ -410,17 +410,16 @@ pub fn landed_worktree_head(
     target: &str,
     pull_pages: impl FnOnce(&str) -> Result<Value, String>,
 ) -> Result<(String, Option<u64>), String> {
-    match parents {
-        [first, head] if first == base && full_oid(head) => Ok((head.clone(), None)),
-        [first] if first == base => {
-            let pages = pull_pages(&format!("repos/{repo}/commits/{after}/pulls?per_page=100"))?;
-            let pr = landed_pull(&pages, repo, target, after, None)?;
-            let head = pr["head"]["sha"].as_str().ok_or("missing landed PR head")?;
-            Ok((head.to_owned(), pr["number"].as_u64()))
-        }
-        [_] | [_, _] => Err("landed worktree origin parent range mismatch".into()),
-        _ => Err("landed worktree origin requires an identified merge".into()),
-    }
+    let expected_head = match parents {
+        [first, head] if first == base && full_oid(head) => Some(head.as_str()),
+        [first] if first == base => None,
+        [_] | [_, _] => return Err("landed worktree origin parent range mismatch".into()),
+        _ => return Err("landed worktree origin requires an identified merge".into()),
+    };
+    let pages = pull_pages(&format!("repos/{repo}/commits/{after}/pulls?per_page=100"))?;
+    let pr = landed_pull(&pages, repo, target, after, expected_head)?;
+    let head = pr["head"]["sha"].as_str().ok_or("missing landed PR head")?;
+    Ok((head.to_owned(), pr["number"].as_u64()))
 }
 
 /// Read the unique merged pull attached by GitHub to this exact landed commit.
