@@ -259,6 +259,47 @@ pub fn record_download(
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub fn transport_failure(
+    args: &[String],
+    reply: crate::requirements::Reply<'_>,
+) -> Option<&'static str> {
+    use crate::requirements::Reply;
+    const DENIED: &str = "gh: Resource not accessible by integration (HTTP 403)";
+    match reply {
+        Reply::Output(_) => None,
+        Reply::Exited(1, stderr)
+            if std::str::from_utf8(stderr).is_ok_and(|text| text.lines().eq([DENIED]))
+                && matches!(args, [command, endpoint, paginate, slurp]
+                    if command == "api" && paginate == "--paginate" && slurp == "--slurp"
+                        && commit_pulls_endpoint(endpoint)) =>
+        {
+            Some(
+                "GitHub denied GET /commits/{sha}/pulls (HTTP 403). This endpoint requires pull-requests: read. Original bounded process evidence retained.",
+            )
+        }
+        Reply::Exited(..) | Reply::Failed(_) => {
+            Some("GitHub transport failed; original bounded process evidence retained")
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn commit_pulls_endpoint(endpoint: &str) -> bool {
+    let path = endpoint.split_once('?').map_or(endpoint, |(path, _)| path);
+    let Some((repository, commit)) = path
+        .strip_prefix("repos/")
+        .and_then(|path| path.strip_suffix("/pulls"))
+        .and_then(|path| path.rsplit_once("/commits/"))
+    else {
+        return false;
+    };
+    full_oid(commit)
+        && repository.split_once('/').is_some_and(|(owner, name)| {
+            !owner.is_empty() && !name.is_empty() && !name.contains('/')
+        })
+}
+
+#[cfg(not(verus_keep_ghost))]
 struct Transport<'a> {
     root: &'a Path,
     config: &'a units::Gather,
@@ -311,10 +352,14 @@ impl<'a> Transport<'a> {
         if let Some(budget) = &self.acquisition {
             budget.remaining()?;
         }
-        if p.capture_error().is_some() || p.exit_code != 0 {
-            return Err(
-                "GitHub transport failed; original bounded process evidence retained".into(),
-            );
+        let reply = crate::requirements::query_reply(
+            p.capture_error(),
+            p.exit_code,
+            &p.stdout_bytes,
+            &p.stderr_bytes,
+        );
+        if let Some(error) = transport_failure(args, reply) {
+            return Err(error.into());
         }
         Ok(p.stdout_bytes)
     }

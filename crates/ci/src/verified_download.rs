@@ -49,7 +49,7 @@ pub use self::gather::{
 pub use crate::gather::{
     AcquisitionBudget, GatherOriginals, LatestAttempt, available_time, execution_identity,
     gathered_unit, latest_attempt, original_attempt, original_field, record_download,
-    transport_limits,
+    transport_failure, transport_limits,
 };
 
 verus! {
