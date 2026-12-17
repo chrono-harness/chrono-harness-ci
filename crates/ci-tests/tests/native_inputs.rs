@@ -58,6 +58,7 @@ mod native {
     const BASE_TOOL: &[u8] = b"old registered binary";
     const NEW_TOOL: &[u8] = b"new registered binary";
     const CARGO: &str = ".chrono-harness/bin/cargo";
+    const RUSTC: &str = ".chrono-harness/bin/rustc";
     const TOOL: &str = ".chrono-harness/bin/judge";
     const RECIPE: &str = ".config/fixed-tools.toml";
     const URL: &str = "https://example.invalid/releases/old/judge";
@@ -88,6 +89,7 @@ mod native {
         "https://github.com/verus-lang/verus/releases/download/fixture/verus.zip";
     const MANIFEST_URL: &str = "https://static.rust-lang.org/dist/channel-rust-1.95.0.toml";
     const RUST_URL: &str = "https://static.rust-lang.org/dist/fixture/rustc.tar.gz";
+    const CARGO_URL: &str = "https://static.rust-lang.org/dist/fixture/cargo.tar.gz";
 
     fn release_target() -> &'static str {
         if cfg!(target_os = "macos") {
@@ -106,23 +108,36 @@ mod native {
         writer.finish().unwrap().into_inner()
     }
 
-    fn release_tar() -> Vec<u8> {
+    fn release_tar(path: &str, bytes: &[u8]) -> Vec<u8> {
         let out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut tar = tar::Builder::new(out);
         let mut header = tar::Header::new_gnu();
         header.set_mode(0o644);
-        header.set_size(BLOB.len() as u64);
+        header.set_size(bytes.len() as u64);
         header.set_cksum();
-        tar.append_data(&mut header, "rust-distribution/rustc/lib/proof.rlib", BLOB)
+        tar.append_data(&mut header, format!("rust-distribution/{path}"), bytes)
             .unwrap();
         tar.into_inner().unwrap().finish().unwrap()
     }
 
-    fn release_manifest() -> String {
+    fn release_manifest(case: &str) -> String {
+        let target = release_target();
+        if case.starts_with("release-direct-") {
+            let mut manifest = format!(
+                "[pkg.cargo.target.{target}]\nurl = \"{CARGO_URL}\"\nhash = \"{}\"\n",
+                digest(&release_tar("cargo/bin/cargo", BASE_TOOL))
+            );
+            if case == "release-direct-both" {
+                manifest.push_str(&format!(
+                    "[pkg.rustc.target.{target}]\nurl = \"{RUST_URL}\"\nhash = \"{}\"\n",
+                    digest(&release_tar("rustc/bin/rustc", BLOB))
+                ));
+            }
+            return manifest;
+        }
         format!(
-            "[pkg.rustc.target.{}]\nurl = \"{RUST_URL}\"\nhash = \"{}\"\n",
-            release_target(),
-            digest(&release_tar())
+            "[pkg.rustc.target.{target}]\nurl = \"{RUST_URL}\"\nhash = \"{}\"\n",
+            digest(&release_tar("rustc/lib/proof.rlib", BLOB))
         )
     }
 
@@ -163,7 +178,7 @@ mod native {
                     commit == CANDIDATE
                         || script == "ordinary"
                         || script.starts_with("native-cargo-")
-                        || script.starts_with("release-data-")
+                        || script.starts_with("release-")
                 );
                 if script.starts_with("archive-") {
                     assert_eq!(commit, CANDIDATE, "archived compiler must remain data");
@@ -178,6 +193,17 @@ mod native {
                         "selection":{"platform":"macos-aarch64"}}))
                         .unwrap(),
                     );
+                } else if script.starts_with("release-direct-") {
+                    assert!(!args.iter().any(|arg| arg == "--release-toolchains"));
+                    let old = commit == BASE;
+                    assert_eq!(
+                        fs::read(CARGO).unwrap(),
+                        if old { BASE_TOOL } else { NEW_TOOL }
+                    );
+                    if script == "release-direct-both" {
+                        assert_eq!(fs::read(RUSTC).unwrap(), if old { BLOB } else { NEW_TOOL });
+                    }
+                    publish(Path::new(get("--output")), commit.as_bytes());
                 } else if script.starts_with("release-data-") {
                     if commit == BASE {
                         assert_eq!(get("--base"), BASE);
@@ -277,7 +303,14 @@ mod native {
                     );
                     publish(&Path::new(&args[5]).join(RECIPE), recipe.as_bytes());
                 }
-                if script.starts_with("native-cargo-") {
+                if script == "release-direct-floating" {
+                    publish(
+                        &Path::new(&args[5]).join(RECIPE),
+                        b"[tools.rust]\nversion = \"stable\"\n",
+                    );
+                } else if script.starts_with("native-cargo-")
+                    || script.starts_with("release-direct-")
+                {
                     publish(
                         &Path::new(&args[5]).join(RECIPE),
                         b"[tools.rust]\nversion = \"1.95.0\"\n",
@@ -295,13 +328,13 @@ mod native {
                     publish(&Path::new(&args[5]).join(RECIPE), recipe.as_bytes());
                 }
             }
-            "--disable" if script.starts_with("release-data-") => {
+            "--disable" if script.starts_with("release-") => {
                 assert!(command["program"].as_str().unwrap().ends_with("/curl"));
                 assert!(!env.contains_key("BASE_SECRET"));
                 assert_eq!(get("--proto"), "=https");
                 assert_eq!(get("--proto-redir"), "=https");
                 let url = args.last().unwrap().as_str();
-                let manifest = release_manifest();
+                let manifest = release_manifest(script);
                 let bytes = if url == format!("{MANIFEST_URL}.sha256") {
                     format!(
                         "{}  channel-rust-1.95.0.toml\n",
@@ -312,9 +345,19 @@ mod native {
                     manifest.into_bytes()
                 } else if url == VERUS_URL {
                     release_zip()
+                } else if url == CARGO_URL {
+                    if script == "release-direct-corrupt" {
+                        b"corrupt archive".to_vec()
+                    } else {
+                        release_tar("cargo/bin/cargo", BASE_TOOL)
+                    }
                 } else {
                     assert_eq!(url, RUST_URL);
-                    release_tar()
+                    if script == "release-direct-both" {
+                        release_tar("rustc/bin/rustc", BLOB)
+                    } else {
+                        release_tar("rustc/lib/proof.rlib", BLOB)
+                    }
                 };
                 publish(Path::new(get("--output")), &bytes);
             }
@@ -568,6 +611,29 @@ mod native {
                 {"id":"std","location":"lib/proof.rlib","presence":"present","sha256":rust,"length":BLOB.len(),"relative_to_sysroot":{"tool":"verus","toolchain":format!("{version}-{}",release_target()),"target":release_target()}}
             ]});
         }
+        if case.starts_with("release-direct-") {
+            let base = env::current_dir().unwrap().ends_with("checkout");
+            let mut cargo = json!({"id":"cargo","location":CARGO,"presence":"present",
+                "sha256":digest(if base { BASE_TOOL } else { NEW_TOOL })});
+            if base && case == "release-direct-mismatch" {
+                cargo["sha256"] = json!(digest(BLOB));
+            }
+            cfg["execution_units"] = json!({"units":{"ci":{}}});
+            cfg["environment"] = json!({"inputs":[cargo]});
+            cfg["tools"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":"cargo","program":CARGO}));
+            if case == "release-direct-both" {
+                cfg["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"id":"rustc","program":RUSTC}));
+                cfg["environment"]["inputs"].as_array_mut().unwrap().push(
+                    json!({"id":"rustc","location":RUSTC,"presence":"present","sha256":digest(if base { BLOB } else { NEW_TOOL })})
+                );
+            }
+        }
         if case.starts_with("native-cargo-") {
             cfg["execution_units"] = json!({"units":{"ci":{}}});
             cfg["tools"]
@@ -605,6 +671,13 @@ mod native {
         if case.starts_with("release-data-") {
             config["full_contexts"]["worktree_origin"]["baseline_tool_recipe"] = json!(RECIPE);
             publish(Path::new(".chrono-harness/bin/verus"), NEW_TOOL);
+        }
+        if case.starts_with("release-direct-") {
+            config["full_contexts"]["worktree_origin"]["baseline_tool_recipe"] = json!(RECIPE);
+            publish(Path::new(CARGO), NEW_TOOL);
+            if case == "release-direct-both" {
+                publish(Path::new(RUSTC), NEW_TOOL);
+            }
         }
         if case.starts_with("native-cargo-") {
             config["full_contexts"]["worktree_origin"]["baseline_tool_recipe"] = json!(RECIPE);
@@ -746,14 +819,19 @@ mod native {
             }
             return;
         }
-        if case.starts_with("release-data-") {
+        if case.starts_with("release-") {
             let result = capture_unit(&root, &config, "ci", &context);
-            if case == "release-data-mismatch" {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .contains("release member digest or length differs")
-                );
+            let expected_error = match case {
+                "release-direct-floating" => Some("unsupported baseline Rust release"),
+                "release-direct-corrupt" => Some("downloaded bytes differ"),
+                "release-direct-mismatch" | "release-data-mismatch" => {
+                    Some("release member digest or length differs")
+                }
+                _ => None,
+            };
+            if let Some(expected) = expected_error {
+                let error = result.unwrap_err();
+                assert!(error.contains(expected), "{error}");
                 assert!(!path.exists());
             } else {
                 result.unwrap();
@@ -1380,6 +1458,11 @@ mod native {
                     "archive-corrupt",
                     "release-data-valid",
                     "release-data-mismatch",
+                    "release-direct-both",
+                    "release-direct-cargo",
+                    "release-direct-floating",
+                    "release-direct-corrupt",
+                    "release-direct-mismatch",
                     "native-cargo-unselected",
                     "native-cargo-required",
                     "tool-upgrade",
