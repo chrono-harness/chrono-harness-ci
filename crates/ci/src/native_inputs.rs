@@ -275,12 +275,11 @@ mod native {
         args
     }
 
-    fn installed_pin<'a>(cfg: &'a Value, program: &str) -> Option<&'a str> {
+    fn installed_input<'a>(cfg: &'a Value, program: &str) -> Option<&'a Value> {
         cfg["environment"]["inputs"]
             .as_array()?
             .iter()
-            .find(|input| input["location"] == program && input["presence"] == "present")?["sha256"]
-            .as_str()
+            .find(|input| input["location"] == program && input["presence"] == "present")
     }
 
     fn mise_platform() -> Result<&'static str, String> {
@@ -292,11 +291,18 @@ mod native {
         })
     }
 
-    // Read only the declared raw HTTP asset from the fixed checkout. The host recipe
-    // is data: none of its tasks, plugins, environment or historical tools execute.
-    fn baseline_asset(recipe: &Path, name: &str, digest: &str) -> Result<Option<String>, String> {
-        let text = fs::read_to_string(recipe).map_err(|e| format!("{}: {e}", recipe.display()))?;
-        let recipe: toml::Table = toml::from_str(&text).map_err(|e| e.to_string())?;
+    // The host recipe is data: none of its tasks, plugins or historical tools execute.
+    fn baseline_recipe(base: &Path, recipe: &str) -> Result<toml::Table, String> {
+        let recipe = no_symlink_parents(base, recipe)?;
+        let text = fs::read_to_string(&recipe).map_err(|e| format!("{}: {e}", recipe.display()))?;
+        toml::from_str(&text).map_err(|e| e.to_string())
+    }
+
+    fn baseline_asset(
+        recipe: &toml::Table,
+        name: &str,
+        digest: &str,
+    ) -> Result<Option<String>, String> {
         let platform = mise_platform()?;
         let Some(tool) = recipe
             .get("tools")
@@ -460,9 +466,7 @@ mod native {
             )?;
         }
         if needs_zip {
-            let recipe_path = no_symlink_parents(base, recipe)?;
-            let text = fs::read_to_string(recipe_path).map_err(|e| e.to_string())?;
-            let table = toml::from_str::<toml::Table>(&text).map_err(|e| e.to_string())?;
+            let table = baseline_recipe(base, recipe)?;
             let installed = crate::release_inputs::verus(
                 &table,
                 mise_platform()?,
@@ -489,6 +493,7 @@ mod native {
     ) -> Result<Option<PathBuf>, String> {
         let (mut links, release) =
             release_baseline_links(commands, base, baseline, candidate, recipe, downloads)?;
+        let rust_catalog = std::cell::OnceCell::new();
         for tool in baseline["tools"]
             .as_array()
             .ok_or("native input tools missing")?
@@ -506,22 +511,39 @@ mod native {
             }
             let mut installed = units::installed_runner_path(commands.root, program)?;
             let present = installed.is_file();
-            if let (Some(recipe), Some(pin)) = (recipe, installed_pin(baseline, program)) {
-                let pin_changed = Some(pin) != installed_pin(candidate, program);
+            if let (Some(recipe), Some(row)) = (recipe, installed_input(baseline, program))
+                && let Some(pin) = row["sha256"].as_str()
+            {
+                let pin_changed = Some(pin)
+                    != installed_input(candidate, program).and_then(|r| r["sha256"].as_str());
                 if !present || (pin_changed && file_identity(&installed)?.0 != pin) {
                     let tool_error = |error: String| {
                         format!("E_NATIVE_INPUTS: baseline tool {program}: {error}")
                     };
-                    let recipe = no_symlink_parents(base, recipe).map_err(tool_error)?;
-                    let Some(url) = baseline_asset(&recipe, name, pin).map_err(tool_error)? else {
-                        if !present && !pin_changed {
-                            // Scoped Inputs capture checks the registered file if this endpoint needs it.
-                            continue;
+                    let table = baseline_recipe(base, recipe).map_err(tool_error)?;
+                    installed = match baseline_asset(&table, name, pin).map_err(tool_error)? {
+                        Some(url) => download_baseline_tool(commands, &url, downloads, pin),
+                        // Scoped Inputs capture decides whether an absent unchanged tool is needed.
+                        None if !pin_changed => continue,
+                        None if matches!(name, "cargo" | "rustc") => {
+                            let catalog = rust_catalog
+                                .get_or_init(|| {
+                                    let version = crate::release_inputs::recipe_version(&table)?;
+                                    rust_manifest(commands, downloads, version)
+                                })
+                                .as_ref()
+                                .map_err(|e| tool_error(e.clone()))?;
+                            crate::release_inputs::rust_launcher(
+                                catalog,
+                                name,
+                                row,
+                                &downloads.join("rust-launchers"),
+                                |url, hash| download_baseline_tool(commands, url, downloads, hash),
+                            )
                         }
-                        return Err(tool_error(format!("missing raw HTTP recipe for {name}")));
-                    };
-                    installed = download_baseline_tool(commands, &url, downloads, pin)
-                        .map_err(tool_error)?;
+                        None => Err(format!("missing raw HTTP recipe for {name}")),
+                    }
+                    .map_err(tool_error)?;
                 }
             }
             if installed.is_file() {

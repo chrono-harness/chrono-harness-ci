@@ -209,6 +209,84 @@ fn unpack_component(
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
+fn rust_target() -> Result<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
+        _ => Err("unsupported native Rust release target".into()),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn fixed_version(version: &str) -> Result<&str> {
+    if version.split('.').count() != 3
+        || !version
+            .split('.')
+            .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return Err("unsupported baseline Rust release or target".into());
+    }
+    Ok(version)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn component_asset<'a>(
+    catalog: &'a toml::Table,
+    target: &str,
+    component: &str,
+) -> Result<(&'a str, &'a str)> {
+    let package = catalog
+        .get("pkg")
+        .and_then(|p| p.get(component))
+        .and_then(|c| c.get("target"))
+        .and_then(|t| t.get(target))
+        .ok_or_else(|| format!("missing official Rust component: {component} for {target}"))?;
+    let url = package
+        .get("url")
+        .and_then(toml::Value::as_str)
+        .filter(|v| v.starts_with("https://static.rust-lang.org/dist/") && v.ends_with(".tar.gz"))
+        .ok_or("missing official Rust archive URL")?;
+    let hash = package
+        .get("hash")
+        .and_then(toml::Value::as_str)
+        .filter(|v| codec::is_digest(v))
+        .ok_or("missing Rust component SHA-256")?;
+    Ok((url, hash))
+}
+
+/// Direct launcher pins need only their own component, even without a sysroot selector.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn rust_launcher(
+    catalog: &toml::Table,
+    name: &str,
+    row: &Value,
+    root: &Path,
+    download: impl FnOnce(&str, &str) -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    let member = format!("bin/{name}");
+    let mut members = Members::new();
+    select(&mut members, &member, row)?;
+    let (url, hash) = component_asset(catalog, rust_target()?, name)?;
+    let mut found = BTreeSet::new();
+    unpack_component(&download(url, hash)?, root, &members, &mut found)?;
+    if !found.contains(&member) {
+        return Err(format!("Rust official release member missing: {member}"));
+    }
+    Ok(root.join(member))
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn recipe_version(recipe: &toml::Table) -> Result<&str> {
+    let version = recipe
+        .get("tools")
+        .and_then(|tools| tools.get("rust"))
+        .and_then(|rust| rust.get("version"))
+        .and_then(toml::Value::as_str)
+        .ok_or("missing baseline tools.rust.version")?;
+    fixed_version(version)
+}
+
 /// Return tool links for native rustc and a directory containing all selected sysroots.
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn rust(
@@ -223,11 +301,7 @@ pub(crate) fn rust(
     let tools = baseline["tools"]
         .as_array()
         .ok_or("missing baseline tools")?;
-    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "aarch64-apple-darwin",
-        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
-        _ => return Err("unsupported native Rust release target".into()),
-    };
+    let target = rust_target()?;
     let mut versions: BTreeMap<String, Members> = BTreeMap::new();
     let mut links = BTreeMap::new();
     for input in inputs {
@@ -240,12 +314,8 @@ pub(crate) fn rust(
         let version = tc
             .strip_suffix(&format!("-{target}"))
             .ok_or("baseline Rust toolchain target differs")?;
-        if selector["target"] != target
-            || version.split('.').count() != 3
-            || !version
-                .split('.')
-                .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
-        {
+        fixed_version(version)?;
+        if selector["target"] != target {
             return Err("unsupported baseline Rust release or target".into());
         }
         let members = versions.entry(version.into()).or_default();
@@ -286,24 +356,7 @@ pub(crate) fn rust(
             if found.len() == members.len() {
                 break;
             }
-            let package = catalog
-                .get("pkg")
-                .and_then(|p| p.get(component))
-                .and_then(|c| c.get("target"))
-                .and_then(|t| t.get(target))
-                .ok_or("missing official Rust component")?;
-            let url = package
-                .get("url")
-                .and_then(toml::Value::as_str)
-                .filter(|v| {
-                    v.starts_with("https://static.rust-lang.org/dist/") && v.ends_with(".tar.gz")
-                })
-                .ok_or("missing official Rust archive URL")?;
-            let hash = package
-                .get("hash")
-                .and_then(toml::Value::as_str)
-                .filter(|v| codec::is_digest(v))
-                .ok_or("missing Rust component SHA-256")?;
+            let (url, hash) = component_asset(&catalog, target, component)?;
             unpack_component(&download(url, hash)?, &root, &members, &mut found)?;
         }
         if let Some(name) = members.keys().find(|n| !found.contains(*n)) {
