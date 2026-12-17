@@ -1092,6 +1092,9 @@ fn prepare_policy_fixed(
 }
 #[cfg(not(verus_keep_ghost))]
 pub fn dispatch(args: &[String]) -> Result<String, String> {
+    if matches!(args, [name] if name == "classify-workflow-dispatch") {
+        return active_publisher::classify_dispatch();
+    }
     if matches!(args, [name] if name == "trace-run-v1") {
         return run_trace::dispatch();
     }
