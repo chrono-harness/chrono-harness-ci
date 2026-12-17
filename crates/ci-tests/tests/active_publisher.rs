@@ -69,6 +69,70 @@ mod native {
         fixture: Value,
     }
 
+    #[test]
+    fn dispatch_retries_only_confirmed_rate_rejections() {
+        use std::io::Write;
+        use std::process::Stdio;
+        let root = tempfile::tempdir().unwrap();
+        let classify = |success: bool, attempt: u32, stdout: &str, stderr: &str| {
+            let mut child = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+                .current_dir(root.path())
+                .env("PATH", root.path())
+                .arg("classify-workflow-dispatch")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = json!({"success":success, "attempt":attempt, "stdout":stdout, "stderr":stderr, "now":100});
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            let result = child.wait_with_output().unwrap();
+            assert!(result.status.success());
+            serde_json::from_slice::<Value>(&result.stdout).unwrap()
+        };
+        for field in ["id", "run_id", "workflow_run_id"] {
+            let reply = classify(true, 1, &json!({(field):19}).to_string(), "");
+            assert_eq!(reply, json!({"action":"run", "id":19}));
+        }
+        for body in [
+            "HTTP/2.0 204 OK\r\n\r\n",
+            "{\"id\":",
+            "{\"id\":true}",
+            "{\"id\":0}",
+            "{\"workflow_run_id\":null,\"run_id\":22}",
+        ] {
+            assert_eq!(classify(true, 1, body, "")["action"], "observe");
+        }
+        for output in ["", "HTTP/2.0 500 Failed\r\n\r\n", "HTTP/2.0 429 truncated"] {
+            assert_eq!(
+                classify(false, 1, output, "HTTP 429 rate limit")["action"],
+                "observe"
+            );
+        }
+        let limited = "HTTP/2.0 403 Forbidden\r\nRetry-After: 17\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 500\r\nX-GitHub-Request-Id: A:B\r\n\r\n";
+        let reply = classify(false, 3, limited, "truncated");
+        assert_eq!(reply["action"], "retry");
+        assert_eq!(reply["seconds"], 401);
+        assert!(reply["diagnostic"].as_str().unwrap().contains("A:B"));
+        assert_eq!(classify(false, 4, limited, "")["action"], "reject");
+        assert_eq!(
+            classify(false, 1, "HTTP/2 403 Forbidden\n\n", "")["action"],
+            "reject"
+        );
+        assert_eq!(
+            classify(false, 1, "HTTP/2 422 Invalid\n\n", "")["action"],
+            "reject"
+        );
+        assert_eq!(
+            classify(false, 2, "HTTP/2 429 Busy\n\n", "")["seconds"],
+            120
+        );
+    }
+
     impl Replay {
         fn new() -> Self {
             let root = tempfile::tempdir().unwrap();

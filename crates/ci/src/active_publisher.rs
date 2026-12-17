@@ -37,6 +37,36 @@ pub open spec fn field_is(observed: Option<&str>, expected: &str) -> bool {
     observed is Some && observed.unwrap()@ == expected@
 }
 
+enum DispatchDecision {
+    Run,
+    Observe,
+    Retry,
+    Reject,
+}
+
+fn dispatch_decision(success: bool, run: u64, status: u16, limited: bool, attempt: u32)
+    -> (decision: DispatchDecision)
+    ensures
+        decision is Run <==> success && run > 0,
+        decision is Retry <==> !success && (status == 403 || status == 429)
+            && limited && 1 <= attempt < 4,
+        decision is Reject <==> !success && !(decision is Retry)
+            && (status == 400 || status == 401 || status == 403 || status == 404
+                || status == 405 || status == 410 || status == 413 || status == 415
+                || status == 422 || status == 429),
+        decision is Observe <==> !(decision is Run || decision is Retry || decision is Reject),
+{
+    if success {
+        if run > 0 { DispatchDecision::Run } else { DispatchDecision::Observe }
+    } else if (status == 403 || status == 429) && limited && attempt >= 1 && attempt < 4 {
+        DispatchDecision::Retry
+    } else if matches!(status, 400 | 401 | 403 | 404 | 405 | 410 | 413 | 415 | 422 | 429) {
+        DispatchDecision::Reject
+    } else {
+        DispatchDecision::Observe
+    }
+}
+
 fn allowed_event(row: &PublisherRun<'_>, policy: &PublisherPolicy<'_>) -> (allowed: bool)
     ensures allowed == if field_is(row.event, "workflow_dispatch") {
         policy.manual_actor is Some && field_is(row.actor, policy.manual_actor.unwrap())
@@ -108,6 +138,69 @@ struct Config {
     default_branch: String,
     automatic_events: Vec<String>,
     manual_actor: Option<String>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn classify_dispatch() -> Result<String, String> {
+    use serde_json::{Value, json};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Observation {
+        success: bool,
+        attempt: u32,
+        now: u64,
+        stdout: String,
+        stderr: String,
+    }
+    let data: Observation = serde_json::from_reader(std::io::stdin().lock())
+        .map_err(|error| format!("invalid dispatch observation: {error}"))?;
+    if !(1..=4).contains(&data.attempt) {
+        return Err("expected a dispatch attempt from 1 through 4".into());
+    }
+    let now = UNIX_EPOCH
+        .checked_add(Duration::from_secs(data.now))
+        .ok_or("invalid observation time")?;
+    // The POST may have succeeded. Only a complete response header can authorize a retry.
+    let Ok((status, headers, body)) = transport::split_response(data.stdout.as_bytes()) else {
+        return Ok(format!("{}\n", json!({"action":"observe"})));
+    };
+    let run = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|reply| {
+            ["workflow_run_id", "run_id", "id"]
+                .iter()
+                .find_map(|key| reply.get(*key))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0);
+    let limited =
+        transport::retry_delay(status, &headers, &data.stderr, 1 << (data.attempt - 1), now)
+            .filter(|(_, limited)| *limited);
+    let decision = dispatch_decision(
+        data.success,
+        run,
+        status.unwrap_or(0),
+        limited.is_some(),
+        data.attempt,
+    );
+    let mut diagnostic = status
+        .map(|code| format!("HTTP {code}"))
+        .unwrap_or_default();
+    for name in ["Retry-After", "X-GitHub-Request-Id"] {
+        if let Some(value) = headers.get(&name.to_ascii_lowercase()) {
+            diagnostic.push_str(&format!(", {name}: {value}"));
+        }
+    }
+    let response = match decision {
+        DispatchDecision::Run => json!({"action":"run","id":run}),
+        DispatchDecision::Retry => json!({"action":"retry","diagnostic":diagnostic,
+            "seconds":limited.ok_or("missing rate limit delay")?.0}),
+        DispatchDecision::Reject => json!({"action":"reject","diagnostic":diagnostic}),
+        DispatchDecision::Observe => json!({"action":"observe","diagnostic":diagnostic}),
+    };
+    Ok(format!("{response}\n"))
 }
 
 #[cfg(not(verus_keep_ghost))]

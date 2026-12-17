@@ -144,6 +144,15 @@ Run `chrono-ci check-result-partition` with a JSON object on stdin, for example 
 
 ### Verify an active publisher attempt
 
+After a workflow dispatch, `chrono-ci classify-workflow-dispatch` classifies one `gh api --include` observation offline. Send a JSON object on stdin with `success` (gh exited zero), `attempt` (1 through 4), `now` (Unix seconds), `stdout` (including HTTP headers) and `stderr`. Keep request inputs with the caller. The JSON reply contains an `action` field.
+
+| Action | Caller behavior |
+| --- | --- |
+| `run` | Track the positive `id` from the response. |
+| `retry` | Wait `seconds` before resending. Only confirmed rate rejections on attempts 1 through 3 qualify. |
+| `reject` | Report the explicit rejection. |
+| `observe` | Look up the child by its workflow identity. Never resend on an uncertain reply, including an empty 204 or a classifier failure. |
+
 Run `chrono-ci verify-active-publisher RUN ATTEMPT SOURCE BATCH` before downloading the publisher's plan and again immediately before writing checkpoints. Supply `GITHUB_REPOSITORY` and an authenticated `gh` on PATH with permission to read Actions runs on GitHub.com. Set `CHRONO_PUBLISHER_POLICY` to a JSON object in the protected worker workflow. This example enables a named manual publisher.
 
 ```json

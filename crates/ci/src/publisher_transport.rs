@@ -188,7 +188,7 @@ pub(super) fn read_with_recovery(
 type Headers = BTreeMap<String, String>;
 
 #[cfg(not(verus_keep_ghost))]
-fn split_response(stdout: &[u8]) -> Result<(Option<u16>, Headers, &[u8]), String> {
+pub(super) fn split_response(stdout: &[u8]) -> Result<(Option<u16>, Headers, &[u8]), String> {
     if !stdout.starts_with(b"HTTP/") {
         // gh can fail before receiving an HTTP response.
         return Ok((None, Headers::new(), stdout));
