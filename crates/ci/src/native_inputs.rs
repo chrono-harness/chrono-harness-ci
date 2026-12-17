@@ -275,11 +275,12 @@ mod native {
         args
     }
 
-    fn installed_input<'a>(cfg: &'a Value, program: &str) -> Option<&'a Value> {
-        cfg["environment"]["inputs"]
+    fn installed_input<'a>(cfg: &'a Value, program: &str) -> Option<(&'a Value, &'a str)> {
+        let row = cfg["environment"]["inputs"]
             .as_array()?
             .iter()
-            .find(|input| input["location"] == program && input["presence"] == "present")
+            .find(|input| input["location"] == program && input["presence"] == "present")?;
+        Some((row, row["sha256"].as_str()?))
     }
 
     fn mise_platform() -> Result<&'static str, String> {
@@ -511,11 +512,9 @@ mod native {
             }
             let mut installed = units::installed_runner_path(commands.root, program)?;
             let present = installed.is_file();
-            if let (Some(recipe), Some(row)) = (recipe, installed_input(baseline, program))
-                && let Some(pin) = row["sha256"].as_str()
-            {
-                let pin_changed = Some(pin)
-                    != installed_input(candidate, program).and_then(|r| r["sha256"].as_str());
+            if let (Some(recipe), Some((row, pin))) = (recipe, installed_input(baseline, program)) {
+                let pin_changed =
+                    Some(pin) != installed_input(candidate, program).map(|(_, digest)| digest);
                 if !present || (pin_changed && file_identity(&installed)?.0 != pin) {
                     let tool_error = |error: String| {
                         format!("E_NATIVE_INPUTS: baseline tool {program}: {error}")
