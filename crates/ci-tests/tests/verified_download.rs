@@ -73,6 +73,53 @@ fn gathered_unit_keeps_the_producer_and_latest_job_distinct() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn github_transport_reports_an_explicit_commit_pull_permission_denial() {
+    use policy::{capture_error, query_reply, transport_failure};
+
+    let commit = "a".repeat(40);
+    let endpoint = format!("repos/o/r/commits/{commit}/pulls?per_page=100");
+    let request = ["api", &endpoint, "--paginate", "--slurp"].map(str::to_owned);
+    let denied = b"gh: Resource not accessible by integration (HTTP 403)\n";
+    let generic = "GitHub transport failed; original bounded process evidence retained";
+    let failed = |stderr| query_reply(None, 1, b"", stderr);
+    assert_eq!(
+        transport_failure(&request, failed(denied)),
+        Some(
+            "GitHub denied GET /commits/{sha}/pulls (HTTP 403). This endpoint requires pull-requests: read. Original bounded process evidence retained."
+        ),
+    );
+    assert_eq!(
+        transport_failure(&request, query_reply(None, 0, b"[]", denied)),
+        None,
+    );
+    for stderr in [
+        b"gh: API rate limit exceeded (HTTP 403)\n".as_slice(),
+        b"gh: Resource not accessible by personal access token (HTTP 403)\n",
+        b"gh: Resource not accessible by integration (HTTP 404)\n",
+        b"gh: Resource not accessible by integration (HTTP 403)\nHTTP 502\n",
+    ] {
+        assert_eq!(transport_failure(&request, failed(stderr)), Some(generic),);
+    }
+    assert_eq!(
+        transport_failure(
+            &request,
+            query_reply(capture_error(None, true, false), 1, b"", denied)
+        ),
+        Some(generic),
+    );
+    for endpoint in ["repos/o/r/pulls/1", "repos/o/r/commits/not-an-oid/pulls"] {
+        let request = ["api", endpoint, "--paginate", "--slurp"].map(str::to_owned);
+        assert_eq!(transport_failure(&request, failed(denied)), Some(generic),);
+    }
+    let write_request = ["api", &endpoint, "--method", "POST"].map(str::to_owned);
+    assert_eq!(
+        transport_failure(&write_request, failed(denied)),
+        Some(generic)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn fixed_download_preserves_the_first_outage_and_each_attempt_duration() {
     use serde_json::json;
     use std::time::Duration;
