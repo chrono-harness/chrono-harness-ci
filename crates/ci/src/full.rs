@@ -310,7 +310,8 @@ fn parse_context(bytes: &[u8], automatic_push: bool) -> Result<Value, String> {
     let ctx: Value = decode(bytes)?;
     let kind = ctx["run_kind"].as_str();
     if ctx["schema_version"] != 2
-        || !(matches!(kind, Some("integration" | "delivery")) || (automatic_push && kind == Some("push")))
+        || !(matches!(kind, Some("integration" | "delivery"))
+            || (automatic_push && kind == Some("push")))
     {
         return Err("full CI requires explicit context v2 and integration/delivery role".into());
     }
@@ -828,7 +829,11 @@ impl OriginObservation {
         descendant: bool,
         mut request: impl FnMut(&[String]) -> Result<Vec<u8>, String>,
     ) -> Result<Vec<Value>, String> {
-        let birth = self.origin.publication.as_ref().ok_or("missing PR publication")?;
+        let birth = self
+            .origin
+            .publication
+            .as_ref()
+            .ok_or("missing PR publication")?;
         let fixed = source == Some(units::BranchSource::GithubFixedHeadPublication)
             && crate::verified_literals::fixed_publication_candidate(
                 birth.repository == birth.target_repository,

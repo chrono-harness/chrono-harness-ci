@@ -2652,8 +2652,14 @@ fn publication_transport_checks_native_identity_and_cursor_boundaries() {
     let observed = resolve(
         &decorated,
         &run,
-        vec![births(), first(), second(), raw(json!({"base":oid("2"),"fork":oid("3")}))],
-    ).unwrap();
+        vec![
+            births(),
+            first(),
+            second(),
+            raw(json!({"base":oid("2"),"fork":oid("3")})),
+        ],
+    )
+    .unwrap();
     assert_eq!(observed, origin);
     let mut bad_pr = pr.clone();
     for (path, value) in [
@@ -3797,28 +3803,27 @@ fn fixed_head_publication_uses_native_push_for_pr_admission() {
     let resolve = |pages: Value| {
         let mut round = initial.clone();
         let mut requests = 0;
-        let updates =
-            round.bind_source_history(source, &oid("a"), &oid("2"), true, |args| {
-                requests += 1;
-                assert_eq!(
-                    args,
-                    [
-                        "api",
-                        "--method",
-                        "GET",
-                        "repos/org/repo/activity",
-                        "-f",
-                        "ref=refs/heads/feat/proof",
-                        "-f",
-                        "direction=desc",
-                        "-f",
-                        "per_page=100",
-                        "--paginate",
-                        "--slurp"
-                    ]
-                );
-                Ok(serde_json::to_vec(&pages).unwrap())
-            })?;
+        let updates = round.bind_source_history(source, &oid("a"), &oid("2"), true, |args| {
+            requests += 1;
+            assert_eq!(
+                args,
+                [
+                    "api",
+                    "--method",
+                    "GET",
+                    "repos/org/repo/activity",
+                    "-f",
+                    "ref=refs/heads/feat/proof",
+                    "-f",
+                    "direction=desc",
+                    "-f",
+                    "per_page=100",
+                    "--paginate",
+                    "--slurp"
+                ]
+            );
+            Ok(serde_json::to_vec(&pages).unwrap())
+        })?;
         assert_eq!(requests, 1);
         Ok::<_, String>((round, updates))
     };

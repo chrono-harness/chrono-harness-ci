@@ -1612,7 +1612,8 @@ fn observe_pull(
         .and_then(|ctx| ctx.worktree_origin.as_ref())
         .and_then(|input| input.source);
     let pr = &payload["pull_request"];
-    let origin = crate::full::github_pull_publication(repo, pr, &metadata, |args| access.run(args))?;
+    let origin =
+        crate::full::github_pull_publication(repo, pr, &metadata, |args| access.run(args))?;
     let head = &detection.event_head;
     if pr["head"]["sha"] != *head || pr["number"].as_u64().is_none_or(|n| n == 0) {
         return Err("published source disagrees with the native pull request".into());
@@ -1623,7 +1624,10 @@ fn observe_pull(
     }
     access.shared_history(repo, &origin.fork_point, &origin.source_head)?;
     access.shared_history(repo, &origin.fork_point, base)?;
-    let mut observation = crate::full::OriginObservation { origin, observed_at };
+    let mut observation = crate::full::OriginObservation {
+        origin,
+        observed_at,
+    };
     observation.bind_source_history(selected, base, head, descendant, |args| access.run(args))?;
     Ok(observation)
 }

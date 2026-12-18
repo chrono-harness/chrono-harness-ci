@@ -970,7 +970,9 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
 fn requires_publication(c: &units::Config, event: &str) -> bool {
     crate::verified_literals::needs_pull_publication(
         event,
-        c.full_contexts.as_ref().is_some_and(|ctx| ctx.worktree_origin.is_some()),
+        c.full_contexts
+            .as_ref()
+            .is_some_and(|ctx| ctx.worktree_origin.is_some()),
     )
 }
 

@@ -1184,9 +1184,10 @@ fn prepare_scope(
                     "retained_inputs":inputs.retained_inputs
                 }),
                 "pull_request" => {
-                    let observation: super::full::OriginObservation =
-                        serde_json::from_value(context["detection"]["worktree_observation"].clone())
-                            .map_err(|error| format!("missing GitHub publication: {error}"))?;
+                    let observation: super::full::OriginObservation = serde_json::from_value(
+                        context["detection"]["worktree_observation"].clone(),
+                    )
+                    .map_err(|error| format!("missing GitHub publication: {error}"))?;
                     observation.context(base, candidate, inputs)?
                 }
                 _ => return Err("unsupported automatic context event".into()),
