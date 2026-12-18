@@ -1630,6 +1630,10 @@ mod native {
         assert_eq!(detection["source"], "push-before-after");
         assert_eq!(detection["changed_paths_count"], 1);
         assert!(detection.get("worktree_observation").is_none());
+        if !collect {
+            let saved = fs::read(root.join(DETECTOR).join("detection.json")).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), *detection);
+        }
         if wrong_base {
             submitted["base"] = json!(CANDIDATE);
         }

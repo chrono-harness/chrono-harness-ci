@@ -943,6 +943,20 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             Some(crate::native_inputs::capture_detector(root, &c, &context)?);
     }
     let raw = serde_json::to_string(&detection).map_err(|e| e.to_string())?;
+    // A push with unit-owned inputs has neither a PR publication nor a detector
+    // input bundle. Preserve its actual selection for the required upload.
+    if detection.event == "push"
+        && detection.input_original.is_none()
+        && crate::native_inputs::registered_output(&c).is_some()
+    {
+        let directory = c
+            .job_gating
+            .detector
+            .evidence_directory
+            .as_deref()
+            .ok_or("missing push detector evidence directory")?;
+        super::write_file(root, &format!("{directory}detection.json"), raw.as_bytes())?;
+    }
     use std::io::Write;
     let mut f = fs::OpenOptions::new()
         .append(true)
