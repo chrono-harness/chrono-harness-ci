@@ -1750,7 +1750,7 @@ fn parent_units(
     parent_run(&run, repository, d, c, native.run_attempt)?;
     let pages = transport.api(
         &format!(
-            "repos/{repository}/actions/runs/{}/jobs?filter=all&per_page=100",
+            "repos/{repository}/actions/runs/{}/jobs?filter=all&per_page=50",
             d.run_id
         ),
         true,
