@@ -204,13 +204,17 @@ mod native {
                 } else if args
                     == [
                         "api",
-                        &format!("{endpoint}/jobs?filter=all&per_page=100"),
+                        &format!("{endpoint}/jobs?filter=all&per_page=50"),
                         "--paginate",
                         "--slurp",
                     ]
                 {
-                    json!([{"jobs":[{"id":91,"run_id":RUN_ID,"run_attempt":1,"head_sha":CANDIDATE,
-                        "name":"Detect registered DELTA","status":"completed","conclusion":"success"}]}])
+                    json!([
+                        {"total_count":2,"jobs":[{"id":90,"run_id":RUN_ID,"run_attempt":1,"head_sha":CANDIDATE,
+                            "name":"An unrelated job","status":"completed","conclusion":"success"}]},
+                        {"total_count":2,"jobs":[{"id":91,"run_id":RUN_ID,"run_attempt":1,"head_sha":CANDIDATE,
+                            "name":"Detect registered DELTA","status":"completed","conclusion":"success"}]}
+                    ])
                 } else if args
                     == [
                         "api",
