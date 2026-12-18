@@ -1174,15 +1174,24 @@ fn prepare_scope(
             None => &contexts.collection,
         };
         if let Some(inputs) = &contexts.worktree_origin {
-            let observation: super::full::OriginObservation =
-                serde_json::from_value(context["detection"]["worktree_observation"].clone())
-                    .map_err(|error| {
-                        format!("missing checked native worktree observation: {error}")
-                    })?;
             let base = context["base"]
                 .as_str()
                 .ok_or("full automatic round requires a base")?;
-            let round = observation.context(base, candidate, inputs)?;
+            let round = match event {
+                "push" => json!({
+                    "schema_version":2, "run_kind":"push", "operation":"validate.delta",
+                    "base":base, "dev_tip":base, "candidate":candidate,
+                    "retained_inputs":inputs.retained_inputs
+                }),
+                "pull_request" => {
+                    let observation: super::full::OriginObservation = serde_json::from_value(
+                        context["detection"]["worktree_observation"].clone(),
+                    )
+                    .map_err(|error| format!("missing GitHub publication: {error}"))?;
+                    observation.context(base, candidate, inputs)?
+                }
+                _ => return Err("unsupported automatic context event".into()),
+            };
             let raw = serde_json::to_vec(&round).map_err(|error| error.to_string())?;
             write_file(root, path, &raw)?;
         }

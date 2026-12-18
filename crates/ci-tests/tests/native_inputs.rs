@@ -43,10 +43,10 @@ mod native {
     use sha2::{Digest, Sha256};
     use std::{
         env, fs,
-        io::{BufRead, Write},
+        io::{BufRead, Read, Seek, Write},
         os::unix::fs::symlink,
         path::Path,
-        process::Command,
+        process::{Command, Stdio},
     };
 
     const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -64,6 +64,13 @@ mod native {
     const URL: &str = "https://example.invalid/releases/old/judge";
 
     const BLOB: &[u8] = b"same installed judge at both endpoints";
+    const PROVIDER: &str = ".chrono-harness/ci/units.json";
+    const PROFILE: &str = ".chrono-harness/ci/check.json";
+    const FACTS: &str = ".chrono-harness/config.json";
+    const WORKFLOW: &str = ".github/workflows/check.yml";
+    const REPOSITORY: &str = "example/project";
+    const RUN_ID: u64 = 41;
+    const DETECTOR_ARTIFACT: &str = "chrono-detector-evidence-41-1";
 
     fn snapshot(commit: &str) -> Value {
         let sha = digest(BLOB);
@@ -149,7 +156,9 @@ mod native {
     }
 
     fn mock_observed() {
-        let line = std::io::stdin().lock().lines().next().unwrap().unwrap();
+        let mut input = std::io::stdin().lock();
+        let mut line = String::new();
+        input.read_line(&mut line).unwrap();
         let request: Value = serde_json::from_str(&line).unwrap();
         let command = &request["command"];
         let args: Vec<String> = serde_json::from_value(command["args"].clone()).unwrap();
@@ -164,7 +173,82 @@ mod native {
         let script = env["MOCK_CASE"].as_str().unwrap();
         let (mut exit, mut stdout, mut stderr) =
             (0, b"process-output\n".as_slice(), b"".as_slice());
+        let response;
         match args[0].as_str() {
+            "requirements-v1" => {
+                assert_eq!(args, ["requirements-v1"]);
+                let mut raw = Vec::new();
+                input.read_to_end(&mut raw).unwrap();
+                let query: Value = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(
+                    query,
+                    json!({"operation":"full-schedule","base":BASE,
+                    "candidate":CANDIDATE,"profile":PROFILE})
+                );
+                let selected = if script == "ordinary" {
+                    vec!["ci"]
+                } else {
+                    vec![]
+                };
+                response = serde_json::to_vec(&json!({"required_units":selected,
+                    "global_selected":selected,"changed_paths":["src/lib.rs"]}))
+                .unwrap();
+                stdout = &response;
+            }
+            "api" => {
+                assert!(command["program"].as_str().unwrap().ends_with("/gh"));
+                let endpoint = format!("repos/{REPOSITORY}/actions/runs/{RUN_ID}");
+                let result = if args == ["api", &endpoint] {
+                    json!({"id":RUN_ID,"run_attempt":1,"head_sha":CANDIDATE,"event":"push",
+                        "path":WORKFLOW,"repository":{"full_name":REPOSITORY}})
+                } else if args
+                    == [
+                        "api",
+                        &format!("{endpoint}/jobs?filter=all&per_page=100"),
+                        "--paginate",
+                        "--slurp",
+                    ]
+                {
+                    json!([{"jobs":[{"id":91,"run_id":RUN_ID,"run_attempt":1,"head_sha":CANDIDATE,
+                        "name":"Detect registered DELTA","status":"completed","conclusion":"success"}]}])
+                } else if args
+                    == [
+                        "api",
+                        &format!("{endpoint}/artifacts?per_page=100"),
+                        "--paginate",
+                        "--slurp",
+                    ]
+                {
+                    json!([{"artifacts":[{"id":92,"name":DETECTOR_ARTIFACT,"expired":false,
+                        "workflow_run":{"id":RUN_ID,"head_sha":CANDIDATE},
+                        "archive_download_url":format!("https://api.github.com/repos/{REPOSITORY}/actions/artifacts/92/zip")}]}])
+                } else {
+                    panic!("unexpected GitHub API command: {args:?}");
+                };
+                response = serde_json::to_vec(&result).unwrap();
+                stdout = &response;
+            }
+            "run" => {
+                assert!(command["program"].as_str().unwrap().ends_with("/gh"));
+                assert_eq!(
+                    &args[..8],
+                    [
+                        "run",
+                        "download",
+                        "41",
+                        "--repo",
+                        REPOSITORY,
+                        "--name",
+                        DETECTOR_ARTIFACT,
+                        "--dir"
+                    ]
+                );
+                let member = "native-inputs/manifest.json";
+                publish(
+                    &Path::new(&args[8]).join(member),
+                    &fs::read(Path::new(DETECTOR).join(member)).unwrap(),
+                );
+            }
             "capture" => {
                 assert!(
                     !script.starts_with("detector") || script == "detector-shared",
@@ -431,6 +515,12 @@ mod native {
                         );
                     }
                     publish(Path::new(get("--output")), b"unit pair");
+                    if Path::new("rewrite-context").exists() {
+                        let path = ".chrono-harness/state/ci/full.json";
+                        let mut raw = fs::read(path).unwrap();
+                        raw.push(b'\n');
+                        fs::write(path, raw).unwrap();
+                    }
                 }
             }
             "worktree" => {
@@ -443,15 +533,32 @@ mod native {
                 let manifest: Value =
                     serde_json::from_slice(&fs::read(get("--manifest")).unwrap()).unwrap();
                 assert_eq!(manifest["schema"], "chrono-input-composition/v1");
-                assert_eq!(manifest["sources"][0]["pair"]["path"], PAIR);
-                assert_eq!(
-                    manifest["sources"][0]["transport"]["directory"],
-                    ".chrono-harness/state/collection/downloads/ci/41/2/"
-                );
-                assert_eq!(
-                    manifest["sources"][0]["artifacts"][PAIR]["sha256"],
-                    digest(b"unit pair")
-                );
+                if script == "detector" {
+                    let detector_pair = Path::new(DETECTOR).join("native-inputs/pair.json");
+                    assert_eq!(manifest["sources"][0]["pair"]["path"], json!(detector_pair));
+                    assert_eq!(
+                        manifest["sources"][0]["transport"]["source_directory"],
+                        DETECTOR
+                    );
+                    assert_eq!(
+                        manifest["sources"][0]["transport"]["directory"],
+                        ".chrono-harness/state/collection/downloads/gather-fixture/detect/41/1/"
+                    );
+                    assert_eq!(
+                        manifest["sources"][0]["pair"]["sha256"],
+                        digest(&fs::read(detector_pair).unwrap())
+                    );
+                } else {
+                    assert_eq!(manifest["sources"][0]["pair"]["path"], PAIR);
+                    assert_eq!(
+                        manifest["sources"][0]["transport"]["directory"],
+                        ".chrono-harness/state/collection/downloads/ci/41/2/"
+                    );
+                    assert_eq!(
+                        manifest["sources"][0]["artifacts"][PAIR]["sha256"],
+                        digest(b"unit pair")
+                    );
+                }
                 if script == "compose-jobs" {
                     assert_eq!(manifest["collection_job"], "aggregate");
                     assert_eq!(
@@ -484,7 +591,7 @@ mod native {
             b'T',
             &serde_json::to_vec(&json!({
                 "argv":args, "cwd":env::current_dir().unwrap(), "executable":command["program"],
-                "sha256":request["expected_sha256"],"environment_digest":"unused",
+                "sha256":request["expected_sha256"],"environment_digest":chrono_ci::value_digest(&command["env"]).unwrap(),
                 "launcher_pid":std::process::id(),"child_pid":1,"exit_code":exit,"failure":null,
                 "stdout_complete":true,"stderr_complete":true,
                 "stdout_size":stdout.len(),"stderr_size":stderr.len(),
@@ -591,6 +698,12 @@ mod native {
             cfg["execution_units"] = json!({"units":{"ci":{}}});
         }
         let case = env::var("MOCK_CASE").unwrap();
+        if env::var_os("CHECK_INPUTS_FIXTURE").is_some() {
+            cfg["registries"] = json!({"judges":".chrono-harness/judges.json"});
+            cfg["execution_units"] = json!({"report_path":".chrono-harness/state/collection/check.json",
+                "units":{"ci":{"tests":["ci"],"report_path":".chrono-harness/state/ci/check.json"}},
+                "collection_limits":{"report_bytes":1048576}});
+        }
         if case.starts_with("release-data-") {
             let base = env::current_dir().unwrap().ends_with("checkout");
             let version = if base { "1.95.0" } else { "1.99.1" };
@@ -1403,36 +1516,404 @@ mod native {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum PushCase {
+        Unit,
+        Collect,
+        WrongBase,
+        RewrittenContext,
+    }
+
+    fn check_native_inputs(case: PushCase) -> Result<Value, String> {
+        let collect = matches!(case, PushCase::Collect);
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let bin = root.join(".chrono-harness/bin");
+        fs::create_dir_all(&bin).unwrap();
+        symlink(env::current_exe().unwrap(), bin.join("chrono-harness")).unwrap();
+        for tool in ["git", "gh", "chrono-inputs", "chrono-judge-ci"] {
+            fs::write(bin.join(tool), b"only observed by the mock runner").unwrap();
+        }
+        let wrong_base = matches!(case, PushCase::WrongBase);
+        if matches!(case, PushCase::RewrittenContext) {
+            fs::write(root.join("rewrite-context"), b"").unwrap();
+        }
+        let case = if collect { "detector" } else { "ordinary" };
+        let mut config: Value =
+            serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
+        config["schema"] = json!("chrono-github-units/v2");
+        config["requirements_program"] = json!(".chrono-harness/bin/chrono-judge-ci");
+        config["gather"]["environment"]["MOCK_CASE"] = json!(case);
+        config["job_gating"]["detector"]["evidence_directory"] = json!(DETECTOR);
+        config["collection"]["include_hidden_files"] = json!(true);
+        config["full_contexts"] = json!({
+            "worktree_origin":{"retained_inputs":PAIR},
+            "collection":".chrono-harness/state/collection/full.json",
+            "units":{"ci":".chrono-harness/state/ci/full.json"}
+        });
+        let config_bytes = serde_json::to_vec(&config).unwrap();
+        publish(&root.join(PROVIDER), &config_bytes);
+        publish(
+            &root.join(".github/workflows/actions.lock"),
+            include_bytes!("fixtures/github-actions.lock"),
+        );
+        for (path, content) in chrono_ci::units::render_from(
+            &serde_json::from_value(config).unwrap(),
+            PROVIDER,
+            |path| fs::read(root.join(path)).map_err(|e| e.to_string()),
+        )
+        .unwrap()
+        {
+            publish(&root.join(path), content.as_bytes());
+        }
+        publish(&root.join(PROFILE), b"{}");
+        publish(&root.join(FACTS), b"{}");
+        let bindings: Vec<Value> = [
+            "registration",
+            "filemap",
+            "routes",
+            "projects",
+            "cost",
+            "mixed",
+            "workflow",
+        ]
+        .into_iter()
+        .map(|id| json!({"id":id,"sha256":digest(id.as_bytes())}))
+        .collect();
+        publish(
+            &root.join(".chrono-harness/judges.json"),
+            json!({"judges":bindings}).to_string().as_bytes(),
+        );
+        let payload = json!({"before":BASE,"after":CANDIDATE,"repository":{"full_name":REPOSITORY},
+            "ref":"refs/heads/dev","created":false,"deleted":false,"forced":false});
+        publish(&root.join("push.json"), payload.to_string().as_bytes());
+        let command = |job: &str| {
+            let mut command = Command::new(env::var_os("CHRONO_TEST_CI").unwrap());
+            command
+                .current_dir(&root)
+                .env_clear()
+                .env("PATH", &bin)
+                .env("MOCK_CASE", case)
+                .env("CHECK_INPUTS_FIXTURE", "1")
+                .env("GITHUB_EVENT_NAME", "push")
+                .env("GITHUB_EVENT_PATH", "push.json")
+                .env("GITHUB_REPOSITORY", REPOSITORY)
+                .env("CHRONO_WORKFLOW_REVISION", CANDIDATE)
+                .env("GITHUB_RUN_ID", RUN_ID.to_string())
+                .env("GITHUB_RUN_ATTEMPT", "1")
+                .env("GITHUB_JOB", job);
+            command
+        };
+        let detect = command("detect")
+            .args([
+                "detect",
+                "--host-root",
+                ".",
+                "--config",
+                PROVIDER,
+                "--github-output",
+                "detector-output",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            detect.status.success(),
+            "detect {case}: {}",
+            String::from_utf8_lossy(&detect.stderr)
+        );
+        assert!(detect.stderr.is_empty());
+        let detected: Value = serde_json::from_slice(&detect.stdout).unwrap();
+        let mut submitted = detected["detection"].clone();
+        let detection = &submitted;
+        assert_eq!(detection["base"], BASE);
+        assert_eq!(detection["candidate"], CANDIDATE);
+        assert_eq!(detection["source"], "push-before-after");
+        assert_eq!(detection["changed_paths_count"], 1);
+        assert!(detection.get("worktree_observation").is_none());
+        if !collect {
+            let saved = fs::read(root.join(DETECTOR).join("detection.json")).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), *detection);
+        }
+        if wrong_base {
+            submitted["base"] = json!(CANDIDATE);
+        }
+        let detection = &submitted;
+        let directory = if collect {
+            ".chrono-harness/state/collection/"
+        } else {
+            ".chrono-harness/state/ci/"
+        };
+        let selection = if collect {
+            json!({"kind":"collect"})
+        } else {
+            json!({"kind":"unit","unit":"ci"})
+        };
+        let request = json!({"schema":"chrono-check-input-request/v1","source":"ci","host_root":root,
+            "host_config":FACTS,"effective_config":FACTS,"host_config_sha256":digest(b"{}"),
+            "effective_config_sha256":digest(b"{}"),"profile":PROFILE,"profile_sha256":digest(b"{}"),
+            "selection":selection,"prepared":null,
+            "native_artifacts":{"config_path":PROVIDER,"config_sha256":digest(&config_bytes),"directory":directory}});
+        let mut stdin = tempfile::tempfile().unwrap();
+        stdin.write_all(request.to_string().as_bytes()).unwrap();
+        stdin.rewind().unwrap();
+        let needs = json!({"detect":{"result":"success","outputs":{"detection":detection.to_string(),
+            "unit_ci":"false"}},"unit_ci":{"result":"skipped"}});
+        let output = command(if collect { "aggregate" } else { "unit_ci" })
+            .env("CHRONO_CI_DETECTION", detection.to_string())
+            .env("CHRONO_CI_NEEDS", needs.to_string())
+            .args([
+                "check-inputs",
+                "--config",
+                PROVIDER,
+                "--event-env",
+                "GITHUB_EVENT_NAME",
+                "--payload-env",
+                "GITHUB_EVENT_PATH",
+                "--revision-env",
+                "CHRONO_WORKFLOW_REVISION",
+                "--repository-env",
+                "GITHUB_REPOSITORY",
+            ])
+            .stdin(Stdio::from(stdin))
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let mut diagnostic = String::from_utf8(output.stderr).unwrap();
+            if let Ok(raw) = fs::read(root.join(".chrono-harness/state/collection/gather.json")) {
+                let gathered: Value = serde_json::from_slice(&raw).unwrap();
+                if let Some(error) = gathered["error"].as_str() {
+                    diagnostic.push_str(error);
+                }
+            }
+            return Err(diagnostic);
+        }
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let prepared: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(prepared["schema"], "chrono-check-inputs/v1");
+        assert_eq!(prepared["base"], BASE);
+        assert_eq!(prepared["candidate"], CANDIDATE);
+        assert_eq!(prepared["initial"], false);
+        assert_eq!(prepared["scope"]["kind"], selection["kind"]);
+        let context = &prepared["context"];
+        let raw: Vec<u8> = serde_json::from_value(context["raw"].clone()).unwrap();
+        let round: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            round,
+            json!({"schema_version":2,"run_kind":"push","operation":"validate.delta",
+            "base":BASE,"dev_tip":BASE,"candidate":CANDIDATE,"retained_inputs":PAIR})
+        );
+        assert_eq!(context["sha256"], digest(&raw));
+        let saved_context = context["path"].as_str().unwrap();
+        assert!(saved_context.starts_with(directory));
+        assert_eq!(fs::read(root.join(saved_context)).unwrap(), raw);
+        let evidence = &prepared["evidence"];
+        let report_raw = fs::read(root.join(evidence["report_path"].as_str().unwrap())).unwrap();
+        let report: Value = serde_json::from_slice(&report_raw).unwrap();
+        assert_eq!(evidence["report_sha256"], digest(&report_raw));
+        assert_eq!(evidence["event"], "push");
+        assert_eq!(evidence["source"], "push-before-after");
+        let original = &evidence["payload"];
+        let bytes = fs::read(root.join(original["path"].as_str().unwrap())).unwrap();
+        assert_eq!(original["sha256"], digest(&bytes));
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), payload);
+        assert_eq!(report["schema"], "chrono-ci-inputs/v1");
+        assert_eq!(detection["schema"], "chrono-ci-detection/v2");
+        for field in [
+            "event",
+            "source",
+            "initial",
+            "base",
+            "candidate",
+            "event_head",
+        ] {
+            assert_eq!(report[field], detection[field], "{field}");
+        }
+        assert_eq!(report["full_context"]["sha256"], context["sha256"]);
+        assert_eq!(
+            report["full_context"]["semantic_digest"],
+            context["semantic_digest"]
+        );
+        assert_eq!(
+            fs::read(root.join(report["full_context"]["path"].as_str().unwrap())).unwrap(),
+            raw
+        );
+        assert_eq!(report["detection"], *detection);
+        assert_eq!(
+            fs::read(root.join(PAIR)).unwrap(),
+            if collect {
+                b"composed pair".as_slice()
+            } else {
+                b"unit pair".as_slice()
+            }
+        );
+        if collect {
+            assert!(report["input_composition"]["sha256"].is_string());
+            let manifest: Value = serde_json::from_slice(
+                &fs::read(root.join(".chrono-harness/state/collection/manifest.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                manifest,
+                json!({"schema":"chrono-full-collection/v1","reports":[]})
+            );
+        }
+        Ok(round)
+    }
+
+    fn mock_event_git() {
+        for line in std::io::stdin().lock().lines() {
+            let query: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let value = match query["op"].as_str() {
+                None => {
+                    assert_eq!(query["mode"], "config");
+                    assert!(matches!(query["config"].as_str(), Some(FACTS | PROFILE)));
+                    assert_eq!(query["candidate"], CANDIDATE);
+                    json!({"bound":true})
+                }
+                Some("head") => json!(CANDIDATE),
+                Some("commit-available") => {
+                    assert!(matches!(query["commit"].as_str(), Some(BASE | CANDIDATE)));
+                    json!(true)
+                }
+                Some("resolve-commit") => {
+                    assert!(matches!(query["commit"].as_str(), Some(BASE | CANDIDATE)));
+                    query["commit"].clone()
+                }
+                Some("verify-config") => {
+                    assert_eq!(query["candidate"], CANDIDATE);
+                    Value::Null
+                }
+                Some("show-text" | "blob-bytes") => {
+                    assert_eq!(query["commit"], CANDIDATE);
+                    let path = query["path"].as_str().unwrap();
+                    assert!(matches!(
+                        path,
+                        PROVIDER | PROFILE | WORKFLOW | ".github/workflows/actions.lock"
+                    ));
+                    let raw = fs::read(path).unwrap();
+                    if query["op"] == "show-text" {
+                        json!(String::from_utf8(raw).unwrap())
+                    } else {
+                        json!(raw)
+                    }
+                }
+                Some("changed-paths") => {
+                    assert_eq!(query["base"], BASE);
+                    assert_eq!(query["candidate"], CANDIDATE);
+                    json!(["src/lib.rs"])
+                }
+                Some("observation") => json!({"source":"mock-git"}),
+                other => panic!("unexpected Git facts operation {other:?}: {query}"),
+            };
+            println!("{}", json!({"Ok":value}));
+        }
+    }
+
     pub fn run() {
         let args: Vec<String> = env::args().skip(1).collect();
         match args.first().map(String::as_str) {
             Some("exec-with-descriptors-v1") => match args[2].as_str() {
+                "git-facts-v1" => mock_event_git(),
                 "selected-host-config-v1" => selected_config(),
                 "judge-evidence-v1" => {
-                    let request = std::io::stdin().lock().lines().next().unwrap().unwrap();
-                    assert_eq!(
-                        serde_json::from_str::<Value>(&request).unwrap()["operation"],
-                        "credential-environment"
-                    );
-                    if env::current_dir().unwrap().ends_with("checkout") {
-                        println!(r#"{{"Ok":["OTHER_SECRET","BASE_SECRET"]}}"#);
-                    } else {
-                        println!(r#"{{"Ok":["OTHER_SECRET"]}}"#);
+                    for request in std::io::stdin().lock().lines() {
+                        let query: Value = serde_json::from_str(&request.unwrap()).unwrap();
+                        let result = match query["operation"].as_str() {
+                            Some("full-execution-units") => {
+                                query["profile"]["execution_units"].clone()
+                            }
+                            Some("validate-schedule") => {
+                                assert_eq!(query["bindings"].as_array().unwrap().len(), 7);
+                                Value::Null
+                            }
+                            Some("bound-judge-path") => {
+                                json!(".chrono-harness/bin/chrono-judge-ci")
+                            }
+                            Some("credential-environment") => {
+                                if env::current_dir().unwrap().ends_with("checkout") {
+                                    json!(["OTHER_SECRET", "BASE_SECRET"])
+                                } else {
+                                    json!(["OTHER_SECRET"])
+                                }
+                            }
+                            other => panic!("unexpected judge operation {other:?}"),
+                        };
+                        println!("{}", json!({"Ok":result}));
                     }
                 }
                 "retained-artifacts-v1" => {
                     for line in std::io::stdin().lock().lines() {
                         let q: Value = serde_json::from_str(&line.unwrap()).unwrap();
-                        assert_eq!(q["operation"], "retain-original-text");
-                        let bytes = q["text"].as_str().unwrap().as_bytes();
-                        let sha = digest(bytes);
-                        let path = format!(
-                            "{}{}-{sha}.json",
-                            q["directory"].as_str().unwrap(),
-                            q["prefix"].as_str().unwrap()
-                        );
-                        publish(Path::new(&path), bytes);
-                        println!("{}", json!({"Ok":{"path":path,"sha256":sha}}));
+                        let result = match q["operation"].as_str() {
+                            Some("retain-original-text") => {
+                                let bytes = q["text"].as_str().unwrap().as_bytes();
+                                let sha = digest(bytes);
+                                let path = format!(
+                                    "{}{}-{sha}.json",
+                                    q["directory"].as_str().unwrap(),
+                                    q["prefix"].as_str().unwrap()
+                                );
+                                publish(Path::new(&path), bytes);
+                                json!({"path":path,"sha256":sha})
+                            }
+                            Some("scoped-descriptors") => json!(0),
+                            Some("inventory") => {
+                                assert_eq!(q["fact"]["action"], "adoption");
+                                Value::Null
+                            }
+                            Some("validate-preparation-request") => {
+                                assert_eq!(q["request"]["source"], "ci");
+                                json!(format!(
+                                    "{}preparation/",
+                                    q["request"]["native_artifacts"]["directory"]
+                                        .as_str()
+                                        .unwrap()
+                                ))
+                            }
+                            Some("validate-preparation-result") => {
+                                assert_eq!(q["result"]["base"], BASE);
+                                assert_eq!(q["result"]["candidate"], CANDIDATE);
+                                Value::Null
+                            }
+                            Some("identify-original") => {
+                                let path = q["path"].as_str().unwrap();
+                                json!({"path":path,"sha256":digest(&fs::read(path).unwrap())})
+                            }
+                            Some("verify-original") => {
+                                let o = &q["original"];
+                                assert_eq!(
+                                    o["sha256"],
+                                    digest(&fs::read(o["path"].as_str().unwrap()).unwrap())
+                                );
+                                Value::Null
+                            }
+                            Some("read-bounded-text") => {
+                                let bytes =
+                                    fs::read_to_string(q["path"].as_str().unwrap()).unwrap();
+                                assert!(bytes.len() as u64 <= q["limit"].as_u64().unwrap());
+                                json!(bytes)
+                            }
+                            Some("publication") => match q["action"]["kind"].as_str() {
+                                Some("create") => {
+                                    let dir = format!(
+                                        "{}/gather-fixture",
+                                        q["action"]["parent"].as_str().unwrap()
+                                    );
+                                    fs::create_dir_all(&dir).unwrap();
+                                    json!({"path":dir,"adopted":false})
+                                }
+                                Some("reference" | "settle") => Value::Null,
+                                other => panic!("unexpected publication operation {other:?}"),
+                            },
+                            other => panic!("unexpected retained artifact operation {other:?}"),
+                        };
+                        println!("{}", json!({"Ok":result}));
                     }
                 }
                 "observed-command-v1" => mock_observed(),
@@ -1441,6 +1922,18 @@ mod native {
             Some("retained-artifacts-v1") if args.len() == 1 => traced_report_runner(),
             Some("case") => run_case(&args[1]),
             None => {
+                let unit = check_native_inputs(PushCase::Unit).unwrap();
+                assert_eq!(check_native_inputs(PushCase::Collect).unwrap(), unit);
+                let error = check_native_inputs(PushCase::WrongBase).unwrap_err();
+                assert!(
+                    error.contains("automatic push context disagrees"),
+                    "{error}"
+                );
+                let error = check_native_inputs(PushCase::RewrittenContext).unwrap_err();
+                assert!(
+                    error.contains("full context differs from prepared"),
+                    "{error}"
+                );
                 protected_registration_qualifies_only_its_declared_default_baseline();
                 check_traced_report_boundary();
                 cross_platform_judges();

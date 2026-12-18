@@ -2196,9 +2196,24 @@ fn automatic_full_context_uses_the_event_source_branch_and_range() {
     assert!(check("pull_request", &pull, &endpoints, &context).is_err());
     assert!(check("pull_request", &json!({}), &endpoints, &context).is_err());
 
-    // A landed push names the target, while the check context names its source.
-    let push = json!({"ref":"refs/heads/dev"});
+    let push = json!({"ref":"refs/heads/dev","before":base,"after":candidate});
+    let endpoints = json!({"event":"push","source":"push-before-after",
+        "base":base,"candidate":candidate,"event_head":candidate,"initial":false});
+    let context = json!({"schema_version":2,"run_kind":"push","base":base,
+        "candidate":candidate,"dev_tip":base,"operation":"validate.delta",
+        "retained_inputs":".chrono-harness/state/ci/pair.json"});
     assert_eq!(check("push", &push, &endpoints, &context).unwrap(), context);
+    assert!(check("pull_request", &pull, &endpoints, &context).is_err());
+    for key in ["before", "after"] {
+        let mut other = push.clone();
+        other[key] = json!("9".repeat(40));
+        assert!(check("push", &other, &endpoints, &context).is_err());
+    }
+    for key in ["source", "event", "event_head"] {
+        let mut wrong = endpoints.clone();
+        wrong[key] = json!("other");
+        assert!(check("push", &push, &wrong, &context).is_err());
+    }
     for key in ["base", "dev_tip", "candidate"] {
         let mut mismatched = context.clone();
         mismatched[key] = json!("9".repeat(40));
@@ -2211,84 +2226,7 @@ fn automatic_full_context_uses_the_event_source_branch_and_range() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
-fn carried_detector_uses_its_published_execution() {
-    use chrono_ci::full::detector_upload_attempt;
-    use serde_json::json;
-    let mut original = json!({
-        "name":"detect","run_attempt":1,"run_id":11,"id":20,"head_sha":"abc",
-        "runner_id":4,"status":"completed","conclusion":"success",
-        "created_at":"2026-12-03T10:00:00Z","started_at":"2026-12-03T10:00:02Z",
-        "completed_at":"2026-12-03T10:00:09Z",
-        "steps":[{"name":"Preserve detector evidence","conclusion":"success",
-            "started_at":"2026-12-03T10:00:07Z","completed_at":"2026-12-03T10:00:08Z"}]
-    });
-    let mut carried = original.clone();
-    carried["id"] = json!(30);
-    carried["run_attempt"] = json!(2);
-    carried["created_at"] = json!("2026-12-03T10:15:02Z");
-    assert_eq!(
-        detector_upload_attempt(&carried, &[&carried, &original]).unwrap(),
-        1
-    );
-    assert!(detector_upload_attempt(&carried, &[&carried]).is_err());
-    assert!(detector_upload_attempt(&carried, &[&original, &original, &carried]).is_err());
-    let mut rerun = carried.clone();
-    rerun["started_at"] = json!("2026-12-03T10:15:10Z");
-    rerun["completed_at"] = json!("2026-12-03T10:15:16Z");
-    assert_eq!(
-        detector_upload_attempt(&rerun, &[&original, &rerun]).unwrap(),
-        2
-    );
-    let mut later = carried.clone();
-    later["run_attempt"] = json!(3);
-    later["created_at"] = json!("2026-12-03T10:20:01Z");
-    assert_eq!(
-        detector_upload_attempt(&later, &[&later, &original, &carried]).unwrap(),
-        1
-    );
-    for key in [
-        "runner_id",
-        "head_sha",
-        "run_id",
-        "name",
-        "steps",
-        "conclusion",
-        "completed_at",
-    ] {
-        let mut wrong = original.clone();
-        wrong[key] = json!(null);
-        assert!(
-            detector_upload_attempt(&carried, &[&wrong, &carried]).is_err(),
-            "{key}"
-        );
-    }
-    original["created_at"] = json!(null);
-    assert!(detector_upload_attempt(&carried, &[&original, &carried]).is_err());
-}
-
-#[cfg(not(verus_keep_ghost))]
-#[test]
-fn landed_source_requires_the_exact_native_pull_ref_and_commit() {
-    use chrono_ci::full::verify_landed_pull_reference;
-    use serde_json::json;
-
-    let head = "a".repeat(40);
-    let valid = json!({"ref":"refs/pull/17/head","object":{"type":"commit","sha":head}});
-    assert!(verify_landed_pull_reference(17, &head, &valid).is_ok());
-    assert!(verify_landed_pull_reference(18, &head, &valid).is_err());
-    assert!(verify_landed_pull_reference(17, &"b".repeat(40), &valid).is_err());
-    for value in [
-        json!({"ref":"refs/pull/17/merge","object":valid["object"]}),
-        json!({"ref":"refs/pull/17/head","object":{"type":"tag","sha":head}}),
-        json!({}),
-    ] {
-        assert!(verify_landed_pull_reference(17, &head, &value).is_err());
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-#[test]
-fn portable_worktree_origin_preserves_birth_and_rebinds_runner_inputs() {
+fn local_worktree_header_cannot_supply_automatic_ci_publication() {
     use chrono_ci::full::{OriginObservation, WorktreeOrigin};
     use chrono_ci::units::NativeOriginInputs;
     use serde_json::json;
@@ -2317,7 +2255,6 @@ fn portable_worktree_origin_preserves_birth_and_rebinds_runner_inputs() {
     let obs = OriginObservation {
         origin,
         observed_at: "2026-12-02T12:13:14Z".into(),
-        pull_admission: None,
     };
     let inputs = NativeOriginInputs {
         source: None,
@@ -2328,43 +2265,7 @@ fn portable_worktree_origin_preserves_birth_and_rebinds_runner_inputs() {
         initial_publication: None,
         promotions: Default::default(),
     };
-    let round = obs.context(&base, &merge, &inputs).unwrap();
-    assert_eq!(round["candidate"], merge);
-    assert_eq!(round["base"], base);
-    assert_eq!(round["dev_tip"], base);
-    assert_eq!(round["fork_point"], fork);
-    assert_eq!(round["branch_ref"], context["branch_ref"]);
-    assert_eq!(round["branch_started_at"], context["branch_started_at"]);
-    assert_eq!(round["retained_inputs"], inputs.retained_inputs);
-    assert_eq!(round["observed_at"], obs.observed_at);
-    let mut landed = obs.clone();
-    let range = chrono_ci::full::AdmissionRange {
-        base: fork.clone(),
-        candidate: source.clone(),
-        observed_at: "2026-12-02T11:01:00Z".into(),
-    };
-    landed.pull_admission = Some(chrono_ci::full::PullAdmission {
-        range,
-        pull_number: 17,
-        head: source.clone(),
-        target_ref: "dev".into(),
-        run: 89,
-        attempt: 2,
-    });
-    let wire = serde_json::to_value(&landed).unwrap();
-    assert_eq!(wire["pull_admission"]["range"]["base"], fork);
-    assert_eq!(wire["pull_admission"]["attempt"], 2);
-    assert_eq!(landed.context(&base, &merge, &inputs).unwrap(), round);
-    assert_eq!(
-        serde_json::from_value::<OriginObservation>(wire).unwrap(),
-        landed
-    );
-    assert!(
-        serde_json::to_value(&obs)
-            .unwrap()
-            .get("pull_admission")
-            .is_none()
-    );
+    assert!(obs.context(&base, &merge, &inputs).is_err());
     let mut delivery = obs;
     delivery.origin.run_kind = "delivery".into();
     assert!(delivery.context(&base, &merge, &inputs).is_err());
@@ -2585,42 +2486,8 @@ fn worktree_inventory_preserves_index_and_disk_facts() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
-fn actions_can_reassociate_a_successful_run_to_a_later_head_on_the_same_branch() {
-    use chrono_ci::full::reassociated_pull_run;
-    use serde_json::json;
-
-    let head = "fcdb798eb22719e6831ee8d9ef7fbd41a5e58068";
-    let branch = "integration/763-ci-storage";
-    let target = "dev";
-    let run = json!({"head_branch":branch,"repository":{"id":81},"head_repository":{"id":82}});
-    let later = json!({"number":155,"head":{"ref":branch,"repo":{"id":82},
-                    "sha":"fadbc336cd73795872bbf34444ab6400e1041920"},
-                    "base":{"ref":target,"repo":{"id":81}}});
-    let associated = |prs: &[serde_json::Value]| reassociated_pull_run(&run, prs, target, head);
-    assert!(associated(std::slice::from_ref(&later)));
-    assert!(!associated(&[]));
-    assert!(!associated(&[later.clone(), later.clone()]));
-    for (pointer, wrong) in [
-        ("/number", json!(0)),
-        ("/head/sha", json!(head)),
-        ("/head/sha", json!("partial")),
-        ("/head/ref", json!("other")),
-        ("/base/ref", json!("release")),
-        ("/base/repo/id", json!(82)),
-        ("/head/repo/id", json!(81)),
-    ] {
-        let mut other = later.clone();
-        *other.pointer_mut(pointer).unwrap() = wrong;
-        assert!(!associated(&[other]), "{pointer}");
-    }
-    let missing = json!({"head_branch":branch});
-    assert!(!reassociated_pull_run(&missing, &[later], target, head));
-}
-
-#[cfg(not(verus_keep_ghost))]
-#[test]
-fn landing_origin_uses_the_unique_merged_pr_for_the_pushed_commit() {
-    use chrono_ci::full::{landed_pull, landed_worktree_head};
+fn promotion_requires_the_unique_merged_pr_for_the_pushed_commit() {
+    use chrono_ci::full::landed_pull;
     use serde_json::{Value, json};
     let landed = "a".repeat(40);
     let head = "b".repeat(40);
@@ -2630,38 +2497,6 @@ fn landing_origin_uses_the_unique_merged_pr_for_the_pushed_commit() {
     predecessor["number"] = json!(298);
     predecessor["merged_at"] = Value::Null;
     let pages = json!([[predecessor], [pr]]);
-    let base = "c".repeat(40);
-    let resolve = |parents: &[String], can_query: bool| {
-        landed_worktree_head(parents, &base, &landed, "o/books", "main", |endpoint| {
-            assert!(can_query);
-            assert_eq!(
-                endpoint,
-                format!("repos/o/books/commits/{landed}/pulls?per_page=100")
-            );
-            Ok(pages.clone())
-        })
-    };
-    // Replacing a closed PR may reuse the same head with a different PR number.
-    let (_, expected) = resolve(std::slice::from_ref(&base), true).unwrap();
-    assert!(!chrono_ci::verified_literals::matches_landed_pull(
-        expected, 298
-    ));
-    assert!(chrono_ci::verified_literals::matches_landed_pull(
-        expected, 299
-    ));
-    assert!(chrono_ci::verified_literals::matches_landed_pull(None, 298));
-    assert_eq!(
-        resolve(std::slice::from_ref(&base), true).unwrap(),
-        (head.clone(), Some(299))
-    );
-    assert_eq!(
-        resolve(&[base.clone(), head.clone()], true).unwrap(),
-        (head.clone(), Some(299))
-    );
-    assert!(resolve(std::slice::from_ref(&head), false).is_err());
-    assert!(resolve(&[head.clone(), base.clone()], false).is_err());
-    assert!(resolve(&[], false).is_err());
-    assert!(resolve(&[base.clone(), head.clone(), landed.clone()], false).is_err());
     assert_eq!(
         landed_pull(&pages, "o/books", "main", &landed, None).unwrap(),
         &pr
@@ -2812,12 +2647,25 @@ fn publication_transport_checks_native_identity_and_cursor_boundaries() {
         serde_json::to_string(&origin).unwrap()
     );
     assert!(WorktreeOrigin::from_pull_request(&header).is_err());
+    let mut decorated = pr.clone();
+    decorated["body"] = json!(header);
+    let observed = resolve(
+        &decorated,
+        &run,
+        vec![
+            births(),
+            first(),
+            second(),
+            raw(json!({"base":oid("2"),"fork":oid("3")})),
+        ],
+    )
+    .unwrap();
+    assert_eq!(observed, origin);
     let mut bad_pr = pr.clone();
     for (path, value) in [
         ("/head/sha", json!(oid("5"))),
         ("/base/repo/full_name", json!("else/book")),
         ("/head/repo/full_name", json!("else/fork")),
-        ("/body", json!(header)),
         ("/created_at", json!("2026-12-03T08:26:00Z")),
         ("/created_at", json!("invalid")),
         ("/created_at", json!("2026-00-99T08:26:00Z")),
@@ -3930,7 +3778,7 @@ fn traced_report_uses_the_failing_profile_lookup_and_interpreter_message() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
-fn fixed_head_publication_uses_native_push_and_replays_the_original_receipt() {
+fn fixed_head_publication_uses_native_push_for_pr_admission() {
     use chrono_ci::full::OriginObservation;
     use chrono_ci::units::BranchSource;
     use serde_json::{Value, json};
@@ -3955,32 +3803,32 @@ fn fixed_head_publication_uses_native_push_and_replays_the_original_receipt() {
     let resolve = |pages: Value| {
         let mut round = initial.clone();
         let mut requests = 0;
-        let updates =
-            round.bind_source_history(source, &oid("a"), &oid("2"), true, None, |args| {
-                requests += 1;
-                assert_eq!(
-                    args,
-                    [
-                        "api",
-                        "--method",
-                        "GET",
-                        "repos/org/repo/activity",
-                        "-f",
-                        "ref=refs/heads/feat/proof",
-                        "-f",
-                        "direction=desc",
-                        "-f",
-                        "per_page=100",
-                        "--paginate",
-                        "--slurp"
-                    ]
-                );
-                Ok(serde_json::to_vec(&pages).unwrap())
-            })?;
+        let updates = round.bind_source_history(source, &oid("a"), &oid("2"), true, |args| {
+            requests += 1;
+            assert_eq!(
+                args,
+                [
+                    "api",
+                    "--method",
+                    "GET",
+                    "repos/org/repo/activity",
+                    "-f",
+                    "ref=refs/heads/feat/proof",
+                    "-f",
+                    "direction=desc",
+                    "-f",
+                    "per_page=100",
+                    "--paginate",
+                    "--slurp"
+                ]
+            );
+            Ok(serde_json::to_vec(&pages).unwrap())
+        })?;
         assert_eq!(requests, 1);
         Ok::<_, String>((round, updates))
     };
-    let (mut round, updates) = resolve(json!([[pushed], [birth]])).unwrap();
+    let (round, updates) = resolve(json!([[pushed], [birth]])).unwrap();
+    assert_eq!(updates, vec![pushed.clone(), birth.clone()]);
     let origin = &round.origin;
     let publication = serde_json::to_value(&origin.publication).unwrap();
     assert_eq!(
@@ -3994,25 +3842,6 @@ fn fixed_head_publication_uses_native_push_and_replays_the_original_receipt() {
         origin.source_context_sha256,
         initial.origin.source_context_sha256
     );
-    round.observed_at = "2026-12-16T00:00:00Z".into();
-    round.pull_admission = Some(
-        serde_json::from_value(json!({
-            "range":{"base":oid("a"),"candidate":oid("c"),"observed_at":observed},
-            "pull_number":2,"head":oid("2"),"target_ref":"main","run":22,"attempt":1
-        }))
-        .unwrap(),
-    );
-    let replay = |mut saved: OriginObservation, rows: &[Value]| {
-        saved.bind_source_history(source, &oid("b"), &oid("2"), true, Some(rows), |_| {
-            panic!("queried deleted branch")
-        })
-    };
-    assert_eq!(replay(round.clone(), &updates).unwrap(), updates);
-    let mut changed = updates.clone();
-    changed[0]["timestamp"] = json!("2026-12-14T15:29:50Z");
-    assert!(replay(round.clone(), &changed).is_err());
-    round.origin.source_context_sha256 = "0".repeat(64);
-    assert!(replay(round, &updates).is_err());
     for (mode, repo, base, head) in [
         (
             Some(BranchSource::GithubBranchPublication),
@@ -4028,7 +3857,7 @@ fn fixed_head_publication_uses_native_push_and_replays_the_original_receipt() {
         round.origin.publication.as_mut().unwrap().repository = repo.into();
         assert!(
             round
-                .bind_source_history(mode, &oid(base), &oid(head), true, None, |_| panic!(
+                .bind_source_history(mode, &oid(base), &oid(head), true, |_| panic!(
                     "unexpected lookup"
                 ))
                 .unwrap()

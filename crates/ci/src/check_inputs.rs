@@ -544,12 +544,23 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                     None => &contexts.collection,
                 };
                 let raw = fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?;
-                let ctx = full::context_input(&raw)?;
+                let ctx = full::automatic_context(&raw, &event, &payload, &evidence)?;
+                let digest = sha256(&raw);
+                let semantic_digest = crate::value_digest(&ctx)?;
+                let binding = &evidence["full_context"];
+                if binding["path"] != path.as_str()
+                    || binding["sha256"] != digest
+                    || binding["semantic_digest"] != semantic_digest
+                {
+                    return Err(
+                        "full context differs from prepared unit or collection input".into(),
+                    );
+                }
                 let original = retained_originals.retain(&dir, "full-context", &raw)?;
                 Some(Context {
                     path: original.path,
-                    sha256: sha256(&raw),
-                    semantic_digest: crate::value_digest(&ctx)?,
+                    sha256: digest,
+                    semantic_digest,
                     raw,
                 })
             } else {
