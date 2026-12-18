@@ -46,7 +46,7 @@
 
 需要在 detector 的启动步骤读取 Actions 原始产物时，宿主可登记 `job_gating.detector.bootstrap_github_token: true`。生成的步骤通过 `GH_TOKEN` 接收该工作流已有的只读凭据，默认不传递。
 
-完整判官宿主在 `full_contexts.worktree_origin` 登记 `retained_inputs` 等输入路径，在 `job_gating.detector.evidence_directory` 登记上传目录。普通目标分支 push 使用原生事件的 `before` 和 `after` 计算完整变化。单元与汇总使用相同的 v2 上下文，`run_kind` 为 `push`、`base` 和 `dev_tip` 为 `before`、`candidate` 为 `after`。工作流判官须支持 [原生推送校验](https://github.com/chrono-harness/chrono-harness-judge-workflow/issues/197)。升级时一起固定这两个工具的配套版本。推送直接验证本次代码和原件，分支准入在 PR 阶段执行。
+完整判官宿主在 `full_contexts.worktree_origin` 登记 `retained_inputs` 等输入路径，在 `job_gating.detector.evidence_directory` 登记上传目录。普通目标分支 push 使用原生事件的 `before` 和 `after` 计算完整变化。单元与汇总使用相同的 v2 上下文，`run_kind` 为 `push`、`base` 和 `dev_tip` 为 `before`、`candidate` 为 `after`。升级时一起固定 `chrono-ci`、[登记判官](https://github.com/chrono-harness/chrono-harness-judge-registration/issues/392) 和[工作流判官](https://github.com/chrono-harness/chrono-harness-judge-workflow/issues/197) 的配套版本。登记判官先核对推送范围和输入原件，旧版会因缺少 `branch_ref` 而在工作流判官执行前失败。推送直接验证本次代码和原件，分支准入在 PR 阶段执行。
 
 普通 PR 默认使用 `github-branch-publication`，正文和本地工作树记录均不参与分支判断。检测器分别读取 PR 源仓和目标仓的分支活动，按来源分支筛选创建活动并确认其唯一，再沿 GitHub 游标读取目标提交，直到确认发布前最后一次更新的时间没有歧义，并用 GitHub 的固定提交比较核对共同祖先。缺少活动、同秒目标更新、来源错配或无法证明提交历史时会报错。机器人强推重建分支时，检测器从本次固定 head 沿原生分支活动的 after/before 逐项追溯至同一创建记录，核对原分叉点仍是当前 head 的祖先。宿主在这个入口运行集成检查，原生上下文的 `github_branch_publication` 保留远端的仓库、分支、首次提交、时间和活动 ID。工作流判官仍使用宿主登记的分支类别和新鲜度阈值。
 
