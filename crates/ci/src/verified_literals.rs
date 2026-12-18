@@ -166,16 +166,16 @@ pub fn published_branch_ids(before: &str, after: &str) -> (valid: bool)
     str::eq(before, "0000000000000000000000000000000000000000") && full_oid(after)
 }
 
+pub fn needs_pull_publication(event: &str, automatic: bool) -> (required: bool)
+    ensures required == (automatic && event@ == "pull_request"@),
+{
+    automatic && str::eq(event, "pull_request")
+}
+
 pub fn fixed_publication_candidate(same_repo: bool, base: &str, target: &str, fork: &str, head: &str, first: &str) -> (eligible: bool)
     ensures eligible == (same_repo && base@ == target@ && base@ == fork@ && head@ != first@),
 {
     same_repo && str::eq(base, target) && str::eq(base, fork) && !str::eq(head, first)
-}
-
-pub fn valid_admission_range(base: &str, candidate: &str, observed_at: &str) -> (valid: bool)
-    ensures valid == (object_id(base.spec_bytes()) && object_id(candidate.spec_bytes()) && observed_at@ != ""@),
-{
-    full_oid(base) && full_oid(candidate) && !str::eq(observed_at, "")
 }
 
 pub open spec fn optional_text_is(value: Option<&str>, expected: &str) -> bool {
@@ -186,26 +186,6 @@ pub fn text_is(value: Option<&str>, expected: &str) -> (same: bool)
     ensures same == optional_text_is(value, expected),
 {
     match value { Some(value) => str::eq(value, expected), None => false }
-}
-
-/// A later PR association is evidence of branch reuse only for the same repositories and refs.
-pub fn reassociated_head(sha: &str, original: &str, same_repositories: bool, same_refs: bool) -> (eligible: bool)
-    ensures eligible == (same_repositories && same_refs && object_id(sha.spec_bytes()) && sha@ != original@),
-{
-    same_repositories && same_refs && full_oid(sha) && !str::eq(sha, original)
-}
-
-/// A squash merge identifies its PR independently of runs for the same source commit.
-pub fn matches_landed_pull(expected: Option<u64>, observed: u64) -> (eligible: bool)
-    ensures eligible == match expected {
-        Some(number) => number == observed,
-        None => true,
-    },
-{
-    match expected {
-        Some(number) => number == observed,
-        None => true,
-    }
 }
 
 /// The native PR source must be present, nonempty and equal to the context branch.

@@ -923,12 +923,9 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         required_units: required,
         selection_sha256: crate::value_digest(&selected["global_selected"])?,
     };
-    if c.full_contexts
-        .as_ref()
-        .is_some_and(|contexts| contexts.worktree_origin.is_some())
-    {
-        detection.worktree_observation = Some(crate::gather::worktree_observation(
-            root, &c, &facts, &detection, &payload,
+    if requires_publication(&c, &detection.event) {
+        detection.worktree_observation = Some(crate::gather::pull_observation(
+            root, &c, &detection, &payload,
         )?);
     }
     for unit in &detection.required_units {
@@ -970,6 +967,14 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn requires_publication(c: &units::Config, event: &str) -> bool {
+    crate::verified_literals::needs_pull_publication(
+        event,
+        c.full_contexts.as_ref().is_some_and(|ctx| ctx.worktree_origin.is_some()),
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn native_detection(
     root: &Path,
     path: &str,
@@ -991,10 +996,7 @@ pub(crate) fn native_detection(
         event_head
     };
     if d.schema != "chrono-ci-detection/v2"
-        || d.worktree_observation.is_some()
-            != c.full_contexts
-                .as_ref()
-                .is_some_and(|contexts| contexts.worktree_origin.is_some())
+        || d.worktree_observation.is_some() != requires_publication(c, event)
         || d.repository != env("GITHUB_REPOSITORY")?
         || d.run_id != number("GITHUB_RUN_ID")?
         || d.run_attempt == 0

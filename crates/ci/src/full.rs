@@ -302,9 +302,15 @@ fn matching_output(root: &Path, path: &str, bytes: &[u8]) -> Result<bool, String
 /// The dispatch and automatic units consumers share exact full context parsing.
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn context_input(bytes: &[u8]) -> Result<Value, String> {
+    parse_context(bytes, false)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn parse_context(bytes: &[u8], automatic_push: bool) -> Result<Value, String> {
     let ctx: Value = decode(bytes)?;
+    let kind = ctx["run_kind"].as_str();
     if ctx["schema_version"] != 2
-        || !matches!(ctx["run_kind"].as_str(), Some("integration" | "delivery"))
+        || !(matches!(kind, Some("integration" | "delivery")) || (automatic_push && kind == Some("push")))
     {
         return Err("full CI requires explicit context v2 and integration/delivery role".into());
     }
@@ -345,83 +351,6 @@ pub(crate) fn job_time<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
         .then_some(time)
 }
 
-/// Select the upload belonging to the latest successful detector. GitHub can
-/// create a job row for a retry after the inherited execution already finished.
-#[cfg(not(verus_keep_ghost))]
-pub fn detector_upload_attempt(latest: &Value, jobs: &[&Value]) -> Result<u64, String> {
-    let attempt = latest["run_attempt"]
-        .as_u64()
-        .ok_or("missing detector attempt")?;
-    if attempt == 1 {
-        return Ok(attempt);
-    }
-    let (Some(created), Some(started), Some(finished)) = (
-        job_time(latest, "created_at"),
-        job_time(latest, "started_at"),
-        job_time(latest, "completed_at"),
-    ) else {
-        return Err("detector retry execution times missing or invalid".into());
-    };
-    if finished < started {
-        return Err("detector completed before starting".into());
-    }
-    if created <= started {
-        return Ok(attempt);
-    }
-    if created <= finished || latest["runner_id"].as_u64().is_none_or(|id| id == 0) {
-        return Err("detector retry does not identify a carried execution".into());
-    }
-    let mut originals = jobs.iter().copied().filter(|row| {
-        row["run_attempt"]
-            .as_u64()
-            .is_some_and(|n| n > 0 && n < attempt)
-            && row["id"]
-                .as_u64()
-                .is_some_and(|id| id > 0 && Some(id) != latest["id"].as_u64())
-            && job_time(row, "created_at").is_some_and(|t| t <= started)
-            && [
-                "run_id",
-                "head_sha",
-                "name",
-                "runner_id",
-                "status",
-                "conclusion",
-                "started_at",
-                "completed_at",
-                "steps",
-            ]
-            .iter()
-            .all(|&k| row[k] == latest[k])
-    });
-    match (originals.next(), originals.next()) {
-        (Some(original), None) => original["run_attempt"]
-            .as_u64()
-            .ok_or_else(|| "original detector attempt missing".into()),
-        _ => Err("carried detector execution has no unique original job".into()),
-    }
-}
-/// Bind the pushed commit to the merged PR before recovering its original receipt.
-#[cfg(not(verus_keep_ghost))]
-pub fn landed_worktree_head(
-    parents: &[String],
-    base: &str,
-    after: &str,
-    repo: &str,
-    target: &str,
-    pull_pages: impl FnOnce(&str) -> Result<Value, String>,
-) -> Result<(String, Option<u64>), String> {
-    let expected_head = match parents {
-        [first, head] if first == base && full_oid(head) => Some(head.as_str()),
-        [first] if first == base => None,
-        [_] | [_, _] => return Err("landed worktree origin parent range mismatch".into()),
-        _ => return Err("landed worktree origin requires an identified merge".into()),
-    };
-    let pages = pull_pages(&format!("repos/{repo}/commits/{after}/pulls?per_page=100"))?;
-    let pr = landed_pull(&pages, repo, target, after, expected_head)?;
-    let head = pr["head"]["sha"].as_str().ok_or("missing landed PR head")?;
-    Ok((head.to_owned(), pr["number"].as_u64()))
-}
-
 /// Read the unique merged pull attached by GitHub to this exact landed commit.
 #[cfg(not(verus_keep_ghost))]
 pub fn landed_pull<'a>(
@@ -459,48 +388,6 @@ pub fn landed_pull<'a>(
         }
     }
     selected.ok_or_else(|| "delivery merge needs one matching merged pull request".into())
-}
-
-/// Actions sometimes associates the completed run with a later PR on its reused branch.
-#[cfg(not(verus_keep_ghost))]
-pub fn reassociated_pull_run(run: &Value, prs: &[Value], target: &str, head: &str) -> bool {
-    let [pr] = prs else { return false };
-    let Some(sha) = pr["head"]["sha"].as_str() else {
-        return false;
-    };
-    let same_repository = |source: &Value, associated: &Value| {
-        source["id"]
-            .as_u64()
-            .is_some_and(|id| id > 0 && associated["id"].as_u64() == Some(id))
-    };
-    let same_repositories = same_repository(&run["repository"], &pr["base"]["repo"])
-        && same_repository(&run["head_repository"], &pr["head"]["repo"]);
-    let same_refs = pr["base"]["ref"] == target
-        && crate::verified_literals::pull_source_matches(
-            run["head_branch"].as_str(),
-            pr["head"]["ref"].as_str(),
-        );
-    pr["number"].as_u64().is_some_and(|n| n > 0)
-        && crate::verified_literals::reassociated_head(sha, head, same_repositories, same_refs)
-}
-
-/// Portable branch facts produced by a checked local worktree. A CI attempt owns
-/// its endpoints, clock, retained files and integration evidence independently.
-/// Confirm the GitHub-managed PR head when Actions omits the associated PR list.
-#[cfg(not(verus_keep_ghost))]
-pub fn verify_landed_pull_reference(
-    pull: u64,
-    head: &str,
-    native: &serde_json::Value,
-) -> Result<(), String> {
-    if pull == 0
-        || native["ref"] != format!("refs/pull/{pull}/head")
-        || native["object"]["type"] != "commit"
-        || native["object"]["sha"] != head
-    {
-        return Err("worktree origin receipt disagrees with its native PR head".into());
-    }
-    Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -734,15 +621,6 @@ pub fn github_pull_publication(
     {
         return Err("published PR repository, branch or head differs from the native run".into());
     }
-    if pr["body"]
-        .as_str()
-        .and_then(|body| body.lines().next())
-        .is_some_and(|line| line.starts_with(WorktreeOrigin::PREFIX))
-    {
-        return Err(
-            "PR presents a local worktree header with the GitHub publication source".into(),
-        );
-    }
     let opened = job_time(pr, "created_at").ok_or("invalid PR creation time")?;
     let observed = job_time(run, "run_started_at").ok_or("invalid native observation time")?;
     if opened > observed {
@@ -934,59 +812,27 @@ pub(crate) fn activity_time<'a>(row: &'a Value, branch: &str) -> Result<&'a str,
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct AdmissionRange {
-    pub base: String,
-    pub candidate: String,
-    pub observed_at: String,
-}
-
-/// Only the landed detector can bind the prior detector's range to a successful PR run.
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PullAdmission {
-    pub range: AdmissionRange,
-    pub pull_number: u64,
-    pub head: String,
-    pub target_ref: String,
-    pub run: u64,
-    pub attempt: u64,
-}
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct OriginObservation {
     pub origin: WorktreeOrigin,
     pub observed_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pull_admission: Option<PullAdmission>,
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl OriginObservation {
-    /// The original detector binds the push to the publication digest. A landing
-    /// must recover the same update chain even after the source branch is gone.
+    /// Verify the native PR head against the source branch's published history.
     pub fn bind_source_history(
         &mut self,
         source: Option<units::BranchSource>,
         base: &str,
         head: &str,
         descendant: bool,
-        retained: Option<&[Value]>,
         mut request: impl FnMut(&[String]) -> Result<Vec<u8>, String>,
     ) -> Result<Vec<Value>, String> {
-        let Some(birth) = &self.origin.publication else {
-            return if descendant {
-                Ok(Vec::new())
-            } else {
-                Err("worktree origin is outside the native Git history".into())
-            };
-        };
-        let admission = self.pull_admission.as_ref();
+        let birth = self.origin.publication.as_ref().ok_or("missing PR publication")?;
         let fixed = source == Some(units::BranchSource::GithubFixedHeadPublication)
             && crate::verified_literals::fixed_publication_candidate(
                 birth.repository == birth.target_repository,
-                admission.map_or(base, |pr| &pr.range.base),
+                base,
                 &birth.target_commit,
                 &self.origin.fork_point,
                 head,
@@ -998,27 +844,15 @@ impl OriginObservation {
         if descendant && !fixed {
             return Ok(Vec::new());
         }
-        let (observed, pages) = match retained {
-            Some(rows) => {
-                let pr = admission.ok_or("missing original PR admission")?;
-                if pr.head != head {
-                    return Err("source history differs from the admitted head".into());
-                }
-                self.origin.validate()?;
-                (&pr.range.observed_at, json!([rows]))
-            }
-            None => {
-                let mut args = activity(&birth.repository, &birth.source_ref, None);
-                args.extend([
-                    "-f".into(),
-                    "per_page=100".into(),
-                    "--paginate".into(),
-                    "--slurp".into(),
-                ]);
-                (&self.observed_at, crate::codec::json(&request(&args)?)?)
-            }
-        };
-        let updates = publication_updates(birth, head, observed, &pages, !descendant)?;
+        let mut args = activity(&birth.repository, &birth.source_ref, None);
+        args.extend([
+            "-f".into(),
+            "per_page=100".into(),
+            "--paginate".into(),
+            "--slurp".into(),
+        ]);
+        let pages = crate::codec::json(&request(&args)?)?;
+        let updates = publication_updates(birth, head, &self.observed_at, &pages, !descendant)?;
         if fixed {
             let push = updates.first().ok_or("missing fixed head activity")?;
             if !matches!(push["activity_type"].as_str(), Some("push" | "force_push"))
@@ -1033,15 +867,9 @@ impl OriginObservation {
                     .ok_or("missing fixed head activity ID")?,
                 published_at: activity_time(push, &birth.source_ref)?.into(),
             };
-            if retained.is_some() {
-                if birth.head_publication.as_ref() != Some(&publication) {
-                    return Err("retained head publication differs from the PR activity".into());
-                }
-            } else {
-                let birth = self.origin.publication.as_mut().unwrap();
-                birth.head_publication = Some(publication);
-                self.origin.source_context_sha256 = crate::codec::digest(birth)?;
-            }
+            let birth = self.origin.publication.as_mut().unwrap();
+            birth.head_publication = Some(publication);
+            self.origin.source_context_sha256 = crate::codec::digest(birth)?;
         }
         Ok(updates)
     }
@@ -1061,8 +889,8 @@ impl OriginObservation {
         if self.origin.run_kind == "delivery" && inputs.integration_evidence.is_none() {
             return Err("delivery requires registered integration evidence".into());
         }
-        if self.origin.publication.is_some() != inputs.source.is_some() {
-            return Err("branch origin differs from the registered source".into());
+        if self.origin.publication.is_none() {
+            return Err("automatic PR context requires a GitHub publication".into());
         }
         let mut ctx = json!({
             "schema_version":2, "base":base, "candidate":candidate, "dev_tip":base,
@@ -1091,7 +919,17 @@ pub fn automatic_context(
     payload: &Value,
     endpoints: &Value,
 ) -> Result<Value, String> {
-    let ctx = context_input(raw)?;
+    let ctx = parse_context(raw, event == "push")?;
+    if ctx["run_kind"] == "push"
+        && (endpoints["event"] != "push"
+            || endpoints["source"] != "push-before-after"
+            || endpoints["initial"] != false
+            || endpoints["event_head"] != ctx["candidate"]
+            || payload["before"] != ctx["base"]
+            || payload["after"] != ctx["candidate"])
+    {
+        return Err("automatic push context disagrees with the native range".into());
+    }
     if ctx["base"] != endpoints["base"]
         || ctx["dev_tip"] != endpoints["base"]
         || ctx["candidate"] != endpoints["candidate"]
