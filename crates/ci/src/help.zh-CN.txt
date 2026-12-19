@@ -1,0 +1,18 @@
+chrono-ci - 生成工作流、选择单元并追溯报告
+  chrono-ci --version
+  chrono-ci init --host-root H --config P
+  chrono-ci generate --host-root H --config P
+  chrono-ci verify --host-root H --config P
+  chrono-ci worktree-inventory
+  chrono-ci trace-run-v1 < request.json
+  chrono-ci --help [en|zh-CN]
+
+H 为宿主根目录，P 为登记的配置。generate 写入工作流，verify 核对是否有偏差。
+在 Git 检出中用 worktree-inventory 查看索引和磁盘状态的 JSON 清单。
+
+trace-run-v1 需要 repository、run_id 和 attempt。即使退出 0 也要查看 status。
+gathered-unjudged 表示已收集，判定见汇总包的 check.json。
+遇到 E_HISTORY_MISSING 时补取缺失的固定提交并重试原检查。
+遇到 E_CI 时核对参数、配置及原始进程回执。
+遇到 E_RUNTIME_LOG 时检查诊断工具及日志的访问权限。
+作业、限制与恢复步骤见 README.zh-CN.md 和 .chrono-harness/USAGE.zh-CN.md。

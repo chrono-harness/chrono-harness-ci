@@ -1,3 +1,22 @@
+#[cfg(not(verus_keep_ghost))]
+#[allow(dead_code, unexpected_cfgs)]
+#[path = "../../ci/src/main.rs"]
+mod help_cli;
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn help_selects_one_language_only_for_explicit_requests() {
+    use help_cli::help;
+    let en = help(&["--help".into()]).unwrap();
+    assert_eq!(Some(en), help(&["--help".into(), "en".into()]));
+    let zh = help(&["--help".into(), "zh-CN".into()]).unwrap();
+    assert!(en.contains("README.md") && !en.contains("README.zh-CN.md"));
+    assert!(zh.contains("README.zh-CN.md") && !zh.contains("README.md"));
+    assert!(help(&[]).is_none());
+    assert!(help(&["--help".into(), "fr".into()]).is_none());
+    assert!(help(&["run-budget".into(), "--help".into()]).is_none());
+}
+
 #[cfg(verus_keep_ghost)]
 mod native_inputs;
 

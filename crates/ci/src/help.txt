@@ -1,0 +1,19 @@
+chrono-ci - generate workflows, select units and trace their reports
+  chrono-ci --version
+  chrono-ci init --host-root H --config P
+  chrono-ci generate --host-root H --config P
+  chrono-ci verify --host-root H --config P
+  chrono-ci worktree-inventory
+  chrono-ci trace-run-v1 < request.json
+  chrono-ci --help [en|zh-CN]
+
+Use the host root H and registered configuration P. Generate writes the
+workflow. Verify checks it for drift. Run worktree-inventory from a Git
+checkout to inspect index and disk state as JSON.
+
+For trace-run-v1, supply repository, run_id and attempt. Read status even
+on exit 0. A gathered-unjudged report still needs the aggregate check.json.
+For E_HISTORY_MISSING fetch the missing pinned commit, then repeat the check.
+For E_CI check arguments, configuration and the original process receipt.
+For E_RUNTIME_LOG check access to the installed diagnostics tool and log.
+See README.md and .chrono-harness/USAGE.md for jobs, limits and recovery.
