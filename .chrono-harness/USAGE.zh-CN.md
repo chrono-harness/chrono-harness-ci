@@ -54,3 +54,11 @@
 `chrono-ci check-selected-jobs` 从 `CHRONO_CI_NEEDS` 读取 GitHub 的作业结果，从 `CHRONO_UNIT_SELECTION` 读取单元名到布尔值的选择表。宿主在 `CHRONO_JOB_POLICY` 指定检测作业、身份输出和前置作业。例如 `{"detector":"detect","identity_output":"unit","prerequisites":{"prepare":{"unit":"build","outputs":{"ready":"true"}}},"excluded":["comparison"]}` 要求 build 命中时 prepare 成功并输出指定字符串，build 成功并在 unit 输出中写入自身名称。build 未命中时两者均须跳过。宿主另行验证显式排除的作业。命令成功返回 0，调度或身份不符返回 1，格式错误返回 2。
 
 依赖落地工作流可以在固定候选的宿主根目录运行 `chrono-ci landed-report BASE CANDIDATE --runner .chrono-harness/bin/chrono-harness --upload-prefix host`。BASE 和 CANDIDATE 是刚执行检查的提交，host 是上传作业中宿主检出的相对目录。命令通过固定的 runner 读取本地报告或保留引用，核对提交与判官结果，再向 GITHUB_OUTPUT 追加多行输出 paths。配置的全量本地判定可以是 pass 或 warn。成功退出 0。报告读取或判定失败时退出 1。只要 GITHUB_OUTPUT 可写，命令就追加已经定位的证据路径，供失败作业保全原件。
+
+## 本地工作树维护
+
+在主检出运行 `mise run harness-setup` 会按[发行固定值](maintenance-worker.toml)安装或刷新本克隆每两小时一次的维护。CI 和关联检出跳过安装。`CHRONO_WORKTREE_TIMER=off mise run harness-setup` 只跳过本次安装。要停用已有服务，在主检出运行 `mise exec -- chrono-worktree host-maintenance-uninstall --host-root . --label-prefix chrono.worktree`。
+
+升级后用 `mise exec -- chrono-worktree status --host-root .` 查看登记与保护原因。旧登记不会自动改写。核对目标检出的归属、尚未交接的工作和[清理策略](cleanup.json)后，在主检出逐项运行 `mise exec -- chrono-worktree migrate --host-root . --path "$path" --adopt-cleanup-policy`，其中 `path` 是已登记检出的绝对路径。若迁移被拒绝，保留现场并按回执处理。
+
+原策略以创建后 23 小时和 24 小时分别判定复用与删除。现在两者都要求连续空闲 24 小时，首次观察、受管使用和最近写入均须满足窗口。只读访问需使用租约。仍在使用、身份未知、诊断未交接或保全失败的工作继续保留。维护不删除原分支。按回执 `source_preservation` 中的 `original_ref`、`index_ref` 和 `retained_ref` 在新目录[恢复并核对差异](https://github.com/chrono-harness/chrono-harness-example/blob/4f6083cd8f3e1ee8147cf6ff7ed9ef2041fd7d55/README.md#L50)。
