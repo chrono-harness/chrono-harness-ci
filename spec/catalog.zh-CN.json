@@ -1,0 +1,251 @@
+{
+  "schema": 2,
+  "repository": "chrono-harness/chrono-harness-ci",
+  "requirements": [
+    {
+      "id": "ci/worktree-inventory",
+      "title": "读取 Git 索引及工作树的逐路径状态",
+      "behavior": "worktree-inventory 从当前工作树根读取阶段零索引及普通未忽略的未跟踪路径，按路径 UTF-16 码元序输出 JSON。索引模式和磁盘上的类型、有效模式及链接目标分别记录。",
+      "acceptance": [
+        "保留删除、普通文件和符号链接状态，以及含制表符或换行的 UTF-8 路径、任一执行位及原始链接目标。空清单输出空数组。",
+        "读取失败、无效 UTF-8、未合并或重复索引记录、不支持的条目和符号链接祖先使命令退出 2，标准输出为空。"
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/170"
+      ]
+    },
+    {
+      "id": "ci/collect-original-reports",
+      "title": "收集原字节报告及不可变引用",
+      "behavior": "CI 通过 check --collect 取得与固定 run、attempt 和单元匹配的上传内容。下载后保留报告原字节；采用 retained-reference/v2 的宿主在发布时引用原件并保留失败的 native 与 transport 证据。",
+      "acceptance": [
+        "下载的单元报告与生产者发布的原报告字节一致。",
+        "启用下载重试时，每份下载进程回执的 download 记录工件、尝试序号、目录、HTTP 状态、动作和本次调用的单调时钟耗时 elapsed_ms。重试沿用累计时间和流量预算，保留首次错误。",
+        "收集回执区分汇总尝试、最新作业尝试和原生产尝试。沿用旧工件不计为本次执行，清单内的报告摘要与生产回执不符时拒绝收集。",
+        "旧内联报告可直接读取。",
+        "trace-run-v1 按仓库、运行和尝试定位单元与汇总原件。原生产、最新作业和汇总尝试独立绑定；缺件、传输失败、身份冲突可区分，汇总判定独立于收集状态。",
+        "汇总按 detector 和每个单元分别保管已取得的原件。各自满足宿主单项容量上限时可以合并验收；单项超额或下载失败时，报告指出原错并引用已经创建的各项原件。",
+        "引用目标不可取得或传输失败时，可从返回结果区分缺少原件和传输失败并找到现有原始回执。"
+      ],
+      "requires": [],
+      "details": "在同一仓库、候选和运行内，核对最新作业终态，再按单元和原生产尝试定位上传的 check.json。在 gather.json 的 result 中，run_attempt 是汇总尝试。units 各项的 job_id、latest_job_attempt 和 conclusion 属于最新作业，attempt、artifact 和 report_sha256 指向原生产尝试、工件和报告摘要。用 manifest_sha256 核对 manifest.json，再按 reports 中的路径和 SHA-256 比对下载副本与原单元报告。摘要不符时拒绝副本。历史原件已不可读时，字节一致性无法重新核实。gathered-unjudged 仅表示收集完成，汇总判定另查汇总包顶层的 check.json。\nexample #814 核对运行 48983451344 第 1 次尝试中 harness 的同次收集。CI #75 记录了另一运行的跨尝试复用。两例均不覆盖旧内联读取或异常诊断。",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-example/actions/runs/48983451344/attempts/1",
+        "https://github.com/chrono-harness/chrono-harness-example/issues/814",
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/75#issuecomment-7240389595"
+      ]
+    },
+    {
+      "id": "ci/batch-allowances",
+      "title": "按有序批次分配共享计算秒数",
+      "behavior": "宿主登记波次、批次身份、大小、成本与阶段。chrono-ci 选出各波次尾批并按全局累计权重分配整秒。",
+      "acceptance": [
+        "同权保持输入顺序。被替换的原尾批使用指定的最低阶段。",
+        "每个批次取得正整秒，合计等于输入预算。重复身份或无法分足一秒时，命令失败且不输出部分分配。"
+      ],
+      "requires": []
+    },
+    {
+      "id": "ci/compute-budget-handoff",
+      "title": "在两个作业间传递剩余计算秒数",
+      "behavior": "宿主提供整秒上限。读取时取得非阻塞独占文件锁，恢复时验证数值并一次性发布到新文件。",
+      "acceptance": [
+        "有限的非负剩余额度可交接，保留小数和零。负数、非有限数、超额、缺失或被占用的输入使操作失败。",
+        "并发恢复只允许一个写入者发布完整值，重试不能重置现有额度。"
+      ],
+      "requires": []
+    },
+    {
+      "id": "ci/conditional-check-jobs",
+      "title": "从登记的测试单元生成独立作业并汇总",
+      "behavior": "宿主显式将完整计划分配给唯一单元，登记共享操作、运行环境与边界。单个父 workflow 先运行 detector，再按固定输入选择独立 job，最终由依赖全部单元及 detector 的 always() aggregate 收集原报告并执行汇总判官。",
+      "acceptance": [
+        "check 执行全局 DELTA，check --unit ID 在完成全局计划、退役和操作图核验后运行所属操作，check --collect 收集并核对固定报告。",
+        "detector 失败、必需单元缺少、意外跳过、取消或失败时汇总不能通过；无须运行的单元可跳过。缺失、重复、过期报告或执行物与端点不符时汇总失败。",
+        "单元重跑可复用同一父运行先前成功的前置，逐项核对实际作业和对应原 artifact attempt。",
+        "早期配置或选择失败时返回原 E_CHECK。失败生产者和版本探针保留原回执，解码或校验失败引用原 acquisition。报告发布前若执行失败，保留原执行错误；保留动作也失败时，同时返回两项错误，只有成功发布的报告才给出可取得的路径。",
+        "单项迁移可从宿主登记读取一个操作，固定候选与范围计划，通过 routes 与 projects 执行并回放实际进程回执。在被选中且身份正确时验证成功或真实非零退出，未选中时验证原作业跳过及空计划。",
+        "增量迁移的候选计划、单元及运行身份与成功回执一一匹配；缺失、重复、失败及其它候选回执均拒绝。"
+      ],
+      "details": "短命令只从已发布的原报告投影，失败时保留原 acquisition、错误及回执。各 job 独立检出固定候选，重跑和报告按原身份归属。宿主分支保护只要求 aggregate。没有登记的单元分组、计划和冲突显式报告。",
+      "requires": []
+    },
+    {
+      "id": "ci/deterministic-parity",
+      "title": "在完整输入相同时核对裁决一致",
+      "behavior": "只有两端实际有效输入、范围、政策、执行物、工具链和环境一致且求值确定时，才对选中义务及裁决建立同判。",
+      "acceptance": [
+        "给两端提供可逐项核对的相同固定输入与执行物，观察相同选择和裁决。耗时作为单次运行读数。"
+      ],
+      "requires": [
+        "ci/github-job-acceptance",
+        "inputs/runtime-input-observation"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11",
+        "https://github.com/chrono-harness/chrono-harness-inputs/issues/15",
+        "https://github.com/chrono-harness/chrono-harness-example/issues/206#issuecomment-7190052783",
+        "https://github.com/chrono-harness/chrono-harness-example/issues/206#issuecomment-7190437412",
+        "https://github.com/chrono-harness/chrono-harness-example/issues/206#issuecomment-7190771667"
+      ]
+    },
+    {
+      "id": "ci/github-event-inputs",
+      "title": "为 PR 和推送固定实际检查端点",
+      "behavior": "scoped provider v4 从明确的 facts_config 取候选 Git 绑定并先核政策字节及检出身份。PR 固定同次运行 workflow merge commit 及第一父作为候选和基线，校验恰有两个父且第二父是事件 head。普通 push 固定 before/after，显式 push_baselines 可对匹配 integration 分支固定观察的目标基线。",
+      "acceptance": [
+        "可复用独立作业检出原 workflow_dispatch 事件指定的 candidate；父工作流运行 ref 可与它不同。普通自动事件按各自的事件提交检出。",
+        "各 job 使用 detector 给定的相同端点。PR 第二父错误、畸形探测或对象类型不符时保留原错误并停止。",
+        "只在精确探测确认缺少所需 commit 时 fetch，fetch 后再次核 commit；准备失败保留原进程回执，成功 context 携带 git_facts。",
+        "宿主在 push 或 PR 分支登记 :default 时，由 GitHub 事件的 repository.default_branch 与同组固定分支选取作业。分支创建基线登记 :default 时从该事件取得具名的 refs/heads 引用，默认分支的首次盘点和普通 before/after 检查沿用已有策略。",
+        "宿主绑定后由生成器生成区分大小写的原生分支过滤；只有模板首推尚未绑定时按事件选择。",
+        "自动完整检查的 base、dev_tip 和 candidate 必须与事件端点相符。普通 PR 的 branch_ref 必须来自该事件的 head.ref。落地推送的 ref 表示目标分支。",
+        "自动完整 PR 使用原生 GitHub 分支发布活动和本次运行的固定观察时间。分支、仓库、目标、head 或历史冲突及原件缺失均失败。强推重建 head 时核对同仓同 ref 连续原生活动和原分叉点。github-fixed-head-publication 模式下，同仓固定基线等于分支创建时目标与分叉点且 head 已更新时，还要核对唯一发布该 head 的活动 ID、提交和原时间。PR 正文和本地工作树状态不参与判断。",
+        "普通 push 按原生 before 和 after 选择完整 DELTA。保留两端工具配方及输入核验。推送作业对原 PR 查询和回执下载的调用次数为零。单元和汇总从同一检测结果生成 run_kind 为 push 的 v2 上下文，base 和 dev_tip 等于 before，candidate 和事件 head 等于 after。上下文摘要、端点或检测来源不符即失败。",
+        "宿主可在已登记的独立检查和自动工作树来源下声明首次发布者、组织及模板的数字 ID。默认分支首提交创建和首次直接推送的 GitHub 活动、独立 Git 根及唯一子提交与当前事件吻合时，汇总在实际 before/after 上执行独立检查并保留活动来源。宿主可登记一个文件路径，允许首次发布者在紧随其后的单亲推送只修改此文件，核对首次发布提交的父、实际登记路径、连续活动及本推送完整范围。两端同一发布声明可另选 correction_path。首次发布后，原发布 Bot 在原仓默认分支非强推一份已有普通文件的内容校正时，须核对原组织、模板与活动，GitHub 签名有效且作者为该 Bot，唯一父为事件 before，变化仅涉及所选文件，回执绑定路径与提交，汇总完整检查 before/after。校正路径与登记路径必须不同。其他推送按其原有来源验收。",
+        "完整单元从实际 runner 捕获固定的基线和候选输入。同平台汇总按原报告和上传映射组合输入。存在其他已登记平台的单元时，汇总逐项核对其原始输入对、平台选择和固定端点，再用本机工具采集相同端点的汇总投影。汇总的上传目录须包含可按摘要读取的输入对，各单元报告和来源身份可追溯。",
+        "宿主可用 detector 的 shared_input_unit 声明共享原件的单元范围。同一运行有多个入选单元且包含该单元时，检测作业从固定两端采集其实际输入。单元上传前核对摘要与长度，汇总从原检测 attempt 恢复相同字节。原件缺失、改写或与单元报告不符时失败。",
+        "登记 retained_inputs 的宿主在零单元 DELTA 由 detector 采集两端投影所需原件。汇总按检测输出和 GitHub 作业与 artifact 身份核对实际生产 attempt，局部重跑可复用同一父运行的原上传。端点绑定、原件或摘要缺失或不符时失败并保留实际证据。",
+        "宿主可在 full_contexts.worktree_origin.baseline_tool_recipe 登记固定端点的 mise HTTP 配方。更换直接安装的可执行输入时，CI 按基线平台和登记 SHA-256 取得旧字节供 Inputs 采集。原件缺失、配方或实物摘要不符时，报告工具路径和错误。两端摘要相同、当前单元没有安装且不提供原始 HTTP 二进制的工具，由该端点实际选择的 Inputs 采集范围判定是否必需。",
+        "缺少登记的受保护单元原件时，CI 可从固定 Verus 配方的官方 ZIP 与 Rust 指定版本的官方清单获取基线文件。归档和成员校验成功后，由当期 Inputs 处理固定基线。原件或发行文件身份失配时保留原错。",
+        "宿主可按单元登记受保护分支成功 push 的固定提交、run、attempt、工件 ID、压缩包摘要和官方固定下载 Action。当前 DELTA 的基线与登记一致时，detector 核对仓库、保护分支、历史、运行结论与工件身份，单元从已发布的候选快照及其已校验文件重建固定基线，并由当前 Inputs 程序配对。来源过期、范围或配置不符、原件损坏时报告失败。",
+        "提交关联 PR 查询完整返回 GitHub 的 integration HTTP 403 时，错误指出被拒绝的接口和它要求的 PR 读取权限。命令、进程退出和原始 stderr 继续保留。其他失败沿用原传输判定。"
+      ],
+      "details": "只有宿主显式采用才投影 initial 清单，依赖 job 消费已固定端点。显式采用 generated_template_baseline 的 GitHub 模板仓库在默认分支的无父 push 上，核对创建活动期间的固定源提交、已成功执行的工作流和原生检查、完整 Git 树，以来源和候选为普通 scoped 检查的两个端点并保留证据。运行的较早 PR base 及客户端推测的 merge-base 不参与所选 DELTA。",
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/178"
+      ]
+    },
+    {
+      "id": "ci/github-job-acceptance",
+      "title": "在固定输入上验收 GitHub 单元与重跑",
+      "behavior": "真实宿主对同一固定候选执行本地短命令、GitHub 单元和汇总，并对一次实际重跑核实 attempt 与报告来源。",
+      "acceptance": [
+        "逐端读取候选 SHA、原执行命令及选中义务。对重跑核对最新作业、复用前置和对应 artifact 的原 attempt。",
+        "宿主派发工作流后可离线分类 gh 响应。只在明确的 403 限流或 429 且仍有次数时允许重发。明确拒绝与结果未知分开处理。丢失响应、无运行号或仅在 stderr 出现状态码时，由宿主按业务身份查询已接受的运行。"
+      ],
+      "requires": [
+        "runner/immutable-check",
+        "ci/conditional-check-jobs"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11"
+      ]
+    },
+    {
+      "id": "ci/judge-check-protocol",
+      "title": "以显式 Git 绑定执行检查协议",
+      "behavior": "check 按登记使用 chrono-ci-check/v1、具显式 Git 绑定的 v2，或携带 --context 的 chrono-judge/v1，按当前宿主义务报告结果。",
+      "acceptance": [
+        "向登记入口提供匹配上下文可取得实际裁决和回执。宿主仍为 proposed、缺绑定或有未实现义务时返回非零并指出缺口。"
+      ],
+      "requires": [
+        "ci/github-job-acceptance",
+        "judge-registration/snapshot-input-drift"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11",
+        "https://github.com/chrono-harness/chrono-harness-judge-registration/issues/45",
+        "https://github.com/chrono-harness/chrono-harness-judge-registration/issues/45#issuecomment-7162451199"
+      ]
+    },
+    {
+      "id": "ci/missing-git-history",
+      "title": "报告缺失的基线及分叉历史",
+      "behavior": "浅检出缺少登记所需的 base 或 fork_point 时，以 E_HISTORY_MISSING 指明历史缺口。调用方补取对应对象后重跑原入口。",
+      "acceptance": [
+        "构造缺基线的检出，检查返回 E_HISTORY_MISSING；补回准确对象后按实际两端重新求值。"
+      ],
+      "requires": [
+        "ci/github-job-acceptance"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11",
+        "https://github.com/chrono-harness/chrono-harness-example/actions/runs/45610654951/artifacts/15020136057",
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11#issuecomment-7161958336"
+      ]
+    },
+    {
+      "id": "ci/path-unit-selection",
+      "title": "按已登记路径选择单个 CI 单元",
+      "behavior": "读取标准输入中的命名规则和共享路径，以实际 NUL 分隔的变更路径为输入，输出一个单元的命中值。",
+      "acceptance": [
+        "共享与本组包含规则合并后逐路径取并集，组内排除优先。星号跨目录，问号匹配一个 Unicode 字符。",
+        "无路径时返回 false。无法解析的登记、非法路径和缺失单元拒绝。",
+        "读取变更清单时按原顺序输出 JSON 路径数组并保留重复项。空文件输出 []，文件缺失输出 null。读取失败、无效 UTF-8、记录未终止、空路径段及点路径段均拒绝。"
+      ],
+      "requires": []
+    },
+    {
+      "id": "ci/result-partition",
+      "title": "检查工作单元结果组的不交并集",
+      "behavior": "从标准输入读取成员集合和命名的结果组。组两两不交且并集等于成员集时成功。",
+      "acceptance": [
+        "空全集和空组服从相同的集合条件。跨组重叠、缺项和多项均退出 1。",
+        "Cargo 测试清单继续要求非空全集、非空组和空的忽略测试集。"
+      ],
+      "requires": []
+    },
+    {
+      "id": "ci/selected-job-results",
+      "title": "按宿主选择核验作业结果与前置输出",
+      "behavior": "汇总作业从平台 needs、选择表及宿主声明的检测作业、身份字段和前置输出核验实际调度。",
+      "acceptance": [
+        "检测成功后，选择表中的每个作业均须存在。命中时须成功并返回匹配的身份，未命中时须跳过。额外作业须有显式前置或排除声明。",
+        "前置作业依据受约束单元的选择运行，命中时核对每项声明输出。检测失败或作业结果不符返回 1，输入格式错误返回 2。"
+      ],
+      "requires": []
+    },
+    {
+      "id": "ci/shared-check-entry",
+      "title": "本地和 CI 调用同一登记入口",
+      "behavior": "本地工作者与 GitHub Actions 使用相同 check 命令和参数解释规则，按各自登记的输入生产者提供实际上下文。",
+      "acceptance": [
+        "对同一单元核对两端实际命令、选择器及输入解释，可分别读取此次本地与 CI 的结果。",
+        "应用发布工作流可以通过 workflow_call 调用生成的单作业检查，在其 needs 汇总中取得固定事件的实际结果。"
+      ],
+      "requires": [
+        "ci/github-job-acceptance"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11",
+        "https://github.com/chrono-harness/chrono-harness-example/actions/runs/45310197136/artifacts/14882942152",
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11#issuecomment-7127583701"
+      ]
+    },
+    {
+      "id": "ci/unestablished-parity",
+      "title": "报告尚未建立的跨环境同判",
+      "behavior": "仅固定 OID、context 或 Cargo 输入而其他有效输入或确定性尚未核实，标记 parity:unestablished，继续按普通检查的现行合同判断。",
+      "acceptance": [
+        "必要输入缺失时普通检查明确失败；已有局部匹配信息仍不足以发布同判结论。"
+      ],
+      "requires": [
+        "ci/github-job-acceptance",
+        "inputs/runtime-input-observation"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/11",
+        "https://github.com/chrono-harness/chrono-harness-inputs/issues/15",
+        "https://github.com/chrono-harness/chrono-harness-example/actions/runs/45310197136/artifacts/14882942152",
+        "https://github.com/chrono-harness/chrono-harness-inputs/issues/15#issuecomment-7130230327",
+        "https://github.com/chrono-harness/chrono-harness-judge-projects/issues/22#issuecomment-7131274732"
+      ]
+    }
+  ],
+  "deliveries": [
+    {
+      "requirement": "ci/collect-original-reports",
+      "tag": "v0.1.34",
+      "change": "changed",
+      "state": "ready",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/pull/321",
+        "https://github.com/chrono-harness/chrono-harness-ci/pull/323",
+        "https://github.com/chrono-harness/chrono-harness-ci/actions/runs/48997857358"
+      ]
+    }
+  ]
+}

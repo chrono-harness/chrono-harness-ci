@@ -9,10 +9,30 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
+pub fn help(args: &[std::ffi::OsString]) -> Option<&'static str> {
+    match args {
+        [flag] if flag == "--help" => Some(include_str!("help.txt")),
+        [flag, locale] if flag == "--help" && locale == "en" => Some(include_str!("help.txt")),
+        [flag, locale] if flag == "--help" && locale == "zh-CN" => {
+            Some(include_str!("help.zh-CN.txt"))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn work(
     arguments: &[OsString],
     mut event: impl FnMut(Value) -> Result<(), String>,
 ) -> Result<u8, String> {
+    if let Some(text) = help(arguments.get(1..).unwrap_or_default()) {
+        let mut stdout = io::stdout().lock();
+        stdout
+            .write_all(text.as_bytes())
+            .and_then(|()| stdout.flush())
+            .map_err(|error| format!("write stdout: {error}"))?;
+        return Ok(0);
+    }
     if arguments.get(1).is_some_and(|arg| arg == "run-budget") {
         return match chrono_ci::run_budget(&arguments[2..]) {
             Ok(code) => Ok(code),

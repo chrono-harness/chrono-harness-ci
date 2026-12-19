@@ -1,54 +1,73 @@
-# chrono-harness-ci 使用说明
+<a id="chrono-harness-ci-使用说明"></a>
+# Work on chrono-harness-ci
 
-组件的用途、开发仓库和示例见 [Chrono Harness 用户与开发者入口](https://github.com/chrono-harness/chrono-harness-main)。
+[中文](USAGE.zh-CN.md) · [Product guide](../README.md) · [Project directory](https://github.com/chrono-harness/chrono-harness-main)
 
-生成宿主 CI 工作流并计算执行范围。
+## Set up a checkout
 
-开发分支为 `dev`。日常 PR 合入开发分支，正式版从 `main` 发布。
+Use `dev` for development and pull requests. Stable releases come from `main`. With mise installed, run these commands at the repository root.
 
-首次检出运行 `mise trust` 和 `mise run harness-setup`。本仓默认安装策略为 `pinned`。固定配方读取 [.config/mise/conf.d/chrono-harness.toml](../.config/mise/conf.d/chrono-harness.toml)。模板答案 `tool_versions` 可以为每个工具选择 stable、preview 或精确标签。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 会为已选组织工具安装各自最新测试版，也可以把 `preview` 换成 `stable` 或精确的 `v` 标签。再次运行普通安装即可恢复本仓选择。本仓 CI 由 `.chrono-harness/ci/install.sh` 安装登记的检查工具。各分支、标签和 detached HEAD 使用相同规则。
+```sh
+mise trust
+mise run harness-setup
+```
 
-开始任务时运行 `mise run harness-setup` 刷新根指南，成功后重新阅读本仓的 `AGENTS.md` 或 `CLAUDE.md`。完整规则和本仓开发步骤见根 [CLAUDE.md](../CLAUDE.md)。
+Setup installs the [pinned versions and platform checksums](../.config/mise/conf.d/chrono-harness.toml) and refreshes [CLAUDE.md](../CLAUDE.md), also available at [AGENTS.md](../AGENTS.md). Reread the guide after setup. If synchronization fails, the previous rules remain available. Restore access to the upstream source and run setup again.
 
-用 `mise exec -- chrono-pr pr-reminders` 查看本地提醒，再运行 `mise exec -- chrono-pr pr-status --pr NUMBER --head-sha SHA` 查询 GitHub。
+[Template answers](template-answers.yml) select the pinned policy. The `tool_versions` map accepts `stable`, `preview` or an exact release tag per tool. For a temporary switch, run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`. This selects the latest preview of each selected organization tool. Substitute `stable` or an exact `v` tag when appropriate. Repeat ordinary setup to restore the repository selection. [The CI installer](ci/install.sh) installs the registered check tools. Version selection applies equally to branches, tags and detached HEAD.
 
-启用完整工作树来源和独立检查配置的宿主，按已登记的 `collection.push_baselines[].ref_prefix` 对开发分支推送运行既有独立检查。它读取该规则的基线并运行选中的业务检查。普通 PR 和 dev/main 合并使用各单元和汇总的原始来源回执。独立作业使用登记给汇总作业的组件安装 Action。
+<a id="本仓验证"></a>
+## Check a change
 
-## 本仓验证
+The [product](../crates/ci) and [native tests](../crates/ci-tests) build independently. Run `mise exec -- ./check.sh` at the repository root. The Git changes determine which proofs and native consumers to check for download admission, inventories and workflow generation. The aggregate reads the original unit outputs for the pinned candidate. On failure, inspect the original receipts and [recovery instructions](../README.md) before retrying.
 
-产品位于 [`crates/ci`](../crates/ci)。原生测试位于 [`crates/ci-tests`](../crates/ci-tests)。在仓库根目录运行 `mise exec -- ./check.sh` 按 Git 变更检查下载准入、库存和工作流生成的证明与原生消费者。汇总读取固定候选的单元原件。
+Use `mise exec -- chrono-pr pr-reminders` to find outstanding work. Query GitHub with `mise exec -- chrono-pr pr-status --pr NUMBER --head-sha SHA` using the PR number and full head commit. Use the [default PR template](../.github/PULL_REQUEST_TEMPLATE.md) or [Chinese template](../.github/PULL_REQUEST_TEMPLATE.zh-CN.md). Submit against `dev` and verify the required `check` on the PR and on landing.
 
-检查配置按操作系统和架构选择，并记录实际运行的工具。CI 的 Git 修订解析需要 Git 2.30 起提供的 `rev-parse --end-of-options`。检查入口支持 macOS 自带的 Bash 3。Rust 与 Verus 的配方继续选择能一起构建和验证的工具链，并校验发行下载。组织的依赖准入决定见 [chrono-harness-main#278](https://github.com/chrono-harness/chrono-harness-main/pull/278)。
+Checks select platform-specific configuration and record the tools used. Git revision parsing needs Git 2.30 or later for `rev-parse --end-of-options`. The entry supports Bash 3 on macOS. Rust and Verus recipes select compatible versions and validate release downloads. See [dependency admission](https://github.com/chrono-harness/chrono-harness-main/pull/278).
 
-## 单元工作流的 Actions 依赖
+For hosts using full worktree provenance and a standalone profile, a development push matching a registered `collection.push_baselines[].ref_prefix` runs the existing standalone check against the rule’s baseline. The job runs the selected business checks with the aggregate’s component installation Action. Ordinary PRs and dev/main merges retain unit and aggregate provenance receipts.
 
-宿主可以在 `.chrono-harness/ci/units.json` 顶层指定 `"actions_lock": ".github/workflows/actions.lock"`，并删除 `collection.checkout_action` 和 `collection.upload_artifact_action`。使用 GitHub 的 `gh actions-lock` 生成锁文件，将该文件与工作流一起提交。生成器读取该工作流在 v0.0.3 锁中的 GitHub.com checkout 和 upload-artifact 引用，并核对仓库身份及提交摘要。CI 检测器从事件固定提交读取同一个路径。直接指定这两个 Action 的完整提交 SHA 仍是可选配置。
+<a id="单元工作流的-actions-依赖"></a>
+## Pin Actions for unit workflows
 
-在 `job_gating.component_actions` 按作业 ID 登记检出内的复合 Action 目录，例如 `{"detect":".chrono-harness/ci/fixed-components"}`。生成的工作流在检出完成后调用该 Action，再执行已登记的 bootstrap。检测器的 `sparse_checkout` 必须包含这个目录。仓库在自己的 Dependabot 中把该目录加入 `github-actions` 的 `directories`。组件的上游安装 Action 用完整 Git SHA 固定，升级提交只需更新复合 Action 中的引用。
+Set `"actions_lock": ".github/workflows/actions.lock"` at the top level of `.chrono-harness/ci/units.json` and remove `collection.checkout_action` and `collection.upload_artifact_action`. Generate the lock with GitHub’s `gh actions-lock`. Commit the lock and workflow together. The generator reads this workflow’s GitHub.com checkout and upload-artifact entries from the v0.0.3 lock and verifies repository identity and commit digest. Detection reads the same path at the event commit. You may also pin both Actions directly by full commit SHA.
 
-启用了 GitHub 工作流依赖锁的宿主可以使用显式 `$/`，例如 `{"detect":"$/.chrono-harness/ci/fixed-components"}`。生成器输出同仓 Action 引用，`gh actions-lock` 会读取复合 Action 并登记其内部的远端依赖。修改组件引用后，用宿主的锁更新入口更新锁文件，然后运行同一个工作流生成和验证命令。
+Under `job_gating.component_actions`, map each job ID to a local composite Action directory, for example `{"detect":".chrono-harness/ci/fixed-components"}`. The generated workflow runs it between checkout and the registered bootstrap. Include it in detector `sparse_checkout` and in Dependabot’s github-actions `directories`. Pin upstream installers by full SHA. Update references in the composite Action when upgrading.
 
-本仓的检测器、原生验证单元和汇总共用 [.chrono-harness/ci/fixed-components/action.yml](ci/fixed-components/action.yml) 和 [安装脚本](ci/install.sh)。复合 Action 按提交固定可用的组件安装器，脚本从本仓的 mise 配方安装其余检查工具。两种安装均校验平台发行摘要。
+Hosts with workflow locks may use `{"detect":"$/.chrono-harness/ci/fixed-components"}`. This generates a same-repository Action reference. `gh actions-lock` reads the composite and records its remote dependencies. Refresh the lock using the host’s registered entry after changing a reference. Regenerate and verify the workflow.
 
-在本地工作树通过 `mise exec -- ./check.sh` 后，推送分支并在 PR 正文写明改动与验证结果。本仓在 [CI 登记](ci/units.json) 的 `full_contexts.worktree_origin.source` 中选择了 `github-branch-publication`。托管作业从 GitHub 分支活动核对来源与首次发布的提交，PR 正文只用于说明改动。
+This repository shares the [composite Action](ci/fixed-components/action.yml) and [installer](ci/install.sh) across detection, native verification and aggregation. The Action pins available component installers. The script uses the mise recipe for the remaining tools. Both verify platform release digests.
 
+After local checks, push the branch and describe changes and verification in the PR. [Unit configuration](ci/units.json) selects `github-branch-publication` for `full_contexts.worktree_origin.source`. Hosted jobs use GitHub branch activity to verify provenance and first publication. PR prose explains the change.
 
-## GitHub Actions 已选作业的检出
+<a id="github-actions-已选作业的检出"></a>
+## Isolate a GitHub Actions checkout
 
-在独占的一次性检出中执行 `chrono-ci isolate-selected-job EVENT CANDIDATE EVENT_REVISION`。参数依次为事件名、GitHub 的检出提交和事件修订。PR 传入触发它的 head，push 传入 before，其他事件传空字符串。命令核对 HEAD 和 PR 合并提交的两个父提交，移除所有 remote 及遗留的远端跟踪引用，然后向标准输出写入 GitHub 步骤输出 `hit` 和 `base`。PR 与第一父提交之间有文件变化时 `hit=true`，`base` 是第一父提交。push 和其他事件返回 `hit=true` 和空 `base`。事件身份、Git 或清理失败时退出 2，标准输出为空。
+**Use a disposable checkout with exclusive access.** Isolation removes remotes and remaining remote-tracking refs. For each command below, supply `EVENT CANDIDATE EVENT_REVISION` in that order. Use the event name, GitHub checkout commit and PR head or push before. For other events, pass an empty revision.
 
-发布验证可用 `chrono-ci isolate-optional-job EVENT CANDIDATE EVENT_REVISION PATTERNS`。PATTERNS 每行一个全路径模式，空行和以 # 开头的注释会被忽略，! 开头的模式排除匹配路径。可比较的 push 使用 before，并按需要从 origin 获取该固定提交。新分支和无法取得 before 的 push 返回 `hit=true` 和空 base。PR 使用已核对的第一父提交。可比较的范围内至少一条变化路径被包含且未被排除时返回 `hit=true`。常用模式由 Chrono 的路径选择器处理，扩展模式用运行器 Bash 的模式匹配规则。
+- `chrono-ci isolate-selected-job` verifies HEAD and both parents of a PR merge commit. It prints step outputs `hit` and `base`. A PR differing from the first parent returns true with that parent as base. Pushes and other events return true with an empty base. Event, Git or cleanup errors exit 2 with empty stdout.
+- `chrono-ci isolate-optional-job` takes an additional `PATTERNS` argument, one full-path pattern per line. Blank lines and # comments are ignored. A leading ! excludes matches. Comparable pushes use before, fetching the fixed commit from origin as needed. New branches or unavailable before values yield true and an empty base. PRs use the verified first parent. In comparable ranges at least one included, unexcluded change yields true. Chrono matches common patterns. Runner Bash handles extended patterns.
+- `chrono-ci isolate-required-job` takes an additional `CHANGED_PATHS` filename for detection. Use push before or the verified first PR parent. For a new branch, check the creation event and commit list against GITHUB_EVENT_PATH, GITHUB_REF, GITHUB_SERVER_URL and GITHUB_REPOSITORY. Choose the baseline from the comparison link. For multiple commits, authenticated gh checks fixed endpoints page by page. Duplicates, reaching the push payload limit, comparison conflicts or an unavailable baseline exit 2.
+- `chrono-ci isolate-detected-job` takes two more arguments, `EXPECTED_BASE CHANGED_PATHS`. Require the first PR parent or ordinary push before to match the expected baseline. New branches use the detector’s verified baseline. Write NUL-separated UTF-8 paths in Git order, keeping both rename endpoints and first occurrences. An empty diff creates an empty file with `hit=false`. A retry clears the previous list first. Baseline mismatch or unavailability exits 2.
 
-后续作业通过 `chrono-ci isolate-detected-job EVENT CANDIDATE EVENT_REVISION EXPECTED_BASE CHANGED_PATHS` 复验检测基准。PR 的第一父提交、普通 push 的 before 必须与 EXPECTED_BASE 相同。新分支 push 使用检测器已验证的 EXPECTED_BASE。命令在给定文件中写出 Git 顺序的 NUL 分隔 UTF-8 路径，保留改名两端及首次出现的位置。空 diff 产生空文件和 `hit=false`。重试先清除旧清单，基准不符或无法取得时退出 2。
+## Inspect the local worktree
 
-本地验证通过 `chrono-ci worktree-paths BASE OUTPUT` 将比较提交与当前工作树的差异写为 NUL 分隔的 UTF-8 路径。清单保留重命名两端、索引外的普通文件以及文件模式和符号链接变化。Git 或文件读取失败时返回 2。
+`chrono-ci worktree-paths BASE OUTPUT` writes changes since BASE as NUL-delimited UTF-8 paths. It keeps both rename endpoints, ordinary untracked files, mode changes and link changes. Git and read failures exit 2.
 
-`chrono-ci worktree-tree sha1|sha256` 读取索引中存在的路径和未忽略的未跟踪文件，按磁盘内容、符号链接目标和可执行位计算候选树 ID。普通文件任一执行位置位时记录 100755，例如权限 0654；文件内容保留原始字节。路径与符号链接目标须为 UTF-8，缺失路径从树中略去，gitlink 目录会被拒绝。所选格式同时用于 blob 和 tree；计算仅在内存中进行，Git 或文件读取失败时返回 2。
+`chrono-ci worktree-tree sha1|sha256` computes a candidate tree ID in memory from indexed paths and unignored untracked files. Hash disk bytes, symlink targets and executable bits with the selected format for both blobs and trees. Any execute bit, including mode 0654, gives 100755. Paths and link targets must be UTF-8. Omit missing paths and reject gitlink directories. Git and read failures exit 2.
 
-`chrono-ci worktree-inventory` 无需参数，从当前目录所属的 Git 工作树根读取阶段零索引和普通未忽略的未跟踪文件。标准输出是一个按路径 UTF-16 码元序排序的 JSON 数组。每项包含 `path`、`index_mode`、`kind`、`effective_mode` 和 `link_target`。模式为 Git 八进制字符串。未跟踪项的 `index_mode` 为 null。索引中仍有记录的删除项为 `absent`，磁盘模式及目标均为 null。普通文件为 `regular`，有效模式为 `100644`，任一执行位置位时为 `100755`，链接目标为 null。符号链接为 `symlink`，有效模式为 `120000`，保留原始 UTF-8 目标，含末尾换行。空清单输出 `[]` 并退出 0。读取失败、非 UTF-8、未合并索引、不支持的条目或符号链接祖先导致退出 2，标准输出为空。
+`chrono-ci worktree-inventory` reads the stage-zero index and ordinary unignored, untracked files at the current Git worktree root. It prints a JSON array sorted by UTF-16 path code units. Each item has `path`, Git octal `index_mode` (null for untracked), `kind`, `effective_mode` and `link_target`.
 
-检测作业使用 `chrono-ci isolate-required-job EVENT CANDIDATE EVENT_REVISION CHANGED_PATHS` 生成比较基准和路径清单。普通 push 使用 before，PR 使用已核验的第一父提交。新分支 push 读取运行器提供的 GITHUB_EVENT_PATH、GITHUB_REF、GITHUB_SERVER_URL 和 GITHUB_REPOSITORY，核对创建事件与提交清单，并按比较链接选择基准。多提交比较使用已认证的 gh 逐页核对固定端点。清单有重复、达到推送载荷上限、与比较结果不符或基准无法取得时退出 2。
+| Kind | Effective mode | Link target |
+| --- | --- | --- |
+| absent (indexed deletion) | null | null |
+| regular | 100644 or 100755 with any execute bit | null |
+| symlink | 120000 | original UTF-8 target including trailing newlines |
 
-`chrono-ci check-selected-jobs` 从 `CHRONO_CI_NEEDS` 读取 GitHub 的作业结果，从 `CHRONO_UNIT_SELECTION` 读取单元名到布尔值的选择表。宿主在 `CHRONO_JOB_POLICY` 指定检测作业、身份输出和前置作业。例如 `{"detector":"detect","identity_output":"unit","prerequisites":{"prepare":{"unit":"build","outputs":{"ready":"true"}}},"excluded":["comparison"]}` 要求 build 命中时 prepare 成功并输出指定字符串，build 成功并在 unit 输出中写入自身名称。build 未命中时两者均须跳过。宿主另行验证显式排除的作业。命令成功返回 0，调度或身份不符返回 1，格式错误返回 2。
+An empty inventory prints `[]` and exits 0. Read errors, invalid UTF-8, unmerged entries, unsupported types or symlink ancestors exit 2 with empty stdout.
 
-依赖落地工作流可以在固定候选的宿主根目录运行 `chrono-ci landed-report BASE CANDIDATE --runner .chrono-harness/bin/chrono-harness --upload-prefix host`。BASE 和 CANDIDATE 是刚执行检查的提交，host 是上传作业中宿主检出的相对目录。命令通过固定的 runner 读取本地报告或保留引用，核对提交与判官结果，再向 GITHUB_OUTPUT 追加多行输出 paths。配置的全量本地判定可以是 pass 或 warn。成功退出 0。报告读取或判定失败时退出 1。只要 GITHUB_OUTPUT 可写，命令就追加已经定位的证据路径，供失败作业保全原件。
+## Check results and keep evidence
+
+`chrono-ci check-selected-jobs` reads GitHub jobs from `CHRONO_CI_NEEDS` and unit booleans from `CHRONO_UNIT_SELECTION`. Set `CHRONO_JOB_POLICY` to name the detector, identity output and prerequisites. With `{"detector":"detect","identity_output":"unit","prerequisites":{"prepare":{"unit":"build","outputs":{"ready":"true"}}},"excluded":["comparison"]}`, a selected build requires prepare to succeed with ready set to the string true and build to succeed with its own name in unit. Otherwise both must skip. The host checks excluded jobs separately. Exit 0 indicates agreement, 1 a scheduling or identity mismatch and 2 malformed input.
+
+In a dependency landing workflow, run `chrono-ci landed-report BASE CANDIDATE --runner .chrono-harness/bin/chrono-harness --upload-prefix host` from the pinned host root. Use the revisions just checked and the upload job’s relative checkout directory. The pinned runner reads a local report or retained reference and checks commits and verdicts. Configured full local verdicts may be pass or warn. Success exits 0. Read or verdict failures exit 1. When GITHUB_OUTPUT is writable the command appends multiline `paths` for located evidence even on failure, so the job can preserve originals.
