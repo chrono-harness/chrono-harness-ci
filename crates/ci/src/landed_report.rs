@@ -11,6 +11,32 @@ use super::cache_action::path_part;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+fn runner_location(standalone:bool,profile:bool) -> (location:(usize,usize))
+    ensures location.0 == (if profile { 33int } else { 38int }) + if standalone { 0int } else { 6int },
+        location.1 == if standalone { 2int } else { 0int },
+{
+    (if profile { if standalone { 33 } else { 39 } } else if standalone { 38 } else { 44 },
+        if standalone { 2 } else { 0 })
+}
+
+fn runner_marker<'a>(minor:u32,profile:bool,rejected:bool,call:&'a str) -> (marked:&'a str)
+    ensures marked@ == if minor >= 14 && profile && rejected { ""@ } else { call@ },
+{
+    if minor >= 14 && profile && rejected { "" } else { call }
+}
+
+fn config_marker<'a>(json:bool,calls:bool,reader:&'a str,loads:&'a str) -> (mark:&'a str)
+    ensures mark@ == if !json { reader@ } else if calls { ""@ } else { loads@ },
+{
+    if json && calls { "" } else if json { loads } else { reader }
+}
+
+fn modern_diagnostic(minor:u32) -> (flags:(bool,bool,bool))
+    ensures flags.0 == (minor >= 11), flags.1 == (minor >= 12), flags.2 == (minor >= 13),
+{
+    (minor >= 11,minor >= 12,minor >= 13)
+}
+
 pub fn valid_member(link:bool,inside:bool,file:bool) -> (ok:bool)
     ensures ok == (link && inside && file),
 {
@@ -3704,6 +3730,7 @@ mod native {
             );
         }
 
+        // verus-boundary 4fb5dd3877ec69a994567a4d745a37cb06a127321f49e403bef7bbd9b1450ce9 Formats traceback locations with frame_offset and traceback_marker_prefix.
         fn frame(
             &self,
             out: &mut String,
@@ -3731,6 +3758,7 @@ mod native {
             self.mark_line(out, source, start, expression, prefix);
         }
 
+        // verus-boundary b960a195d5301f0a03817564aab050f46ca32a5002eb10f68050cd66767224b0 Appends styled source and caret bytes through trace_source at the supplied offsets.
         fn mark_line(
             &self,
             out: &mut String,
@@ -3755,6 +3783,7 @@ mod native {
             );
         }
 
+        // verus-boundary b2ea740361f4abe9daca5b4fe1d9e1fce0c31d46618feb3744177cd9b5a5f5fe Formats the module entry frame at the interpreter-specific script location.
         fn script_start(&self, out: &mut String) {
             let statement = "landed_report(*sys.argv[1:], paths=paths)";
             self.frame(
@@ -3767,6 +3796,7 @@ mod native {
             );
         }
 
+        // verus-boundary 3c8108b0dfe3f65e676b57e9f9e94b0813b0f4a917e3c60ed2396a79530fbd98 Reads installed standard library source locations for the traceback renderer.
         fn std_frame(
             &self,
             out: &mut String,
@@ -3819,6 +3849,7 @@ mod native {
             None
         }
 
+        // verus-boundary e526bc4251df4218e2b46125b7b818956d3f08a24f79ae40d15d5058f2736df2 Renders range lookup errors using RangeField keys and the source-specific statement.
         fn range_lookup_frames(
             &self,
             out: &mut String,
@@ -3920,6 +3951,7 @@ mod native {
             Some(())
         }
 
+        // verus-boundary fa19f7d54b6570f2d7405d2af395335c3a798ec9d030927f48c22e1fbea37495 Formats runner IO errors with runner_location and runner_marker.
         fn runner_frames(
             &self,
             out: &mut String,
@@ -3928,27 +3960,25 @@ mod native {
         ) -> Option<()> {
             use std::fmt::Write;
             let standalone = self.main_line == 95;
-            let (line, source, call) = if profile {
+            let (line, shift) = runner_location(standalone, profile);
+            let (source, call) = if profile {
                 (
-                    if standalone { 33 } else { 39 },
                     "profile = read({\"operation\": \"scoped-check-profile\", \"path\": profile_path})",
                     "read({\"operation\": \"scoped-check-profile\", \"path\": profile_path})",
                 )
             } else {
                 (
-                    if standalone { 38 } else { 44 },
                     "check = json.loads(read({\"operation\": \"read-bounded-text\", \"path\": str(slot), \"limit\": limit}))",
                     "read({\"operation\": \"read-bounded-text\", \"path\": str(slot), \"limit\": limit})",
                 )
             };
-            let marked = if self.minor >= 14 && profile && matches!(issue, RunnerFailure::Rejected)
-            {
-                ""
-            } else {
-                call
-            };
+            let marked = runner_marker(
+                self.minor,
+                profile,
+                matches!(issue, RunnerFailure::Rejected),
+                call,
+            );
             self.frame(out, self.script, line, "landed_report", source, marked);
-            let shift = if standalone { 2 } else { 0 };
             match issue {
                 RunnerFailure::Exit => {
                     let long = matches!(self.markers, Markers::Calls);
@@ -4003,6 +4033,7 @@ mod native {
             }
         }
 
+        // verus-boundary 1f9d66454c2d98b0944c35676f9911b9a45fb8fdb73d1fa8b544fd405942e69e Formats retained original errors using artifact_lines and installed pathlib source.
         fn retained_frames(
             &self,
             out: &mut String,
@@ -4179,6 +4210,7 @@ mod native {
             None
         }
 
+        // verus-boundary 32f52e09032fb2960406306cf5638e147900540820338725e92f373327c4d01e Maps JSON and Unicode diagnostics to locations in the installed interpreter sources.
         fn json_frames(&self, out: &mut String, diagnostic: &str) -> Option<()> {
             if diagnostic.starts_with("UnicodeDecodeError: ") {
                 let decode = "s.decode(detect_encoding(s), 'surrogatepass')";
@@ -4239,6 +4271,7 @@ mod native {
             self.std_frame(out, "json/decoder.py", "raw_decode", line, mark, false)
         }
 
+        // verus-boundary bcf6645941db4e7aad36711b6eb1c72f9d87b4c69e263071524dd58c5262cd06 Renders the reported error site with modern_diagnostic, trace markers and chained_diagnostic.
         fn failure(&self, error: &ReportError, arity: bool) -> String {
             use ReportSite::*;
             if let During(cause, publication) = &error.site {
@@ -4247,18 +4280,17 @@ mod native {
                     &self.failure(publication, false),
                 );
             }
+            let (names, paths, commas) = modern_diagnostic(self.minor);
             let path_diagnostic;
             let diagnostic = match &error.site {
-                ProfilePath(name) if self.minor >= 12 => {
+                ProfilePath(name) if paths => {
                     path_diagnostic = format!(
                         "TypeError: argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{name}'"
                     );
                     &path_diagnostic
                 }
-                ConfigJson(_, Some(modern)) if self.minor >= 13 => modern,
-                _ if self.minor >= 11
-                    && error.python == "TypeError: string indices must be integers" =>
-                {
+                ConfigJson(_, Some(modern)) if commas => modern,
+                _ if names && error.python == "TypeError: string indices must be integers" => {
                     "TypeError: string indices must be integers, not 'str'"
                 }
                 _ => &error.python,
@@ -4412,6 +4444,7 @@ mod native {
             out
         }
 
+        // verus-boundary eacf611ffc9491e9666a2c8a76e27d096cac35e7696cdf835c824b597b53f6f4 Reads installed pathlib source for the profile conversion error frame.
         fn invalid_profile_frames(&self, out: &mut String) -> Option<()> {
             use std::fmt::Write;
             let line = self.config_line + 5;
@@ -4474,6 +4507,7 @@ mod native {
             Some(())
         }
 
+        // verus-boundary 947ab1fef6c17326c930d71a713991fe1c1a0cae98cdcefa10772e6fa50d837a Locates native configuration-reader source lines and applies config_marker.
         fn config_frames(
             &self,
             out: &mut String,
@@ -4496,13 +4530,7 @@ mod native {
                     "json.loads(Path(profile_path).read_bytes())",
                 )
             };
-            let mark = if json && matches!(self.markers, Markers::Calls) {
-                ""
-            } else if json {
-                loads
-            } else {
-                reader
-            };
+            let mark = config_marker(json, matches!(self.markers, Markers::Calls), reader, loads);
             self.frame(out, self.script, line, "landed_report", statement, mark);
             if json {
                 return self.json_frames(out, diagnostic);
