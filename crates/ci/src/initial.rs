@@ -1,6 +1,6 @@
 //! The optional initial inventory embedded in an offline workflow projection.
 #[cfg(not(verus_keep_ghost))]
-use crate::{codec::is_digest, files::relative_path};
+use crate::files::relative_path;
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
 #[cfg(not(verus_keep_ghost))]
@@ -22,8 +22,6 @@ pub struct Profile {
 pub struct Binding {
     pub id: String,
     pub executable: String,
-    pub version: String,
-    pub sha256: Option<String>,
     pub argv: Vec<String>,
     pub selector: String,
     pub after: Vec<String>,
@@ -49,8 +47,6 @@ impl Profile {
                 let b = &self.judges[i];
                 relative_path(&b.executable)?;
                 judge_input(
-                    !b.version.is_empty(),
-                    b.sha256.as_deref().is_some_and(is_digest),
                     !b.id.is_empty(),
                     pending.insert(&b.id, &b.after).is_none(),
                     &b.selector,
@@ -86,16 +82,13 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 verus! {
-pub fn judge_input(version:bool,digest:bool,id:bool,unique:bool,selector:&str,inventory:bool,distinct:bool)
+pub fn judge_input(id:bool,unique:bool,selector:&str,inventory:bool,distinct:bool)
     -> (result:Result<(),&'static str>)
-    ensures (result is Ok) == (version && digest && id && unique && selector@ == "every-initial"@ && inventory && distinct),
-        result is Err ==> result->Err_0@ == if !version || !digest {
-            "initial judge requires an explicit version and executable digest"@
-        } else if !id || !unique { "duplicate/empty judge ID"@ }
+    ensures (result is Ok) == (id && unique && selector@ == "every-initial"@ && inventory && distinct),
+        result is Err ==> result->Err_0@ == if !id || !unique { "duplicate/empty judge ID"@ }
         else if selector@ != "every-initial"@ || !inventory { "unsupported judge transport selection/mode"@ }
         else { "duplicate predecessor"@ },
 {
-    if !version || !digest { return Err("initial judge requires an explicit version and executable digest"); }
     if !id || !unique { return Err("duplicate/empty judge ID"); }
     if selector != "every-initial" || !inventory { return Err("unsupported judge transport selection/mode"); }
     if !distinct { return Err("duplicate predecessor"); }
@@ -103,9 +96,9 @@ pub fn judge_input(version:bool,digest:bool,id:bool,unique:bool,selector:&str,in
 }
 
 pub fn inventory_header(schema: &str, host_path: bool, timeout: u64, limit: usize) -> (valid: bool)
-    ensures valid == (schema@ == "chrono-initial-check/v1"@ && host_path && timeout > 0 && 1 <= limit <= 67108864),
+    ensures valid == (schema@ == "chrono-initial-check/v2"@ && host_path && timeout > 0 && 1 <= limit <= 67108864),
 {
-    str::eq(schema,"chrono-initial-check/v1") && host_path && timeout > 0
+    str::eq(schema,"chrono-initial-check/v2") && host_path && timeout > 0
         && limit > 0 && limit <= 67108864
 }
 }

@@ -974,9 +974,9 @@ pub fn automatic_context(
     Ok(ctx)
 }
 
-/// Read a cross-platform unit's judge pins from the same fixed candidate as its native run.
+/// Read a cross-platform unit's judge observations against the same fixed candidate as its native run.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3e914ff4f9c8f630f777a26fd8f23e0e538de433c91c0cd19f3a7b9bc45487aa Reads candidate blobs and projects platform selection and registry pins into unit_policy and all_pins.
+// verus-boundary 3e914ff4f9c8f630f777a26fd8f23e0e538de433c91c0cd19f3a7b9bc45487aa Reads candidate blobs and projects platform selection and registry declarations into unit_policy and all_pins.
 pub fn verify_unit_judges(
     config_path: &str,
     selector_path: &str,
@@ -993,21 +993,11 @@ pub fn verify_unit_judges(
         .ok_or("unit selection lacks platform")?;
     let platform_row = &selector["platforms"][platform];
     let binding = &facts["binding"];
-    let expected_git = binding["sha256"]
+    binding["sha256"]
         .as_str()
         .filter(|v| crate::codec::is_digest(v))
         .ok_or("unit Git executable digest missing")?;
-    let selected = unit_policy(
-        selector["schema"].as_str(),
-        platform_row == config_path,
-        binding["program"] == platform_row["program"],
-        platform_row["configurations"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|row| row["path"] == config_path && row["sha256"] == expected_git)
-            .count(),
-    );
+    let selected = unit_policy(selector["schema"].as_str(), platform_row == config_path);
     if !selected
         || selection["schema"] != "chrono-git-config-selection/v1"
         || selection["path"] != selector_path
@@ -1028,12 +1018,28 @@ pub fn verify_unit_judges(
         .ok_or("unit judges registry")?;
     relative_path(judges_path)?;
     let registry: Value = decode(&read(judges_path)?)?;
-    let pins = judge_pins(&registry["judges"])?;
-    let observed = &unit_context["executables"];
-    if observed["judges"] != pins || observed["judge_sha256"] != crate::codec::digest(&pins)? {
-        return Err("native unit judge pins differ from its fixed platform registry".into());
+    if registry["schema_version"] != 2 {
+        return Err("unit judges registry must use schema_version 2".into());
     }
-    judge_pins(collection)?;
+    let observed = &unit_context["executables"];
+    let bindings = &registry["judges"];
+    let pins = &observed["judges"];
+    let declared = judge_ids(bindings, false)?;
+    let git = config["facts_git"]["tool"]
+        .as_str()
+        .ok_or("missing Git tool")?;
+    if config["schema_version"] != 5
+        || !config["tools"].as_array().is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|row| row["id"] == git && row["program"] == binding["program"])
+        })
+        || judge_ids(pins, true)? != declared
+        || observed["judge_sha256"] != crate::codec::digest(pins)?
+    {
+        return Err("unit observations differ from the fixed platform configuration".into());
+    }
+    judge_ids(collection, true)?;
     Ok(())
 }
 
@@ -1051,7 +1057,7 @@ pub fn verify_native_pair(
     let platform = native_facts["selection"]["platform"]
         .as_str()
         .ok_or("native platform missing")?;
-    let git = native_facts["binding"]["sha256"]
+    native_facts["binding"]["sha256"]
         .as_str()
         .filter(|sha| crate::codec::is_digest(sha))
         .ok_or("native Git identity missing")?;
@@ -1065,7 +1071,7 @@ pub fn verify_native_pair(
         let config: Value = decode(&blob(oid, entry)?)?;
         let policy = if matches!(
             config["schema"].as_str(),
-            Some("chrono-git-configs/v1" | "chrono-git-configs/v2")
+            Some("chrono-git-configs/v1" | "chrono-git-configs/v2" | "chrono-git-configs/v3")
         ) {
             let selected = snapshot["effective_config_path"]
                 .as_str()
@@ -1079,18 +1085,10 @@ pub fn verify_native_pair(
                 let rows = platform_row["configurations"]
                     .as_array()
                     .ok_or("native platform policies missing")?;
-                let registered = rows
-                    .iter()
-                    .filter(|row| row["sha256"] == git)
-                    .collect::<Vec<_>>();
                 role_policy(
                     role == "base",
-                    registered.len(),
-                    registered
-                        .first()
-                        .is_some_and(|row| row["path"] == selected),
                     selected == native_facts["config_path"],
-                    rows.iter().any(|row| row["path"] == selected),
+                    rows.iter().filter(|row| row["path"] == selected).count(),
                 )
             };
             if snapshot["selection"] != selection
@@ -1110,7 +1108,9 @@ pub fn verify_native_pair(
         } else {
             return Err(format!("unregistered native {role} input policy"));
         };
-        if snapshot["config_digest"] != crate::codec::digest(&policy)? {
+        if (role == "candidate" && policy["schema_version"] != 5)
+            || snapshot["config_digest"] != crate::codec::digest(&policy)?
+        {
             return Err(format!(
                 "native {role} input digest differs from its registered policy"
             ));
@@ -1121,7 +1121,7 @@ pub fn verify_native_pair(
 
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 307fbd6bb5c32d19018484813230a11f20e67928e4260233d84f0c74a6cbba54 Decodes the registry into all_pins observations and serializes validated binding digests.
-fn judge_pins(raw: &Value) -> Result<Value, String> {
+fn judge_ids(raw: &Value, observed: bool) -> Result<Vec<&str>, String> {
     let bindings = raw
         .as_array()
         .ok_or("full judge bindings must be an array")?;
@@ -1146,15 +1146,22 @@ fn judge_pins(raw: &Value) -> Result<Value, String> {
     ) {
         return Err("full provider requires all seven judge bindings".into());
     }
-    let mut pins = Vec::with_capacity(bindings.len());
     for binding in bindings {
-        let sha = binding["sha256"]
-            .as_str()
-            .filter(|v| crate::codec::is_digest(v))
-            .ok_or("full judge digest")?;
-        pins.push(json!({"id":binding["id"],"sha256":sha}));
+        if observed {
+            if !binding["sha256"]
+                .as_str()
+                .is_some_and(crate::codec::is_digest)
+            {
+                return Err("full judge observation lacks digest".into());
+            }
+        } else if binding.get("version").is_some() || binding.get("sha256").is_some() {
+            return Err("v2 judge binding retains removed version or sha256".into());
+        }
     }
-    Ok(Value::Array(pins))
+    Ok(bindings
+        .iter()
+        .map(|binding| binding["id"].as_str().unwrap())
+        .collect())
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1166,13 +1173,20 @@ pub(crate) fn executable_pins(root: &Path, config: &str, runner: &str) -> Result
         .ok_or("full judges registry")?;
     let registry: Value =
         decode(&fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?)?;
+    if cfg["schema_version"] != 5 || registry["schema_version"] != 2 {
+        return Err("migrate current config to v5 and judges registry to v2".into());
+    }
     let raw = registry.get("judges").ok_or("full judges")?;
     let program = crate::units::installed_runner_path(root, runner)?;
     let mut session = crate::runtime_session::Session::open(root, &program, "judge-evidence-v1")?;
     session.call::<()>(json!({"operation":"validate-schedule","bindings":raw}))?;
-    let pins = judge_pins(raw)?;
+    judge_ids(raw, false)?;
+    let mut pins = Vec::new();
     for binding in raw.as_array().unwrap() {
-        session.call::<String>(json!({"operation":"bound-judge-path","binding":binding}))?;
+        let path =
+            session.call::<String>(json!({"operation":"bound-judge-path","binding":binding}))?;
+        let (sha, _) = crate::files::file_identity(&root.join(path))?;
+        pins.push(json!({"id":binding["id"],"sha256":sha}));
     }
     session.close()?;
     Ok(
@@ -1205,7 +1219,7 @@ pub fn prepare(
     let facts = crate::event_git::EventGit::open(root, &c.runner, &c.check_config, candidate, true)
         .map_err(|error| format!("E_FULL_CI_GIT: {error}"))?;
     if !facts.bound {
-        return Err("full CI requires candidate full config v3 Git binding".into());
+        return Err("full CI requires candidate full config v5 Git binding".into());
     }
     let result = (|| {
         facts.verify_config(candidate)?;
@@ -1347,18 +1361,16 @@ pub fn context_kind(version:bool,kind:Option<&str>,automatic:bool) -> (ok:bool)
     match kind { Some(k) => version && (k == "integration" || k == "delivery" || automatic && k == "push"),None => false }
 }
 
-pub fn role_policy(base:bool,count:usize,path:bool,same:bool,registered:bool) -> (ok:bool)
-    ensures ok == ((count == 1 && path) || (count == 0 && base && same && registered)),
+pub fn role_policy(base:bool,same:bool,count:usize) -> (ok:bool)
+    ensures ok == (base && same && count == 1),
 {
-    match count { 1 => path, 0 => base && same && registered, _ => false }
+    base && same && count == 1
 }
 
-pub fn unit_policy(schema:Option<&str>,direct:bool,program:bool,rows:usize) -> (ok:bool)
-    ensures ok == (schema is Some && (schema.unwrap()@ == "chrono-git-configs/v1"@ && direct
-        || schema.unwrap()@ == "chrono-git-configs/v2"@ && program && rows == 1)),
+pub fn unit_policy(schema:Option<&str>,direct:bool) -> (ok:bool)
+    ensures ok == (schema is Some && schema.unwrap()@ == "chrono-git-configs/v1"@ && direct),
 {
-    match schema { Some(s) if s == "chrono-git-configs/v1" => direct,
-        Some(s) if s == "chrono-git-configs/v2" => program && rows == 1, _ => false }
+    match schema { Some(s) => s == "chrono-git-configs/v1" && direct, None => false }
 }
 
 pub fn all_pins(count:usize,unique:usize,ids:bool) -> (ok:bool)

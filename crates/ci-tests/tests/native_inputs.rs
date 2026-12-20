@@ -716,10 +716,12 @@ mod native {
     fn selected_config() {
         let path: String = serde_json::from_reader(std::io::stdin()).unwrap();
         assert_eq!(path, ".chrono-harness/ci/check.json");
-        let mut cfg = json!({"schema_version":4,"facts_git":{"tool":"git"},"tools":[{"id":"git","program":"git"}]});
-        if !env::current_dir().unwrap().ends_with("checkout")
-            || env::var("MOCK_CASE").unwrap() == "ordinary"
-        {
+        println!("{}", configuration(false));
+    }
+
+    fn configuration(base: bool) -> Value {
+        let mut cfg = json!({"schema_version":5,"facts_git":{"tool":"git"},"tools":[{"id":"git","program":"git"}]});
+        if !base || env::var("MOCK_CASE").unwrap() == "ordinary" {
             cfg["execution_units"] = json!({"units":{"ci":{}}});
         }
         let case = env::var("MOCK_CASE").unwrap();
@@ -730,7 +732,6 @@ mod native {
                 "collection_limits":{"report_bytes":1048576}});
         }
         if case.starts_with("release-data-") {
-            let base = env::current_dir().unwrap().ends_with("checkout");
             let version = if base { "1.95.0" } else { "1.99.1" };
             let verus = digest(if base { BASE_TOOL } else { NEW_TOOL });
             let rust = digest(if base && case == "release-data-mismatch" {
@@ -750,7 +751,6 @@ mod native {
             ]});
         }
         if case.starts_with("release-direct-") {
-            let base = env::current_dir().unwrap().ends_with("checkout");
             let mut cargo = json!({"id":"cargo","location":CARGO,"presence":"present",
                 "sha256":digest(if base { BASE_TOOL } else { NEW_TOOL })});
             if base && case == "release-direct-mismatch" {
@@ -781,7 +781,7 @@ mod native {
             cfg["environment"] = json!({"inputs":[{"id":"archive-cargo","location":CARGO,"presence":"present","sha256":digest(NEW_TOOL)}]});
         }
         if case.starts_with("tool-") {
-            let baseline = env::current_dir().unwrap().ends_with("checkout");
+            let baseline = base;
             let sha = digest(if baseline && case != "tool-unchanged" {
                 BASE_TOOL
             } else {
@@ -796,7 +796,28 @@ mod native {
         if case.starts_with("archive-") {
             cfg = archived_profile();
         }
-        println!("{cfg}");
+        if base
+            && (case.starts_with("release-")
+                || (case.starts_with("tool-") && case != "tool-unchanged"))
+        {
+            cfg["schema_version"] = json!(4);
+        } else if !base || !case.starts_with("archive-") {
+            cfg["schema_version"] = json!(5);
+            if let Some(rows) = cfg
+                .pointer_mut("/environment/inputs")
+                .and_then(Value::as_array_mut)
+            {
+                for row in rows {
+                    let fields = row.as_object_mut().unwrap();
+                    fields.remove("sha256");
+                    fields.remove("length");
+                    if let Some(sysroot) = fields.get_mut("relative_to_sysroot") {
+                        sysroot.as_object_mut().unwrap().remove("toolchain");
+                    }
+                }
+            }
+        }
+        cfg
     }
 
     fn run_case(case: &str) {
@@ -1089,6 +1110,7 @@ mod native {
             "mixed",
             "workflow",
         ];
+        let bindings = json!(ids.map(|id| json!({"id":id})));
         let pins =
             |platform: &str| {
                 json!(ids.map(
@@ -1098,10 +1120,12 @@ mod native {
         let linux = pins("linux");
         let mac = pins("mac");
         let git = digest(b"linux-git");
-        let selector = json!({"schema":"chrono-git-configs/v2","platforms":{
+        let historical = json!({"schema":"chrono-git-configs/v2","platforms":{
             "linux-x86_64":{"program":"/usr/bin/git","configurations":[{"sha256":git,"path":CONFIG}]}
         }});
-        let cfg = json!({"registries":{"judges":JUDGES}});
+        let selector =
+            json!({"schema":"chrono-git-configs/v1","platforms":{"linux-x86_64":CONFIG}});
+        let cfg = json!({"schema_version":5,"facts_git":{"tool":"git"},"tools":[{"id":"git","program":"/usr/bin/git"}],"registries":{"judges":JUDGES}});
         let bytes = |v: &Value| serde_json::to_vec(v).unwrap();
         let ctx = json!({"git_facts":{"selection":{"schema":"chrono-git-config-selection/v1",
             "platform":"linux-x86_64","path":ROOT,"sha256":digest(&bytes(&selector)),"config_path":CONFIG},
@@ -1111,25 +1135,30 @@ mod native {
             verify_unit_judges(config_path, ROOT, context, collection, |path| match path {
                 ROOT => Ok(bytes(&selector)),
                 CONFIG => Ok(bytes(&cfg)),
-                JUDGES => Ok(bytes(&json!({"judges":registry}))),
+                JUDGES => Ok(bytes(&json!({"schema_version":2,"judges":registry}))),
                 _ => Err(format!("unregistered candidate blob {path}")),
             })
         };
-        check(&ctx, &mac, CONFIG, &linux).unwrap();
+        check(&ctx, &mac, CONFIG, &bindings).unwrap();
         assert!(check(&ctx, &mac, ".chrono-harness/workstation.json", &linux).is_err());
         assert!(check(&ctx, &mac, CONFIG, &mac).is_err());
         for (pointer, replacement) in [
             ("/git_facts/selection/platform", json!("macos-aarch64")),
             ("/git_facts/selection/sha256", json!(git)),
-            ("/git_facts/binding/sha256", json!(digest(b"wrong git"))),
+            ("/git_facts/binding/sha256", Value::Null),
             ("/git_facts/binding/program", json!("/other/git")),
             ("/git_facts/config_sha256", json!(git)),
-            ("/executables/judges/0/sha256", mac[0]["sha256"].clone()),
+            ("/executables/judges/0/id", json!("other")),
             ("/executables/judge_sha256", json!(git)),
         ] {
             let mut bad = ctx.clone();
             *bad.pointer_mut(pointer).unwrap() = replacement;
-            assert!(check(&bad, &mac, CONFIG, &linux).is_err(), "{pointer}");
+            assert!(check(&bad, &mac, CONFIG, &bindings).is_err(), "{pointer}");
+        }
+        for key in ["version", "sha256"] {
+            let mut bad = bindings.clone();
+            bad[0][key] = Value::Null;
+            assert!(check(&ctx, &mac, CONFIG, &bad).is_err());
         }
         let old = json!({"schema_version":3});
         let expected = json!({"schema":"chrono-registry-selection/v1","path":ROOT,"platform":"linux-x86_64","config_path":CONFIG});
@@ -1163,20 +1192,21 @@ mod native {
         }
         let mut duplicate = linux.clone();
         duplicate.as_array_mut().unwrap().push(linux[0].clone());
-        assert!(check(&ctx, &duplicate, CONFIG, &linux).is_err());
-        assert!(check(&ctx, &json!([]), CONFIG, &linux).is_err());
+        assert!(check(&ctx, &duplicate, CONFIG, &bindings).is_err());
+        assert!(check(&ctx, &json!([]), CONFIG, &bindings).is_err());
         assert!(check(&ctx, &mac, CONFIG, &duplicate).is_err());
 
         let platform =
             json!({"schema":"chrono-git-configs/v1","platforms":{"linux-x86_64":CONFIG}});
         let mut observed = ctx.clone();
         observed["git_facts"]["selection"]["sha256"] = json!(digest(&bytes(&platform)));
-        observed["git_facts"]["binding"] = json!({"program":"git","sha256":digest(b"other build")});
+        observed["git_facts"]["binding"] =
+            json!({"program":"/usr/bin/git","sha256":digest(b"other build")});
         let verify = |context: &Value| {
             verify_unit_judges(CONFIG, ROOT, context, &mac, |path| match path {
                 ROOT => Ok(bytes(&platform)),
                 CONFIG => Ok(bytes(&cfg)),
-                JUDGES => Ok(bytes(&json!({"judges":linux}))),
+                JUDGES => Ok(bytes(&json!({"schema_version":2,"judges":bindings}))),
                 _ => Err(format!("unregistered candidate blob {path}")),
             })
         };
@@ -1195,7 +1225,7 @@ mod native {
         let mut migrated = pair.clone();
         migrated["base"] = migrated["candidate"].clone();
         migrated["base"]["commit"] = json!(BASE);
-        for baseline in [&selector, &platform] {
+        for baseline in [&historical, &platform] {
             let validate = |inputs: &Value| {
                 chrono_ci::full::verify_native_pair(
                     inputs,
@@ -1603,11 +1633,13 @@ mod native {
             "workflow",
         ]
         .into_iter()
-        .map(|id| json!({"id":id,"sha256":digest(id.as_bytes())}))
+        .map(|id| json!({"id":id,"executable":".chrono-harness/bin/chrono-judge-ci"}))
         .collect();
         publish(
             &root.join(".chrono-harness/judges.json"),
-            json!({"judges":bindings}).to_string().as_bytes(),
+            json!({"schema_version":2,"judges":bindings})
+                .to_string()
+                .as_bytes(),
         );
         let payload = json!({"before":BASE,"after":CANDIDATE,"repository":{"full_name":REPOSITORY},
             "ref":"refs/heads/dev","created":false,"deleted":false,"forced":false});
@@ -1800,6 +1832,10 @@ mod native {
                     assert!(matches!(query["config"].as_str(), Some(FACTS | PROFILE)));
                     assert_eq!(query["candidate"], CANDIDATE);
                     json!({"bound":true})
+                }
+                Some("registry-snapshot") => {
+                    assert_eq!(query["endpoint"], "base");
+                    json!({"effective_path":PROFILE,"values":{(PROFILE):configuration(true)}})
                 }
                 Some("head") => json!(CANDIDATE),
                 Some("commit-available") => {

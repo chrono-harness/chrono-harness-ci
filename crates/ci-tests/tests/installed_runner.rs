@@ -34,15 +34,13 @@ fn offline_initial_inventory_rejects_invalid_scope_and_dependency_graph() {
     let binding = |id: &str, after: &[&str]| Binding {
         id: id.into(),
         executable: format!("bin/{id}"),
-        version: "1".into(),
-        sha256: Some("e".repeat(64)),
         argv: vec![],
         selector: "every-initial".into(),
         after: after.iter().map(|id| id.to_string()).collect(),
         modes: vec!["inventory".into()],
     };
     let mut profile = Profile {
-        schema: "chrono-initial-check/v1".into(),
+        schema: "chrono-initial-check/v2".into(),
         host_config: ".chrono-harness/config.json".into(),
         judges: vec![binding("last", &["first"]), binding("first", &[])],
         timeout_seconds: 1,
@@ -61,7 +59,14 @@ fn offline_initial_inventory_rejects_invalid_scope_and_dependency_graph() {
     profile.judges[0].modes = vec!["evaluate".into()];
     assert!(profile.validate().is_err());
     profile.judges[0].modes = vec!["inventory".into()];
-    profile.judges[0].sha256 = Some("A".repeat(64));
+    for key in ["sha256", "version"] {
+        for removed in [serde_json::Value::Null, serde_json::json!("old")] {
+            let mut value = serde_json::to_value(&profile).unwrap();
+            value["judges"][0][key] = removed;
+            assert!(serde_json::from_value::<Profile>(value).is_err());
+        }
+    }
+    profile.schema = "chrono-initial-check/v1".into();
     assert!(profile.validate().is_err());
 }
 #[test]

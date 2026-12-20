@@ -150,8 +150,8 @@ fn path_manifest_framing_and_judge_dependencies() {
     let empty = policy::path_units::manifest_shape(&[]);
     let cut = policy::path_units::manifest_shape(&[97u8]);
     let whole = policy::path_units::manifest_shape(&[97u8,0]);
-    let duplicate = policy::initial_profile::judge_input(true,true,true,true,"every-initial",true,false);
-    let invalid = policy::initial_profile::judge_input(true,false,true,true,"every-initial",true,true);
+    let duplicate = policy::initial_profile::judge_input(true,true,"every-initial",true,false);
+    let invalid = policy::initial_profile::judge_input(true,true,"unsupported",true,true);
     assert(empty == Ok::<bool,&str>(false) && cut is Err && whole == Ok::<bool,&str>(true));
     assert(duplicate is Err && invalid is Err);
 }
@@ -221,9 +221,9 @@ fn two_ended_git_records() {
 
 fn fixed_platform_policy() {
     use policy::full_profile::{role_policy,all_pins,context_range,date_valid};
-    let fallback = role_policy(true,0,false,true,true);
-    let wrong = role_policy(false,0,false,true,true);
-    let ambiguous = role_policy(false,2,true,true,true);
+    let fallback = role_policy(true,true,1);
+    let wrong = role_policy(false,true,1);
+    let ambiguous = role_policy(true,true,2);
     let partial = all_pins(7,6,false);
     let stale = context_range(true,false,true,false);
     let leap = date_valid(2000,2,29,true);
@@ -355,8 +355,8 @@ fn preparation_and_cli_boundaries(current: &str, alternate: &str, code: u8) {
     let scoped = selected_profile(true,false,current,Some(alternate));
     let regular = selected_profile(false,false,current,Some(alternate));
     let good = complete_line(&[42u8,10u8]); let cut = complete_line(&[42u8]);
-    let last = inventory_header("chrono-initial-check/v1",true,1,67108864);
-    let large = inventory_header("chrono-initial-check/v1",true,1,67108865);
+    let last = inventory_header("chrono-initial-check/v2",true,1,67108864);
+    let large = inventory_header("chrono-initial-check/v2",true,1,67108865);
     let marker = transfer_marker(1,1,false); let lost = transfer_marker(1,1,true);
     assert(!wrong && agreed && first==Some(alternate) && scoped.is_none() && regular==Some(current));
     assert(good && !cut && last && !large && marker && !lost);
@@ -3441,10 +3441,10 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
     let binding = json!({"id":"cost","selector":"every-delta"});
     fs::write(
         root.join("judges.json"),
-        json!({"judges":[binding]}).to_string(),
+        json!({"schema_version":2,"judges":[binding]}).to_string(),
     )
     .unwrap();
-    let selected = json!({"schema_version":4,"canonical_check":{"profile":host},"registries":{"judges":"judges.json"}});
+    let selected = json!({"schema_version":5,"canonical_check":{"profile":host},"registries":{"judges":"judges.json"}});
     let report = json!({"schema_version":1,"scope":"configured-judges","base":"base","candidate":"candidate",
         "base_snapshot":root.join(&snapshot),"report_path":original,"status":"warn",
         "request":{"base":{"commit":"base","root":root.join(&snapshot)},"candidate":{"commit":"candidate"},
@@ -3514,7 +3514,7 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
     );
     fs::write(
         root.join("judges.json"),
-        json!({"judges":[binding, {"id":"other"}]}).to_string(),
+        json!({"schema_version":2,"judges":[binding, {"id":"other"}]}).to_string(),
     )
     .unwrap();
     assert_eq!(
@@ -3523,7 +3523,7 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
     );
     fs::write(
         root.join("judges.json"),
-        json!({"judges":[binding]}).to_string(),
+        json!({"schema_version":2,"judges":[binding]}).to_string(),
     )
     .unwrap();
     let mut partial = report.clone();

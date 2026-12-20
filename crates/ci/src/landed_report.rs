@@ -2008,9 +2008,9 @@ fn scope_with_slot<S,T,P,E,F: FnOnce() -> Result<(T,P),E>>(
 }
 
 fn local_profile(version: Option<u64>) -> (full: bool)
-    ensures full == (version == Some(3u64) || version == Some(4u64)),
+    ensures full == (version == Some(5u64)),
 {
-    matches!(version, Some(3 | 4))
+    matches!(version, Some(5))
 }
 
 fn report_limit(setting: Option<Option<u64>>) -> (limit: Option<u64>)

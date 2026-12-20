@@ -262,7 +262,7 @@ mod native {
 
     // verus-boundary 03fbe36973b9ea4b02f034be018ce1becdd6096a1625b88dc52a09359ad481ac Queries the selected schema's evidence service for registered credential names.
     fn credentials(root: &Path, runner: &Path, cfg: &Value) -> Result<BTreeSet<String>, String> {
-        if cfg["schema_version"] == 4 {
+        if matches!(cfg["schema_version"].as_u64(), Some(4 | 5)) {
             let mut session = Session::open(root, runner, "judge-evidence-v1")?;
             let keys = session.call(json!({"operation":"credential-environment","config":cfg}))?;
             session.close()?;
@@ -561,6 +561,8 @@ mod native {
         recipe: Option<&str>,
         downloads: &Path,
     ) -> Result<Option<PathBuf>, String> {
+        // Only an immutable legacy declaration has release members to restore.
+        let recipe = recipe.filter(|_| baseline["schema_version"] != 5);
         let (mut links, release) =
             release_baseline_links(commands, base, baseline, candidate, recipe, downloads)?;
         let rust_catalog = std::cell::OnceCell::new();
@@ -1128,8 +1130,21 @@ mod native {
             ],
             "checkout-base-inputs",
         )?;
-        let baseline = Session::selected_config_at(&base_root, &commands.runner, profile)?;
-        for key in credentials(&base_root, &commands.runner, &baseline)? {
+        let mut facts = Session::open(root, &commands.runner, "git-facts-v1")?;
+        let header: Value = facts
+            .call(json!({"mode":"config","config":profile,"base":base,"candidate":candidate}))?;
+        if header["bound"] != true {
+            return Err("unbound native Git configuration".into());
+        }
+        let snapshot: Value = facts.call(json!({"op":"registry-snapshot","endpoint":"base"}))?;
+        facts.close()?;
+        let path = snapshot["effective_path"]
+            .as_str()
+            .ok_or("missing baseline path")?;
+        let baseline = snapshot["values"]
+            .get(path)
+            .ok_or("missing baseline declaration")?;
+        for key in credentials(&base_root, &commands.runner, baseline)? {
             commands.env.remove(&key);
         }
         let recipe = c
@@ -1168,11 +1183,11 @@ mod native {
                     .map_err(|e| e.to_string())?,
             )?;
             restore_baseline_unit(
-                &base_root, &baseline, c, context, unit, source, profile, &current,
+                &base_root, baseline, c, context, unit, source, profile, &current,
             )?;
         } else {
             let release =
-                install_baseline_links(&commands, &base_root, &baseline, &cfg, recipe, &downloads)?;
+                install_baseline_links(&commands, &base_root, baseline, &cfg, recipe, &downloads)?;
             let mut args = capture_args(profile, base, SNAPSHOT, base_scope);
             if let Some(directory) = release.as_ref() {
                 if matches!(base_scope, Capture::Unit(_)) {
