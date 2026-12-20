@@ -167,6 +167,18 @@ fn two_ended_git_records() {
     assert(renamed == 2 && copied == 2 && removed == 1 && !truncated && !malformed && !linked);
 }
 
+fn fixed_platform_policy() {
+    use policy::full_profile::{role_policy,all_pins,context_range,date_valid};
+    let fallback = role_policy(true,0,false,true,true);
+    let wrong = role_policy(false,0,false,true,true);
+    let ambiguous = role_policy(false,2,true,true,true);
+    let partial = all_pins(7,6,false);
+    let stale = context_range(true,false,true,false);
+    let leap = date_valid(2000,2,29,true);
+    let invalid = date_valid(1900,2,29,true);
+    assert(fallback && !wrong && !ambiguous && !partial && !stale && leap && !invalid);
+}
+
 fn paths_and_action_names() {
     let bad = [97u8,47,46,46,47,98];
     let parent = policy::files::lexical_path(&bad);

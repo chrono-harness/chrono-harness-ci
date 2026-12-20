@@ -72,6 +72,7 @@ fn literal(value: &str) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 58e7b89ce776822373500eae517f55abcbc19e44bbb73d3840bd2af560f6fafa Supplies workflow_header with native configuration and checks ownership of path components and output scopes.
 pub(crate) fn validate(c: &Config) -> Result<(), String> {
     if !workflow_header(
         &c.schema,
@@ -141,15 +142,17 @@ pub(crate) fn validate(c: &Config) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5fbba1019170dd979da9b33c56dcd1dac9dd1c1dcf3eebc86723c71c9cf11426 Supplies native path containment and collisions to policy_path.
 fn source_path(c: &Config, path: &str) -> Result<(), String> {
     relative_path(path)?;
     literal(path)?;
     let source = Path::new(path);
     let policy = Path::new(".chrono-harness");
-    if !source.starts_with(policy)
-        || source == policy
-        || source.starts_with(policy.join("state"))
-        || [
+    if !policy_path(
+        source.starts_with(policy),
+        source == policy,
+        source.starts_with(policy.join("state")),
+        [
             &c.workflow_path,
             &c.runner,
             &c.check_config,
@@ -157,14 +160,15 @@ fn source_path(c: &Config, path: &str) -> Result<(), String> {
             &c.preparation_path,
         ]
         .iter()
-        .any(|p| overlap(path, p))
-    {
+        .any(|p| overlap(path, p)),
+    ) {
         return Err("full CI source must be a separate host policy input".into());
     }
     Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b92d9ec0ded505824e549733002549897847683becd38757cfd5f94e253397e3 Marshals the declared scope as the native runner command.
 pub fn argv(c: &Config) -> Vec<String> {
     let mut args = vec![c.runner.clone(), "check".into()];
     if let Some(scope) = &c.scope {
@@ -174,6 +178,7 @@ pub fn argv(c: &Config) -> Vec<String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 619b11474f048b5e9760dae3a5fdd8bcb942b21b499f5a9b427b0afd301317e5 Formats the validated workflow, shell command and YAML scalars.
 pub fn render(c: &Config, config_path: &str) -> Result<String, String> {
     validate(c)?;
     source_path(c, config_path)?;
@@ -241,6 +246,7 @@ jobs:
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1413767ce3b3deed5d0ed6a49e3c3651189023834edecd325c4f060b10ab8ded Reads ancestor metadata for the collection manifest if present.
 fn scope_preflight(root: &Path, c: &Config) -> Result<(), String> {
     if let Some(Scope::Collect { manifest }) = &c.scope {
         // Evidence provisioning and admission remain caller/bootstrap and full-core work.
@@ -250,6 +256,7 @@ fn scope_preflight(root: &Path, c: &Config) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary be389160ed4464717dba2a9454fab947852ffed7df07670e6fa59eaea10abde1 Preflights output and performs only the write chosen by output_change.
 pub(crate) fn generate(root: &Path, path: &str, c: &Config, verify: bool) -> Result<bool, String> {
     let output = render(c, path)?;
     scope_preflight(root, c)?;
@@ -268,6 +275,7 @@ pub(crate) fn generate(root: &Path, path: &str, c: &Config, verify: bool) -> Res
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1e23125a9662d0bff2b9092de8bff99e321b966095c4bc72b11a1925ed186efc Reads or initializes the host configuration and writes only preflighted changed files.
 pub(crate) fn init(root: &Path, incoming: Config) -> Result<bool, String> {
     let target = no_symlink_parents(root, ADOPTED)?;
     let existing = target.exists();
@@ -293,10 +301,10 @@ pub(crate) fn init(root: &Path, incoming: Config) -> Result<bool, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 12812ad59877006caedc9965c743ddd8e75e45c8b66389646402f71557f877e0 Checks native file presence and uses equal_bytes for exact contents.
 fn matching_output(root: &Path, path: &str, bytes: &[u8]) -> Result<bool, String> {
     match fs::read(no_symlink_parents(root, path)?) {
-        Ok(current) if current == bytes => Ok(true),
-        Ok(_) => Ok(false),
+        Ok(current) => Ok(crate::incremental_receipts::equal_bytes(&current, bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.to_string()),
     }
@@ -310,13 +318,11 @@ pub(crate) fn context_input(bytes: &[u8]) -> Result<Value, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 79c97734860bc4d4b9efe9d89a9d4590bccca41389932374aff4f77b3ccf7ed5 Decodes v2 JSON roles for context_kind and calls full_oid on both endpoints.
 fn parse_context(bytes: &[u8], automatic_push: bool) -> Result<Value, String> {
     let ctx: Value = decode(bytes)?;
     let kind = ctx["run_kind"].as_str();
-    if ctx["schema_version"] != 2
-        || !(matches!(kind, Some("integration" | "delivery"))
-            || (automatic_push && kind == Some("push")))
-    {
+    if !context_kind(ctx["schema_version"] == 2, kind, automatic_push) {
         return Err("full CI requires explicit context v2 and integration/delivery role".into());
     }
     for key in ["base", "candidate"] {
@@ -328,6 +334,7 @@ fn parse_context(bytes: &[u8], automatic_push: bool) -> Result<Value, String> {
 }
 /// GitHub Actions publishes job times in UTC, with second precision.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 067bd4b5497dc8c1df8957f600c3abcf532e1ae508ac1f3dc9287f3ef7cd7233 Decodes the GitHub UTC timestamp fields for date_valid.
 pub(crate) fn job_time<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
     let time = row[field].as_str()?;
     let pattern = b"0000-00-00T00:00:00Z";
@@ -345,19 +352,18 @@ pub(crate) fn job_time<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
     let year: u16 = time[..4].parse().ok()?;
     let month: u8 = time[5..7].parse().ok()?;
     let day: u8 = time[8..10].parse().ok()?;
-    let last = match month {
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        _ => return None,
-    };
-    (day > 0 && day <= last && &time[11..13] < "24" && &time[14..16] < "60" && &time[17..19] < "60")
-        .then_some(time)
+    date_valid(
+        year,
+        month,
+        day,
+        &time[11..13] < "24" && &time[14..16] < "60" && &time[17..19] < "60",
+    )
+    .then_some(time)
 }
 
 /// Read the unique merged pull attached by GitHub to this exact landed commit.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e107f22054bc242d97d18045d2d7a2ad73393ff30c81b370da8c46c20d3d7ca4 Projects paginated GitHub pull JSON to merged_pull for unique commit and head selection.
 pub fn landed_pull<'a>(
     pages: &'a Value,
     repo: &str,
@@ -374,21 +380,17 @@ pub fn landed_pull<'a>(
             .as_array()
             .ok_or("invalid delivery pull request page")?
         {
-            if pr["merge_commit_sha"] != after
-                || pr["base"]["repo"]["full_name"] != repo
-                || pr["base"]["ref"] != target
-                || !pr["merged_at"].is_string()
-                || expected_head.is_some_and(|head| pr["head"]["sha"] != head)
-            {
-                continue;
-            }
-            if !pr["head"]["sha"].as_str().is_some_and(full_oid)
-                || !pr["number"].as_u64().is_some_and(|n| n > 0)
-            {
-                return Err("invalid landed pull request identity".into());
-            }
-            if selected.replace(pr).is_some() {
-                return Err("delivery merge needs one matching merged pull request".into());
+            if merged_pull(
+                pr["merge_commit_sha"] == after,
+                pr["base"]["repo"]["full_name"] == repo,
+                pr["base"]["ref"] == target,
+                pr["merged_at"].is_string(),
+                expected_head.is_none_or(|head| pr["head"]["sha"] == head),
+                pr["head"]["sha"].as_str().is_some_and(full_oid),
+                pr["number"].as_u64(),
+                selected.is_some(),
+            )? {
+                selected = Some(pr);
             }
         }
     }
@@ -412,10 +414,11 @@ pub struct WorktreeOrigin {
 
 #[cfg(not(verus_keep_ghost))]
 impl WorktreeOrigin {
+    // verus-boundary 235209003a0f3f02f9a1597572fd1ca75ea53f4ac66c80886816747e71022cc8 Checks serialized origin identities with full_oid, context_kind and publication digest observations.
     fn validate(&self) -> Result<(), String> {
         if !full_oid(&self.fork_point)
             || !full_oid(&self.source_head)
-            || !matches!(self.run_kind.as_str(), "integration" | "delivery")
+            || !context_kind(true, Some(&self.run_kind), false)
             || self.branch_ref.is_empty()
             || self.branch_started_at.is_empty()
             || self.branch_ref.chars().any(char::is_control)
@@ -439,6 +442,7 @@ impl WorktreeOrigin {
 
     const PREFIX: &'static str = "<!-- chrono-ci-worktree-origin/v1 ";
 
+    // verus-boundary 0ea3ae1016d026deaad04b72c58d96d54d3aa2ec8faa1b21fa33f95b129f2768 Encodes a validated local origin in the leading escaped PR header.
     pub fn pull_request_line(&self) -> Result<String, String> {
         self.validate()?;
         if self.publication.is_some() {
@@ -451,6 +455,7 @@ impl WorktreeOrigin {
         Ok(format!("{}{encoded} -->", Self::PREFIX))
     }
 
+    // verus-boundary a9da2f84f6c6d122af67622b4038e3808c92bac8e97330170cccb29520a84d36 Decodes the single leading origin header and rejects publication data from a PR body.
     pub fn from_pull_request(body: &str) -> Result<Self, String> {
         // The first unquoted line is the machine header. An example inside a
         // Markdown fence or quotation cannot become the source of a CI round.
@@ -476,6 +481,7 @@ impl WorktreeOrigin {
         Ok(origin)
     }
 
+    // verus-boundary ac36970bed1870beb0498fda21488d1a8efaf8fe89a1fb3051c3a02f214bee7c Reads context fields and computes the digest over the caller's unmodified bytes.
     pub fn from_context(raw: &[u8]) -> Result<Self, String> {
         let ctx = context_input(raw)?;
         let field = |name: &str| {
@@ -922,6 +928,7 @@ impl OriginObservation {
 
 /// Match the supplied full context to the fixed native event being prepared.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 993423881e9ad94233cb6cdca1a1f5745e6c43c5758fac90a190ad6161bbcf2b Projects event and context JSON into push_range, context_range and pull_source_matches.
 pub fn automatic_context(
     raw: &[u8],
     event: &str,
@@ -929,21 +936,23 @@ pub fn automatic_context(
     endpoints: &Value,
 ) -> Result<Value, String> {
     let ctx = parse_context(raw, event == "push")?;
-    if ctx["run_kind"] == "push"
-        && (endpoints["event"] != "push"
-            || endpoints["source"] != "push-before-after"
-            || endpoints["initial"] != false
-            || endpoints["event_head"] != ctx["candidate"]
-            || payload["before"] != ctx["base"]
-            || payload["after"] != ctx["candidate"])
-    {
+    if !push_range(
+        ctx["run_kind"] == "push",
+        endpoints["event"] == "push",
+        endpoints["source"] == "push-before-after",
+        endpoints["initial"] == false,
+        endpoints["event_head"] == ctx["candidate"],
+        payload["before"] == ctx["base"],
+        payload["after"] == ctx["candidate"],
+    ) {
         return Err("automatic push context disagrees with the native range".into());
     }
-    if ctx["base"] != endpoints["base"]
-        || ctx["dev_tip"] != endpoints["base"]
-        || ctx["candidate"] != endpoints["candidate"]
-        || endpoints["initial"] == true
-    {
+    if !context_range(
+        ctx["base"] == endpoints["base"],
+        ctx["dev_tip"] == endpoints["base"],
+        ctx["candidate"] == endpoints["candidate"],
+        endpoints["initial"] == true,
+    ) {
         return Err("exact full context disagrees with automatic event endpoints".into());
     }
     if event == "pull_request"
@@ -959,6 +968,7 @@ pub fn automatic_context(
 
 /// Read a cross-platform unit's judge pins from the same fixed candidate as its native run.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3e914ff4f9c8f630f777a26fd8f23e0e538de433c91c0cd19f3a7b9bc45487aa Reads candidate blobs and projects platform selection and registry pins into unit_policy and all_pins.
 pub fn verify_unit_judges(
     config_path: &str,
     selector_path: &str,
@@ -979,20 +989,17 @@ pub fn verify_unit_judges(
         .as_str()
         .filter(|v| crate::codec::is_digest(v))
         .ok_or("unit Git executable digest missing")?;
-    let selected = match selector["schema"].as_str() {
-        Some("chrono-git-configs/v1") => platform_row == config_path,
-        Some("chrono-git-configs/v2") => {
-            binding["program"] == platform_row["program"]
-                && platform_row["configurations"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|row| row["path"] == config_path && row["sha256"] == expected_git)
-                    .count()
-                    == 1
-        }
-        _ => false,
-    };
+    let selected = unit_policy(
+        selector["schema"].as_str(),
+        platform_row == config_path,
+        binding["program"] == platform_row["program"],
+        platform_row["configurations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row["path"] == config_path && row["sha256"] == expected_git)
+            .count(),
+    );
     if !selected
         || selection["schema"] != "chrono-git-config-selection/v1"
         || selection["path"] != selector_path
@@ -1024,6 +1031,7 @@ pub fn verify_unit_judges(
 
 /// Verify transported inputs against each producing platform's fixed endpoint declarations.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e494b85ae4bd250d0c6b1ceb7fed6453f67ec1c601bad433646392b08bb729a3 Reads base and candidate policy bytes for role_policy and compares each endpoint digest.
 pub fn verify_native_pair(
     pair: &Value,
     entry: &str,
@@ -1067,14 +1075,15 @@ pub fn verify_native_pair(
                     .iter()
                     .filter(|row| row["sha256"] == git)
                     .collect::<Vec<_>>();
-                match registered.as_slice() {
-                    [row] => row["path"] == selected,
-                    [] if role == "base" => {
-                        selected == native_facts["config_path"]
-                            && rows.iter().any(|row| row["path"] == selected)
-                    }
-                    _ => false,
-                }
+                role_policy(
+                    role == "base",
+                    registered.len(),
+                    registered
+                        .first()
+                        .is_some_and(|row| row["path"] == selected),
+                    selected == native_facts["config_path"],
+                    rows.iter().any(|row| row["path"] == selected),
+                )
             };
             if snapshot["selection"] != selection
                 || !admitted
@@ -1103,6 +1112,7 @@ pub fn verify_native_pair(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 307fbd6bb5c32d19018484813230a11f20e67928e4260233d84f0c74a6cbba54 Decodes the registry into all_pins observations and serializes validated binding digests.
 fn judge_pins(raw: &Value) -> Result<Value, String> {
     let bindings = raw
         .as_array()
@@ -1111,20 +1121,21 @@ fn judge_pins(raw: &Value) -> Result<Value, String> {
         .iter()
         .map(|binding| binding["id"].as_str().ok_or("full judge ID"))
         .collect::<Result<_, _>>()?;
-    if ids.len() != bindings.len()
-        || ids
-            != [
-                "registration",
-                "filemap",
-                "routes",
-                "projects",
-                "cost",
-                "mixed",
-                "workflow",
-            ]
-            .into_iter()
-            .collect()
-    {
+    if !all_pins(
+        bindings.len(),
+        ids.len(),
+        ids == [
+            "registration",
+            "filemap",
+            "routes",
+            "projects",
+            "cost",
+            "mixed",
+            "workflow",
+        ]
+        .into_iter()
+        .collect(),
+    ) {
         return Err("full provider requires all seven judge bindings".into());
     }
     let mut pins = Vec::with_capacity(bindings.len());
@@ -1139,6 +1150,7 @@ fn judge_pins(raw: &Value) -> Result<Value, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 6e07a4e44f24601e034811009142ebfa10d7c95639392ca7add3d300a110b402 Queries the runner for the selected schedule and bound executable paths.
 pub(crate) fn executable_pins(root: &Path, config: &str, runner: &str) -> Result<Value, String> {
     let cfg = crate::runtime_session::Session::selected_config(root, runner, config)?;
     let path = cfg["registries"]["judges"]
@@ -1161,6 +1173,7 @@ pub(crate) fn executable_pins(root: &Path, config: &str, runner: &str) -> Result
 }
 /// Preserve caller context bytes separately from transport observations. Does not judge its policy.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d93c55c3e26de048f570417626b3026477b1f6f59cc329578183cad3312de6c3 Reads fixed Git inputs in visit order, compares projected workflow bytes and retains the original context.
 pub fn prepare(
     root: &Path,
     path: &str,
@@ -1195,15 +1208,20 @@ pub fn prepare(
             return Err("full CI source differs from fixed candidate".into());
         }
         // Acquisition never replaces or derives caller context fields.
-        for oid in [base, workflow_revision] {
+        crate::verified_literals::visit((), 2, |(), i| {
+            let oid = [base, workflow_revision][i];
             if !facts.available(oid)? {
                 facts.fetch(oid, false)?;
             }
             if !facts.available(oid)? {
                 return Err("full CI fixed commit remains missing".into());
             }
-        }
-        if facts.blob(workflow_revision, &c.workflow_path)? != render(c, path)?.as_bytes() {
+            Ok::<_, String>(())
+        })?;
+        if !crate::incremental_receipts::equal_bytes(
+            &facts.blob(workflow_revision, &c.workflow_path)?,
+            render(c, path)?.as_bytes(),
+        ) {
             return Err("full CI workflow revision differs from declared projection".into());
         }
         let report = json!({"schema":"chrono-full-ci-inputs/v1","status":"prepared",
@@ -1254,6 +1272,79 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 verus! {
+pub fn context_kind(version:bool,kind:Option<&str>,automatic:bool) -> (ok:bool)
+    ensures ok == (version && kind is Some && (kind.unwrap()@ == "integration"@ || kind.unwrap()@ == "delivery"@
+        || automatic && kind.unwrap()@ == "push"@)),
+{
+    match kind { Some(k) => version && (k == "integration" || k == "delivery" || automatic && k == "push"),None => false }
+}
+
+pub fn role_policy(base:bool,count:usize,path:bool,same:bool,registered:bool) -> (ok:bool)
+    ensures ok == ((count == 1 && path) || (count == 0 && base && same && registered)),
+{
+    match count { 1 => path, 0 => base && same && registered, _ => false }
+}
+
+pub fn unit_policy(schema:Option<&str>,direct:bool,program:bool,rows:usize) -> (ok:bool)
+    ensures ok == (schema is Some && (schema.unwrap()@ == "chrono-git-configs/v1"@ && direct
+        || schema.unwrap()@ == "chrono-git-configs/v2"@ && program && rows == 1)),
+{
+    match schema { Some(s) if s == "chrono-git-configs/v1" => direct,
+        Some(s) if s == "chrono-git-configs/v2" => program && rows == 1, _ => false }
+}
+
+pub fn all_pins(count:usize,unique:usize,ids:bool) -> (ok:bool)
+    ensures ok == (count == 7 && unique == 7 && ids),
+{
+    count == unique && count == 7 && ids
+}
+
+pub fn context_range(base:bool,tip:bool,candidate:bool,initial:bool) -> (ok:bool)
+    ensures ok == (base && tip && candidate && !initial),
+{
+    base && tip && candidate && !initial
+}
+
+pub fn push_range(push:bool,event:bool,source:bool,delta:bool,head:bool,before:bool,after:bool) -> (ok:bool)
+    ensures ok == (!push || event && source && delta && head && before && after),
+{
+    !push || event && source && delta && head && before && after
+}
+
+pub fn date_valid(year:u16,month:u8,day:u8,clock:bool) -> (valid:bool)
+    ensures valid == (clock && 1 <= month <= 12 && 1 <= day &&
+        day <= if month == 2 {
+            if year % 400 == 0 || year % 4 == 0 && year % 100 != 0 { 29int } else { 28int }
+        } else if month == 4 || month == 6 || month == 9 || month == 11 { 30int } else { 31int }),
+{
+    let last:u8 = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,4 | 6 | 9 | 11 => 30,1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,_ => return false,
+    };
+    day > 0 && day <= last && clock
+}
+
+pub fn merged_pull(commit:bool,repo:bool,target:bool,merged:bool,head:bool,valid:bool,number:Option<u64>,seen:bool)
+    -> (choice:Result<bool,&'static str>)
+    ensures (choice == Ok::<bool,&str>(false)) == !(commit && repo && target && merged && head),
+        (choice == Ok::<bool,&str>(true)) == (commit && repo && target && merged && head && valid &&
+            number is Some && number.unwrap() > 0 && !seen),
+        choice is Err ==> choice->Err_0@ == if !valid || number is None || number.unwrap() == 0 {
+            "invalid landed pull request identity"@
+        } else { "delivery merge needs one matching merged pull request"@ },
+{
+    if !(commit && repo && target && merged && head) { return Ok(false); }
+    if !valid || number.is_none() || number == Some(0u64) { return Err("invalid landed pull request identity"); }
+    if seen { return Err("delivery merge needs one matching merged pull request"); }
+    Ok(true)
+}
+
+pub fn policy_path(host:bool,root:bool,state:bool,overlap:bool) -> (valid:bool)
+    ensures valid == (host && !root && !state && !overlap),
+{
+    host && !(root || state || overlap)
+}
+
 pub const SCHEMA: &'static str = "chrono-github-full-ci/v2";
 pub fn workflow_header(schema: &str, name: &str, runner: &str, timeout: u32, command: Option<&str>)
     -> (valid: bool)
