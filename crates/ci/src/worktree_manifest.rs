@@ -5,6 +5,31 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn path_count(tag:Option<u8>) -> (count:usize)
+    ensures count == if tag == Some(82u8) || tag == Some(67u8) { 2int } else { 1int },
+{
+    if matches!(tag,Some(82 | 67)) { 2 } else { 1 }
+}
+
+pub fn supported_tag(tag:&str) -> (ok:bool)
+    ensures ok == (tag@ == "H"@ || tag@ == "M"@ || tag@ == "S"@),
+{
+    tag == "H" || tag == "M" || tag == "S"
+}
+
+pub enum Entry { Link, Regular, Unsupported }
+pub fn entry_type(link:bool,file:bool) -> (entry:Entry)
+    ensures entry == if link { Entry::Link } else if file { Entry::Regular } else { Entry::Unsupported },
+{
+    if link { Entry::Link } else if file { Entry::Regular } else { Entry::Unsupported }
+}
+
+pub fn object_format(format:&str) -> (width:Option<usize>)
+    ensures width == if format@ == "sha1"@ { Some(40usize) } else if format@ == "sha256"@ { Some(64usize) } else { None },
+{
+    if format == "sha1" { Some(40) } else if format == "sha256" { Some(64) } else { None }
+}
+
 pub fn file_mode(symlink: bool, permissions: u32) -> (mode: u32)
     ensures mode == (if symlink { 0o120000u32 } else if permissions & 0o111u32 != 0 { 0o100755u32 } else { 0o100644u32 }),
 {
@@ -41,7 +66,8 @@ pub(crate) use native::{
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{entry_changed, file_mode, supported_index_entry};
+    use super::{Entry, entry_changed, entry_type, file_mode, supported_index_entry};
+    use crate::verified_literals::visit;
     use serde::Serialize;
     use sha1::Sha1;
     use sha2::{Digest, Sha256};
@@ -65,9 +91,10 @@ mod native {
         link_target: Option<String>,
     }
 
+    // verus-boundary 67fce016d01e3f5e8f4e6dc8ca0a88835f0d8bb8fbd50cdda5748ea2d0ec279e Decodes Git index records using supported_tag and supported_index_entry.
     fn index_record(record: &str) -> Result<(&str, &str), String> {
         let (tag, entry) = record.split_once(' ').ok_or("invalid Git index tag")?;
-        if !matches!(tag, "H" | "M" | "S") {
+        if !super::supported_tag(tag) {
             return Err(format!("unexpected Git index tag {tag:?}"));
         }
         let (metadata, path) = entry.split_once('\t').ok_or("invalid Git index record")?;
@@ -85,6 +112,7 @@ mod native {
         Ok((path, mode))
     }
 
+    // verus-boundary 3c0b9a15820e174c2dab6efc2a5f67e96ed9470d09e6ce133c7edeae962cbaba Reads filesystem metadata without following ancestor links and preserves missing entries.
     fn worktree_metadata<'a>(
         root: &Path,
         path: &'a str,
@@ -116,6 +144,7 @@ mod native {
         }
     }
 
+    // verus-boundary 56bfa9c9a27f348d53ed9c78ffe9c0b56952ac8568d0a3bd2dfaaa847805ef3e Converts tagged Git records and filesystem observations to entry_type, file_mode and ordered JSON.
     pub(crate) fn worktree_inventory(cwd: &Path) -> Result<String, String> {
         let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
         let root = Path::new(top.strip_suffix('\n').ok_or("invalid Git worktree root")?);
@@ -148,7 +177,10 @@ mod native {
                     (path, Some(mode))
                 }
             };
-            if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            if path
+                .split('/')
+                .any(|part| !crate::path_units::valid_changed_component(part.as_bytes()))
+            {
                 return Err(format!("invalid Git worktree path {path:?}"));
             }
             if paths.insert(path, index_mode).is_some() {
@@ -167,13 +199,14 @@ mod native {
                 match worktree_metadata(root, path, &mut directories)? {
                     None => ("absent", None, None),
                     Some(stat) => {
-                        let (kind, link_target) = if stat.is_symlink() {
-                            ("symlink", Some(read_link(&root.join(path))?))
-                        } else if stat.is_file() {
-                            ("regular", None)
-                        } else {
-                            return Err(format!("unsupported worktree entry {path:?}"));
-                        };
+                        let (kind, link_target) =
+                            match entry_type(stat.is_symlink(), stat.is_file()) {
+                                Entry::Link => ("symlink", Some(read_link(&root.join(path))?)),
+                                Entry::Regular => ("regular", None),
+                                Entry::Unsupported => {
+                                    return Err(format!("unsupported worktree entry {path:?}"));
+                                }
+                            };
                         let mode = file_mode(stat.is_symlink(), stat.permissions().mode());
                         (kind, Some(format!("{mode:o}")), link_target)
                     }
@@ -189,6 +222,7 @@ mod native {
         serde_json::to_string(&entries).map_err(|e| e.to_string())
     }
 
+    // verus-boundary 7580f8c310f7cd86ba60001e5dff7e6fef791233e8aeac7b0863fa575262ad2e Decodes Git name-status output with path_count and visit retaining both endpoints for copies and renames.
     pub(crate) fn changed_paths(
         root: &Path,
         base: &str,
@@ -210,13 +244,18 @@ mod native {
         let mut seen = HashSet::new();
         let mut paths = Vec::new();
         while let Some(status) = fields.next() {
-            let count = if status.starts_with(['R', 'C']) { 2 } else { 1 };
-            for _ in 0..count {
-                let path = fields.next().ok_or("incomplete Git name-status record")?;
-                if seen.insert(path) {
-                    paths.push(path.to_owned());
-                }
-            }
+            let count = super::path_count(status.as_bytes().first().copied());
+            visit(
+                (&mut fields, &mut seen, &mut paths),
+                count,
+                |(fields, seen, paths), _| {
+                    let path = fields.next().ok_or("incomplete Git name-status record")?;
+                    if seen.insert(path) {
+                        paths.push(path.to_owned());
+                    }
+                    Ok::<_, String>((fields, seen, paths))
+                },
+            )?;
         }
         Ok(paths)
     }
@@ -249,27 +288,31 @@ mod native {
             .map_err(|_| format!("read {}: non-UTF-8 symlink target", path.display()))
     }
 
+    // verus-boundary d9351d6ce9ecd74b51090e6e7804d23be9e653956b86985ba6a9c6159cedb341 Reads the file or symlink payload selected by entry_type for the Git object digest.
     fn candidate_entry(path: &Path, hash: HashObject) -> Result<Option<(u32, Vec<u8>)>, String> {
         let stat = match fs::symlink_metadata(path) {
             Ok(stat) => stat,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("inspect {}: {e}", path.display())),
         };
-        let bytes = if stat.is_symlink() {
-            read_link(path)?.into_bytes()
-        } else if stat.is_file() {
-            fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?
-        } else {
-            return Err(format!("unsupported candidate entry: {}", path.display()));
+        let bytes = match entry_type(stat.is_symlink(), stat.is_file()) {
+            Entry::Link => read_link(path)?.into_bytes(),
+            Entry::Regular => {
+                fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?
+            }
+            Entry::Unsupported => {
+                return Err(format!("unsupported candidate entry: {}", path.display()));
+            }
         };
         let mode = file_mode(stat.is_symlink(), stat.permissions().mode());
         Ok(Some((mode, hash("blob", &bytes))))
     }
 
+    // verus-boundary f755f143c489bc1c65da8dba6eacd961cbf29dda9761e866c31098819c51fb3c Encodes sorted Git tree entries with the digest selected by object_format.
     pub(crate) fn worktree_tree(root: &Path, format: &str) -> Result<String, String> {
-        let hash: HashObject = match format {
-            "sha1" => object_id::<Sha1>,
-            "sha256" => object_id::<Sha256>,
+        let hash: HashObject = match super::object_format(format) {
+            Some(40) => object_id::<Sha1>,
+            Some(64) => object_id::<Sha256>,
             _ => return Err("expected Git object format sha1 or sha256".into()),
         };
         let listing = git(
@@ -328,6 +371,7 @@ mod native {
         fs::write(file, bytes).map_err(|e| format!("write {}: {e}", file.display()))
     }
 
+    // verus-boundary fad77f3a9f736302b394778fc9fc857865d1fa8119f594e2d8056427aacdf8eb Visits the combined index, other and baseline paths and serializes those selected by entry_changed.
     pub(crate) fn write_worktree_paths(
         root: &Path,
         revision: &str,
@@ -371,24 +415,28 @@ mod native {
                 paths.push(path.to_owned());
             }
         }
-        let mut manifest = Vec::new();
-        let mut visited = HashSet::new();
-        for path in &paths {
-            if !visited.insert(path.as_str()) {
-                continue;
-            }
-            let on_disk = if candidate.contains(path.as_str()) {
-                candidate_entry(&root.join(path), hash)?.map(|(mode, id)| (mode, hex_id(&id)))
-            } else {
-                None
-            };
-            if entry_changed(
-                baseline.get(path.as_str()).copied(),
-                on_disk.as_ref().map(|(mode, id)| (*mode, id.as_str())),
-            ) {
-                manifest.push(path.clone());
-            }
-        }
+        let (manifest, _) = visit(
+            (Vec::new(), HashSet::new()),
+            paths.len(),
+            |(mut manifest, mut visited), i| {
+                let path = &paths[i];
+                if !visited.insert(path.as_str()) {
+                    return Ok::<_, String>((manifest, visited));
+                }
+                let on_disk = if candidate.contains(path.as_str()) {
+                    candidate_entry(&root.join(path), hash)?.map(|(mode, id)| (mode, hex_id(&id)))
+                } else {
+                    None
+                };
+                if entry_changed(
+                    baseline.get(path.as_str()).copied(),
+                    on_disk.as_ref().map(|(mode, id)| (*mode, id.as_str())),
+                ) {
+                    manifest.push(path.clone());
+                }
+                Ok((manifest, visited))
+            },
+        )?;
         write_manifest(output, &manifest)?;
         Ok(String::new())
     }

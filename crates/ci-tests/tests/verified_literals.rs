@@ -157,6 +157,16 @@ fn retained_report_paths() {
     assert(!escapes && !directory && !indirect && !scalar);
 }
 
+fn two_ended_git_records() {
+    let renamed = policy::worktree_manifest::path_count(Some(82));
+    let copied = policy::worktree_manifest::path_count(Some(67));
+    let removed = policy::worktree_manifest::path_count(Some(68));
+    let truncated = policy::selected_checkout::scope_bytes(true,&[49,48,49],2);
+    let malformed = policy::selected_checkout::scope_bytes(true,&[49,50],1);
+    let linked = policy::selected_checkout::disposable(2);
+    assert(renamed == 2 && copied == 2 && removed == 1 && !truncated && !malformed && !linked);
+}
+
 fn paths_and_action_names() {
     let bad = [97u8,47,46,46,47,98];
     let parent = policy::files::lexical_path(&bad);
