@@ -976,7 +976,7 @@ pub fn automatic_context(
 
 /// Read a cross-platform unit's judge observations against the same fixed candidate as its native run.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary dd47409a24cf312cd814d8a0374abf80f5dc07ef68e9437c08737d584bff0dcd Reads candidate blobs and projects platform selection and registry declarations into unit_policy and all_pins.
+// verus-boundary ad8e74fdde4ce8c8f15c51425244d3754703e51f8ce3f43022817e468877c4d3 Reads candidate blobs and projects platform selection and registry declarations into unit_policy and all_pins.
 pub fn verify_unit_judges(
     config_path: &str,
     selector_path: &str,
@@ -1024,7 +1024,7 @@ pub fn verify_unit_judges(
     let observed = &unit_context["executables"];
     let bindings = &registry["judges"];
     let pins = &observed["judges"];
-    let declared = judge_ids(bindings, false)?;
+    let scheduled = scheduled_judges(bindings)?;
     let git = config["facts_git"]["tool"]
         .as_str()
         .ok_or("missing Git tool")?;
@@ -1034,7 +1034,10 @@ pub fn verify_unit_judges(
                 .iter()
                 .any(|row| row["id"] == git && row["program"] == binding["program"])
         })
-        || judge_ids(pins, true)? != declared
+        || !judge_ids(pins, true)?
+            .iter()
+            .zip(&scheduled)
+            .all(|(id, binding)| binding["id"] == *id)
         || observed["judge_sha256"] != crate::codec::digest(pins)?
     {
         return Err("unit observations differ from the fixed platform configuration".into());
@@ -1164,8 +1167,43 @@ fn judge_ids(raw: &Value, observed: bool) -> Result<Vec<&str>, String> {
         .collect())
 }
 
+/// Runner emits one image per judge, selecting the smallest ready ID after every step.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 317b1023ae2d7105ca632096abe5b789f5fc766def4738a2ff3ad7db6145413b Queries the runner for the selected schedule and bound executable paths.
+// verus-boundary 58587851836c826286e5c13d2fce8ad22e85bea2caa48fe20322e44a8d8e13da Read the registry's Serde dependency lists and order the seven validated IDs with BTreeMap.
+fn scheduled_judges(raw: &Value) -> Result<Vec<&Value>, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let ids = judge_ids(raw, false)?;
+    let mut pending = BTreeMap::new();
+    for (index, id) in ids.into_iter().enumerate() {
+        let row = &raw[index];
+        let mut after = BTreeSet::new();
+        for parent in row["after"]
+            .as_array()
+            .ok_or("missing judge predecessors")?
+        {
+            if !after.insert(parent.as_str().ok_or("invalid judge predecessor")?) {
+                return Err("duplicate judge predecessor".into());
+            }
+        }
+        pending.insert(id, (row, after));
+    }
+    let mut done = BTreeSet::new();
+    let mut ordered = Vec::with_capacity(pending.len());
+    while !pending.is_empty() {
+        let id = pending
+            .iter()
+            .find(|(_, (_, after))| after.is_subset(&done))
+            .map(|(&id, _)| id)
+            .ok_or("missing judge predecessor or dependency cycle")?;
+        let (row, _) = pending.remove(id).ok_or("missing scheduled judge")?;
+        done.insert(id);
+        ordered.push(row);
+    }
+    Ok(ordered)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary d51277983a0f9f7aac048f0bf9b0f1ae6ad86564fa9aac7a392b8aa6f3ca7cfc Queries the runner for the selected schedule and bound executable paths.
 pub(crate) fn executable_pins(root: &Path, config: &str, runner: &str) -> Result<Value, String> {
     let cfg = crate::runtime_session::Session::selected_config(root, runner, config)?;
     let path = cfg["registries"]["judges"]
@@ -1180,9 +1218,8 @@ pub(crate) fn executable_pins(root: &Path, config: &str, runner: &str) -> Result
     let program = crate::units::installed_runner_path(root, runner)?;
     let mut session = crate::runtime_session::Session::open(root, &program, "judge-evidence-v1")?;
     session.call::<()>(json!({"operation":"validate-schedule","bindings":raw}))?;
-    judge_ids(raw, false)?;
     let mut pins = Vec::new();
-    for binding in raw.as_array().unwrap() {
+    for binding in scheduled_judges(raw)? {
         let path =
             session.call::<String>(json!({"operation":"bound-judge-path","binding":binding}))?;
         let (sha, _) = crate::files::file_identity(&root.join(path))?;

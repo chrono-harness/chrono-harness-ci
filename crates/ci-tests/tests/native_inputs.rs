@@ -913,13 +913,21 @@ mod native {
         let ids = [
             "registration",
             "filemap",
-            "routes",
-            "projects",
             "cost",
             "mixed",
+            "routes",
+            "projects",
             "workflow",
         ];
-        let bindings = json!(ids.map(|id| json!({"id":id})));
+        let bindings = json!([
+            {"id":"registration","after":[]},
+            {"id":"filemap","after":["registration"]},
+            {"id":"projects","after":["registration","filemap","routes"]},
+            {"id":"routes","after":["registration","filemap"]},
+            {"id":"cost","after":["registration","filemap"]},
+            {"id":"mixed","after":["registration","filemap","cost"]},
+            {"id":"workflow","after":["registration","filemap","projects","mixed","cost","routes"]}
+        ]);
         let pins =
             |platform: &str| {
                 json!(ids.map(
@@ -949,6 +957,26 @@ mod native {
             })
         };
         check(&ctx, &mac, CONFIG, &bindings).unwrap();
+        let mut reversed = bindings.clone();
+        reversed.as_array_mut().unwrap().reverse();
+        check(&ctx, &mac, CONFIG, &reversed).unwrap();
+        let mut reordered = ctx.clone();
+        reordered["executables"]["judges"]
+            .as_array_mut()
+            .unwrap()
+            .swap(2, 4);
+        reordered["executables"]["judge_sha256"] =
+            json!(digest(&bytes(&reordered["executables"]["judges"])));
+        assert!(check(&reordered, &mac, CONFIG, &bindings).is_err());
+        for after in [
+            json!(["workflow"]),
+            json!(["missing"]),
+            json!(["filemap", "filemap"]),
+        ] {
+            let mut invalid = bindings.clone();
+            invalid[4]["after"] = after;
+            assert!(check(&ctx, &mac, CONFIG, &invalid).is_err());
+        }
         assert!(check(&ctx, &mac, ".chrono-harness/workstation.json", &linux).is_err());
         assert!(check(&ctx, &mac, CONFIG, &mac).is_err());
         for (pointer, replacement) in [
@@ -1442,7 +1470,7 @@ mod native {
             "workflow",
         ]
         .into_iter()
-        .map(|id| json!({"id":id,"executable":".chrono-harness/bin/chrono-judge-ci"}))
+        .map(|id| json!({"id":id,"after":[],"executable":".chrono-harness/bin/chrono-judge-ci"}))
         .collect();
         publish(
             &root.join(".chrono-harness/judges.json"),
