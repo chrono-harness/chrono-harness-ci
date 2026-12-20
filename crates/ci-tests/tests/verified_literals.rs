@@ -80,6 +80,20 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn comparison_and_failed_producer() {
+    use policy::branch_creation::{comparison,Comparison,push_tip,complete_range};
+    let wrong_count = comparison(true,false,2);
+    let empty = comparison(false,true,1);
+    let remote = comparison(false,false,1);
+    let first = comparison(true,true,1);
+    let missing = push_tip(false,false,true,true,true);
+    let partial = complete_range(1,2,"","");
+    let failed = policy::incremental_receipts::supplied_receipt("ok",false);
+    proof { reveal_strlit("ok"); reveal_strlit(""); }
+    assert(wrong_count is Err && empty is Err && remote.unwrap() is Remote && first.unwrap() is Parent);
+    assert(!missing && !partial && failed is Err);
+}
+
 fn paths_and_action_names() {
     let bad = [97u8,47,46,46,47,98];
     let parent = policy::files::lexical_path(&bad);

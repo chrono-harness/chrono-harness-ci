@@ -6,6 +6,21 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+/// Missing or empty receipts are left for the exact set comparison. A failed job
+/// cannot contribute a nonempty receipt, even if its recorded exit code is zero.
+pub fn supplied_receipt<'a>(raw:&'a str,success:bool) -> (selected:Result<Option<&'a str>,()>)
+    ensures selected == if raw@ == ""@ { Ok(None) } else if success { Ok(Some(raw)) } else { Err(()) },
+{
+    if raw == "" { Ok(None) } else if success { Ok(Some(raw)) } else { Err(()) }
+}
+
+pub fn binding(base:bool, candidate:bool, digest:bool, run:Option<u64>, attempt:Option<u64>) -> (ok:bool)
+    ensures ok == (base && candidate && digest && run is Some && run.unwrap() > 0 &&
+        attempt is Some && attempt.unwrap() > 0),
+{
+    match (run,attempt) { (Some(r),Some(a)) => base && candidate && digest && r > 0 && a > 0, _ => false }
+}
+
 pub(crate) fn equal_bytes(expected: &[u8], observed: &[u8]) -> (equal: bool)
     ensures equal == (expected@ == observed@),
 {
@@ -89,20 +104,21 @@ mod native {
     }
 
     impl Binding {
+        // verus-boundary 46da4f410df571b9319518ffab7e6c2ce601cfb8d62d300e2fa534c35f8f84cb Converts canonical run-attempt text and endpoint identities into binding observations.
         fn validate(&self) -> Result<()> {
             let Some((run, attempt)) = self.run.split_once('-') else {
                 return Err("expected a run ID and attempt".into());
             };
-            if !verified_literals::full_oid(&self.base)
-                || !verified_literals::full_oid(&self.candidate)
-                || !codec::is_digest(&self.plan)
-                || ![run, attempt]
-                    .iter()
-                    .all(|s| s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == *s))
-            {
-                return Err("invalid CI receipt binding".into());
-            }
-            Ok(())
+            let canonical = |s: &str| s.parse::<u64>().ok().filter(|n| n.to_string() == s);
+            super::binding(
+                verified_literals::full_oid(&self.base),
+                verified_literals::full_oid(&self.candidate),
+                codec::is_digest(&self.plan),
+                canonical(run),
+                canonical(attempt),
+            )
+            .then_some(())
+            .ok_or_else(|| "invalid CI receipt binding".into())
         }
 
         // verus-boundary 51c0c5284d13112d376cfafd480874c2836184b1be0496366f3d24342b3a1ad9 Serializes the exact unit and binding tuple for required_passes.
@@ -111,12 +127,16 @@ mod native {
         }
     }
 
+    // verus-boundary c5cab8fd600a4dbf3064aef877ebd7574b4141a71eed8157f191b6da685c5462 Orders JSON unit receipts and encodes the exact selected identities and exits for required_passes.
     fn check(mut request: Request) -> Result<()> {
         request.binding.validate()?;
-        if request.selected.is_empty() || !request.selected.keys().all(|unit| units::valid_id(unit))
-        {
-            return Err("expected a nonempty CI unit registry".into());
-        }
+        verified_literals::require_all(
+            &[
+                !request.selected.is_empty(),
+                request.selected.keys().all(|unit| units::valid_id(unit)),
+            ],
+            "expected a nonempty CI unit registry",
+        )?;
         let expected = request
             .selected
             .iter()
@@ -136,14 +156,19 @@ mod native {
         Ok(())
     }
 
+    // verus-boundary 35c363af793b12ee815874caffe420cf26459b5730cc0a1698925bb744033a98 Receives bindings, selections and job outputs through CLI and environment, decoding only supplied_receipt admissions.
     pub(crate) fn dispatch(args: &[String]) -> Result<String> {
         let env = |name: &str| std::env::var(name).map_err(|_| format!("missing {name}"));
         match args {
             [op, contract, paths, base, candidate, run, selected] if op == "bind-units" => {
                 let units: BTreeMap<String, bool> = codec::decode(selected.as_bytes())?;
-                if units.is_empty() || !units.keys().all(|id| units::valid_id(id)) {
-                    return Err("invalid selected units".into());
-                }
+                verified_literals::require_all(
+                    &[
+                        !units.is_empty(),
+                        units.keys().all(|id| units::valid_id(id)),
+                    ],
+                    "invalid selected units",
+                )?;
                 let plan = codec::digest(
                     &json!({"units":units,"contract":files::file_identity(Path::new(contract))?.0,"paths":files::file_identity(Path::new(paths))?.0}),
                 )?;
@@ -177,20 +202,19 @@ mod native {
                     codec::decode(env("CHRONO_UNIT_SELECTION")?.as_bytes())?;
                 let jobs: BTreeMap<String, Value> =
                     codec::decode(env("CHRONO_CI_NEEDS")?.as_bytes())?;
-                let mut receipts = Vec::new();
-                for (job, observation) in jobs {
-                    let Some(raw) = observation.pointer("/outputs/receipt") else {
-                        continue;
-                    };
-                    let raw = raw.as_str().ok_or("receipt must be JSON text")?;
-                    if raw.is_empty() {
-                        continue;
-                    }
-                    if observation["result"] != "success" {
-                        return Err(format!("receipt from unsuccessful job {job}"));
-                    }
-                    receipts.push(codec::decode(raw.as_bytes())?);
-                }
+                let receipts = jobs
+                    .iter()
+                    .filter_map(|(job, row)| row.pointer("/outputs/receipt").map(|v| (job, row, v)))
+                    .map(|(job, row, v)| {
+                        let text = v.as_str().ok_or("receipt must be JSON text")?;
+                        let raw = super::supplied_receipt(text, row["result"] == "success")
+                            .map_err(|_| format!("receipt from unsuccessful job {job}"))?;
+                        verified_literals::optional(raw, |s| codec::decode(s.as_bytes()))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect();
                 check(Request {
                     binding,
                     selected,
