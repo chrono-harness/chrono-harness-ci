@@ -21,6 +21,19 @@ mod run_trace;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn conflicting_trace_evidence() {
+    use policy::run_trace::{archive, bound_report, replace_status, requested};
+    let duplicate = archive(true,true,Some(1),false);
+    let expired = archive(false,true,Some(1),false);
+    let different_base = bound_report(true,true,true,true,true,false);
+    let wrong_job = requested(true,Some(3),4);
+    let conflict = replace_status(false,true);
+    assert(duplicate == Err::<(),bool>(true));
+    assert(expired == Err::<(),bool>(false));
+    assert(!different_base && !wrong_job && conflict);
+}
+
+#[cfg(verus_keep_ghost)]
 fn aggregate_requires_all_originals_and_same_endpoints() {
     use policy::{composition,check_context,producer_matches,native_parent};
     let missing = composition(2,1,2,false,false,true);

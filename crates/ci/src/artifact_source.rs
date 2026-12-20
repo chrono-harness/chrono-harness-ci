@@ -6,6 +6,30 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn one_worker() -> (n:usize)
+    ensures n == 1,
+{ 1 }
+
+pub fn limits(request:u64, workers:usize, timeout:u64, metadata:usize, archive:u64) -> (ok:bool)
+    ensures ok == (request > 0 && 1 <= workers <= 4 && timeout > 0 && 0 < metadata <= 67108864 && archive <= 67108864),
+{
+    request > 0 && workers > 0 && workers <= 4 && timeout > 0 && metadata > 0 && metadata <= 67108864 && archive <= 67108864
+}
+
+pub fn same_origin(artifact:bool,expired:bool,branch:bool,repo:u64,head:u64,expected:u64,
+        commit:bool,digest:bool) -> (ok:bool)
+    ensures ok == (artifact && !expired && branch && repo == expected && head == expected && commit && digest),
+{
+    artifact && !expired && branch && repo == expected && head == expected && commit && digest
+}
+
+pub fn batch_width(workers:usize, max:usize, used:usize) -> (width:usize)
+    ensures width <= workers, used >= max ==> width == 0,
+        used < max ==> used + width <= max && (width == workers || width + used == max),
+{
+    if used >= max { 0 } else if workers < max-used { workers } else { max-used }
+}
+
 pub fn fits_artifact(size: u64, single: u64, used: u64, budget: u64) -> (ok: bool)
     ensures ok == (0 < size <= single && used as int + size <= budget),
 {
@@ -31,7 +55,7 @@ pub fn published_job(run: u64, attempt: u64, job_run: Option<u64>, job_attempt: 
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{fits_artifact, published_job, reserve_artifact};
+    use super::{fits_artifact, one_worker, published_job, reserve_artifact};
     use crate::{files, observed};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
@@ -63,10 +87,7 @@ mod native {
         provenance_workers: usize,
     }
 
-    fn one_worker() -> usize {
-        1
-    }
-
+    // verus-boundary ae57e390f31792c45a53aa1183279ea042d144242625ca76db43ffcdf518d678 Formats GitHub path and query bytes with uppercase percent escapes.
     pub(crate) fn encode(value: &str) -> String {
         use std::fmt::Write;
         let mut out = String::new();
@@ -90,26 +111,25 @@ mod native {
     }
 
     impl<'a> Api<'a> {
+        // verus-boundary cc68c3a5d9c15dbf763025ab58fa01a690d4372c5ef2f49efc45f19ecc434520 Resolves gh and runner identities and the monotonic deadline after identifier and limits checks.
         fn new(request: &'a Request) -> Result<Self> {
             let (owner, repo) = request
                 .repository
                 .split_once('/')
                 .ok_or("expected OWNER/REPO")?;
             let segment = |s: &str| {
-                !s.is_empty()
-                    && s != "."
-                    && s != ".."
-                    && s.bytes()
-                        .all(|v| v.is_ascii_alphanumeric() || b"-_.".contains(&v))
+                s != "." && s != ".." && crate::verified_literals::identifier(s.as_bytes(), false)
             };
             if !segment(owner)
                 || !segment(repo)
                 || request.artifact.is_empty()
-                || request.request_timeout_ms == 0
-                || !(1..=4).contains(&request.provenance_workers)
-                || request.timeout_ms == 0
-                || !(1..=64 * 1024 * 1024).contains(&request.metadata_bytes)
-                || request.archive_bytes > 64 * 1024 * 1024
+                || !super::limits(
+                    request.request_timeout_ms,
+                    request.provenance_workers,
+                    request.timeout_ms,
+                    request.metadata_bytes,
+                    request.archive_bytes,
+                )
             {
                 return Err("invalid GitHub repository, artifact name or request limits".into());
             }
@@ -130,6 +150,7 @@ mod native {
             })
         }
 
+        // verus-boundary 339ac341e5f0564284cc373d144f4f51909d41d8d31d1c825dee4df9c2a207aa Captures a bounded gh process under the remaining deadline and propagates stream or exit errors.
         fn read(&self, path: String, limit: usize) -> Result<Vec<u8>> {
             let left = self
                 .deadline
@@ -172,6 +193,7 @@ mod native {
                 &self.read(path, self.request.metadata_bytes)?,
             )?)
         }
+        // verus-boundary 96816df4aa4ef660a76f71579350f1f8fa7be6a172ad6a228c66009f5e7af97a Caches observed protected GitHub branch OIDs by branch name.
         fn protected_tip(&mut self, branch: &str) -> Result<Option<String>> {
             if let Some(tip) = self.tips.get(branch) {
                 return Ok(tip.clone());
@@ -192,17 +214,24 @@ mod native {
             Ok(tip)
         }
 
+        // verus-boundary c8bfc951a971092d0861710a4a9835d66c0df682dd5946c63ec3532261118c7d Reads run, history and job records for require_all and published_job, retaining the successful uploader identity.
         fn origin(&self, src: &Source, tip: &str) -> Result<Option<Producer>> {
             let id = src.id;
             let run = self.document(format!("actions/runs/{id}"))?;
-            let matches = run["id"] == id
-                && run["repository"]["id"] == self.request.repository_id
-                && run["head_repository"]["id"] == self.request.repository_id
-                && run["head_sha"] == src.head_sha
-                && run["head_branch"] == src.head_branch
-                && run["event"] == "push"
-                && run["path"] == self.request.workflow
-                && completed(&run);
+            let matches = crate::verified_literals::require_all(
+                &[
+                    run["id"] == id,
+                    run["repository"]["id"] == self.request.repository_id,
+                    run["head_repository"]["id"] == self.request.repository_id,
+                    run["head_sha"] == src.head_sha,
+                    run["head_branch"] == src.head_branch,
+                    run["event"] == "push",
+                    run["path"] == self.request.workflow,
+                    completed(&run),
+                ],
+                "run identity",
+            )
+            .is_ok();
             if !matches {
                 return Ok(None);
             }
@@ -248,9 +277,11 @@ mod native {
         }
     }
 
+    // verus-boundary 057bc15a05c95249d865cdbfbd374c20a1d0397230cd9ad24ecd77a65366e777 Extracts the GitHub completed/success tuple from a JSON object.
     fn completed(row: &Value) -> bool {
         row["status"] == "completed" && row["conclusion"] == "success"
     }
+    // verus-boundary 5f28a5a4a511d3f386a3b0eabde8d81847f52f34f3955134908a97a925963220 Adapts string lengths and bytes to hex_content.
     fn hex(s: &str, len: usize) -> bool {
         s.len() == len && crate::verified_literals::hex_content(s.as_bytes()).is_some()
     }
@@ -282,21 +313,25 @@ mod native {
     }
 
     impl Artifact {
+        // verus-boundary 56997a508ca24c0a9d51eff9fdec1ec35093156933ee29c6908f9aada37922de Decodes the archive digest and request membership for same_origin.
         fn eligible(&self, request: &Request) -> bool {
             let src = &self.workflow_run;
-            self.name == request.artifact
-                && !self.expired
-                && request.branches.contains(&src.head_branch)
-                && src.repository_id == request.repository_id
-                && src.head_repository_id == request.repository_id
-                && hex(&src.head_sha, 40)
-                && self
-                    .digest
+            super::same_origin(
+                self.name == request.artifact,
+                self.expired,
+                request.branches.contains(&src.head_branch),
+                src.repository_id,
+                src.head_repository_id,
+                request.repository_id,
+                hex(&src.head_sha, 40),
+                self.digest
                     .strip_prefix("sha256:")
-                    .is_some_and(|s| hex(s, 64))
+                    .is_some_and(|s| hex(s, 64)),
+            )
         }
     }
 
+    // verus-boundary 376def909d01880c247eaf37eef428f407e830aa51016ba823e1c6099ed5b1c5 Joins scoped provenance threads in input order and retains each API error.
     fn verified_origins(
         api: &mut Api<'_>,
         batch: &[Artifact],
@@ -332,6 +367,7 @@ mod native {
         })
     }
 
+    // verus-boundary ce4894cd561813fd6ee73d50e90af257507142d3fe290db7808916d0c7bdca0d Stages GH archive bytes under batch_width and reserve_artifact, accepting only observed length and digest matches.
     pub(super) fn acquire(parent: &Path) -> Result<String> {
         let request: Request = serde_json::from_reader(io::stdin().lock())?;
         let mut api = Api::new(&request)?;
@@ -357,9 +393,11 @@ mod native {
         while candidates < request.max_candidates && Instant::now() < api.deadline {
             // Reserve space for the whole batch so later candidates cannot displace
             // an earlier archive. Only actual download attempts consume the budget.
-            let width = request
-                .provenance_workers
-                .min(request.max_candidates - candidates);
+            let width = super::batch_width(
+                request.provenance_workers,
+                request.max_candidates,
+                candidates,
+            );
             let mut reserved = transferred;
             let mut batch = Vec::with_capacity(width);
             while batch.len() < width {
