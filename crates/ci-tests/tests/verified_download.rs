@@ -20,6 +20,25 @@ mod mock_publisher_gh;
 mod run_trace;
 
 verus! {
+#[cfg(verus_keep_ghost)]
+fn observed_failures() {
+    use policy::observed::{frame,process_matches,streams_match,completed,Frame};
+    let end = frame(79,2,3,0,5);
+    let excess = frame(69,2,0,4,5);
+    let overflow = frame(79,1,usize::MAX,0,usize::MAX);
+    let huge = frame(84,2097153,0,0,0);
+    let foreign = process_matches(7,Some(8),Some(1),"","");
+    let absent = process_matches(7,Some(7),None,"","");
+    let truncated = streams_match(0,(4,5),(4,4),true,true);
+    let suffix = streams_match(1,(4,5),(4,5),true,true);
+    let bad_digest = streams_match(0,(4,5),(4,5),true,false);
+    let error = completed(false,|| 3u8,Err(2u8),Err::<u8,u8>(1u8));
+    assert(end == Ok::<Frame,&str>(Frame::Stdout(5)));
+    assert(excess is Err && overflow is Err && huge is Err);
+    assert(!foreign && !absent && !truncated && !suffix && !bad_digest);
+    assert(error == Err::<u8,u8>(3u8));
+}
+
 
 #[cfg(verus_keep_ghost)]
 fn requirements_only_decode_complete_success<'a>(original: &'a str, exit: i32,

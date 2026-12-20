@@ -6,7 +6,7 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 #[path = "observed.rs"]
-mod observed;
+pub mod observed;
 #[cfg(verus_keep_ghost)]
 #[path = "requirements.rs"]
 mod requirements;
