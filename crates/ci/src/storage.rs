@@ -16,7 +16,13 @@ use std::{
     rc::{Rc, Weak},
 };
 #[cfg(not(verus_keep_ghost))]
-thread_local! { static ACTIVE:RefCell<BTreeMap<(PathBuf, PathBuf),Weak<RefCell<Session>>>> = RefCell::new(BTreeMap::new()); }
+type Sessions = BTreeMap<(PathBuf, PathBuf), Weak<RefCell<Session>>>;
+
+#[cfg(not(verus_keep_ghost))]
+fn active<T>(access: impl FnOnce(&RefCell<Sessions>) -> T) -> T {
+    thread_local! { static ACTIVE: RefCell<Sessions> = RefCell::new(BTreeMap::new()); }
+    ACTIVE.with(access)
+}
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone)]
 pub(crate) struct Storage(Rc<RefCell<Session>>);
@@ -24,7 +30,7 @@ pub(crate) struct Storage(Rc<RefCell<Session>>);
 impl Storage {
     pub fn open(root: &Path, program: &Path) -> Result<Self, String> {
         let key = (root.to_owned(), program.to_owned());
-        if let Some(session) = ACTIVE.with(|all| all.borrow().get(&key).and_then(Weak::upgrade)) {
+        if let Some(session) = active(|all| all.borrow().get(&key).and_then(Weak::upgrade)) {
             return Ok(Self(session));
         }
         let session = Rc::new(RefCell::new(Session::open(
@@ -32,7 +38,7 @@ impl Storage {
             program,
             "retained-artifacts-v1",
         )?));
-        ACTIVE.with(|all| {
+        active(|all| {
             let mut all = all.borrow_mut();
             all.retain(|_, weak| weak.strong_count() > 0);
             all.insert(key, Rc::downgrade(&session));
@@ -108,7 +114,7 @@ impl Storage {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn command(program: &Path) -> Result<Command, String> {
     let mut descriptors = Vec::new();
-    ACTIVE.with(|all| -> Result<(), String> {
+    active(|all| -> Result<(), String> {
         for session in all.borrow().values().filter_map(Weak::upgrade) {
             session.borrow_mut().append_descriptors(&mut descriptors)?;
         }
