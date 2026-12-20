@@ -5,6 +5,91 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn producer_matches(schema:&str,repo:&str,expected_repo:&str,run:u64,expected_run:u64,
+    job:&str,expected_job:&str,detector:u64,producer:u64,execution:u64,
+    artifact:&str,expected_artifact:&str,context_digest:bool,report_digest:bool) -> (ok:bool)
+    ensures ok == (schema@ == "chrono-ci-production/v1"@ && repo@ == expected_repo@ &&
+        run == expected_run && job@ == expected_job@ && detector <= producer <= execution &&
+        artifact@ == expected_artifact@ && context_digest && report_digest),
+{
+    schema == "chrono-ci-production/v1" && repo == expected_repo && run == expected_run &&
+        job == expected_job && original_attempt(detector,producer,execution) &&
+        original_field(Some(artifact),expected_artifact) && context_digest && report_digest
+}
+
+pub fn parent_matches(id:Option<u64>,attempt:Option<u64>,run:u64,expected_attempt:u64,
+    head:bool,event:bool,workflow:bool,repository:bool) -> (ok:bool)
+    ensures ok == (id == Some(run) && attempt == Some(expected_attempt) && head && event && workflow && repository),
+{
+    run_attempt_matches(id,attempt,run,expected_attempt) && head && event && workflow && repository
+}
+
+pub fn native_parent(same:bool,id:u64,run:u64,repository:bool,attempt:u64,detector:u64) -> (ok:bool)
+    ensures ok == (same && id == run && repository && detector <= attempt),
+{
+    same && id == run && repository && attempt >= detector
+}
+
+pub fn obligations<E,F,G>(units:bool,digest:F,count:G,expected:usize) -> (out:Result<bool,E>)
+    where F:FnOnce()->Result<bool,E>,G:FnOnce()->Result<usize,E>,
+    requires units ==> digest.requires(()), units && digest.ensures((),Ok(true)) ==> count.requires(()),
+    ensures
+        !units ==> out == Ok::<bool,E>(false),
+        units && out == Ok::<bool,E>(true) ==> digest.ensures((),Ok(true)) && count.ensures((),Ok(expected)),
+        units && out == Ok::<bool,E>(false) ==> digest.ensures((),Ok(false)) ||
+            (digest.ensures((),Ok(true)) && exists|n:usize| n != expected && #[trigger] count.ensures((),Ok(n))),
+        out is Err ==> digest.ensures((),Err(out->Err_0)) ||
+            (digest.ensures((),Ok(true)) && count.ensures((),Err(out->Err_0))),
+{
+    if !units { return Ok(false); }
+    let matches = digest();
+    assert(digest.ensures((),matches));
+    match matches { Err(e) => return Err(e), Ok(false) => return Ok(false), _ => {} }
+    let paths = count();
+    assert(count.ensures((),paths));
+    match paths {
+        Err(e) => Err(e),
+        Ok(n) => {
+            if n != expected { assert(count.ensures((),Ok(n))); }
+            Ok(n == expected)
+        },
+    }
+}
+
+pub enum Composition { Capture, Compose, None }
+
+pub fn composition(required:usize,reports:usize,identities:usize,failed:bool,cross:bool,retained:bool)
+    -> (action:Result<Composition,&'static str>)
+    ensures (action is Ok) == (required == reports && required == identities && !failed),
+        action is Ok ==> action.unwrap() == if cross { Composition::Capture }
+            else if retained { Composition::Compose } else { Composition::None },
+        action is Err ==> action->Err_0@ == if failed {
+            "native unit workflow failed"@
+        } else { "required original count mismatch"@ },
+{
+    if failed { return Err("native unit workflow failed"); }
+    if required != reports || required != identities { return Err("required original count mismatch"); }
+    if cross { Ok(Composition::Capture) } else if retained { Ok(Composition::Compose) } else { Ok(Composition::None) }
+}
+
+pub fn check_context(common:bool,scope:bool,argv:bool,detector:bool,source:bool)
+    -> (result:Result<(),&'static str>)
+    ensures (result is Ok) == (common && scope && argv && detector && source),
+        result is Err ==> result->Err_0@ == if !common || !scope || !argv {
+            "context disagrees with fixed collection inputs"@
+        } else { "parent run/attempt/source detection mismatch"@ },
+{
+    if !common || !scope || !argv { return Err("context disagrees with fixed collection inputs"); }
+    if !detector || !source { return Err("parent run/attempt/source detection mismatch"); }
+    Ok(())
+}
+
+pub fn job_matches(repo:bool,id:u64,expected:u64,attempt:u64,actual:u64,job:bool) -> (ok:bool)
+    ensures ok == (repo && id == expected && attempt == actual && job),
+{
+    repo && id == expected && attempt == actual && job
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum LatestAttempt {
     Missing,
@@ -1638,6 +1723,7 @@ fn observe_pull(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1f3883efcf8fa1c952fa7feb662772ebb8d289d00bdd98c8a274fe2c72c60eb3 Projects the live GitHub parent run response into parent_matches.
 fn parent_run(
     run: &Value,
     repository: &str,
@@ -1645,31 +1731,33 @@ fn parent_run(
     c: &units::Config,
     attempt: u64,
 ) -> Result<(), String> {
-    if !run_attempt_matches(
+    if !parent_matches(
         run["id"].as_u64(),
         run["run_attempt"].as_u64(),
         d.run_id,
         attempt,
-    ) || run["head_sha"] != d.event_head
-        || run["event"] != d.event
-        || run["path"] != c.run_workflow()
-        || run["repository"]["full_name"] != repository
-    {
+        run["head_sha"] == d.event_head,
+        run["event"] == d.event,
+        run["path"] == c.run_workflow(),
+        run["repository"]["full_name"] == repository,
+    ) {
         return Err("parent run/repository/event/source/attempt mismatch".into());
     }
     // The aggregate is currently running. Waiting for parent completion would wait on itself.
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9efe3cca7ee2ece7a8412a6cbc1ffa90d00f0ef9977e181a1d94f9388b2b3b82 Flattens paged jobs in API order using visit and rejects malformed pages.
 fn job_rows(pages: &Value) -> Result<Vec<&Value>, String> {
-    let mut rows = Vec::new();
-    for page in pages.as_array().ok_or("job pages missing")? {
-        rows.extend(page["jobs"].as_array().ok_or("job list missing")?);
-    }
-    Ok(rows)
+    let pages = pages.as_array().ok_or("job pages missing")?;
+    crate::verified_literals::visit(Vec::new(), pages.len(), |mut rows, i| {
+        rows.extend(pages[i]["jobs"].as_array().ok_or("job list missing")?);
+        Ok(rows)
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8c54b420726ca3b0cff2557a2d6f3326328e35c92a50c206375ca9ee7e3334fc Decodes job observations for latest_attempt, execution_identity and native_job_state.
 fn checked_job<'a>(
     jobs: &[&'a Value],
     name: &str,
@@ -1710,6 +1798,7 @@ fn checked_job<'a>(
     Ok(latest)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary dbdce045d3f3fa77b629f499727cb09e20a5c6518c772d40724c0f97d143bab4 Feeds native run and requirement responses to obligations and native_parent, visiting each selected unit for producer_matches.
 fn parent_units(
     root: &Path,
     c: &units::Config,
@@ -1729,23 +1818,33 @@ fn parent_units(
     }
     let requirements =
         super::gating::requirements(root, c, d.base.clone(), d.candidate.clone(), d.initial)?;
-    if requirements["required_units"] != json!(d.required_units)
-        || crate::value_digest(&requirements["global_selected"])? != d.selection_sha256
-        || requirements["changed_paths"]
-            .as_array()
-            .ok_or("complete delta missing")?
-            .len()
-            != d.changed_paths_count
-    {
+    if !obligations(
+        requirements["required_units"] == json!(d.required_units),
+        || {
+            Ok::<_, String>(
+                crate::value_digest(&requirements["global_selected"])? == d.selection_sha256,
+            )
+        },
+        || {
+            Ok(requirements["changed_paths"]
+                .as_array()
+                .ok_or("complete delta missing")?
+                .len())
+        },
+        d.changed_paths_count,
+    )? {
         return Err("aggregate obligations disagree with fixed detection".into());
     }
     let native: super::gating::NativeRun = serde_json::from_value(context["native_run"].clone())
         .map_err(|e| format!("native parent binding missing: {e}"))?;
-    if native != super::gating::native_run(None)?
-        || native.run_id != d.run_id
-        || native.repository != d.repository
-        || native.run_attempt < d.run_attempt
-    {
+    if !native_parent(
+        native == super::gating::native_run(None)?,
+        native.run_id,
+        d.run_id,
+        native.repository == d.repository,
+        native.run_attempt,
+        d.run_attempt,
+    ) {
         return Err("aggregate parent run/attempt binding mismatch".into());
     }
     let run = transport.api(
@@ -1769,85 +1868,102 @@ fn parent_units(
         d.run_attempt,
         native.run_attempt,
     )?;
-    let mut completed = BTreeMap::new();
-    for (unit, workflow) in &c.units {
-        // needs already binds every nonrequired skip. Only selected jobs need
-        // execution metadata and artifacts; skipped jobs need no API row.
-        if !d.required_units.contains(unit) {
-            continue;
-        }
-        // Independent job retries keep successful prerequisites' original attempts.
-        // Choose the last actual execution inside this exact parent run, never another run.
-        let job_name = c.run_job_name(&workflow.name);
-        let relevant: Vec<_> = jobs.iter().filter(|job| job["name"] == job_name).collect();
-        let mut attempts = Vec::with_capacity(relevant.len());
-        for job in &relevant {
-            let attempt = job["run_attempt"].as_u64();
-            if !execution_identity(
-                job["run_id"].as_u64(),
+    // Only selected jobs require API metadata and uploads. validate_statuses checked all skips.
+    let selected = c
+        .units
+        .iter()
+        .filter(|(unit, _)| d.required_units.contains(unit));
+    let (completed, _, _) = crate::verified_literals::visit(
+        (BTreeMap::new(), selected, transport),
+        d.required_units.len(),
+        |(mut completed, mut selected, transport), _| {
+            let (unit, workflow) = selected
+                .next()
+                .ok_or("required unit missing in provider registration")?;
+            // Independent job retries keep successful prerequisites' original attempts.
+            // Choose the last actual execution inside this exact parent run, never another run.
+            let job_name = c.run_job_name(&workflow.name);
+            let relevant: Vec<_> = jobs.iter().filter(|job| job["name"] == job_name).collect();
+            let attempts = crate::verified_literals::visit(
+                Vec::with_capacity(relevant.len()),
+                relevant.len(),
+                |mut attempts, i| {
+                    let job = relevant[i];
+                    let attempt = job["run_attempt"].as_u64();
+                    if !execution_identity(
+                        job["run_id"].as_u64(),
+                        d.run_id,
+                        job["head_sha"].as_str(),
+                        &d.event_head,
+                        job["id"].as_u64(),
+                        attempt,
+                        1,
+                        native.run_attempt,
+                    ) {
+                        return Err(format!("unit {unit} job run/attempt identity malformed"));
+                    }
+                    attempts.push(attempt);
+                    Ok(attempts)
+                },
+            )?;
+            let index = match latest_attempt(&attempts) {
+                LatestAttempt::Missing => {
+                    return Err(format!("unit {unit} job missing in parent history"));
+                }
+                LatestAttempt::Ambiguous => {
+                    return Err(format!(
+                        "unit {unit} latest native execution did not uniquely succeed"
+                    ));
+                }
+                LatestAttempt::Selected(index) => index,
+            };
+            let latest_attempt = attempts[index].ok_or("selected native job attempt missing")?;
+            let latest = super::gating::completed_native_job(relevant[index], |id| {
+                transport.api(&format!("repos/{repository}/actions/jobs/{id}"), false)
+            })
+            .map_err(|error| format!("unit {unit} {error}"))?;
+            // API attempts can describe carried jobs. needs outputs bind the actual
+            // producer; API latest status remains a separate necessary predicate.
+            let production: super::gating::Production = decode(
+                needs[super::gating::job_id(unit)]["outputs"]["production"]
+                    .as_str()
+                    .ok_or("original unit production output missing")?
+                    .as_bytes(),
+            )?;
+            let p = &production.native_run;
+            if !producer_matches(
+                &production.schema,
+                &p.repository,
+                repository,
+                p.run_id,
                 d.run_id,
-                job["head_sha"].as_str(),
-                &d.event_head,
-                job["id"].as_u64(),
-                attempt,
-                1,
-                native.run_attempt,
-            ) {
-                return Err(format!("unit {unit} job run/attempt identity malformed"));
-            }
-            attempts.push(attempt);
-        }
-        let index = match latest_attempt(&attempts) {
-            LatestAttempt::Missing => {
-                return Err(format!("unit {unit} job missing in parent history"));
-            }
-            LatestAttempt::Ambiguous => {
-                return Err(format!(
-                    "unit {unit} latest native execution did not uniquely succeed"
-                ));
-            }
-            LatestAttempt::Selected(index) => index,
-        };
-        let latest_attempt = attempts[index].ok_or("selected native job attempt missing")?;
-        let latest = super::gating::completed_native_job(relevant[index], |id| {
-            transport.api(&format!("repos/{repository}/actions/jobs/{id}"), false)
-        })
-        .map_err(|error| format!("unit {unit} {error}"))?;
-        // API attempts can describe carried jobs. needs outputs bind the actual
-        // producer; API latest status remains a separate necessary predicate.
-        let production: super::gating::Production = decode(
-            needs[super::gating::job_id(unit)]["outputs"]["production"]
-                .as_str()
-                .ok_or("original unit production output missing")?
-                .as_bytes(),
-        )?;
-        let p = &production.native_run;
-        if production.schema != "chrono-ci-production/v1"
-            || p.repository != repository
-            || p.run_id != d.run_id
-            || p.job != super::gating::job_id(unit)
-            || !original_attempt(d.run_attempt, p.run_attempt, latest_attempt)
-            || !original_field(
-                Some(&production.artifact),
+                &p.job,
+                &super::gating::job_id(unit),
+                d.run_attempt,
+                p.run_attempt,
+                latest_attempt,
+                &production.artifact,
                 &format!("chrono-unit-{unit}-{}-{}", p.run_id, p.run_attempt),
-            )
-            || !crate::codec::is_digest(&production.context_sha256)
-            || !crate::codec::is_digest(&production.report_sha256)
-        {
-            return Err(format!("unit {unit} original producer binding invalid"));
-        }
-        let mut binding = run.clone();
-        binding["conclusion"] = latest["conclusion"].clone();
-        binding["unit_job_id"] = latest["id"].clone();
-        binding["run_attempt"] = json!(p.run_attempt);
-        binding["latest_job_attempt"] = json!(latest_attempt);
-        binding["production"] = json!(production);
-        completed.insert(unit.clone(), binding);
-    }
+                crate::codec::is_digest(&production.context_sha256),
+                crate::codec::is_digest(&production.report_sha256),
+            ) {
+                return Err(format!("unit {unit} original producer binding invalid"));
+            }
+            let mut binding = run.clone();
+            binding["conclusion"] = latest["conclusion"].clone();
+            binding["unit_job_id"] = latest["id"].clone();
+            binding["run_attempt"] = json!(p.run_attempt);
+            binding["latest_job_attempt"] = json!(latest_attempt);
+            binding["production"] = json!(production);
+            completed.insert(unit.clone(), binding);
+            Ok((completed, selected, transport))
+        },
+    )?;
     Ok(completed)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d9e9d80d1ab6a6485151720d733e61dd63af3e3f65fdd46251f496eb5b853c7f Reads and retains the detector upload using checked artifact metadata and the bounded manifest reader.
 fn detector_inputs(
     c: &units::Config,
     d: &super::gating::Detection,
@@ -1905,6 +2021,7 @@ fn detector_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1912e99fae64b20060fe6d91f448de49f765b23c249ff21ce3b355780363bd77 Builds the original workflow JSON record only after original_field confirms its report digest.
 pub fn gathered_unit(
     unit: &str,
     run: &Value,
@@ -2108,39 +2225,35 @@ fn inner(
             "--unit".into(),
             unit.clone(),
         ];
-        if [
-            "event",
-            "base",
-            "candidate",
-            "event_head",
-            "initial",
-            "provider_sha256",
-            "check_config_sha256",
-        ]
-        .iter()
-        .any(|k| unit_context[*k] != context[*k])
-            || unit_context["scope"] != json!(scope)
-            || unit_context["canonical_argv"] != json!(expected)
-        {
-            return Err(format!(
-                "unit {unit} context disagrees with fixed collection inputs"
-            ));
-        }
-        if unit_context["detection"] != context["detection"]
-            || unit_context["workflow_source_revision"] != context["workflow_source_revision"]
-        {
-            return Err(format!(
-                "unit {unit} parent run/attempt/source detection mismatch"
-            ));
-        }
+        check_context(
+            [
+                "event",
+                "base",
+                "candidate",
+                "event_head",
+                "initial",
+                "provider_sha256",
+                "check_config_sha256",
+            ]
+            .iter()
+            .all(|k| unit_context[*k] == context[*k]),
+            unit_context["scope"] == json!(scope),
+            unit_context["canonical_argv"] == json!(expected),
+            unit_context["detection"] == context["detection"],
+            unit_context["workflow_source_revision"] == context["workflow_source_revision"],
+        )
+        .map_err(|reason| format!("unit {unit} {reason}"))?;
         let native: super::gating::NativeRun =
             serde_json::from_value(unit_context["native_run"].clone())
                 .map_err(|e| format!("unit native run missing: {e}"))?;
-        if native.repository != repository
-            || native.run_id != id
-            || native.run_attempt != attempt
-            || native.job != super::gating::job_id(&unit)
-        {
+        if !job_matches(
+            native.repository == repository,
+            native.run_id,
+            id,
+            native.run_attempt,
+            attempt,
+            native.job == super::gating::job_id(&unit),
+        ) {
             return Err(format!("unit {unit} artifact run/attempt/job mismatch"));
         }
         let workflow_path = &c.collection.workflow_path;
@@ -2275,18 +2388,26 @@ fn inner(
             .remaining()?;
         transport.acquisition = None;
     }
-    if identities.iter().any(|i| i["conclusion"] != "success") {
-        return Err(format!(
-            "native unit workflow failed; original downloaded reports retained: {}",
+    let action = composition(
+        d.required_units.len(),
+        reports.len(),
+        identities.len(),
+        identities.iter().any(|i| i["conclusion"] != "success"),
+        cross_platform,
+        retained_inputs.is_some(),
+    )
+    .map_err(|reason| {
+        format!(
+            "{reason}; original downloaded reports retained: {}",
             json!(identities)
-        ));
-    }
-    let input_composition = if cross_platform {
-        Some(super::native_inputs::capture_collection(root, c, &context)?)
-    } else {
-        retained_inputs
-            .map(|_| super::native_inputs::compose_collection(root, c, &context, sources))
-            .transpose()?
+        )
+    })?;
+    let input_composition = match action {
+        Composition::Capture => Some(super::native_inputs::capture_collection(root, c, &context)?),
+        Composition::Compose => Some(super::native_inputs::compose_collection(
+            root, c, &context, sources,
+        )?),
+        Composition::None => None,
     };
     let manifest = json!({"schema":if c.schema==units::FULL_SCHEMA {"chrono-full-collection/v1"}else{"chrono-ci-collection/v1"},"reports":reports});
     let manifest_path = no_symlink_parents(root, &c.gather.manifest_path)?;

@@ -21,6 +21,23 @@ mod run_trace;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn aggregate_requires_all_originals_and_same_endpoints() {
+    use policy::{composition,check_context,producer_matches,native_parent};
+    let missing = composition(2,1,2,false,false,true);
+    let failed = composition(2,2,2,true,true,true);
+    let empty = composition(0,0,0,false,false,false);
+    let cross = composition(1,1,1,false,true,true);
+    let same = composition(1,1,1,false,false,true);
+    let changed = check_context(false,true,true,true,true);
+    let stale = native_parent(true,7,7,true,1,2);
+    let future = producer_matches("chrono-ci-production/v1","r","r",7,7,"u","u",1,4,3,"a","a",true,true);
+    let absent = producer_matches("chrono-ci-production/v1","r","r",7,7,"u","u",1,3,3,"a","a",true,false);
+    assert(missing is Err && failed is Err && empty is Ok && empty.unwrap() is None);
+    assert(cross is Ok && cross.unwrap() is Capture && same is Ok && same.unwrap() is Compose);
+    assert(changed is Err && !stale && !future && !absent);
+}
+
+#[cfg(verus_keep_ghost)]
 fn observed_failures() {
     use policy::observed::{frame,process_matches,streams_match,completed,Frame};
     let end = frame(79,2,3,0,5);

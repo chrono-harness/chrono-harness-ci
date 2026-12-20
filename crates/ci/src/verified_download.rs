@@ -42,8 +42,9 @@ pub use crate::run_trace;
 mod gather;
 #[cfg(verus_keep_ghost)]
 pub use self::gather::{
-    AcquisitionBudget, LatestAttempt, available_time, execution_identity, latest_attempt,
-    original_attempt, original_field, transport_limits,
+    AcquisitionBudget, LatestAttempt, available_time, check_context, composition,
+    execution_identity, latest_attempt, native_parent, obligations, original_attempt,
+    original_field, producer_matches, transport_limits,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::gather::{
