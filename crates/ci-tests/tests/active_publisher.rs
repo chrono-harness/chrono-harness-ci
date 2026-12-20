@@ -7,6 +7,19 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn denied_and_expired_requests_stop() {
+    use policy::active_publisher::transport::{classify,recovery,retry_slot,backoff};
+    let denied = recovery(Some(403),false,false,false,true);
+    let limited = recovery(Some(403),true,false,false,false);
+    let timeout = recovery(None,false,false,false,true);
+    let cached = classify(Some(304),true);
+    let wrong = classify(Some(500),true);
+    let last = retry_slot(3,Some((1u64,true)));
+    let invalid = backoff(0);
+    assert(denied is Stop && limited is Limited && timeout is Temporary);
+    assert(cached is Cached && wrong is Invalid && last is None && invalid is None);
+}
+
 fn a_retry_requires_time_for_a_new_read() {
     use policy::active_publisher::transport::retry_delay_fits;
     let expired = retry_delay_fits(0, 0);
