@@ -32,7 +32,8 @@ fn observed_failures() {
     let truncated = streams_match(0,(4,5),(4,4),true,true);
     let suffix = streams_match(1,(4,5),(4,5),true,true);
     let bad_digest = streams_match(0,(4,5),(4,5),true,false);
-    let error = completed(false,|| 3u8,Err(2u8),Err::<u8,u8>(1u8));
+    let diagnostic = || -> (n:u8) ensures n == 3 { 3u8 };
+    let error = completed(false,diagnostic,Err(2u8),Err::<u8,u8>(1u8));
     assert(end == Ok::<Frame,&str>(Frame::Stdout(5)));
     assert(excess is Err && overflow is Err && huge is Err);
     assert(!foreign && !absent && !truncated && !suffix && !bad_digest);
