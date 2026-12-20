@@ -117,10 +117,8 @@ fn release_dependency_and_member_conflicts() {
     let complete = graph_progress(1,2,2);
     let unknown = dependency(false,false,true);
     let collision = landing(true,360,true);
-    let duplicate = policy::release_inputs::archive_member("verus",true,false,false);
-    let link = policy::release_inputs::archive_member("verus",true,true,true);
     assert(cycle.is_err() && complete == Ok::<bool,&str>(true));
-    assert(!unknown && !collision && !duplicate && !link);
+    assert(!unknown && !collision);
 }
 
 fn manual_and_standalone_ranges() {
@@ -2476,7 +2474,6 @@ fn local_worktree_header_cannot_supply_automatic_ci_publication() {
     };
     let inputs = NativeOriginInputs {
         source: None,
-        baseline_tool_recipe: None,
         baseline_unit_originals: Default::default(),
         retained_inputs: ".chrono-harness/state/ci/pair.json".into(),
         integration_evidence: None,

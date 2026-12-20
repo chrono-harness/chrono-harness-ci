@@ -250,9 +250,6 @@ pub struct NativeOriginInputs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<BranchSource>,
     pub retained_inputs: String,
-    /// Fixed baseline mise HTTP recipe for direct executable inputs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub baseline_tool_recipe: Option<String>,
     /// A protected push may supply its measured candidate inputs for a later toolchain migration.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub baseline_unit_originals: BTreeMap<String, BaselineUnitOriginal>,
@@ -639,7 +636,7 @@ impl Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ef2af61709d8ab64a77f7eb2e5fd17bedcf63c59868824d71fada682067bb4a4 Maps host paths, credentials, baseline pins and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
+// verus-boundary aeca6ab76be1b4e563f11d53bfd8526a39a281d405073d1b46b4078baae26cd9 Maps host paths, credentials, protected unit originals and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
 pub fn validate(c: &Config) -> Result<(), String> {
     if c.generated_template_baseline && c.standalone_profile.is_none() {
         return Err("generated template comparison requires a standalone profile".into());
@@ -698,9 +695,6 @@ pub fn validate(c: &Config) -> Result<(), String> {
         {
             if let Some(origin) = &contexts.worktree_origin {
                 artifact_path(&origin.retained_inputs)?;
-                if let Some(recipe) = &origin.baseline_tool_recipe {
-                    crate::files::relative_path(recipe)?;
-                }
                 for (unit, source) in &origin.baseline_unit_originals {
                     if let Some(registration) = &source.protected_registration {
                         crate::files::relative_path(&registration.path)?;

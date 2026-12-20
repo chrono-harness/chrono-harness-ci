@@ -5,36 +5,10 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 verus! {
 
-fn release_member_declarations() {
-    use super::policy::release_inputs::{member_declaration, member_segment};
-    proof {
-        reveal_strlit("");
-        reveal_strlit(".");
-        reveal_strlit(".data");
-        reveal_strlit("a");
-        reveal_strlit("b");
-    }
-    let empty = member_segment("");
-    let dot = member_segment(".");
-    let ordinary = member_segment(".data");
-    assert(!empty && !dot && ordinary);
-    let first = member_declaration(None, "a", None);
-    let repeated = member_declaration(Some(("a", Some(0))), "a", Some(0));
-    let unknown = member_declaration(Some(("a", None)), "a", Some(0));
-    let changed = member_declaration(Some(("a", Some(1))), "a", Some(0));
-    let replaced = member_declaration(Some(("a", None)), "b", None);
-    assert(first && repeated && !unknown && !changed && !replaced);
-}
-
-fn release_member_length_contract(declared: u64, actual: u64) {
-    use super::policy::release_inputs::release_member_length_matches;
-    let unspecified = release_member_length_matches(None, actual);
-    let equal = release_member_length_matches(Some(actual), actual);
-    let checked = release_member_length_matches(Some(declared), actual);
-    assert(unspecified && equal && (checked == (declared == actual)));
-}
-
 fn native_retained_inputs_scope() {
+    let plain = super::policy::native_inputs::baseline_endpoints(false, "base", "candidate");
+    let delta = super::policy::native_inputs::baseline_endpoints(true, "base", "candidate");
+    assert(plain == Some(("base", "candidate")) && delta.is_none());
     let registered = super::policy::native_inputs::baseline_capture_scope("setup", true);
     let migration = super::policy::native_inputs::baseline_capture_scope("setup", false);
     assert(registered.is_some() && migration.is_none());
@@ -81,8 +55,6 @@ mod native {
     const CARGO: &str = ".chrono-harness/bin/cargo";
     const RUSTC: &str = ".chrono-harness/bin/rustc";
     const TOOL: &str = ".chrono-harness/bin/judge";
-    const RECIPE: &str = ".config/fixed-tools.toml";
-    const URL: &str = "https://example.invalid/releases/old/judge";
 
     const BLOB: &[u8] = b"same installed judge at both endpoints";
     const PROVIDER: &str = ".chrono-harness/ci/units.json";
@@ -113,60 +85,12 @@ mod native {
         fs::write(path, bytes).unwrap();
     }
 
-    const VERUS_URL: &str =
-        "https://github.com/verus-lang/verus/releases/download/fixture/verus.zip";
-    const MANIFEST_URL: &str = "https://static.rust-lang.org/dist/channel-rust-1.95.0.toml";
-    const RUST_URL: &str = "https://static.rust-lang.org/dist/fixture/rustc.tar.gz";
-    const CARGO_URL: &str = "https://static.rust-lang.org/dist/fixture/cargo.tar.gz";
-
     fn release_target() -> &'static str {
         if cfg!(target_os = "macos") {
             "aarch64-apple-darwin"
         } else {
             "x86_64-unknown-linux-gnu"
         }
-    }
-
-    fn release_zip() -> Vec<u8> {
-        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        writer.start_file("verus-release/verus", options).unwrap();
-        writer.write_all(BASE_TOOL).unwrap();
-        writer.finish().unwrap().into_inner()
-    }
-
-    fn release_tar(path: &str, bytes: &[u8]) -> Vec<u8> {
-        let out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        let mut tar = tar::Builder::new(out);
-        let mut header = tar::Header::new_gnu();
-        header.set_mode(0o644);
-        header.set_size(bytes.len() as u64);
-        header.set_cksum();
-        tar.append_data(&mut header, format!("rust-distribution/{path}"), bytes)
-            .unwrap();
-        tar.into_inner().unwrap().finish().unwrap()
-    }
-
-    fn release_manifest(case: &str) -> String {
-        let target = release_target();
-        if case.starts_with("release-direct-") {
-            let mut manifest = format!(
-                "[pkg.cargo.target.{target}]\nurl = \"{CARGO_URL}\"\nhash = \"{}\"\n",
-                digest(&release_tar("cargo/bin/cargo", BASE_TOOL))
-            );
-            if case == "release-direct-both" {
-                manifest.push_str(&format!(
-                    "[pkg.rustc.target.{target}]\nurl = \"{RUST_URL}\"\nhash = \"{}\"\n",
-                    digest(&release_tar("rustc/bin/rustc", BLOB))
-                ));
-            }
-            return manifest;
-        }
-        format!(
-            "[pkg.rustc.target.{target}]\nurl = \"{RUST_URL}\"\nhash = \"{}\"\n",
-            digest(&release_tar("rustc/lib/proof.rlib", BLOB))
-        )
     }
 
     fn frame(kind: u8, bytes: &[u8]) {
@@ -192,6 +116,27 @@ mod native {
             args[i + 1].as_str()
         };
         let script = env["MOCK_CASE"].as_str().unwrap();
+        if matches!(args[0].as_str(), "capture" | "capture-delta") {
+            let here = env::current_dir().unwrap();
+            let baseline = here.ends_with("checkout");
+            let count = |flag: &str| args.iter().filter(|v| *v == flag).count();
+            assert_eq!(get("--host-root"), ".");
+            assert_eq!(get("--commit"), if baseline { BASE } else { CANDIDATE });
+            assert_eq!(count("--candidate-root"), usize::from(baseline));
+            if baseline {
+                let candidate = Path::new(get("--candidate-root"));
+                assert!(candidate.is_absolute());
+                assert!(Path::new(command["program"].as_str().unwrap()).starts_with(candidate));
+                assert!(here.starts_with(candidate.join(".chrono-harness/state")));
+            }
+            let pair = baseline || args[0] == "capture-delta";
+            for (key, oid) in [("--base", BASE), ("--candidate", CANDIDATE)] {
+                assert_eq!(count(key), usize::from(pair));
+                if pair {
+                    assert_eq!(get(key), oid);
+                }
+            }
+        }
         let (mut exit, mut stdout, mut stderr) =
             (0, b"process-output\n".as_slice(), b"".as_slice());
         let response;
@@ -302,32 +247,12 @@ mod native {
                         "selection":{"platform":"macos-aarch64"}}))
                         .unwrap(),
                     );
-                } else if script.starts_with("release-direct-") {
+                } else if script.starts_with("release-") {
                     assert!(!args.iter().any(|arg| arg == "--release-toolchains"));
-                    let old = commit == BASE;
-                    assert_eq!(
-                        fs::read(CARGO).unwrap(),
-                        if old { BASE_TOOL } else { NEW_TOOL }
-                    );
-                    if script == "release-direct-both" {
-                        assert_eq!(fs::read(RUSTC).unwrap(), if old { BLOB } else { NEW_TOOL });
-                    }
-                    publish(Path::new(get("--output")), commit.as_bytes());
-                } else if script.starts_with("release-data-") {
                     if commit == BASE {
-                        assert_eq!(get("--base"), BASE);
-                        assert_eq!(get("--candidate"), CANDIDATE);
-                        let data = Path::new(get("--release-toolchains"));
-                        assert_eq!(
-                            fs::read(
-                                data.join(format!("1.95.0-{}/lib/proof.rlib", release_target()))
-                            )
-                            .unwrap(),
-                            BLOB
-                        );
-                        assert_eq!(fs::read(".chrono-harness/bin/verus").unwrap(), BASE_TOOL);
-                    } else {
-                        assert!(!args.iter().any(|arg| arg == "--release-toolchains"));
+                        for tool in [CARGO, RUSTC, ".chrono-harness/bin/verus"] {
+                            assert!(fs::symlink_metadata(tool).is_err());
+                        }
                     }
                     publish(Path::new(get("--output")), commit.as_bytes());
                 } else if script.starts_with("native-cargo-") {
@@ -338,17 +263,12 @@ mod native {
                         publish(Path::new(get("--output")), commit.as_bytes());
                     }
                 } else if script.starts_with("tool-") {
-                    let installed = fs::read(TOOL).unwrap();
-                    let expected = if commit == BASE && script != "tool-unchanged" {
-                        BASE_TOOL
+                    if commit == BASE {
+                        assert!(fs::symlink_metadata(TOOL).is_err());
                     } else {
-                        NEW_TOOL
-                    };
-                    if installed != expected {
-                        (exit, stdout, stderr) = (2, b"", b"installed tool input digest differs");
-                    } else {
-                        publish(Path::new(get("--output")), commit.as_bytes());
+                        assert_eq!(fs::read(TOOL).unwrap(), NEW_TOOL);
                     }
+                    publish(Path::new(get("--output")), commit.as_bytes());
                 } else if script == "detector-shared" {
                     publish(
                         Path::new(get("--output")),
@@ -405,85 +325,8 @@ mod native {
                 );
                 assert_eq!(args[6], BASE);
                 fs::create_dir(&args[5]).unwrap();
-                if script.starts_with("release-data-") {
-                    let hash = digest(&release_zip());
-                    let recipe = format!(
-                        "[tools.\"http:verus\"]\nstrip_components = 1\nbin_path = \".\"\n[tools.\"http:verus\".platforms]\nlinux-x64 = {{ url = \"{VERUS_URL}\", checksum = \"sha256:{hash}\" }}\nmacos-arm64 = {{ url = \"{VERUS_URL}\", checksum = \"sha256:{hash}\" }}\n"
-                    );
-                    publish(&Path::new(&args[5]).join(RECIPE), recipe.as_bytes());
-                }
-                if script == "release-direct-floating" {
-                    publish(
-                        &Path::new(&args[5]).join(RECIPE),
-                        b"[tools.rust]\nversion = \"stable\"\n",
-                    );
-                } else if script.starts_with("native-cargo-")
-                    || script.starts_with("release-direct-")
-                {
-                    publish(
-                        &Path::new(&args[5]).join(RECIPE),
-                        b"[tools.rust]\nversion = \"1.95.0\"\n",
-                    );
-                }
-                if script.starts_with("tool-") && script != "tool-missing" {
-                    let hash = digest(if script == "tool-wrong-recipe" {
-                        NEW_TOOL
-                    } else {
-                        BASE_TOOL
-                    });
-                    let recipe = format!(
-                        "[tools.\"http:judge\"]\nbin = \"judge\"\n[tools.\"http:judge\".platforms]\nlinux-x64 = {{ url = \"{URL}\", checksum = \"sha256:{hash}\" }}\nmacos-arm64 = {{ url = \"{URL}\", checksum = \"sha256:{hash}\" }}\n"
-                    );
-                    publish(&Path::new(&args[5]).join(RECIPE), recipe.as_bytes());
-                }
             }
-            "--disable" if script.starts_with("release-") => {
-                assert!(command["program"].as_str().unwrap().ends_with("/curl"));
-                assert!(!env.contains_key("BASE_SECRET"));
-                assert_eq!(get("--proto"), "=https");
-                assert_eq!(get("--proto-redir"), "=https");
-                let url = args.last().unwrap().as_str();
-                let manifest = release_manifest(script);
-                let bytes = if url == format!("{MANIFEST_URL}.sha256") {
-                    format!(
-                        "{}  channel-rust-1.95.0.toml\n",
-                        digest(manifest.as_bytes())
-                    )
-                    .into_bytes()
-                } else if url == MANIFEST_URL {
-                    manifest.into_bytes()
-                } else if url == VERUS_URL {
-                    release_zip()
-                } else if url == CARGO_URL {
-                    if script == "release-direct-corrupt" {
-                        b"corrupt archive".to_vec()
-                    } else {
-                        release_tar("cargo/bin/cargo", BASE_TOOL)
-                    }
-                } else {
-                    assert_eq!(url, RUST_URL);
-                    if script == "release-direct-both" {
-                        release_tar("rustc/bin/rustc", BLOB)
-                    } else {
-                        release_tar("rustc/lib/proof.rlib", BLOB)
-                    }
-                };
-                publish(Path::new(get("--output")), &bytes);
-            }
-            "--disable" => {
-                assert!(matches!(script, "tool-upgrade" | "tool-corrupt"));
-                assert_eq!(args.last().unwrap(), URL);
-                assert!(command["program"].as_str().unwrap().ends_with("/curl"));
-                assert!(!env.contains_key("BASE_SECRET"));
-                publish(
-                    Path::new(get("--output")),
-                    if script == "tool-corrupt" {
-                        NEW_TOOL
-                    } else {
-                        BASE_TOOL
-                    },
-                );
-            }
+            "--disable" => panic!("fresh baseline capture must not download historical installers"),
             "pair" => {
                 let base = Path::new(get("--base-root")).join(get("--base-snapshot"));
                 if script.starts_with("detector") || script == "collection" {
@@ -828,21 +671,15 @@ mod native {
         "collection":".chrono-harness/state/collection/full.json","units":{"ci":".chrono-harness/state/ci/full.json"}});
         config["job_gating"]["detector"]["evidence_directory"] = json!(DETECTOR);
         if case.starts_with("release-data-") {
-            config["full_contexts"]["worktree_origin"]["baseline_tool_recipe"] = json!(RECIPE);
             publish(Path::new(".chrono-harness/bin/verus"), NEW_TOOL);
         }
         if case.starts_with("release-direct-") {
-            config["full_contexts"]["worktree_origin"]["baseline_tool_recipe"] = json!(RECIPE);
             publish(Path::new(CARGO), NEW_TOOL);
             if case == "release-direct-both" {
                 publish(Path::new(RUSTC), NEW_TOOL);
             }
         }
-        if case.starts_with("native-cargo-") {
-            config["full_contexts"]["worktree_origin"]["baseline_tool_recipe"] = json!(RECIPE);
-        }
         if case.starts_with("tool-") {
-            config["full_contexts"]["worktree_origin"]["baseline_tool_recipe"] = json!(RECIPE);
             publish(Path::new(TOOL), NEW_TOOL);
         }
         if case.starts_with("archive-") {
@@ -979,23 +816,8 @@ mod native {
             return;
         }
         if case.starts_with("release-") {
-            let result = capture_unit(&root, &config, "ci", &context);
-            let expected_error = match case {
-                "release-direct-floating" => Some("unsupported baseline Rust release"),
-                "release-direct-corrupt" => Some("downloaded bytes differ"),
-                "release-direct-mismatch" | "release-data-mismatch" => {
-                    Some("release member digest or length differs")
-                }
-                _ => None,
-            };
-            if let Some(expected) = expected_error {
-                let error = result.unwrap_err();
-                assert!(error.contains(expected), "{error}");
-                assert!(!path.exists());
-            } else {
-                result.unwrap();
-                assert_eq!(fs::read(path).unwrap(), b"unit pair");
-            }
+            capture_unit(&root, &config, "ci", &context).unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"unit pair");
             return;
         }
         if case.starts_with("native-cargo-") {
@@ -1014,21 +836,8 @@ mod native {
             return;
         }
         if case.starts_with("tool-") {
-            let result = capture_unit(&root, &config, "ci", &context);
-            match case {
-                "tool-upgrade" | "tool-unchanged" => {
-                    result.unwrap();
-                    assert_eq!(fs::read(path).unwrap(), b"unit pair");
-                }
-                _ => {
-                    let err = result.unwrap_err();
-                    assert!(
-                        err.contains("baseline tool") && err.contains("judge"),
-                        "{err}"
-                    );
-                    assert!(!path.exists());
-                }
-            }
+            capture_unit(&root, &config, "ci", &context).unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"unit pair");
             assert_eq!(fs::read(TOOL).unwrap(), NEW_TOOL);
             return;
         }
@@ -2014,16 +1823,11 @@ mod native {
                     "release-data-mismatch",
                     "release-direct-both",
                     "release-direct-cargo",
-                    "release-direct-floating",
-                    "release-direct-corrupt",
                     "release-direct-mismatch",
                     "native-cargo-unselected",
                     "native-cargo-required",
                     "tool-upgrade",
                     "tool-unchanged",
-                    "tool-missing",
-                    "tool-corrupt",
-                    "tool-wrong-recipe",
                     "migration",
                     "ordinary",
                     "capture-failure",
