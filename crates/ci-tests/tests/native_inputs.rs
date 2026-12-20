@@ -192,6 +192,27 @@ mod native {
             args[i + 1].as_str()
         };
         let script = env["MOCK_CASE"].as_str().unwrap();
+        if matches!(args[0].as_str(), "capture" | "capture-delta") {
+            let here = env::current_dir().unwrap();
+            let baseline = here.ends_with("checkout");
+            let count = |flag: &str| args.iter().filter(|v| *v == flag).count();
+            assert_eq!(get("--host-root"), ".");
+            assert_eq!(get("--commit"), if baseline { BASE } else { CANDIDATE });
+            assert_eq!(count("--candidate-root"), usize::from(baseline));
+            if baseline {
+                let candidate = Path::new(get("--candidate-root"));
+                assert!(candidate.is_absolute());
+                assert!(Path::new(command["program"].as_str().unwrap()).starts_with(candidate));
+                assert!(here.starts_with(candidate.join(".chrono-harness/state")));
+            }
+            let pair = baseline || args[0] == "capture-delta";
+            for (key, oid) in [("--base", BASE), ("--candidate", CANDIDATE)] {
+                assert_eq!(count(key), usize::from(pair));
+                if pair {
+                    assert_eq!(get(key), oid);
+                }
+            }
+        }
         let (mut exit, mut stdout, mut stderr) =
             (0, b"process-output\n".as_slice(), b"".as_slice());
         let response;
