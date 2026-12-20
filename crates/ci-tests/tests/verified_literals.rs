@@ -127,6 +127,17 @@ fn unit_source_and_budget_limits() {
     assert(fork is None && !invalid && !exact && fits && !repeated);
 }
 
+fn storage_short_read_and_host_collision() {
+    let partial = policy::retained_descriptors::transferred(32,32,7,6);
+    let overflow = policy::retained_descriptors::transferred(usize::MAX,32,32,32);
+    let end = policy::retained_descriptors::transferred(32,32,7,7);
+    let collision = policy::migrate::preflight(Some(false),false);
+    let keep = policy::migrate::preflight(Some(true),false);
+    let ambiguous = policy::startup::steps(1,Some(2));
+    assert(partial is Err && overflow is Err && end is Ok && end.unwrap() is None);
+    assert(collision is Collision && keep is Keep && !ambiguous);
+}
+
 fn paths_and_action_names() {
     let bad = [97u8,47,46,46,47,98];
     let parent = policy::files::lexical_path(&bad);
