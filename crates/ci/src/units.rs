@@ -4,7 +4,20 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::{identifier, identifier_byte};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_literals::identifier;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
+pub fn valid_id(s:&str) -> (ok:bool)
+    ensures ok == (s.spec_bytes().len() > 0 && forall|i:int| 0 <= i < s.spec_bytes().len()
+        ==> identifier_byte(#[trigger] s.spec_bytes()[i],false)),
+{
+    identifier(s.as_bytes(),false)
+}
+
 pub fn lock_selected(path: Option<&str>, checkout: &str, upload: &str) -> (result: Result<bool, &'static str>)
     ensures
         result == Ok::<bool, &str>(false) <==> path.is_none(),
@@ -56,12 +69,6 @@ pub(super) struct Unit {
     pub report_path: String,
 }
 
-#[cfg(not(verus_keep_ghost))]
-pub(crate) fn valid_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
-}
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn id(s: &str) -> Result<(), String> {
     valid_id(s)

@@ -198,6 +198,26 @@ pub fn optional<T,O,E,F:FnOnce(T)->Result<O,E>>(input:Option<T>,f:F) -> (out:Res
     match result { Ok(o) => Ok(Some(o)), Err(e) => Err(e) }
 }
 
+pub open spec fn identifier_byte(b:u8, slash:bool) -> bool {
+    48 <= b <= 57 || 65 <= b <= 90 || 97 <= b <= 122 || b == 45 || b == 46 || b == 95 || (slash && b == 47)
+}
+
+pub fn identifier(bytes:&[u8], slash:bool) -> (ok:bool)
+    ensures ok == (bytes.len() > 0 && forall|i:int| 0 <= i < bytes.len() ==> identifier_byte(#[trigger] bytes@[i],slash)),
+{
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(), forall|j:int| 0 <= j < i ==> identifier_byte(#[trigger] bytes@[j],slash),
+        decreases bytes.len()-i,
+    {
+        let b = bytes[i];
+        if !(48 <= b && b <= 57 || 65 <= b && b <= 90 || 97 <= b && b <= 122
+            || b == 45 || b == 46 || b == 95 || (slash && b == 47)) { return false; }
+        i += 1;
+    }
+    i > 0
+}
+
 pub enum NativeJobState { Succeeded, ReadDetail { id: u64 }, Rejected }
 
 pub open spec fn hex_digit(b: u8) -> bool {

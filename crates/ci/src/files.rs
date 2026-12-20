@@ -5,6 +5,49 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub open spec fn unsafe_position(b:Seq<u8>,i:int) -> bool {
+    b[i] == 0 || b[i] == 10 || b[i] == 13 || b[i] == 92 ||
+    (b[i] == 46 && (i == 0 || b[i-1] == 47) && i+1 < b.len() && b[i+1] == 46 &&
+        (i+2 == b.len() || b[i+2] == 47))
+}
+
+pub fn lexical_path(b:&[u8]) -> (ok:bool)
+    ensures ok == (b.len() > 0 && b[0] != 47 && !(b[0] == 46 && (b.len() == 1 || b[1] == 47))
+        && forall|i:int| 0 <= i < b.len() ==> !unsafe_position(b@,i)),
+{
+    if b.len() == 0 || b[0] == 47 || b[0] == 46 && (b.len() == 1 || b[1] == 47) {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len()
+        invariant i <= b.len(), forall|j:int| 0 <= j < i ==> !unsafe_position(b@,j),
+        decreases b.len()-i,
+    {
+        let n = b[i];
+        if n == 0 || n == 10 || n == 13 || n == 92 ||
+            (n == 46 && (i == 0 || b[i-1] == 47) && i+1 < b.len() && b[i+1] == 46 &&
+                (i+2 == b.len() || b[i+2] == 47)) {
+            assert(unsafe_position(b@,i as int));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn stream_total(previous:u64, read:u64) -> (total:Option<u64>)
+    ensures total is Some <==> previous + read <= u64::MAX,
+        total is Some ==> total.unwrap() == previous + read,
+{
+    previous.checked_add(read)
+}
+
+pub fn parent_allowed(link:Option<bool>,missing:bool) -> (ok:bool)
+    ensures ok == (link == Some(false) || link is None && missing),
+{
+    match link { Some(is_link) => !is_link, None => missing }
+}
+
 pub open spec fn hex_ascii(n: int) -> int { if n < 10 { 48 + n } else { 87 + n } }
 
 fn hex_char(n: u8) -> (encoded: u8)
@@ -38,6 +81,7 @@ pub fn digest_ascii(digest: &[u8; 32]) -> (text: [u8; 64])
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 205a8e16fcf345685ae07af4e84914640abb0ae577812ff04faf1e735ffbfc64 Constructs the native UTF-8 string from digest_ascii bytes.
 fn digest_text(digest: [u8; 32]) -> String {
     String::from_utf8(digest_ascii(&digest).to_vec()).expect("hexadecimal digits are ASCII")
 }
@@ -51,10 +95,12 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 96916c8fe014f3194c007f586fc58c48837e889374f5b9ce0ffd5083a8aea69a Uses the sha2 implementation over the supplied input bytes.
 pub fn sha256(data: &[u8]) -> String {
     digest_text(Sha256::digest(data).into())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary df2cb319621bbe53e0274ed2866af44b1f71a85e105484ba66bda2d2e1df77b2 Streams native Read and Write into sha2 using stream_total for checked byte accounting.
 pub(crate) fn copy_hashed(
     mut input: impl Read,
     mut output: impl Write,
@@ -69,11 +115,12 @@ pub(crate) fn copy_hashed(
         }
         output.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
         hash.update(&buffer[..n]);
-        total = total.checked_add(n as u64).ok_or("stream size overflow")?;
+        total = stream_total(total, n as u64).ok_or("stream size overflow")?;
     }
     Ok((digest_text(hash.finalize().into()), total))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary babe85cc544a9f07fb580225c9354914ca3d0ee172d104c0d2c368c8f412cb1e Checks filesystem and opened descriptor metadata before reading the regular file.
 pub fn file_identity(path: &Path) -> Result<(String, u64), String> {
     if !fs::metadata(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
@@ -88,6 +135,7 @@ pub fn file_identity(path: &Path) -> Result<(String, u64), String> {
     copy_hashed(input, std::io::sink())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 85a2c1950337e52cb3b8b4e7d991b8500230e61b01464574b6036cfe9004d4c7 Uses the explicit path or the first regular filesystem entry in the supplied or native PATH.
 pub fn resolve_program(
     root: &Path,
     program: &str,
@@ -95,49 +143,55 @@ pub fn resolve_program(
 ) -> Result<PathBuf, String> {
     let root = std::path::absolute(root).map_err(|e| e.to_string())?;
     let error = || format!("executable not found: {program}");
-    if program.contains('/') {
-        let candidate = root.join(program);
-        return candidate.is_file().then_some(candidate).ok_or_else(error);
-    }
-    let path = search
-        .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PATH"))
-        .ok_or("PATH is missing")?;
-    std::env::split_paths(&path)
-        .map(|dir| root.join(dir).join(program))
-        .find(|candidate| candidate.is_file())
-        .ok_or_else(error)
+    crate::verified_literals::branch(
+        program.contains('/'),
+        || {
+            let candidate = root.join(program);
+            candidate.is_file().then_some(candidate).ok_or_else(error)
+        },
+        || {
+            let path = search
+                .map(std::ffi::OsString::from)
+                .or_else(|| std::env::var_os("PATH"))
+                .ok_or("PATH is missing")?;
+            std::env::split_paths(&path)
+                .map(|dir| root.join(dir).join(program))
+                .find(|candidate| candidate.is_file())
+                .ok_or_else(error)
+        },
+    )
 }
 /// Check the runner wire's lexical relative path before using native host filesystem APIs.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 125cb915b84703b2c70a694e228ae7df882b65a7ef0c32c06a549bdb895ca2a5 Formats the lexical_path rejection with the original host path.
 pub fn relative_path(relative: &str) -> Result<(), String> {
-    if relative.is_empty()
-        || relative == "."
-        || relative.starts_with("./")
-        || relative.starts_with('/')
-        || relative.split('/').any(|part| part == "..")
-        || relative
-            .bytes()
-            .any(|b| matches!(b, 0 | b'\n' | b'\r' | b'\\'))
-    {
-        return Err(format!("invalid relative path: {relative:?}"));
-    }
-    Ok(())
+    lexical_path(relative.as_bytes())
+        .then_some(())
+        .ok_or_else(|| format!("invalid relative path: {relative:?}"))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c0849aae4245a433f855a001193f58405df1c1b6f520e2d3967c907e8174ae59 Visits native path components in order and supplies lstat observations to parent_allowed.
 pub fn no_symlink_parents(root: &Path, relative: &str) -> Result<PathBuf, String> {
     relative_path(relative)?;
-    let mut path = root.to_owned();
-    for part in Path::new(relative).components() {
-        path.push(part);
-        match fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(format!("symlink path is not allowed: {}", path.display()));
+    let parts = Path::new(relative).components();
+    crate::verified_literals::visit(
+        (root.to_owned(), parts.clone()),
+        parts.count(),
+        |(mut path, mut rest), _| {
+            path.push(rest.next().ok_or("missing path component")?);
+            let meta = fs::symlink_metadata(&path);
+            if !parent_allowed(
+                meta.as_ref().ok().map(|m| m.file_type().is_symlink()),
+                meta.as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            ) {
+                return Err(match meta {
+                    Ok(_) => format!("symlink path is not allowed: {}", path.display()),
+                    Err(e) => e.to_string(),
+                });
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    Ok(path)
+            Ok((path, rest))
+        },
+    )
+    .map(|(path, _)| path)
 }
