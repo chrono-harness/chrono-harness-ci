@@ -56,6 +56,38 @@ pub fn obligations<E,F,G>(units:bool,digest:F,count:G,expected:usize) -> (out:Re
     }
 }
 
+pub fn cached<T,E,F:FnOnce()->Result<T,E>>(previous:Option<T>,request:F) -> (out:Result<T,E>)
+    requires previous is None ==> request.requires(()),
+    ensures match previous { Some(value) => out == Ok::<T,E>(value), None => request.ensures((),out) },
+{
+    match previous { Some(value) => Ok(value), None => request() }
+}
+
+pub fn automatic(event:&str) -> (ok:bool)
+    ensures ok == (event@ == "push"@ || event@ == "pull_request"@),
+{
+    event == "push" || event == "pull_request"
+}
+
+pub fn compare_pair(judge:bool,same:bool) -> (required:bool)
+    ensures required == (judge && !same),
+{
+    judge && !same
+}
+
+pub fn require_receipt(unit:bool,digest:bool) -> (ok:bool)
+    ensures ok == (unit && digest),
+{
+    unit && digest
+}
+
+pub fn retained_diagnostic<E,F:FnOnce()->Result<bool,E>>(failed:bool,adopted:F) -> (keep:Result<bool,E>)
+    requires failed ==> adopted.requires(()),
+    ensures failed ==> adopted.ensures((),keep), !failed ==> keep == Ok::<bool,E>(false),
+{
+    if failed { adopted() } else { Ok(false) }
+}
+
 pub enum Composition { Capture, Compose, None }
 
 pub fn composition(required:usize,reports:usize,identities:usize,failed:bool,cross:bool,retained:bool)
@@ -2051,6 +2083,7 @@ pub fn gathered_unit(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 766e395e3de6e4488fe99e3a186368debd4a87e38b5485c2ccad2ce8c1f1345c Reads scoped context and downloads through visit, with cached workflow reads, check_context, job_matches and composition governing retained evidence.
 fn inner(
     root: &Path,
     path: &str,
@@ -2075,7 +2108,7 @@ fn inner(
     let event = context["event"]
         .as_str()
         .ok_or("collection event missing")?;
-    if !matches!(event, "push" | "pull_request") {
+    if !automatic(event) {
         return Err("automatic gathering requires push/pull_request; manual unit checks use explicit collection manifests".into());
     }
     if context["scope"] != json!(c.scope(None))
@@ -2119,10 +2152,6 @@ fn inner(
         0
     };
     let mut sources = Vec::new();
-    let mut native_pairs = Vec::new();
-    let mut cross_platform = false;
-    let mut reports = vec![];
-    let mut identities = vec![];
     let mut shared_files = BTreeMap::new();
     if let Some(original) = detector_original {
         let (detector_source, files) =
@@ -2135,200 +2164,220 @@ fn inner(
     }
     // Parent jobs share a completed artifact inventory and immutable workflow
     // revision. Reuse those observations only within this one acquisition.
-    let mut parent_artifacts = None;
-    let mut workflow_source = None;
-    for (unit, run) in completed {
-        let id = run["id"].as_u64().ok_or("unit run ID missing")?;
-        let attempt = run["run_attempt"]
-            .as_u64()
-            .filter(|n| *n > 0)
-            .ok_or("unit run attempt missing")?;
-        let w = &c.units[&unit];
-        let artifact = run["production"]["artifact"]
-            .as_str()
-            .ok_or("original artifact name missing")?
-            .to_owned();
-        transport.begin_artifact()?;
-        if parent_artifacts.is_none() {
-            parent_artifacts = Some(transport.api(
-                &format!("repos/{repository}/actions/runs/{id}/artifacts?per_page=100"),
-                true,
-            )?);
-        }
-        Transport::artifact_metadata(
-            parent_artifacts.as_ref().unwrap(),
-            id,
-            repository,
-            &artifact,
-            event_head,
-        )?;
-        let destination = transport.gather_artifact(
-            originals,
-            repository,
-            id,
-            &artifact,
-            &format!("{unit}/{id}/{attempt}"),
-            |root, destination| {
-                super::native_inputs::restore_shared_files(
-                    root,
-                    destination,
-                    &run["production"],
-                    &shared_files,
+    #[derive(Default)]
+    struct Downloads {
+        artifacts: Option<Value>,
+        workflow: Option<Vec<u8>>,
+        native_pairs: Vec<Value>,
+        cross_platform: bool,
+        reports: Vec<Value>,
+        identities: Vec<Value>,
+        sources: Vec<Value>,
+    }
+    let downloads = Downloads {
+        sources,
+        ..Downloads::default()
+    };
+    let (downloads, _, _, transport) = crate::verified_literals::visit(
+        (downloads, completed.into_iter(), originals, transport),
+        d.required_units.len(),
+        |(mut downloads, mut remaining, originals, transport), _| {
+            let (unit, run) = remaining
+                .next()
+                .ok_or("selected original producer missing")?;
+            let id = run["id"].as_u64().ok_or("unit run ID missing")?;
+            let attempt = run["run_attempt"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or("unit run attempt missing")?;
+            let w = &c.units[&unit];
+            let artifact = run["production"]["artifact"]
+                .as_str()
+                .ok_or("original artifact name missing")?
+                .to_owned();
+            transport.begin_artifact()?;
+            let artifacts = cached(downloads.artifacts.take(), || {
+                transport.api(
+                    &format!("repos/{repository}/actions/runs/{id}/artifacts?per_page=100"),
+                    true,
                 )
-            },
-        )?;
-        let downloaded = |input: &str| -> Result<String, String> {
-            let relative = input
-                .strip_prefix(&w.artifact_directory)
-                .ok_or("report/context outside uploaded unit artifacts")?;
-            relative_path(relative)?;
-            Ok(format!("{destination}/{relative}"))
-        };
-        if !original_field(
-            run["production"]["context_sha256"].as_str(),
-            &file_identity(&no_symlink_parents(root, &downloaded(&w.context_path)?)?)?.0,
-        ) || !original_field(
-            run["production"]["report_sha256"].as_str(),
-            &file_identity(&no_symlink_parents(
-                root,
-                &downloaded(&registered[&unit].report_path)?,
-            )?)?
-            .0,
-        ) {
-            return Err(format!(
-                "unit {unit} artifact differs from original production output"
-            ));
-        }
-        if retained_streams {
-            let budget = transport
-                .acquisition
-                .as_ref()
-                .ok_or("artifact budget missing")?;
-            let digest = &run["production"]["report_sha256"];
-            let query = json!({"operation":"unit-originals","profile_sha256":context["check_config_sha256"],
+            })?;
+            Transport::artifact_metadata(&artifacts, id, repository, &artifact, event_head)?;
+            downloads.artifacts = Some(artifacts);
+            let destination = transport.gather_artifact(
+                originals,
+                repository,
+                id,
+                &artifact,
+                &format!("{unit}/{id}/{attempt}"),
+                |root, destination| {
+                    super::native_inputs::restore_shared_files(
+                        root,
+                        destination,
+                        &run["production"],
+                        &shared_files,
+                    )
+                },
+            )?;
+            let downloaded = |input: &str| -> Result<String, String> {
+                let relative = input
+                    .strip_prefix(&w.artifact_directory)
+                    .ok_or("report/context outside uploaded unit artifacts")?;
+                relative_path(relative)?;
+                Ok(format!("{destination}/{relative}"))
+            };
+            if !original_field(
+                run["production"]["context_sha256"].as_str(),
+                &file_identity(&no_symlink_parents(root, &downloaded(&w.context_path)?)?)?.0,
+            ) || !original_field(
+                run["production"]["report_sha256"].as_str(),
+                &file_identity(&no_symlink_parents(
+                    root,
+                    &downloaded(&registered[&unit].report_path)?,
+                )?)?
+                .0,
+            ) {
+                return Err(format!(
+                    "unit {unit} artifact differs from original production output"
+                ));
+            }
+            if retained_streams {
+                let budget = transport
+                    .acquisition
+                    .as_ref()
+                    .ok_or("artifact budget missing")?;
+                let digest = &run["production"]["report_sha256"];
+                let query = json!({"operation":"unit-originals","profile_sha256":context["check_config_sha256"],
                 "unit":unit,"report":{"path":registered[&unit].report_path,"sha256":digest},
                 "transport":{"source_directory":w.artifact_directory,"directory":format!("{destination}/")}});
-            let receipt = super::requirements::request(root, c, query, Some(budget.remaining()?))?;
-            if receipt["unit"] != unit || receipt["report_sha256"] != *digest {
-                return Err(format!("unit {unit} original report receipt mismatch"));
+                let receipt =
+                    super::requirements::request(root, c, query, Some(budget.remaining()?))?;
+                if !require_receipt(receipt["unit"] == unit, receipt["report_sha256"] == *digest) {
+                    return Err(format!("unit {unit} original report receipt mismatch"));
+                }
+                budget.remaining()?;
             }
-            budget.remaining()?;
-        }
-        let unit_context: Value = decode(
-            &fs::read(no_symlink_parents(root, &downloaded(&w.context_path)?)?)
-                .map_err(|e| e.to_string())?,
-        )?;
-        let scope = c.scope(Some(&unit));
-        let expected = vec![
-            c.collection.runner.clone(),
-            "check".into(),
-            "--unit".into(),
-            unit.clone(),
-        ];
-        check_context(
-            [
-                "event",
-                "base",
-                "candidate",
-                "event_head",
-                "initial",
-                "provider_sha256",
-                "check_config_sha256",
-            ]
-            .iter()
-            .all(|k| unit_context[*k] == context[*k]),
-            unit_context["scope"] == json!(scope),
-            unit_context["canonical_argv"] == json!(expected),
-            unit_context["detection"] == context["detection"],
-            unit_context["workflow_source_revision"] == context["workflow_source_revision"],
-        )
-        .map_err(|reason| format!("unit {unit} {reason}"))?;
-        let native: super::gating::NativeRun =
-            serde_json::from_value(unit_context["native_run"].clone())
-                .map_err(|e| format!("unit native run missing: {e}"))?;
-        if !job_matches(
-            native.repository == repository,
-            native.run_id,
-            id,
-            native.run_attempt,
-            attempt,
-            native.job == super::gating::job_id(&unit),
-        ) {
-            return Err(format!("unit {unit} artifact run/attempt/job mismatch"));
-        }
-        let workflow_path = &c.collection.workflow_path;
-        let revision = unit_context["workflow_source_revision"]
-            .as_str()
-            .filter(|v| full_oid(v))
-            .ok_or("workflow source revision missing")?;
-        let source_args = [
-            "api".into(),
-            format!(
-                "repos/{repository}/contents/{}?ref={revision}",
-                workflow_path
-            ),
-            "--header".into(),
-            "Accept: application/vnd.github.raw".into(),
-        ];
-        if workflow_source.is_none() {
-            let source = transport.run(&source_args)?;
-            if source != fs::read(root.join(workflow_path)).map_err(|e| e.to_string())? {
-                return Err(format!("unit {unit} executed a different workflow source"));
+            let unit_context: Value = decode(
+                &fs::read(no_symlink_parents(root, &downloaded(&w.context_path)?)?)
+                    .map_err(|e| e.to_string())?,
+            )?;
+            let scope = c.scope(Some(&unit));
+            let expected = vec![
+                c.collection.runner.clone(),
+                "check".into(),
+                "--unit".into(),
+                unit.clone(),
+            ];
+            check_context(
+                [
+                    "event",
+                    "base",
+                    "candidate",
+                    "event_head",
+                    "initial",
+                    "provider_sha256",
+                    "check_config_sha256",
+                ]
+                .iter()
+                .all(|k| unit_context[*k] == context[*k]),
+                unit_context["scope"] == json!(scope),
+                unit_context["canonical_argv"] == json!(expected),
+                unit_context["detection"] == context["detection"],
+                unit_context["workflow_source_revision"] == context["workflow_source_revision"],
+            )
+            .map_err(|reason| format!("unit {unit} {reason}"))?;
+            let native: super::gating::NativeRun =
+                serde_json::from_value(unit_context["native_run"].clone())
+                    .map_err(|e| format!("unit native run missing: {e}"))?;
+            if !job_matches(
+                native.repository == repository,
+                native.run_id,
+                id,
+                native.run_attempt,
+                attempt,
+                native.job == super::gating::job_id(&unit),
+            ) {
+                return Err(format!("unit {unit} artifact run/attempt/job mismatch"));
             }
-            workflow_source = Some(source);
-        }
-        let source = workflow_source.as_ref().unwrap();
-        let report_path = downloaded(&registered[&unit].report_path)?;
-        let report_sha256 = file_identity(&no_symlink_parents(root, &report_path)?)?.0;
-        let identity = gathered_unit(&unit, &run, revision, source, &report_sha256)?;
-        let mut input = json!({"unit":unit,"path":report_path,"sha256":report_sha256,
+            let workflow_path = &c.collection.workflow_path;
+            let revision = unit_context["workflow_source_revision"]
+                .as_str()
+                .filter(|v| full_oid(v))
+                .ok_or("workflow source revision missing")?;
+            let source_args = [
+                "api".into(),
+                format!(
+                    "repos/{repository}/contents/{}?ref={revision}",
+                    workflow_path
+                ),
+                "--header".into(),
+                "Accept: application/vnd.github.raw".into(),
+            ];
+            let source = cached(downloads.workflow.take(), || {
+                let source = transport.run(&source_args)?;
+                crate::incremental_receipts::equal_bytes(
+                    &source,
+                    &fs::read(root.join(workflow_path)).map_err(|e| e.to_string())?,
+                )
+                .then_some(source)
+                .ok_or_else(|| format!("unit {unit} executed a different workflow source"))
+            })?;
+            let report_path = downloaded(&registered[&unit].report_path)?;
+            let report_sha256 = file_identity(&no_symlink_parents(root, &report_path)?)?.0;
+            let identity = gathered_unit(&unit, &run, revision, &source, &report_sha256)?;
+            downloads.workflow = Some(source);
+            let mut input = json!({"unit":unit,"path":report_path,"sha256":report_sha256,
             "runner_sha256":unit_context["executables"]["runner_sha256"],"judge_sha256":unit_context["executables"]["judge_sha256"],
             "artifacts":{"source_directory":w.artifact_directory,"directory":format!("{destination}/")}});
-        if c.schema == units::FULL_SCHEMA {
-            let collection_pins = &context["executables"]["judges"];
-            let unit_pins = &unit_context["executables"]["judges"];
-            if unit_context["full_context"]["semantic_digest"]
-                != context["full_context"]["semantic_digest"]
-            {
-                return Err("full unit context differs from collection".into());
-            }
-            if let Some(config_path) = &w.judge_config {
-                let facts = super::event_git::EventGit::new(root, &c.collection, candidate)?;
-                crate::full::verify_unit_judges(
-                    config_path,
-                    &c.collection.check_config,
-                    &unit_context,
-                    collection_pins,
-                    |path| facts.blob(candidate, path),
-                )?;
-                facts.close()?;
-            } else if unit_pins != collection_pins {
-                return Err("full unit context/seven-judge binding differs from collection".into());
-            }
-            if let Some(pair_path) = retained_inputs {
-                let raw: String = transport.storage.call(json!({
-                    "operation":"read-bounded-text", "path":report_path, "limit":report_limit
-                }))?;
-                if !original_field(
-                    run["production"]["report_sha256"].as_str(),
-                    &sha256(raw.as_bytes()),
-                ) {
-                    return Err(format!(
-                        "unit {unit} report changed during input acquisition"
-                    ));
+            if c.schema == units::FULL_SCHEMA {
+                let collection_pins = &context["executables"]["judges"];
+                let unit_pins = &unit_context["executables"]["judges"];
+                if unit_context["full_context"]["semantic_digest"]
+                    != context["full_context"]["semantic_digest"]
+                {
+                    return Err("full unit context differs from collection".into());
                 }
-                let report: Value = decode(raw.as_bytes())?;
-                let mut source = super::native_inputs::composition_source(
-                    pair_path,
-                    &report,
-                    &input["artifacts"],
-                )
-                .map_err(|error| format!("unit {unit}: {error}"))?;
-                source["unit_job"] = json!({"unit": unit, "job": native.job});
-                if w.judge_config.is_some() {
-                    let selection = &unit_context["git_facts"]["selection"];
-                    if selection["platform"] != context["git_facts"]["selection"]["platform"] {
-                        cross_platform = true;
+                if let Some(config_path) = &w.judge_config {
+                    let facts = super::event_git::EventGit::new(root, &c.collection, candidate)?;
+                    crate::full::verify_unit_judges(
+                        config_path,
+                        &c.collection.check_config,
+                        &unit_context,
+                        collection_pins,
+                        |path| facts.blob(candidate, path),
+                    )?;
+                    facts.close()?;
+                } else if unit_pins != collection_pins {
+                    return Err(
+                        "full unit context/seven-judge binding differs from collection".into(),
+                    );
+                }
+                if let Some(pair_path) = retained_inputs {
+                    let raw: String = transport.storage.call(json!({
+                        "operation":"read-bounded-text", "path":report_path, "limit":report_limit
+                    }))?;
+                    if !original_field(
+                        run["production"]["report_sha256"].as_str(),
+                        &sha256(raw.as_bytes()),
+                    ) {
+                        return Err(format!(
+                            "unit {unit} report changed during input acquisition"
+                        ));
+                    }
+                    let report: Value = decode(raw.as_bytes())?;
+                    let mut source = super::native_inputs::composition_source(
+                        pair_path,
+                        &report,
+                        &input["artifacts"],
+                    )
+                    .map_err(|error| format!("unit {unit}: {error}"))?;
+                    source["unit_job"] = json!({"unit": unit, "job": native.job});
+                    if compare_pair(
+                        w.judge_config.is_some(),
+                        unit_context["git_facts"]["selection"]["platform"]
+                            == context["git_facts"]["selection"]["platform"],
+                    ) {
+                        downloads.cross_platform = true;
                         let original: String = transport.storage.call(json!({
                             "operation":"read-original", "original":source["pair"],
                             "transport":source["transport"],"artifacts":source["artifacts"]
@@ -2348,26 +2397,37 @@ fn inner(
                         )?;
                         facts.close()?;
                     }
-                }
-                native_pairs.push(json!({"unit":unit, "job":native.job,
+                    downloads
+                        .native_pairs
+                        .push(json!({"unit":unit, "job":native.job,
                     "report":{"path":report_path,"sha256":input["sha256"]},
                     "pair":source["pair"], "transport":source["transport"],
                     "selection":unit_context["git_facts"]["selection"]}));
-                sources.push(source);
+                    downloads.sources.push(source);
+                }
             }
-        }
-        if input["artifacts"].is_null() {
-            input.as_object_mut().unwrap().remove("artifacts");
-        }
-        reports.push(input);
-        transport
-            .acquisition
-            .as_ref()
-            .ok_or("artifact budget missing")?
-            .remaining()?;
-        identities.push(identity);
-    }
-    if !identities.is_empty() {
+            if input["artifacts"].is_null() {
+                input.as_object_mut().unwrap().remove("artifacts");
+            }
+            downloads.reports.push(input);
+            transport
+                .acquisition
+                .as_ref()
+                .ok_or("artifact budget missing")?
+                .remaining()?;
+            downloads.identities.push(identity);
+            Ok((downloads, remaining, originals, transport))
+        },
+    )?;
+    let Downloads {
+        sources,
+        native_pairs,
+        cross_platform,
+        reports,
+        identities,
+        ..
+    } = downloads;
+    crate::verified_literals::optional(identities.first(), |_| {
         let fresh = transport.api(
             &format!("repos/{repository}/actions/runs/{}", d.run_id),
             false,
@@ -2387,7 +2447,8 @@ fn inner(
             .ok_or("artifact budget missing")?
             .remaining()?;
         transport.acquisition = None;
-    }
+        Ok::<_, String>(())
+    })?;
     let action = composition(
         d.required_units.len(),
         reports.len(),
@@ -2439,6 +2500,7 @@ fn inner(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1da2016b7778fac5caf1f053b3dcf1826533f3f60f638f173cd57cb53389e8ec Publishes the retained gather report and propagates acquisition failures after retained_diagnostic.
 pub(super) fn gather(
     root: &Path,
     path: &str,
@@ -2466,7 +2528,7 @@ pub(super) fn gather(
         .path;
     retained.close()?;
     report["retained_report"] = json!(gather_original);
-    if result.is_err() && transport.storage.adopted()? {
+    if retained_diagnostic(result.is_err(), || transport.storage.adopted())? {
         transport
             .storage
             .publication::<()>(json!({"kind":"retain-diagnostic","path":gather_original}))?;

@@ -1235,6 +1235,7 @@ pub(crate) fn native_run(unit: Option<&str>) -> Result<NativeRun, String> {
 
 /// Native status is a necessary transport gate. The final check still judges originals.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2b7b26dabeda368914500c588a8a4325f86e67cc089ddd67e63780cef0ad471a Decodes needs and visits every registered job with detector_succeeded and unit_status.
 pub fn validate_statuses(c: &units::Config, d: &Detection, needs: &Value) -> Result<(), String> {
     if !detector_succeeded(needs["detect"]["result"].as_str()) {
         return Err("change detection did not succeed".into());
@@ -1249,7 +1250,8 @@ pub fn validate_statuses(c: &units::Config, d: &Detection, needs: &Value) -> Res
         return Err("aggregate detector outputs disagree with fixed detection".into());
     }
     detector_input_original(c, d)?;
-    for unit in c.units.keys() {
+    crate::verified_literals::visit(c.units.keys(), c.units.len(), |mut keys, _| {
+        let unit = keys.next().ok_or("unit missing in registered job set")?;
         let required = d.required_units.contains(unit);
         let job = job_id(unit);
         match unit_status(
@@ -1270,6 +1272,7 @@ pub fn validate_statuses(c: &units::Config, d: &Detection, needs: &Value) -> Res
             }
             UnitStatus::Accepted => {}
         }
-    }
+        Ok(keys)
+    })?;
     Ok(())
 }
