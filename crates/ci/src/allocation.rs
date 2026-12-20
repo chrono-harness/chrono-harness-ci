@@ -5,6 +5,20 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn accumulate_weight(total:u64, weight:u64, setup:u64) -> (next:Option<u64>)
+    ensures next.is_some() == (total as int + weight + setup <= u64::MAX),
+        next.is_some() ==> next.unwrap() == total as int + weight + setup,
+{
+    match total.checked_add(weight) { None => None, Some(sum) => sum.checked_add(setup) }
+}
+
+pub fn dependency_flags(later:bool, prerequisite:bool, order:i8, names:bool)
+        -> (flags:(bool,bool))
+    ensures flags.0 == (later || order > 0), flags.1 == (prerequisite || names),
+{
+    (later || order > 0, prerequisite || names)
+}
+
 /// Compare the two ordered levels of scheduled work.
 pub fn phase_order(wave: u32, stage: u32, selected_wave: u32, selected_stage: u32) -> (order: i8)
     ensures
@@ -243,6 +257,7 @@ mod native {
         deferred: bool,
     }
 
+    // verus-boundary 93a2bbaee47c0d9d5876ab797a8ea82350b9e5bf776650a1aef0369429e80045 Projects decoded waves into first_above, batch_terms, accumulate_weight and whole_seconds and indexes results by unique IDs.
     fn allocate(request: Request) -> Result<BTreeMap<String, Allocation>, String> {
         if request.seconds == 0 {
             return Err("expected a positive compute allowance".into());
@@ -286,9 +301,7 @@ mod native {
                     connected == Some(i),
                     last,
                 );
-                total_weight = total_weight
-                    .checked_add(weight)
-                    .and_then(|total| total.checked_add(setup))
+                total_weight = super::accumulate_weight(total_weight, weight, setup)
                     .ok_or("batch weights overflow")?;
                 ordered.push((batch.id, stage, last));
                 prefixes.push(total_weight);
@@ -323,6 +336,7 @@ mod native {
         weights: Vec<u32>,
     }
 
+    // verus-boundary 5d493dd0e038c9fa46651b66a6dcb3e43747ae313108b05c0eeacdef15d7be6e Deserializes weights on stdin and serializes only a complete result from weight_prefixes and whole_seconds.
     pub(super) fn weighted_seconds() -> Result<String, String> {
         let request: WeightedSeconds =
             serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
@@ -353,6 +367,7 @@ mod native {
         batches: Vec<ScheduledBatch>,
     }
 
+    // verus-boundary 6187dab452e2032e544fa696484b5ac3d17e523d366aeee1ff7694fba57094e6 Indexes deserialized batch IDs and projects phase_order and dependency_flags into the selected batch JSON.
     pub(super) fn dependencies() -> Result<String, String> {
         let request: DependencyRequest =
             serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
@@ -378,8 +393,12 @@ mod native {
             if order < 0 {
                 prior.push(&batch.id);
             }
-            has_later |= order > 0;
-            is_prerequisite |= super::names_batch(&batch.inputs, &request.selected);
+            (has_later, is_prerequisite) = super::dependency_flags(
+                has_later,
+                is_prerequisite,
+                order,
+                super::names_batch(&batch.inputs, &request.selected),
+            );
         }
         Ok(serde_json::json!({
             "inputs": selected.inputs,
@@ -399,6 +418,7 @@ mod native {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 95748864e15d5dea50336bb8d96be96d763de5464af83a4d2224e025a1c17d1e Maps allocation subcommand spellings and exact stdin-only arity to native readers.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     match args {
         [command] if command == "allocate-weighted-seconds" => native::weighted_seconds(),

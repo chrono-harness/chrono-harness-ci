@@ -5,6 +5,14 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn consistent_process(exit:i64, passed:bool, failed:bool, diagnostics_clear:bool,
+        unblocked:bool, operation:bool) -> (ok:bool)
+    ensures ok == (diagnostics_clear && unblocked && operation &&
+        ((exit == 0 && passed) || (exit != 0 && failed))),
+{
+    diagnostics_clear && unblocked && operation && if exit == 0 { passed } else { failed }
+}
+
 /// Selection and process observations must describe the same native outcome.
 pub fn scoped_comparison(selected: bool, skipped: bool, success: bool, failure: bool,
         correct_unit: bool, process: Option<i64>) -> (agrees: bool)
@@ -54,6 +62,7 @@ mod native {
         inherit: Vec<String>,
     }
 
+    // verus-boundary a124df31cf83d5b80f344d34fff5fd2a6ae39001d43486675bec3b6bd0e4e124 Sends JSON to a judge subprocess, waits for its exit and decodes its successful reply.
     fn query(root: &Path, executable: &Path, operation: &str, request: &Value) -> Result<Value> {
         let mut child = Command::new(executable)
             .arg(operation)
@@ -82,6 +91,7 @@ mod native {
         .map_err(|e| format!("write {name}: {e}"))
     }
 
+    // verus-boundary f0f85c9a05d14114e38f9830c62f143bee0c5b1b939feff0e34604516408b82d Resolves a commit using the Git process status and UTF-8 stdout.
     fn git_commit(root: &Path, revision: &str) -> Result<String> {
         let out = Command::new("git")
             .arg("-C")
@@ -98,6 +108,7 @@ mod native {
             .map_err(|e| e.to_string())
     }
 
+    // verus-boundary 3865d1df8b54f2410508ec5f1ed80a15838cd32d224280cf40799c62916b0d08 Retains judge plans and receipts, feeding the original process and native status to consistent_process and scoped_comparison.
     pub(crate) fn dispatch(args: &[String]) -> Result<String> {
         let [
             _,
@@ -194,12 +205,14 @@ mod native {
             let exit = row["receipt"]["process"]["exit_code"]
                 .as_i64()
                 .ok_or("missing process exit")?;
-            let status = if exit == 0 { "passed" } else { "failed" };
-            if results["diagnostic_error"] != Value::Null
-                || results["results"]["blocked"] != json!([])
-                || results["results"]["tests"] != json!({(&reg.unit):status})
-                || row["operation"] != reg.operation
-            {
+            if !super::consistent_process(
+                exit,
+                results["results"]["tests"] == json!({(&reg.unit):"passed"}),
+                results["results"]["tests"] == json!({(&reg.unit):"failed"}),
+                results["diagnostic_error"] == Value::Null,
+                results["results"]["blocked"] == json!([]),
+                row["operation"] == reg.operation,
+            ) {
                 return Err("scoped execution status differs from its process".into());
             }
             let checked = query(
@@ -209,16 +222,22 @@ mod native {
                 &json!({"plan":plan,"receipts":{(&reg.operation):row["receipt"]}}),
             )?;
             retain(&output, "receipt-check.json", &checked)?;
-            if checked["plan"] != identity["plan"]
-                || checked["operations"] != json!({(&reg.operation):null})
-            {
-                return Err("scoped receipt differs from the plan".into());
-            }
+            verified_literals::require_all(
+                &[
+                    checked["plan"] == identity["plan"],
+                    checked["operations"] == json!({(&reg.operation):null}),
+                ],
+                "scoped receipt differs from the plan",
+            )?;
             Some(exit)
         } else {
-            if plan["selected"] != json!({}) || plan["operations"] != json!([]) {
-                return Err("unselected plan is not empty".into());
-            }
+            verified_literals::require_all(
+                &[
+                    plan["selected"] == json!({}),
+                    plan["operations"] == json!([]),
+                ],
+                "unselected plan is not empty",
+            )?;
             None
         };
         if !super::scoped_comparison(

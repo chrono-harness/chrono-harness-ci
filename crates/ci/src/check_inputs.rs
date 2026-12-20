@@ -5,6 +5,30 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub enum Provider { Full, Standalone, Units, Short }
+pub fn provider(full:bool, unit_schema:bool, full_units:bool, standalone:bool, all:bool)
+    -> (route:Provider)
+    ensures (route is Full) == full,
+        (route is Standalone) == (!full && full_units && standalone && all),
+        (route is Units) == (!full && (unit_schema || full_units) && !(full_units && standalone && all)),
+        (route is Short) == (!full && !unit_schema && !full_units),
+{
+    if full { Provider::Full }
+    else if full_units && standalone && all { Provider::Standalone }
+    else if unit_schema || full_units { Provider::Units }
+    else { Provider::Short }
+}
+
+pub fn detector_receipt(repo:bool,event:bool,source:bool,revision:bool,run:bool,
+    attempt:Option<u64>,current:u64) -> (valid:bool)
+    ensures valid == (repo && event && source && revision && run
+        && attempt.is_some() && 0 < attempt.unwrap() <= current),
+{
+    repo && event && source && revision && run && match attempt {
+        Some(n) => n > 0 && n <= current, None => false
+    }
+}
+
 
 pub const REQUEST_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -76,6 +100,7 @@ pub(crate) fn publish(root: &Path, path: &str, bytes: &[u8]) -> Result<(), Strin
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 16955369bd88689b07f28770557913c87ca9c4f1df42d3e98eeb9f0f91aa5fd2 Reads configured pins and the required reports in visit order, hashing bounded originals before manifest publication.
 fn local_manifest(
     req: &InputRequest,
     c: &units::Config,
@@ -122,10 +147,10 @@ fn local_manifest(
     let requirements = super::requirements::request(&req.host_root, c, query, None)?;
     let required: Vec<String> = serde_json::from_value(requirements["required_units"].clone())
         .map_err(|e| e.to_string())?;
-    let mut reports = vec![];
-    for unit in required {
+    let reports = crate::verified_literals::visit(Vec::new(), required.len(), |mut reports, i| {
+        let unit = &required[i];
         let input = registered
-            .get(&unit)
+            .get(unit)
             .ok_or("required unit missing provider registration")?;
         let digest: String =
             crate::runtime_session::Session::query(&req.host_root, &c.collection.runner, "retained-artifacts-v1", json!({"operation":"bounded-file-sha256","path":input.report_path,"limit":report_limit}))
@@ -142,7 +167,8 @@ fn local_manifest(
             "runner_sha256": pins["runner_sha256"].as_str().ok_or("runner pin")?,
             "judge_sha256": pins["judge_sha256"].as_str().ok_or("judge pin")?
         }));
-    }
+        Ok::<_, String>(reports)
+    })?;
     let schema = if full {
         "chrono-full-collection/v1"
     } else {
@@ -178,6 +204,7 @@ fn local_manifest(
     Ok(evidence)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c9a15882db2897d1d33997d415c0676fe872d3a9ea8901204cc5d59f09340b01 Reads a registered OS variable by flag, reporting invalid names and non-UTF8 values.
 fn named_env(opts: &BTreeMap<&str, &str>, flag: &str) -> Result<String, String> {
     let key = opts
         .get(flag)
@@ -188,6 +215,7 @@ fn named_env(opts: &BTreeMap<&str, &str>, flag: &str) -> Result<String, String> 
     std::env::var(key).map_err(|_| format!("missing/non-UTF8 native input {key}"))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 687e9e7cefabd7215795caae572579a604c6fbd9189f900c6092382f9153f1a3 Adapts stdin, Git and runner originals to provider, detector_receipt and detector_succeeded, preserving supplied contexts and endpoint evidence.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let mut opts = BTreeMap::new();
     if !paired_arguments(args.len()) {
@@ -274,8 +302,14 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             .map_err(|e| format!("native event payload {payload_path}: {e}"))?;
         let payload: Value = decode(&payload_raw)?;
         let revision = named_env(&opts, "--revision-env")?;
-        let full_provider = config["schema"].as_str() == Some(full::SCHEMA);
-        let (mut evidence, context, scope) = if full_provider {
+        let route = provider(
+            config["schema"].as_str() == Some(full::SCHEMA),
+            config["schema"] == units::SCHEMA,
+            config["schema"] == units::FULL_SCHEMA,
+            config.get("standalone_profile").is_some(),
+            req.selection == Selection::All,
+        );
+        let (mut evidence, context, scope) = if matches!(route, Provider::Full) {
             let c: full::Config = decode(&config_bytes)?;
             if c.check_config != req.profile || !req.selection.matches(&c.scope) {
                 return Err("full native profile binding mismatch".into());
@@ -310,10 +344,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 semantic_digest: crate::value_digest(&decode::<Value>(bytes)?)?,
             };
             (evidence, Some(ctx), c.scope.clone())
-        } else if config["schema"] == units::FULL_SCHEMA
-            && config.get("standalone_profile").is_some()
-            && req.selection == Selection::All
-        {
+        } else if matches!(route, Provider::Standalone) {
             let c: units::Config = decode(&config_bytes)?;
             units::validate(&c)?;
             let registered = c
@@ -367,15 +398,23 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                                 && receipt["source"].is_object()
                         })
                 };
-                if receipt["repository"] != repository
-                    || receipt["event_sha256"] != crate::value_digest(&payload)?
-                    || !source_matches
-                    || receipt["workflow_source_revision"] != revision
-                    || receipt["run"] != crate::gating::number("GITHUB_RUN_ID")?
-                    || !receipt["attempt"]
-                        .as_u64()
-                        .is_some_and(|n| n > 0 && n <= attempt)
-                {
+                let same_repo = receipt["repository"] == repository;
+                let same_event =
+                    same_repo && receipt["event_sha256"] == crate::value_digest(&payload)?;
+                let same_revision = receipt["workflow_source_revision"] == revision;
+                let same_run = same_event
+                    && source_matches
+                    && same_revision
+                    && receipt["run"] == crate::gating::number("GITHUB_RUN_ID")?;
+                if !detector_receipt(
+                    same_repo,
+                    same_event,
+                    source_matches,
+                    same_revision,
+                    same_run,
+                    receipt["attempt"].as_u64(),
+                    attempt,
+                ) {
                     return Err(
                         "standalone detector receipt differs from the native event and workflow"
                             .into(),
@@ -419,14 +458,13 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 }
             }
             if let Some(receipt) = direct {
-                if receipt["base"] != evidence["base"]
-                    || receipt["candidate"] != evidence["candidate"]
-                {
-                    return Err(
-                        "standalone detector receipt differs from the native before/after range"
-                            .into(),
-                    );
-                }
+                crate::verified_literals::require_all(
+                    &[
+                        receipt["base"] == evidence["base"],
+                        receipt["candidate"] == evidence["candidate"],
+                    ],
+                    "standalone detector receipt differs from the native before/after range",
+                )?;
                 let key = if receipt.get("initial_publication").is_some() {
                     "initial_publication"
                 } else {
@@ -441,10 +479,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             evidence["context_original"] = json!(o);
             originals.push(o);
             (evidence, None, None)
-        } else if matches!(
-            config["schema"].as_str(),
-            Some(units::SCHEMA | units::FULL_SCHEMA)
-        ) {
+        } else if matches!(route, Provider::Units) {
             let c: units::Config = decode(&config_bytes)?;
             units::validate(&c)?;
             if c.collection.schema != "chrono-github-ci/v4"
@@ -472,7 +507,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                         .map_err(|_| "aggregate needs missing")?
                         .as_bytes(),
                 )?;
-                if needs["detect"]["result"] != "success" {
+                if !crate::gating::detector_succeeded(needs["detect"]["result"].as_str()) {
                     return Err("change detection did not succeed".into());
                 }
             }
@@ -549,14 +584,14 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 let digest = sha256(&raw);
                 let semantic_digest = crate::value_digest(&ctx)?;
                 let binding = &evidence["full_context"];
-                if binding["path"] != path.as_str()
-                    || binding["sha256"] != digest
-                    || binding["semantic_digest"] != semantic_digest
-                {
-                    return Err(
-                        "full context differs from prepared unit or collection input".into(),
-                    );
-                }
+                crate::verified_literals::require_all(
+                    &[
+                        binding["path"] == path.as_str(),
+                        binding["sha256"] == digest,
+                        binding["semantic_digest"] == semantic_digest,
+                    ],
+                    "full context differs from prepared unit or collection input",
+                )?;
                 let original = retained_originals.retain(&dir, "full-context", &raw)?;
                 Some(Context {
                     path: original.path,

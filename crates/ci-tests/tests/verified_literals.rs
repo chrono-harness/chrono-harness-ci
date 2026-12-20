@@ -80,6 +80,22 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn reject_invalid_observations() {
+    use policy::check_inputs::{detector_receipt,provider};
+    let future = detector_receipt(true,true,true,true,true,Some(3),2);
+    let reused = detector_receipt(true,true,true,true,true,Some(1),2);
+    let local_unit = provider(false,false,true,true,false);
+    let hidden = policy::input_siblings::visible_match(true,false,true);
+    let outside = policy::input_siblings::recursive_path(false,false,true,false);
+    let looped = policy::input_siblings::recursive_path(true,false,true,true);
+    let mismatch = policy::scoped::consistent_process(1,true,false,true,true,true);
+    let excess = policy::allocation::accumulate_weight(u64::MAX-1,1,1);
+    let zero = policy::budget::available_balance(0x8000_0000_0000_0000u64,0);
+    assert(!future && reused && local_unit is Units);
+    assert(!hidden && outside.is_err() && looped == Ok::<(bool,bool),&str>((true,false)));
+    assert(!mismatch && excess.is_none() && zero == Some(false));
+}
+
 fn comparison_and_failed_producer() {
     use policy::branch_creation::{comparison,Comparison,push_tip,complete_range};
     let wrong_count = comparison(true,false,2);
