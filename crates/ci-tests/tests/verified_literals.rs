@@ -21,6 +21,9 @@ fn help_selects_one_language_only_for_explicit_requests() {
 mod native_inputs;
 
 #[cfg(verus_keep_ghost)]
+mod installed_runner;
+
+#[cfg(verus_keep_ghost)]
 #[path = "fixtures/mock_diagnostics.rs"]
 mod mock_diagnostics;
 

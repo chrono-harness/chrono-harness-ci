@@ -46,7 +46,7 @@ fn offline_initial_inventory_rejects_invalid_scope_and_dependency_graph() {
         timeout_seconds: 1,
         stdout_limit_bytes: 64 * 1024 * 1024,
     };
-    assert!(profile.validate().is_ok());
+    assert!(initial_result(true, profile.validate().is_ok()));
     for edges in [
         vec!["missing".into()],
         vec!["last".into()],
@@ -67,7 +67,20 @@ fn offline_initial_inventory_rejects_invalid_scope_and_dependency_graph() {
         }
     }
     profile.schema = "chrono-initial-check/v1".into();
-    assert!(profile.validate().is_err());
+    assert!(initial_result(false, profile.validate().is_ok()));
+}
+
+#[cfg(not(verus_keep_ghost))]
+use verus_builtin_macros::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+fn initial_result(current: bool, admitted: bool) -> (valid: bool)
+    ensures valid == (if current { admitted } else { !admitted }),
+{
+    current == admitted
+}
 }
 #[test]
 fn repeated_nested_members_are_rejected_before_projection() {
