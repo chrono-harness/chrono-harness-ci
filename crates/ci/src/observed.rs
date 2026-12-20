@@ -23,7 +23,7 @@ pub fn frame(tag:u8, size:usize, out:usize, err:usize, limit:usize)
             Frame::Stderr(n) => tag == 69 && n == err + size,
             Frame::Terminal => tag == 84,
         },
-        plan is Err ==> plan.unwrap_err()@ == (if tag == 84 { "oversize observed terminal record"@ }
+        plan is Err ==> (plan->Err_0)@ == (if tag == 84 { "oversize observed terminal record"@ }
             else if tag == 79 || tag == 69 { "observed output exceeds command bound"@ }
             else { "unknown observed command frame"@ }),
 {
@@ -58,7 +58,7 @@ pub fn process_matches(expected:u32,launcher:Option<u32>,child:Option<u32>,diges
 pub fn completed<T,E,F:FnOnce()->E>(success:bool, diagnostic:F, sent:Result<(),E>, reply:Result<T,E>)
     -> (out:Result<T,E>)
     requires !success ==> diagnostic.requires(()),
-    ensures !success ==> out is Err && diagnostic.ensures((),out.unwrap_err()),
+    ensures !success ==> out is Err && diagnostic.ensures((),out->Err_0),
         success ==> out == match sent { Ok(()) => reply, Err(e) => Err(e) },
 {
     if !success { return Err(diagnostic()); }
