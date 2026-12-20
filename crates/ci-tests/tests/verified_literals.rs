@@ -96,6 +96,18 @@ fn reject_invalid_observations() {
     assert(!mismatch && excess.is_none() && zero == Some(false));
 }
 
+fn unavailable_originals_cannot_be_substituted() {
+    use policy::native_inputs::{inherit,stage_blob,successful_baseline,composition_receipt,receipt};
+    let token = inherit("GH_TOKEN",false,false);
+    let conflict = stage_blob(Some(false));
+    let other = successful_baseline(false,Some("pass"));
+    let warned = successful_baseline(true,Some("warn"));
+    let mismatch = composition_receipt(true,false,true,true,true);
+    let both = receipt(Err(7u8),Err(8u8));
+    assert(!token && conflict.is_err() && !other && warned && !mismatch);
+    assert(both is Both && both->Both_0 == 7 && both->Both_1 == 8);
+}
+
 fn comparison_and_failed_producer() {
     use policy::branch_creation::{comparison,Comparison,push_tip,complete_range};
     let wrong_count = comparison(true,false,2);

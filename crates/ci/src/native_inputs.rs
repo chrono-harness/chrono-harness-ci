@@ -5,6 +5,55 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn inherit(name:&str, credential:bool, transport:bool) -> (keep:bool)
+    ensures keep == (!credential && !transport && name@ != "GH_TOKEN"@ && name@ != "GITHUB_TOKEN"@),
+{
+    !credential && !transport && !str::eq(name,"GH_TOKEN") && !str::eq(name,"GITHUB_TOKEN")
+}
+
+pub fn needs_tool<E,F:FnOnce()->Result<bool,E>>(present:bool, changed:bool, different:F)
+        -> (out:Result<bool,E>)
+    requires present && changed ==> different.requires(()),
+    ensures !present ==> out == Ok::<bool,E>(true),
+        present && !changed ==> out == Ok::<bool,E>(false),
+        present && changed ==> different.ensures((),out),
+{
+    if !present { Ok(true) } else if changed { different() } else { Ok(false) }
+}
+
+pub fn stage_blob(existing:Option<bool>) -> (stage:Result<bool,()>)
+    ensures stage == match existing { None => Ok(true), Some(true) => Ok(false), Some(false) => Err(()) },
+{
+    match existing { None => Ok(true), Some(true) => Ok(false), Some(false) => Err(()) }
+}
+
+pub fn successful_baseline(candidate:bool, status:Option<&str>) -> (valid:bool)
+    ensures valid == (candidate && match status {
+        Some(s) => s@ == "pass"@ || s@ == "warn"@, None => false }),
+{
+    candidate && match status { Some(s) => str::eq(s,"pass") || str::eq(s,"warn"), None => false }
+}
+
+pub fn composition_receipt(schema:bool, base:bool, candidate:bool, output:bool, digest:bool)
+    -> (valid:bool)
+    ensures valid == (schema && base && candidate && output && digest),
+{
+    schema && base && candidate && output && digest
+}
+
+pub enum Receipt<E> { Saved, NotSaved(E), Failed(E), Both(E,E) }
+pub fn receipt<E>(command:Result<(),E>, retained:Result<(),E>) -> (state:Receipt<E>)
+    ensures state == match (command,retained) {
+        (Ok(()),Ok(())) => Receipt::Saved, (Ok(()),Err(b)) => Receipt::NotSaved(b),
+        (Err(a),Ok(())) => Receipt::Failed(a), (Err(a),Err(b)) => Receipt::Both(a,b),
+    },
+{
+    match (command,retained) {
+        (Ok(()),Ok(())) => Receipt::Saved, (Ok(()),Err(b)) => Receipt::NotSaved(b),
+        (Err(a),Ok(())) => Receipt::Failed(a), (Err(a),Err(b)) => Receipt::Both(a,b),
+    }
+}
+
 
 pub fn native_collection_has_sources(selected: usize) -> (available: bool)
     ensures available == (selected > 0),
@@ -59,6 +108,7 @@ mod native {
         format!("{directory}native-inputs/manifest.json")
     }
 
+    // verus-boundary 16aac15d1ea096a39147137ed7f7c79ff5bb326208e9d233d4602db358f20b93 Reads the optional retained input path from the registered worktree origin.
     pub(crate) fn registered_output(c: &Config) -> Option<&str> {
         Some(
             &c.full_contexts
@@ -80,6 +130,7 @@ mod native {
     }
 
     impl<'a> Commands<'a> {
+        // verus-boundary d440b2a52009581ac64e254b1ba81726e6d4415406f2ab5e5dc37721a540ef30 Resolves the installed runner and deadline, filtering OS environment entries through inherit.
         fn new(
             root: &'a Path,
             c: &Config,
@@ -91,9 +142,11 @@ mod native {
             let credentials = credentials(root, &runner, cfg)?;
             let env = std::env::vars()
                 .filter(|(name, _)| {
-                    !credentials.contains(name)
-                        && !c.gather.credential_environment.contains(name)
-                        && !matches!(name.as_str(), "GH_TOKEN" | "GITHUB_TOKEN")
+                    super::inherit(
+                        name,
+                        credentials.contains(name),
+                        c.gather.credential_environment.contains(name),
+                    )
                 })
                 .collect();
             let timeout = Duration::from_secs(u64::from(timeout_minutes) * 60);
@@ -119,6 +172,7 @@ mod native {
             )
         }
 
+        // verus-boundary a79364fb613a071ad99409f9e2141e7f001add2392392bd5623b877f069dcaca Runs the observed command and persists original streams, combining query_reply and retention via receipt.
         fn run(
             &self,
             cwd: &Path,
@@ -193,18 +247,20 @@ mod native {
                 "stderr": {"path":stderr,"sha256":observed.stderr_sha256,"complete":observed.stderr_complete}
             })).map_err(|e| e.to_string())?)
             };
-            match (result, retain()) {
-                (Ok(()), retained) => retained,
-                (Err(error), Ok(())) => Err(format!(
+            match super::receipt(result, retain()) {
+                super::Receipt::Saved => Ok(()),
+                super::Receipt::NotSaved(error) => Err(error),
+                super::Receipt::Failed(error) => Err(format!(
                     "E_NATIVE_INPUTS: {label}: {error}; receipt {report}"
                 )),
-                (Err(error), Err(retention)) => Err(format!(
+                super::Receipt::Both(error, retention) => Err(format!(
                     "E_NATIVE_INPUTS: {label}: {error}; receipt: {retention}"
                 )),
             }
         }
     }
 
+    // verus-boundary 03fbe36973b9ea4b02f034be018ce1becdd6096a1625b88dc52a09359ad481ac Queries the selected schema's evidence service for registered credential names.
     fn credentials(root: &Path, runner: &Path, cfg: &Value) -> Result<BTreeSet<String>, String> {
         if cfg["schema_version"] == 4 {
             let mut session = Session::open(root, runner, "judge-evidence-v1")?;
@@ -216,6 +272,7 @@ mod native {
         }
     }
 
+    // verus-boundary f45ea1e619e958c583df3f3441c320033bfec846fe0ac4a5759fed98c4245f92 Reads fixed base and candidate from JSON, checking both via full_oid.
     fn endpoints(context: &Value) -> Result<(&str, &str), String> {
         let endpoint = |key: &str| {
             context[key]
@@ -243,6 +300,7 @@ mod native {
         },
     }
 
+    // verus-boundary 24d16e80570b51ae479670175239982ff593bbb4416247d33968592406b596a4 Encodes the selected capture scope and fixed endpoints as chrono-inputs CLI arguments.
     fn capture_args<'a>(
         config: &'a str,
         endpoint: &'a str,
@@ -278,6 +336,7 @@ mod native {
         args
     }
 
+    // verus-boundary 6cf98c5e2c4d89ef6c9bc93bb20dab64cc4e9ddbe018ca77dbfc26fa9c2e7ac8 Extracts the present installed program and digest from the environment declaration.
     fn installed_input<'a>(cfg: &'a Value, program: &str) -> Option<(&'a Value, &'a str)> {
         let row = cfg["environment"]["inputs"]
             .as_array()?
@@ -286,6 +345,7 @@ mod native {
         Some((row, row["sha256"].as_str()?))
     }
 
+    // verus-boundary 5bac993ad7c20401b014e5ee6232e6d427c36de2c695c8baf3850e6ad1d9963d Maps build target OS and architecture to supported mise manifest keys.
     fn mise_platform() -> Result<&'static str, String> {
         Ok(match (std::env::consts::OS, std::env::consts::ARCH) {
             ("linux", "x86_64") => "linux-x64",
@@ -303,6 +363,7 @@ mod native {
         toml::from_str(&text).map_err(|e| e.to_string())
     }
 
+    // verus-boundary c02d6b17b362feb85095a839611c087ce0fe62154184d6b5270edc2c8150f9e9 Reads the TOML HTTP URL and binds the recipe digest to the registered pin.
     fn baseline_asset(
         recipe: &toml::Table,
         name: &str,
@@ -337,6 +398,7 @@ mod native {
             .ok_or_else(|| "missing HTTPS asset URL".into())
     }
 
+    // verus-boundary 3f15d486dd7d7f942c64df5d21b93801af45857cd2f0da2ccfc4e3c492a25438 Downloads into a digest-addressed path and compares file_identity against the pin.
     fn download_baseline_tool(
         commands: &Commands<'_>,
         url: &str,
@@ -375,6 +437,7 @@ mod native {
         Ok(asset)
     }
 
+    // verus-boundary 70a9867f64ca03df86096781f74740e973537c8bc8f83dcac31fb078d7560f42 Reads the Rust distribution metadata and decodes the pinned channel manifest.
     fn rust_manifest(
         commands: &Commands<'_>,
         directory: &Path,
@@ -418,6 +481,7 @@ mod native {
 
     // Only the isolated base checkout receives these files. A declared protected
     // unit original is restored by the caller before this acquisition is considered.
+    // verus-boundary 45121e0bc0e29288427308b7ed15e73a77c28ef4a9eeafd7d99d59172f386bea Resolves release recipe, sysroot and archive inputs for baseline tool links.
     fn release_baseline_links(
         commands: &Commands<'_>,
         base: &Path,
@@ -488,6 +552,7 @@ mod native {
         Ok((links, needs_sysroot.then_some(directory)))
     }
 
+    // verus-boundary 4acc991b2ecac35802ba0a1885c3aa879e030eccac7eeddb489451348c024d2e Uses needs_tool with observed file identity and candidate pins before binding installed or fetched tools.
     fn install_baseline_links(
         commands: &Commands<'_>,
         base: &Path,
@@ -519,7 +584,9 @@ mod native {
             if let (Some(recipe), Some((row, pin))) = (recipe, installed_input(baseline, program)) {
                 let pin_changed =
                     Some(pin) != installed_input(candidate, program).map(|(_, digest)| digest);
-                if !present || (pin_changed && file_identity(&installed)?.0 != pin) {
+                if super::needs_tool(present, pin_changed, || {
+                    Ok::<_, String>(file_identity(&installed)?.0 != pin)
+                })? {
                     let tool_error = |error: String| {
                         format!("E_NATIVE_INPUTS: baseline tool {program}: {error}")
                     };
@@ -558,6 +625,7 @@ mod native {
         Ok(release)
     }
 
+    // verus-boundary c5631e891ab5c867b6456a13cfa25f883bc6545970c93a22b97e2acb4cafb9e3 Adapts an optional registered output to a pair capture for the requested unit.
     pub fn capture_unit(
         root: &Path,
         c: &Config,
@@ -575,6 +643,7 @@ mod native {
         capture_detector_unit(root, c, context, None).map(|(original, _)| original)
     }
 
+    // verus-boundary f8da74587c96c6350eb82319a0628b81f7f6015a4cbe8c496cc5a7e405f32c93 Stages the two snapshot file lists using stage_blob to reject conflicting descriptors and file_identity to bind bytes.
     pub fn capture_detector_unit(
         root: &Path,
         c: &Config,
@@ -617,10 +686,9 @@ mod native {
                 units::artifact_path(blob)?;
                 let storage = format!("{directory}native-inputs/blobs/{digest}");
                 let fact = retained_blob(&storage, digest, length);
-                if let Some(prior) = artifacts.get(blob) {
-                    if prior != &fact {
-                        return Err(format!("E_NATIVE_INPUTS: conflicting detector blob {blob}"));
-                    }
+                if !super::stage_blob(artifacts.get(blob).map(|prior| prior == &fact))
+                    .map_err(|()| format!("E_NATIVE_INPUTS: conflicting detector blob {blob}"))?
+                {
                     continue;
                 }
                 let source = no_symlink_parents(root, blob)?;
@@ -660,6 +728,7 @@ mod native {
         ))
     }
 
+    // verus-boundary 109faf46c1255b2e5539fdbef65ceb22375cc14fa3927405f68dfaa1850f80f8 Reads detector storage descriptors and verifies each expected physical file identity and completeness.
     pub fn shared_detector_files(
         root: &Path,
         expected: &BTreeMap<String, u64>,
@@ -705,6 +774,7 @@ mod native {
         Ok(files)
     }
 
+    // verus-boundary a27850bf25c31412b69ee3a66a6c0407bc75c5d2094976f9b68de1f114ca14eb Restores requested shared digests into registered paths from the retained file map.
     pub fn restore_shared_files(
         root: &Path,
         destination: &str,
@@ -754,6 +824,7 @@ mod native {
     }
 
     /// Capture this job's endpoint identities when transported unit pairs use another platform.
+    // verus-boundary 0943ddd1a6dd7def7931973af2e29ddf9f65bd96c6e81b42f04837142a069604 Invokes capture_pair with collection context and its registered output.
     pub fn capture_collection(
         root: &Path,
         c: &Config,
@@ -773,6 +844,7 @@ mod native {
         Ok(retained)
     }
 
+    // verus-boundary 8f9a7c93a7dad427ead73379d19fdc621c9aec45aa47ee8eaacb124bc811ab9f Checks original detector push metadata with require_all and resolves the retained manifest and its files.
     fn baseline_detector_files(
         temp: &Path,
         event: &Value,
@@ -783,15 +855,17 @@ mod native {
             return Ok(BTreeMap::new());
         };
         let observed = &event["detection"];
-        if observed["run_id"] != source.run
-            || observed["run_attempt"] != source.attempt
-            || observed["repository"] != event["native_run"]["repository"]
-            || observed["event"] != "push"
-            || observed["event_head"] != source.commit
-            || observed["candidate"] != source.commit
-        {
-            return Err("protected baseline detector run identity differs".into());
-        }
+        crate::verified_literals::require_all(
+            &[
+                observed["run_id"] == source.run,
+                observed["run_attempt"] == source.attempt,
+                observed["repository"] == event["native_run"]["repository"],
+                observed["event"] == "push",
+                observed["event_head"] == source.commit,
+                observed["candidate"] == source.commit,
+            ],
+            "protected baseline detector run identity differs",
+        )?;
         let original: Original = serde_json::from_value(observed["input_original"].clone())
             .map_err(|error| format!("protected baseline detector manifest: {error}"))?;
         units::artifact_path(&original.path)?;
@@ -823,6 +897,7 @@ mod native {
         shared_detector_files(temp, &shared, &composition)
     }
 
+    // verus-boundary 8c8a8494b23175f457c07f62da43d1c2fd65833dd3f67b7218842036a6adb442 Reads original unit artifacts through require_all and successful_baseline, checking snapshot and blob identities before copying.
     fn restore_baseline_unit(
         base_root: &Path,
         baseline: &Value,
@@ -850,22 +925,25 @@ mod native {
         let event = read(event_member)?;
         let previous_run = json!({"repository":context["native_run"]["repository"],
             "run_id":source.run,"run_attempt":source.attempt,"job":crate::gating::job_id(unit)});
-        if event["source"] != "push-before-after"
-            || event["candidate"] != source.commit
-            || event["workflow_source_revision"] != source.commit
-            || event["native_run"] != previous_run
-            || event["scope"] != json!({"kind":"unit","unit":unit})
-        {
-            return Err("protected baseline artifact event or unit differs".into());
-        }
+        crate::verified_literals::require_all(
+            &[
+                event["source"] == "push-before-after",
+                event["candidate"] == source.commit,
+                event["workflow_source_revision"] == source.commit,
+                event["native_run"] == previous_run,
+                event["scope"] == json!({"kind":"unit","unit":unit}),
+            ],
+            "protected baseline artifact event or unit differs",
+        )?;
         let report_path = baseline["execution_units"]["units"][unit]["report_path"]
             .as_str()
             .and_then(|path| path.strip_prefix(&workflow.artifact_directory))
             .ok_or("baseline unit report outside registered artifact")?;
         let report = read(report_path)?;
-        if report["candidate"] != source.commit
-            || !matches!(report["status"].as_str(), Some("pass" | "warn"))
-        {
+        if !super::successful_baseline(
+            report["candidate"] == source.commit,
+            report["status"].as_str(),
+        ) {
             return Err("protected baseline unit report lacks a successful candidate".into());
         }
         let origin = c
@@ -964,6 +1042,7 @@ mod native {
         )
     }
 
+    // verus-boundary c3e3ff4008d27b5b3463921de2666b3ad55067dec0eec6a0adabcd42fff0dbad Acquires fixed endpoint inputs through runner and Git worktree IO using baseline_capture_scope for unit registration.
     fn capture_pair(
         root: &Path,
         c: &Config,
@@ -1145,6 +1224,7 @@ mod native {
         Ok(())
     }
 
+    // verus-boundary 358eb838ef09a567489cd239a4e0b221bfdc35eed53d2da0806cda10f25d1c2f Calls the native composer with registered sources, checking native_collection_has_sources and composition_receipt before returning the retained original.
     pub fn compose_collection(
         root: &Path,
         c: &Config,
@@ -1218,12 +1298,13 @@ mod native {
         let raw = fs::read(no_symlink_parents(root, &receipt)?).map_err(|e| e.to_string())?;
         let proof: Value = decode(&raw)?;
         let actual = file_identity(&no_symlink_parents(root, output)?)?.0;
-        if proof["schema"] != "chrono-input-composition-result/v1"
-            || proof["base"] != base
-            || proof["candidate"] != candidate
-            || proof["output"]["path"] != output
-            || proof["output"]["sha256"] != actual
-        {
+        if !super::composition_receipt(
+            proof["schema"] == "chrono-input-composition-result/v1",
+            proof["base"] == base,
+            proof["candidate"] == candidate,
+            proof["output"]["path"] == output,
+            proof["output"]["sha256"] == actual,
+        ) {
             return Err(
                 "E_NATIVE_INPUTS: composition receipt does not identify the fixed output".into(),
             );
@@ -1234,6 +1315,7 @@ mod native {
         })
     }
 
+    // verus-boundary 1feb078ff2d7c3dab0e879258c110e1f6f336e3ebfe14adf175b4d4af058b30d Serializes the unit producer and original input paths into a composition source.
     pub fn composition_source(
         path: &str,
         report: &Value,
@@ -1249,6 +1331,7 @@ mod native {
         )
     }
 
+    // verus-boundary 7b8c226349c0b6860e515033a0fd2d5e719d3a2f46e1d6ef3f41df418196681c Compares manifest bytes with the detector original before serializing the composition source.
     pub fn detector_composition_source(
         original: &Original,
         manifest: &str,
