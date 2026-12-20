@@ -750,7 +750,7 @@ mod native {
         )
     }
 
-    // verus-boundary 9a4591ab21433d64b589b77873342c5a8cb7392761b85c0f737d50c8aa263414 Acquires fixed endpoint inputs through runner and Git worktree IO using baseline_capture_scope for unit registration.
+    // verus-boundary 41569dca412173c576aac98b422a875d270c9249888f2edfca1c7a62912cbe73 Uses baseline_capture_scope and baseline_endpoints when passing fixed roots and commits to Inputs. Protected units read their registered originals.
     fn capture_pair(
         root: &Path,
         c: &Config,

@@ -636,7 +636,7 @@ impl Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ef2af61709d8ab64a77f7eb2e5fd17bedcf63c59868824d71fada682067bb4a4 Maps host paths, credentials, baseline pins and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
+// verus-boundary aeca6ab76be1b4e563f11d53bfd8526a39a281d405073d1b46b4078baae26cd9 Maps host paths, credentials, protected unit originals and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
 pub fn validate(c: &Config) -> Result<(), String> {
     if c.generated_template_baseline && c.standalone_profile.is_none() {
         return Err("generated template comparison requires a standalone profile".into());
