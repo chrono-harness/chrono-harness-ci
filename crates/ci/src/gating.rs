@@ -12,6 +12,73 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+pub fn aggregate_condition(standalone:bool,push_default:bool,pull_default:bool) -> (condition:&'static str)
+    ensures condition@ == if standalone || push_default || pull_default {
+        "always() && needs.detect.result != 'skipped'"@
+    } else { "always()"@ },
+{
+    if standalone || push_default || pull_default { "always() && needs.detect.result != 'skipped'" }
+    else { "always()" }
+}
+
+pub fn upload_count(separate_failure:bool,count:usize) -> (ok:bool)
+    ensures ok == (count == if separate_failure { 2int } else { 1int }),
+{
+    count == if separate_failure { 2 } else { 1 }
+}
+
+pub fn standalone_push(enabled:bool,origin:bool,baselines:usize) -> (active:bool)
+    ensures active == (enabled && origin && baselines > 0),
+{
+    enabled && origin && baselines != 0
+}
+
+pub fn share_allowed(same_runner:bool,custom_judge:bool,evidence:bool,inputs:bool,delivery:bool)
+    -> (ok:bool)
+    ensures ok == (same_runner && !custom_judge && evidence && inputs && !delivery),
+{
+    same_runner && evidence && inputs && !(custom_judge || delivery)
+}
+
+pub enum Component { UnknownJob, InvalidPath, OutsideCheckout, Accepted }
+pub fn component_registered(job:&str,unit:bool,checkout:bool,literal:bool,directory:bool) -> (result:Component)
+    ensures result == if job@ != "detect"@ && job@ != "aggregate"@ && !unit { Component::UnknownJob }
+        else if !literal || directory { Component::InvalidPath }
+        else if job@ == "detect"@ && !checkout { Component::OutsideCheckout }
+        else { Component::Accepted },
+{
+    if job != "detect" && job != "aggregate" && !unit { return Component::UnknownJob; }
+    if !literal || directory { return Component::InvalidPath; }
+    if job == "detect" && !checkout { return Component::OutsideCheckout; }
+    Component::Accepted
+}
+
+pub fn installable(count:usize,registered:bool) -> (valid:bool)
+    ensures valid == (!registered || count == 1),
+{
+    !registered || count == 1
+}
+
+pub fn preserve_detection(event:&str,original:bool,registered:bool) -> (keep:bool)
+    ensures keep == (event@ == "push"@ && !original && registered),
+{
+    event == "push" && registered && !original
+}
+
+pub enum Capture<'a> { Shared(&'a str), Detector, None }
+pub fn capture<'a>(shared:Option<&'a str>,needs:bool) -> (out:Capture<'a>)
+    ensures out == match shared {
+        Some(unit) => Capture::Shared(unit),
+        None => if needs { Capture::Detector } else { Capture::None },
+    },
+{
+    match shared {
+        Some(unit) => Capture::Shared(unit),
+        None if needs => Capture::Detector,
+        None => Capture::None,
+    }
+}
+
 pub fn schedule(full:bool,initial:bool,base:bool) -> (out:Result<bool,&'static str>)
     ensures (out is Ok) == (!full || (!initial && base)),
         out is Ok ==> out.unwrap() == full,
@@ -271,6 +338,7 @@ pub struct Detector {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 60c780a3d2cbe21e559b3b50bc38799a9366f40e84077330d5943fdc8a83b715 Reads workflow registration and path sets for share_allowed, component_registered and literal path checks.
 pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
     if c.collection.persistent_cache.is_some() {
         return Err("unit workflows register persistent_cache on the parent provider".into());
@@ -319,12 +387,13 @@ pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
             .units
             .get(unit)
             .ok_or("shared input unit is not registered")?;
-        if provider.runs_on != g.detector.runs_on
-            || provider.judge_config.is_some()
-            || g.detector.evidence_directory.is_none()
-            || crate::native_inputs::registered_output(c).is_none()
-            || c.collection.retention_delivery
-        {
+        if !share_allowed(
+            provider.runs_on == g.detector.runs_on,
+            provider.judge_config.is_some(),
+            g.detector.evidence_directory.is_some(),
+            crate::native_inputs::registered_output(c).is_some(),
+            c.collection.retention_delivery,
+        ) {
             return Err("shared detector inputs require co-located unit tools, a native input profile, and separate detector evidence".into());
         }
     }
@@ -341,32 +410,34 @@ pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
     for (job, action) in &g.component_actions {
         let action = action.strip_prefix("$/").unwrap_or(action);
         relative_path(action)?;
-        if !matches!(job.as_str(), "detect" | "aggregate")
-            && !c.units.keys().any(|unit| job_id(unit) == *job)
-        {
-            return Err(format!("component action names unregistered job {job}"));
-        }
-        if !action
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'/' | b'-' | b'_'))
-            || action.ends_with('/')
-        {
-            return Err(format!(
-                "component action must be a literal checkout directory: {action}"
-            ));
-        }
-        if job == "detect"
-            && !g.detector.sparse_checkout.iter().any(|path| {
+        let registered = component_registered(
+            job,
+            c.units.keys().any(|unit| job_id(unit) == *job),
+            g.detector.sparse_checkout.iter().any(|path| {
                 let path = path.trim_end_matches('/');
                 action == path
                     || action
                         .strip_prefix(path)
                         .is_some_and(|rest| rest.starts_with('/'))
-            })
-        {
-            return Err(format!(
-                "detector checkout does not include component action {action}"
-            ));
+            }),
+            policy::identifier(action.as_bytes(), true),
+            action.ends_with('/'),
+        );
+        match registered {
+            Component::UnknownJob => {
+                return Err(format!("component action names unregistered job {job}"));
+            }
+            Component::InvalidPath => {
+                return Err(format!(
+                    "component action must be a literal checkout directory: {action}"
+                ));
+            }
+            Component::OutsideCheckout => {
+                return Err(format!(
+                    "detector checkout does not include component action {action}"
+                ));
+            }
+            Component::Accepted => {}
         }
     }
     if let Some(startup) = &g.startup {
@@ -391,20 +462,22 @@ pub fn job_id(unit: &str) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ac5e09b64af4c230e785029bcacecc1a0811e076d7d531776c4cfad1e761496e Projects the registered directory into YAML after installable checks the checkout anchor.
 fn install_components(g: &Config, job: &str, body: String) -> Result<String, String> {
-    let Some(action) = g.component_actions.get(job) else {
+    let action = g.component_actions.get(job);
+    let checkout = "          persist-credentials: true\n";
+    if !installable(body.matches(checkout).count(), action.is_some()) {
+        return Err(format!(
+            "component action for {job} needs an unambiguous checkout step"
+        ));
+    }
+    let Some(action) = action else {
         return Ok(body);
     };
     let action = match action.strip_prefix("$/") {
         Some(path) => format!("$/{path}"),
         None => format!("./{action}"),
     };
-    let checkout = "          persist-credentials: true\n";
-    if body.matches(checkout).count() != 1 {
-        return Err(format!(
-            "component action for {job} needs an unambiguous checkout step"
-        ));
-    }
     let step = format!(
         "{checkout}      - name: Install registered Chrono components\n        uses: {action}\n",
     );
@@ -412,6 +485,7 @@ fn install_components(g: &Config, job: &str, body: String) -> Result<String, Str
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 756815a326f4fc2b9fb86996e2695ddbaaa1633659e1501c260a743304ec986b Formats the job YAML with aggregate_condition, unit_evidence_retention and upload_count.
 fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, String> {
     let mut w = c.workflow(unit)?;
     if unit.is_none() && c.job_gating.aggregate_name_by_event {
@@ -438,12 +512,12 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
         unit_evidence_retention(c.job_gating.evidence_retention_days, unit.is_some())
     {
         const UPLOAD_END: &str = "          if-no-files-found: error\n";
-        let expected_uploads = 1 + usize::from(
+        if !upload_count(
             w.failure_artifact_directory
                 .as_ref()
                 .is_some_and(|directory| directory != &w.artifact_directory),
-        );
-        if body.matches(UPLOAD_END).count() != expected_uploads {
+            body.matches(UPLOAD_END).count(),
+        ) {
             return Err("unit evidence upload projection differs from registered artifacts".into());
         }
         body = body.replace(
@@ -461,14 +535,11 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
         let needs: Vec<_> = std::iter::once("detect".into())
             .chain(c.units.keys().map(|u| job_id(u)))
             .collect();
-        let condition = if c.standalone_profile.is_some()
-            || super::Config::selects_event_default(&c.collection.push_branches)
-            || super::Config::selects_event_default(&c.collection.pull_request_branches)
-        {
-            "always() && needs.detect.result != 'skipped'"
-        } else {
-            "always()"
-        };
+        let condition = aggregate_condition(
+            c.standalone_profile.is_some(),
+            super::Config::selects_event_default(&c.collection.push_branches),
+            super::Config::selects_event_default(&c.collection.pull_request_branches),
+        );
         format!(
             "    needs: {}\n    if: ${{{{ {condition} }}}}\n",
             serde_json::to_string(&needs).unwrap()
@@ -585,6 +656,7 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
 const STANDALONE_EVENT: &str = "github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.event.created == true)";
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c07b97d95b6a30359c8ef6ebcafa31886acc55d8edb1856a8f59c16034d92825 Renders registered units and the parent workflow with standalone_push and verified job conditions.
 pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, String>, String> {
     let g = &c.job_gating;
     let aggregate_scope = c.scope(None);
@@ -596,11 +668,13 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
         MARKER,
     );
     let mut standalone_event = STANDALONE_EVENT.to_string();
-    let development_pushes = standalone
-        && c.full_contexts
+    let development_pushes = standalone_push(
+        standalone,
+        c.full_contexts
             .as_ref()
-            .is_some_and(|ctx| ctx.worktree_origin.is_some())
-        && !c.collection.push_baselines.is_empty();
+            .is_some_and(|ctx| ctx.worktree_origin.is_some()),
+        c.collection.push_baselines.len(),
+    );
     if development_pushes {
         let branches: Vec<_> = c
             .collection
@@ -823,6 +897,7 @@ pub(crate) fn requirements(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f3b388665ef9ebe9839ee334377d6d8fb47e53549e7c7fdf28ef7488998e7046 Reads fixed Git inputs and adjudicator DELTA, visits selected baselines and writes capture and preserve_detection outputs.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let mut opts = BTreeMap::new();
     if args.len() != 7 {
@@ -882,11 +957,13 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         }
         Ok(lock)
     })?;
-    for input in [
+    let inputs = [
         path,
         c.collection.check_config.as_str(),
         c.collection.workflow_path.as_str(),
-    ] {
+    ];
+    policy::visit((), inputs.len(), |(), i| {
+        let input = inputs[i];
         let fixed = facts.show(candidate, input)?;
         let checkout = fs::read(root.join(input)).map_err(|e| e.to_string())?;
         if !crate::verified_literals::observed_field_equal(Some(fixed.as_bytes()), Some(&checkout))
@@ -895,7 +972,8 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 "detector input differs from fixed candidate: {input}"
             ));
         }
-    }
+        Ok(())
+    })?;
     facts.require_commit(&revision)?;
     let source = facts.show(&revision, &c.collection.workflow_path)?;
     let checkout = fs::read(root.join(&c.collection.workflow_path)).map_err(|e| e.to_string())?;
@@ -1019,27 +1097,37 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             root, &c, &detection, &payload,
         )?);
     }
-    for unit in &detection.required_units {
+    policy::visit((), detection.required_units.len(), |(), i| {
+        let unit = &detection.required_units[i];
         if let Some(source) = c.baseline_unit_original(unit, detection.base.as_deref()) {
             crate::gather::qualify_baseline_unit(root, &c, &detection.repository, unit, source)?;
         }
-    }
-    if let Some(unit) = shared_unit(&c, &detection) {
-        let (original, blobs) =
-            crate::native_inputs::capture_detector_unit(root, &c, &context, Some(unit))?;
-        detection.input_original = Some(original);
-        detection.shared_blobs = blobs;
-    } else if needs_detector_inputs(&c, &detection) {
-        detection.input_original =
-            Some(crate::native_inputs::capture_detector(root, &c, &context)?);
+        Ok::<_, String>(())
+    })?;
+    match capture(
+        shared_unit(&c, &detection),
+        needs_detector_inputs(&c, &detection),
+    ) {
+        Capture::Shared(unit) => {
+            let (original, blobs) =
+                crate::native_inputs::capture_detector_unit(root, &c, &context, Some(unit))?;
+            detection.input_original = Some(original);
+            detection.shared_blobs = blobs;
+        }
+        Capture::Detector => {
+            detection.input_original =
+                Some(crate::native_inputs::capture_detector(root, &c, &context)?)
+        }
+        Capture::None => {}
     }
     let raw = serde_json::to_string(&detection).map_err(|e| e.to_string())?;
     // A push with unit-owned inputs has neither a PR publication nor a detector
     // input bundle. Preserve its actual selection for the required upload.
-    if detection.event == "push"
-        && detection.input_original.is_none()
-        && crate::native_inputs::registered_output(&c).is_some()
-    {
+    if preserve_detection(
+        &detection.event,
+        detection.input_original.is_some(),
+        crate::native_inputs::registered_output(&c).is_some(),
+    ) {
         let directory = c
             .job_gating
             .detector
