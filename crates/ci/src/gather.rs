@@ -5,6 +5,73 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn retained_result<T,E>(download:Result<T,E>,storage:Result<(),E>) -> (result:Result<T,E>)
+    ensures result == match download {
+        Err(error) => Err(error),
+        Ok(value) => match storage { Err(error) => Err(error),Ok(()) => Ok(value) },
+    },
+{
+    match download {
+        Err(error) => Err(error),
+        Ok(value) => match storage { Ok(()) => Ok(value),Err(error) => Err(error) },
+    }
+}
+
+pub fn download_label(success:bool,retry:bool) -> (label:&'static str)
+    ensures label@ == if success { "completed"@ } else if retry { "retry"@ } else { "failed"@ },
+{
+    if success { "completed" } else if retry { "retry" } else { "failed" }
+}
+
+pub fn download_accepted(time:bool,error:bool,exit:i32) -> (ok:bool)
+    ensures ok == (time && !error && exit == 0),
+{
+    time && !error && exit == 0
+}
+
+pub fn transport_error(output:bool,denied:bool,commit_pulls:bool) -> (message:Option<&'static str>)
+    ensures (message is None) == output,
+        message is Some ==> message.unwrap()@ == if denied && commit_pulls {
+            "GitHub denied GET /commits/{sha}/pulls (HTTP 403). This endpoint requires pull-requests: read. Original bounded process evidence retained."@
+        } else { "GitHub transport failed; original bounded process evidence retained"@ },
+{
+    if output { return None; }
+    if denied && commit_pulls {
+        Some("GitHub denied GET /commits/{sha}/pulls (HTTP 403). This endpoint requires pull-requests: read. Original bounded process evidence retained.")
+    } else { Some("GitHub transport failed; original bounded process evidence retained") }
+}
+
+pub fn pulls_route(commit:bool,owner:bool,repo:bool,extra:bool) -> (ok:bool)
+    ensures ok == (commit && owner && repo && !extra),
+{
+    commit && owner && repo && !extra
+}
+
+pub fn ancestry_result(ancestor:bool,base:bool,different:bool,negative:bool) -> (result:Result<bool,&'static str>)
+    ensures result == Ok::<bool,&str>(true) <==> ancestor,
+        result == Ok::<bool,&str>(false) <==> !ancestor && base && different && negative,
+        result is Err <==> !ancestor && !(base && different && negative),
+{
+    if ancestor { Ok(true) } else if base && different && negative { Ok(false) }
+    else { Err("invalid native Git history comparison") }
+}
+
+pub enum BaselineResult<E> { Accept, Reject(E), Both(E,E) }
+pub fn baseline_result<E>(result:Result<(),E>,save:Result<(),E>,closed:Result<(),E>) -> (out:BaselineResult<E>)
+    ensures out == match (result,save,closed) {
+        (Err(a),Err(b),_) | (Err(a),Ok(()),Err(b)) => BaselineResult::Both(a,b),
+        (Err(e),Ok(()),Ok(())) | (Ok(()),Err(e),_) | (Ok(()),Ok(()),Err(e)) => BaselineResult::Reject(e),
+        _ => BaselineResult::Accept,
+    },
+{
+    let retained = match save { Err(e) => Err(e),Ok(()) => closed };
+    match (result,retained) {
+        (Err(a),Err(b)) => BaselineResult::Both(a,b),
+        (Err(e),Ok(())) | (Ok(()),Err(e)) => BaselineResult::Reject(e),
+        (Ok(()),Ok(())) => BaselineResult::Accept,
+    }
+}
+
 pub fn producer_matches(schema:&str,repo:&str,expected_repo:&str,run:u64,expected_run:u64,
     job:&str,expected_job:&str,detector:u64,producer:u64,execution:u64,
     artifact:&str,expected_artifact:&str,context_digest:bool,report_digest:bool) -> (ok:bool)
@@ -343,6 +410,7 @@ pub struct GatherOriginals {
 
 #[cfg(not(verus_keep_ghost))]
 impl GatherOriginals {
+    // verus-boundary 638220c3cf8b7ff55b9118cfac5c8c9c3f277a58ba9556d87e44a687349742f7 Allocates and records the native destination, using retained_result for paired download and completion failures.
     pub fn acquire(
         &mut self,
         create: impl FnOnce() -> Result<(String, bool), String>,
@@ -352,18 +420,21 @@ impl GatherOriginals {
         let (path, adopted) = create()?;
         self.paths.push(path.clone());
         let result = download(&path, adopted.then_some(path.as_str()));
-        if adopted {
-            if let Err(error) = complete(&path, &result) {
-                self.storage_error = Some(error.clone());
-                return result.and(Err(error));
-            }
+        let storage =
+            crate::verified_literals::optional(adopted.then_some(path.as_str()), |name| {
+                complete(name, &result)
+            })
+            .map(|_| ());
+        if let Err(error) = &storage {
+            self.storage_error = Some(error.clone());
         }
-        result
+        retained_result(result, storage)
     }
 }
 
 /// Keep each process and its matching download decision together, including failed reads.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 34668616b80181afb5d3b156e92534b838f169b524b9b19d7c2b2649c936c035 Serializes elapsed time, retry status and the verified download_label alongside the process.
 pub fn record_download(
     observation: &mut Value,
     artifact: &str,
@@ -375,35 +446,27 @@ pub fn record_download(
 ) {
     observation["download"] = json!({"artifact":artifact,"attempt":attempt,"max_attempts":max_attempts,
         "directory":directory,"http_status":status,"elapsed_ms":elapsed.as_millis(),
-        "action":if success {"completed"} else if retry {"retry"} else {"failed"}});
+        "action":download_label(success,retry)});
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f8e851d1824c2a3edd02a266df882d7bb548688a23947c2ee104f45b3bfede85 Extracts the process and stderr observations for transport_error.
 pub fn transport_failure(
     args: &[String],
     reply: crate::requirements::Reply<'_>,
 ) -> Option<&'static str> {
     use crate::requirements::Reply;
     const DENIED: &str = "gh: Resource not accessible by integration (HTTP 403)";
-    match reply {
-        Reply::Output(_) => None,
-        Reply::Exited(1, stderr)
-            if std::str::from_utf8(stderr).is_ok_and(|text| text.lines().eq([DENIED]))
-                && matches!(args, [command, endpoint, paginate, slurp]
-                    if command == "api" && paginate == "--paginate" && slurp == "--slurp"
-                        && commit_pulls_endpoint(endpoint)) =>
-        {
-            Some(
-                "GitHub denied GET /commits/{sha}/pulls (HTTP 403). This endpoint requires pull-requests: read. Original bounded process evidence retained.",
-            )
-        }
-        Reply::Exited(..) | Reply::Failed(_) => {
-            Some("GitHub transport failed; original bounded process evidence retained")
-        }
-    }
+    let output = matches!(reply, Reply::Output(_));
+    let denied = matches!(reply,Reply::Exited(1,stderr) if std::str::from_utf8(stderr).is_ok_and(|text|text.lines().eq([DENIED])));
+    let pulls = denied
+        && matches!(args, [command, endpoint, paginate, slurp]
+        if command == "api" && paginate == "--paginate" && slurp == "--slurp" && commit_pulls_endpoint(endpoint));
+    transport_error(output, denied, pulls)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 88a5b7a0e89366cd86af6e77af7ee730b2b97f95388dea1eda1836d9c168631f Parses API path segments for pulls_route and full_oid.
 fn commit_pulls_endpoint(endpoint: &str) -> bool {
     let path = endpoint.split_once('?').map_or(endpoint, |(path, _)| path);
     let Some((repository, commit)) = path
@@ -413,10 +476,14 @@ fn commit_pulls_endpoint(endpoint: &str) -> bool {
     else {
         return false;
     };
-    full_oid(commit)
-        && repository.split_once('/').is_some_and(|(owner, name)| {
-            !owner.is_empty() && !name.is_empty() && !name.contains('/')
-        })
+    repository.split_once('/').is_some_and(|(owner, name)| {
+        pulls_route(
+            full_oid(commit),
+            !owner.is_empty(),
+            !name.is_empty(),
+            name.contains('/'),
+        )
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -434,6 +501,7 @@ struct Transport<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Transport<'a> {
+    // verus-boundary 987aea89bdf242f018dc41445b334cce71ed22c990f64f2b27cc4bd360fba473 Builds the registered process environment and opens the retained storage channel.
     fn new(root: &'a Path, runner: &str, c: &'a units::Gather) -> Result<Self, String> {
         let mut environment = BTreeMap::new();
         for key in &c.inherit_environment {
@@ -463,6 +531,7 @@ impl<'a> Transport<'a> {
         })
     }
 
+    // verus-boundary 2793973e511bf1807096f49dd81305196f49341cc8468f68a5d02a6e912045a8 Passes the command output through query_reply and transport_failure after sampling the acquisition clock.
     fn run(&mut self, args: &[String]) -> Result<Vec<u8>, String> {
         let p = self.process(
             args,
@@ -484,6 +553,7 @@ impl<'a> Transport<'a> {
         Ok(p.stdout_bytes)
     }
 
+    // verus-boundary e4ac36689616b7fa7e0bdba07879550cbc977ed82730eba9fae66cf28fd9a4d1 Binds observed command IO and environment to transport_limits and cumulative charge.
     fn process(
         &mut self,
         args: &[String],
@@ -536,6 +606,7 @@ impl<'a> Transport<'a> {
         Ok(())
     }
 
+    // verus-boundary 91046752570167ab4c8e16b3cb2acd390019572d8a5569f1561cfe5b56a38d96 Exposes paginated JSON and a fixed archive endpoint for unique_artifact and admit_artifact.
     fn artifact_metadata(
         pages: &Value,
         run: u64,
@@ -583,6 +654,7 @@ impl<'a> Transport<'a> {
         })
     }
 
+    // verus-boundary dc50e6fb87221209de8c8f89b5d0e6ae7fa25772eb2c04fc11a51a22018cc737 Reserves the download directory and invokes storage callbacks through GatherOriginals::acquire.
     fn gather_artifact(
         &mut self,
         originals: &mut GatherOriginals,
@@ -615,6 +687,7 @@ impl<'a> Transport<'a> {
         )
     }
 
+    // verus-boundary c2bf4a26bd4c575c4c104d011cec6351f02adcfe0276b569076150310451f193 Observes timed download processes using download_accepted, http_status and retry for the bounded policy.
     fn download(
         &mut self,
         run: u64,
@@ -674,7 +747,8 @@ impl<'a> Transport<'a> {
             let budget = self.acquisition.as_ref().map(|b| b.remaining()).transpose();
             stdout_remaining = stdout_remaining.saturating_sub(p.stdout_bytes.len());
             stderr_remaining = stderr_remaining.saturating_sub(p.stderr_bytes.len());
-            let success = budget.is_ok() && p.capture_error().is_none() && p.exit_code == 0;
+            let success =
+                download_accepted(budget.is_ok(), p.capture_error().is_some(), p.exit_code);
             let status = super::verified_download::http_status(&p.stderr_bytes);
             let delay = policy
                 .as_ref()
@@ -717,6 +791,7 @@ impl<'a> Transport<'a> {
         Err("artifact download attempts exhausted; original attempts retained".into())
     }
 
+    // verus-boundary 3a110aaa5affa176b6eb0bbb5128cb847c305e9a86c02d07e31c31969dfb8805 Requests JSON pages via the configured native transport.
     fn api(&mut self, endpoint: &str, paginate: bool) -> Result<Value, String> {
         let mut args = vec!["api".into(), endpoint.into()];
         if paginate {
@@ -727,6 +802,7 @@ impl<'a> Transport<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary dca6b3cd1bf9c13a03b37dbf4baeca922ecbedc9f5dda23f11a6e2dc5e5c981f Extracts the GitHub comparison fields consumed by worktree_ancestor and ancestry_result.
 fn github_ancestor(
     run: &mut impl FnMut(&[String]) -> Result<Vec<u8>, String>,
     repo: &str,
@@ -744,23 +820,20 @@ fn github_ancestor(
         "{base:.base_commit.sha,merge_base:.merge_base_commit.sha,status}".into(),
     ])?;
     let result = crate::codec::json(&raw)?;
-    if crate::verified_literals::worktree_ancestor(
-        ancestor,
-        result["base"].as_str(),
-        result["merge_base"].as_str(),
-        result["status"].as_str(),
-    ) {
-        return Ok(true);
-    }
-    if result["base"] == ancestor
-        && result["merge_base"]
+    ancestry_result(
+        crate::verified_literals::worktree_ancestor(
+            ancestor,
+            result["base"].as_str(),
+            result["merge_base"].as_str(),
+            result["status"].as_str(),
+        ),
+        result["base"] == ancestor,
+        result["merge_base"]
             .as_str()
-            .is_some_and(|oid| full_oid(oid) && oid != ancestor)
-        && matches!(result["status"].as_str(), Some("behind" | "diverged"))
-    {
-        return Ok(false);
-    }
-    Err("invalid native Git history comparison".into())
+            .is_some_and(|oid| full_oid(oid) && oid != ancestor),
+        matches!(result["status"].as_str(), Some("behind" | "diverged")),
+    )
+    .map_err(str::to_owned)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -770,6 +843,7 @@ impl Transport<'_> {
         github_ancestor(&mut |args| self.run(args), repo, ancestor, head)
     }
 
+    // verus-boundary 87fffcdc8bb8692e78f540f0d0d6a6f5b82ad14fafa932b86621cf6319d0530f Propagates the verified ancestry result for a native GitHub comparison.
     fn shared_history(&mut self, repo: &str, ancestor: &str, head: &str) -> Result<(), String> {
         if !self.ancestry(repo, ancestor, head)? {
             return Err("worktree origin is outside the native Git history".into());
@@ -778,6 +852,7 @@ impl Transport<'_> {
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8819e9747895768f4c84ab9f205f2bba4413b91bbbad2b3163810b27d8cb6dfa Writes baseline observations and resolves simultaneous qualification and storage errors through baseline_result.
 pub(crate) fn qualify_baseline_unit(
     root: &Path,
     config: &units::Config,
@@ -802,12 +877,12 @@ pub(crate) fn qualify_baseline_unit(
         &serde_json::to_vec(&report).map_err(|e| e.to_string())?,
     );
     let closed = transport.storage.close();
-    match (result, saved.and(closed)) {
-        (Err(error), Err(retention)) => {
+    match baseline_result(result, saved, closed) {
+        BaselineResult::Both(error, retention) => {
             Err(format!("{error}; protected baseline evidence: {retention}"))
         }
-        (Ok(()), Err(error)) | (Err(error), Ok(())) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
+        BaselineResult::Reject(error) => Err(error),
+        BaselineResult::Accept => Ok(()),
     }
 }
 
