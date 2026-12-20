@@ -252,6 +252,20 @@ fn source_replay_cannot_replace_a_pin_or_a_required_current_profile(historical: 
 }
 
 #[cfg(verus_keep_ghost)]
+fn detector_and_role_failures_precede_unit_acceptance() {
+    use policy::selected_jobs::{admitted_dependency,admitted_job,after_detection,observed_result};
+    let cancelled = observed_result(Some("cancelled"),false);
+    let absent = observed_result(None,true);
+    let malformed = observed_result(Some("unknown"),false);
+    let detector = admitted_job("detect","detect",false,false);
+    let cycle = admitted_dependency("dep",false,"unit","detect",false,false,true);
+    let outcome = after_detection(3u8,|| -> (code:u8) requires false, { 0 },
+        || -> (code:u8) ensures code == 1, { 1 });
+    assert(cancelled == Some(3u8) && absent == Some(0u8) && malformed.is_none());
+    assert(!detector && !cycle && outcome == 1);
+}
+
+#[cfg(verus_keep_ghost)]
 fn unconditional_job_cannot_pass_without_success(result: u8) {
     let accepted = policy::selected_jobs::selected_job_passes(Some(true), result, true);
     assert(accepted == (result == 1));

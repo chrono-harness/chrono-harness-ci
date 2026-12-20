@@ -5,6 +5,52 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn observed_result(status:Option<&str>, required:bool) -> (result:Option<u8>)
+    ensures result == match status {
+        Some(s) if s@ == "success"@ => Some(1u8),
+        Some(s) if s@ == "skipped"@ => Some(2u8),
+        Some(s) if s@ == "failure"@ || s@ == "cancelled"@ => Some(3u8),
+        _ => if required { Some(0u8) } else { None },
+    },
+{
+    if let Some(s) = status {
+        if s == "success" { return Some(1); }
+        if s == "skipped" { return Some(2); }
+        if s == "failure" || s == "cancelled" { return Some(3); }
+    }
+    if required { Some(0) } else { None }
+}
+
+pub fn admitted_job(name:&str,detector:&str,excluded:bool,dependency:bool) -> (ok:bool)
+    ensures ok == (name@ != ""@ && name@ != detector@ && !excluded && !dependency),
+{
+    name != "" && name != detector && !excluded && !dependency
+}
+
+pub fn admitted_dependency(name:&str, excluded:bool, unit:&str, detector:&str, always:bool,
+    omitted:bool, nested:bool) -> (ok:bool)
+    ensures ok == (name@ != ""@ && !excluded && unit@ != ""@ && unit@ != detector@
+        && !always && !omitted && !nested),
+{
+    name != "" && !excluded && !always && admitted_job(unit,detector,omitted,nested)
+}
+
+pub fn after_detection<F,G,T>(result:u8, evaluate:F, failure:G) -> (out:T)
+    where F: FnOnce()->T,G:FnOnce()->T,
+    requires result == 1 ==> evaluate.requires(()), result != 1 ==> failure.requires(()),
+    ensures if result == 1 { evaluate.ensures((),out) } else { failure.ensures((),out) },
+{
+    if result == 1 { evaluate() } else { failure() }
+}
+
+pub fn job_label(accepted:bool, hit:Option<bool>) -> (out:(&'static str,&'static str))
+    ensures out.0@ == if accepted { "CI_REQUIRED"@ } else { "CI_REQUIRED_RED"@ },
+        out.1@ == match hit { Some(true) => "true"@, Some(false) => "false"@, None => "missing"@ },
+{
+    (if accepted { "CI_REQUIRED" } else { "CI_REQUIRED_RED" },
+        match hit { Some(true) => "true",Some(false) => "false", None => "missing" })
+}
+
 /// Result codes are 0 for missing, 1 for success, 2 for skipped and 3 for a failing result.
 pub fn selected_job_passes(hit: Option<bool>, result: u8, outputs_match: bool) -> (ok: bool)
     ensures ok == match hit {
@@ -51,8 +97,12 @@ pub use native::{check, evaluate};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{selected_job_passes, selected_jobs_pass};
+    use super::{
+        admitted_dependency, admitted_job, after_detection, job_label, observed_result,
+        selected_job_passes, selected_jobs_pass,
+    };
     use crate::codec;
+    use crate::verified_literals::{require_all, visit};
     use serde::Deserialize;
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
@@ -77,6 +127,7 @@ mod native {
         outputs: BTreeMap<String, String>,
     }
 
+    // verus-boundary ee2f2d6608b92b546d8460d5884d3e920b2e8d787681c5ee3a2b3351a77da05c Read a named environment value as Unicode for the JSON decoder.
     fn env(name: &str) -> Result<String, String> {
         std::env::var(name).map_err(|_| format!("{name} must be set to JSON"))
     }
@@ -86,27 +137,22 @@ mod native {
         outputs: Value,
     }
 
+    // verus-boundary 88443e438594b03c0260fb6130e36dd381f2db19879b800afd9a6c8778a11d9f Extract the provider result for observed_result and retain the original outputs.
     fn observe(name: &str, job: &Value, required: bool) -> Result<Job, String> {
-        let result = match job["result"].as_str() {
-            Some("success") => 1,
-            Some("skipped") => 2,
-            Some("failure" | "cancelled") => 3,
-            _ if required => 0,
-            _ => return Err(format!("NEEDS job {name} has no valid result")),
-        };
+        let result = observed_result(job["result"].as_str(), required)
+            .ok_or_else(|| format!("NEEDS job {name} has no valid result"))?;
         Ok(Job {
             result,
             outputs: job["outputs"].clone(),
         })
     }
 
+    // verus-boundary 4d92efd4533d23f516d017f07417fa2563d825f2376e3cdbdeac14991ab48d64 Read the three registered job inputs from the environment after validating argument count.
     pub fn check(args: &[String]) -> Result<(u8, String), String> {
-        if !args.is_empty() {
-            return Err(
-                "check-selected-jobs reads its policy, needs and selection from the environment"
-                    .into(),
-            );
-        }
+        require_all(
+            &[args.is_empty()],
+            "check-selected-jobs reads its policy, needs and selection from the environment",
+        )?;
         evaluate(
             &env("CHRONO_JOB_POLICY")?,
             &env("CHRONO_CI_NEEDS")?,
@@ -114,127 +160,155 @@ mod native {
         )
     }
 
+    // verus-boundary 2de078cd322d9895746d72c83a8d7342050cbdbd43ebd19eeffab1a4dd311dfb Decode policy and NEEDS maps for admitted_job, admitted_dependency, after_detection and visit, then format selected_jobs_pass results.
     pub fn evaluate(
         policy: &str,
         needs: &str,
         selection: Option<&str>,
     ) -> Result<(u8, String), String> {
         let policy: Policy = codec::decode(policy.as_bytes())?;
-        if policy.detector.is_empty()
-            || policy.identity_output.is_empty()
-            || policy.excluded.contains(&policy.detector)
-            || policy.prerequisites.contains_key(&policy.detector)
-        {
-            return Err("invalid detector or identity output in job policy".into());
-        }
-        for name in &policy.required {
-            if name.is_empty()
-                || name == &policy.detector
-                || policy.excluded.contains(name)
-                || policy.prerequisites.contains_key(name)
-            {
-                return Err(format!("invalid unconditional job {name}"));
-            }
-        }
-        for (name, prerequisite) in &policy.prerequisites {
-            if name.is_empty()
-                || policy.excluded.contains(name)
-                || prerequisite.unit.is_empty()
-                || prerequisite.unit == policy.detector
-                || policy.required.contains(&prerequisite.unit)
-                || policy.excluded.contains(&prerequisite.unit)
-                || policy.prerequisites.contains_key(&prerequisite.unit)
-            {
-                return Err(format!(
-                    "invalid prerequisite {name} for {}",
-                    prerequisite.unit
-                ));
-            }
-        }
+        require_all(
+            &[
+                !policy.detector.is_empty(),
+                !policy.identity_output.is_empty(),
+                !policy.excluded.contains(&policy.detector),
+                !policy.prerequisites.contains_key(&policy.detector),
+            ],
+            "invalid detector or identity output in job policy",
+        )?;
+        let required: Vec<_> = policy.required.iter().collect();
+        visit((), required.len(), |(), i| {
+            let name = required[i];
+            require_all(
+                &[admitted_job(
+                    name,
+                    &policy.detector,
+                    policy.excluded.contains(name),
+                    policy.prerequisites.contains_key(name),
+                )],
+                "invalid unconditional job",
+            )
+            .map_err(|e| format!("{e} {name}"))
+        })?;
+        let prerequisites: Vec<_> = policy.prerequisites.iter().collect();
+        visit((), prerequisites.len(), |(), i| {
+            let (name, prerequisite) = prerequisites[i];
+            let unit = &prerequisite.unit;
+            require_all(
+                &[admitted_dependency(
+                    name,
+                    policy.excluded.contains(name),
+                    unit,
+                    &policy.detector,
+                    policy.required.contains(unit),
+                    policy.excluded.contains(unit),
+                    policy.prerequisites.contains_key(unit),
+                )],
+                "invalid prerequisite",
+            )
+            .map_err(|e| format!("{e} {name} for {unit}"))
+        })?;
         let needs: BTreeMap<String, Value> = codec::decode(needs.as_bytes())?;
-        let mut jobs = BTreeMap::new();
-        for (name, value) in &needs {
-            if !policy.excluded.contains(name) {
-                jobs.insert(
-                    name.clone(),
-                    observe(name, value, policy.required.contains(name))?,
-                );
-            }
-        }
+        let entries: Vec<_> = needs
+            .iter()
+            .filter(|(n, _)| !policy.excluded.contains(*n))
+            .collect();
+        let mut jobs = visit(BTreeMap::new(), entries.len(), |mut jobs, i| {
+            let (name, value) = entries[i];
+            jobs.insert(
+                name.clone(),
+                observe(name, value, policy.required.contains(name))?,
+            );
+            Ok::<_, String>(jobs)
+        })?;
         let detector = jobs
             .remove(&policy.detector)
             .ok_or_else(|| format!("missing detector {}", policy.detector))?;
-        if detector.result != 1 {
-            return Ok((
-                1,
-                format!(
-                    "CI_REQUIRED_RED {} result={}\n",
-                    policy.detector, needs[&policy.detector]["result"]
-                ),
-            ));
-        }
-        let hits: BTreeMap<String, bool> = codec::decode(
-            selection
-                .ok_or("CHRONO_UNIT_SELECTION must be set to JSON")?
-                .as_bytes(),
-        )?;
-        if hits.is_empty() {
-            return Err("empty unit selection".into());
-        }
+        after_detection(
+            detector.result,
+            || {
+                let hits: BTreeMap<String, bool> = codec::decode(
+                    selection
+                        .ok_or("CHRONO_UNIT_SELECTION must be set to JSON")?
+                        .as_bytes(),
+                )?;
+                require_all(&[!hits.is_empty()], "empty unit selection")?;
 
-        let mut rows = Vec::new();
-        let mut output = String::new();
-        let mut record = |name: &str, hit: Option<bool>, job: Option<&Job>, outputs_match: bool| {
-            let result = job.map_or(0, |job| job.result);
-            let accepted = selected_job_passes(hit, result, outputs_match);
-            let label = if accepted {
-                "CI_REQUIRED"
-            } else {
-                "CI_REQUIRED_RED"
-            };
-            let selection = hit.map_or(
-                "missing",
-                |selected| if selected { "true" } else { "false" },
-            );
-            let status = needs
-                .get(name)
-                .and_then(|value| value["result"].as_str())
-                .unwrap_or("missing");
-            output.push_str(&format!("{label} unit={name} hit={selection} result={status} outputs_match={outputs_match}\n"));
-            rows.push((hit, result, outputs_match));
-        };
-        for name in &policy.required {
-            if hits.contains_key(name) {
-                return Err(format!(
-                    "unconditional job {name} is also a selectable unit"
-                ));
-            }
-            let job = jobs.remove(name);
-            record(name, Some(true), job.as_ref(), true);
-        }
-        for (name, prerequisite) in &policy.prerequisites {
-            let job = jobs.remove(name);
-            let matched = job.as_ref().is_some_and(|job| {
-                prerequisite.outputs.iter().all(|(key, value)| {
-                    job.outputs.get(key).and_then(Value::as_str) == Some(value.as_str())
-                })
-            });
-            record(
-                name,
-                hits.get(&prerequisite.unit).copied(),
-                job.as_ref(),
-                matched,
-            );
-        }
-        let names: BTreeSet<_> = jobs.keys().chain(hits.keys()).collect();
-        for name in names {
-            let job = jobs.get(name);
-            let matched = job
-                .and_then(|j| j.outputs.get(&policy.identity_output))
-                .and_then(Value::as_str)
-                == Some(name.as_str());
-            record(name, hits.get(name).copied(), job, matched);
-        }
-        Ok((u8::from(!selected_jobs_pass(&rows)), output))
+                let mut rows = Vec::new();
+                let mut output = String::new();
+                let mut record = |name: &str,
+                                  hit: Option<bool>,
+                                  job: Option<&Job>,
+                                  outputs_match: bool| {
+                    let result = job.map_or(0, |job| job.result);
+                    let accepted = selected_job_passes(hit, result, outputs_match);
+                    let (label, selection) = job_label(accepted, hit);
+                    let status = needs
+                        .get(name)
+                        .and_then(|value| value["result"].as_str())
+                        .unwrap_or("missing");
+                    output.push_str(&format!("{label} unit={name} hit={selection} result={status} outputs_match={outputs_match}\n"));
+                    rows.push((hit, result, outputs_match));
+                };
+                visit(
+                    (&mut jobs, &mut record),
+                    required.len(),
+                    |(jobs, record), i| {
+                        let name = required[i];
+                        require_all(&[!hits.contains_key(name)], "unconditional job")
+                            .map_err(|e| format!("{e} {name} is also a selectable unit"))?;
+                        let job = jobs.remove(name);
+                        record(name, Some(true), job.as_ref(), true);
+                        Ok::<_, String>((jobs, record))
+                    },
+                )?;
+                visit(
+                    (&mut jobs, &mut record),
+                    prerequisites.len(),
+                    |(jobs, record), i| {
+                        let (name, prerequisite) = prerequisites[i];
+                        let job = jobs.remove(name);
+                        let matched = job.as_ref().is_some_and(|job| {
+                            prerequisite.outputs.iter().all(|(key, value)| {
+                                job.outputs.get(key).and_then(Value::as_str) == Some(value.as_str())
+                            })
+                        });
+                        record(
+                            name,
+                            hits.get(&prerequisite.unit).copied(),
+                            job.as_ref(),
+                            matched,
+                        );
+                        Ok::<_, String>((jobs, record))
+                    },
+                )?;
+                let names: Vec<_> = jobs
+                    .keys()
+                    .chain(hits.keys())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                visit(&mut record, names.len(), |record, i| {
+                    let name = names[i];
+                    let job = jobs.get(name);
+                    let matched = job
+                        .and_then(|j| j.outputs.get(&policy.identity_output))
+                        .and_then(Value::as_str)
+                        == Some(name.as_str());
+                    record(name, hits.get(name).copied(), job, matched);
+                    Ok::<_, String>(record)
+                })?;
+                Ok((u8::from(!selected_jobs_pass(&rows)), output))
+            },
+            || {
+                Ok((
+                    1,
+                    format!(
+                        "CI_REQUIRED_RED {} result={}\n",
+                        policy.detector, needs[&policy.detector]["result"]
+                    ),
+                ))
+            },
+        )
     }
 }
