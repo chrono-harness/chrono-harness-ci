@@ -97,5 +97,5 @@ strict_host_adapters:
 tool_install_channels: pinned
 tool_versions:
     chrono-judge-registration: v0.2.2
-    chrono-worktree: v0.2.1
+    chrono-worktree: v0.2.2
 
