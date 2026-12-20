@@ -5,6 +5,43 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub enum Publication { Correction, Registration, First }
+pub fn publication(root_base:bool, first_base:bool, first_head:bool) -> (path:Publication)
+    ensures (path is Correction) == (!root_base && !first_base),
+        (path is First) == (root_base && first_head),
+        (path is Registration) == ((root_base || first_base) && !(root_base && first_head)),
+{
+    if !root_base && !first_base { Publication::Correction }
+    else if !root_base || !first_head { Publication::Registration }
+    else { Publication::First }
+}
+
+pub fn receipt_range(range:bool, actor:bool, template:bool, owner:bool, repo:bool,
+    creation:Option<u64>, first:Option<u64>) -> (ok:bool)
+    ensures ok == (range && actor && template && owner && repo &&
+        creation.is_some() && first.is_some() && 0 < creation.unwrap() < first.unwrap()),
+{
+    range && actor && template && owner && repo && match (creation,first) {
+        (Some(a),Some(b)) => a > 0 && a < b, _ => false
+    }
+}
+
+pub fn push_identity(repo:bool, head_repo:bool, push:bool, branch:bool, workflow:bool,
+                     complete:bool, succeeded:bool, head:bool) -> (ok:bool)
+    ensures ok == (repo && head_repo && push && branch && workflow && complete && succeeded && head),
+{
+    repo && head_repo && push && branch && workflow && complete && succeeded && head
+}
+
+pub fn checked_page(total:u64, observed:Option<u64>, seen:u64, count:u64)
+    -> (out:Result<u64,&'static str>)
+    ensures out.is_ok() == (observed == Some(total) && seen as int + count <= u64::MAX),
+        out.is_ok() ==> out.unwrap() == seen as int + count,
+{
+    if observed != Some(total) { return Err("inconsistent promotion source workflow count"); }
+    match seen.checked_add(count) { Some(n) => Ok(n), None => Err("promotion source workflow count overflow") }
+}
+
 pub fn retained_result<T,E>(download:Result<T,E>,storage:Result<(),E>) -> (result:Result<T,E>)
     ensures result == match download {
         Err(error) => Err(error),
@@ -56,19 +93,19 @@ pub fn ancestry_result(ancestor:bool,base:bool,different:bool,negative:bool) -> 
     else { Err("invalid native Git history comparison") }
 }
 
-pub enum BaselineResult<E> { Accept, Reject(E), Both(E,E) }
-pub fn baseline_result<E>(result:Result<(),E>,save:Result<(),E>,closed:Result<(),E>) -> (out:BaselineResult<E>)
+pub enum BaselineResult<T,E> { Accept(T), Reject(E), Both(E,E) }
+pub fn baseline_result<T,E>(result:Result<T,E>,save:Result<(),E>,closed:Result<(),E>) -> (out:BaselineResult<T,E>)
     ensures out == match (result,save,closed) {
         (Err(a),Err(b),_) | (Err(a),Ok(()),Err(b)) => BaselineResult::Both(a,b),
-        (Err(e),Ok(()),Ok(())) | (Ok(()),Err(e),_) | (Ok(()),Ok(()),Err(e)) => BaselineResult::Reject(e),
-        _ => BaselineResult::Accept,
+        (Err(e),Ok(()),Ok(())) | (Ok(_),Err(e),_) | (Ok(_),Ok(()),Err(e)) => BaselineResult::Reject(e),
+        (Ok(value),Ok(()),Ok(())) => BaselineResult::Accept(value),
     },
 {
     let retained = match save { Err(e) => Err(e),Ok(()) => closed };
     match (result,retained) {
         (Err(a),Err(b)) => BaselineResult::Both(a,b),
-        (Err(e),Ok(())) | (Ok(()),Err(e)) => BaselineResult::Reject(e),
-        (Ok(()),Ok(())) => BaselineResult::Accept,
+        (Err(e),Ok(())) | (Ok(_),Err(e)) => BaselineResult::Reject(e),
+        (Ok(value),Ok(())) => BaselineResult::Accept(value),
     }
 }
 
@@ -852,7 +889,7 @@ impl Transport<'_> {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8819e9747895768f4c84ab9f205f2bba4413b91bbbad2b3163810b27d8cb6dfa Writes baseline observations and resolves simultaneous qualification and storage errors through baseline_result.
+// verus-boundary 9b5e17e503ecea6b8bc22a6523f5be6878be84c5a8ba3c3bafddf762e570ca1c Writes baseline observations and resolves simultaneous qualification and storage errors through baseline_result.
 pub(crate) fn qualify_baseline_unit(
     root: &Path,
     config: &units::Config,
@@ -882,12 +919,13 @@ pub(crate) fn qualify_baseline_unit(
             Err(format!("{error}; protected baseline evidence: {retention}"))
         }
         BaselineResult::Reject(error) => Err(error),
-        BaselineResult::Accept => Ok(()),
+        BaselineResult::Accept(value) => Ok(value),
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl units::ProtectedBaselineRegistration {
+    // verus-boundary 2af765f81dfdf772072438ea2f1367118014435fea42cdb9d8f1116507a9661e Reads the default branch, protected registration history and immutable declaration via GitHub.
     pub fn qualify(
         &self,
         mut run: impl FnMut(&[String]) -> Result<Vec<u8>, String>,
@@ -950,6 +988,7 @@ impl units::ProtectedBaselineRegistration {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 27eb8dd68ba1b79cd881ea2f5a0c180cda47ba61be9f49221ac66ccd90bb5ac3 Observes branch protection, push_identity fields, ancestry and registered archive digests before acquiring a baseline.
 fn qualify_baseline_source(
     transport: &mut Transport<'_>,
     config: &units::Config,
@@ -978,16 +1017,18 @@ fn qualify_baseline_source(
         .ok_or("protected baseline repository ID missing")?;
     if branch["name"] != source.branch
         || run["head_repository"]["id"].as_u64() != Some(repository_id)
-        || run["repository"]["full_name"] != repository
-        || run["head_repository"]["full_name"] != repository
         || run["id"] != source.run
         || run["run_attempt"] != source.attempt
-        || run["event"] != "push"
-        || run["path"] != config.run_workflow()
-        || run["head_branch"] != source.branch
-        || run["head_sha"] != source.commit
-        || run["status"] != "completed"
-        || run["conclusion"] != "success"
+        || !push_identity(
+            run["repository"]["full_name"] == repository,
+            run["head_repository"]["full_name"] == repository,
+            run["event"] == "push",
+            run["head_branch"] == source.branch,
+            run["path"] == config.run_workflow(),
+            run["status"] == "completed",
+            run["conclusion"] == "success",
+            run["head_sha"] == source.commit,
+        )
     {
         return Err("protected baseline push identity or conclusion differs".into());
     }
@@ -1051,6 +1092,7 @@ fn qualify_baseline_source(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 65e300740de4cf978b0f252d492c2bf6e22d186a7789734aab76eee78177d7df Records origin transport evidence and resolves errors from observation, saving and closing via baseline_result.
 pub(crate) fn pull_observation(
     root: &Path,
     c: &units::Config,
@@ -1074,10 +1116,12 @@ pub(crate) fn pull_observation(
         &serde_json::to_vec(&report).map_err(|error| error.to_string())?,
     );
     let closed = access.storage.close();
-    match (result, saved.and(closed)) {
-        (Err(error), Err(retention)) => Err(format!("{error}; origin evidence: {retention}")),
-        (Ok(_), Err(error)) | (Err(error), Ok(())) => Err(error),
-        (Ok(value), Ok(())) => Ok(value),
+    match baseline_result(result, saved, closed) {
+        BaselineResult::Both(error, retention) => {
+            Err(format!("{error}; origin evidence: {retention}"))
+        }
+        BaselineResult::Reject(error) => Err(error),
+        BaselineResult::Accept(value) => Ok(value),
     }
 }
 
@@ -1085,6 +1129,7 @@ pub(crate) fn pull_observation(
 /// this single range to the original GitHub repository and its oldest ref activity.
 #[cfg(not(verus_keep_ghost))]
 impl units::InitialPublication {
+    // verus-boundary b29fa0daef28aef050b28cb291a1f774c9c00624bc62dcb482ca81060d51ba36 Decodes optional registration and correction fields for receipt_range with native activity IDs.
     pub fn matches_receipt(&self, proof: &Value, payload: &Value) -> bool {
         let range = match (
             proof.get("registration_path"),
@@ -1110,17 +1155,18 @@ impl units::InitialPublication {
             }
             _ => false,
         };
-        range
-            && proof["actor_id"] == self.actor_id
-            && proof["template_id"] == self.template_id
-            && proof["owner_id"] == self.owner_id
-            && proof["repository_id"] == payload["repository"]["id"]
-            && proof["creation_activity"]
-                .as_u64()
-                .zip(proof["publication_activity"].as_u64())
-                .is_some_and(|(creation, publication)| creation > 0 && creation < publication)
+        receipt_range(
+            range,
+            proof["actor_id"] == self.actor_id,
+            proof["template_id"] == self.template_id,
+            proof["owner_id"] == self.owner_id,
+            proof["repository_id"] == payload["repository"]["id"],
+            proof["creation_activity"].as_u64(),
+            proof["publication_activity"].as_u64(),
+        )
     }
 
+    // verus-boundary f4f1ac67d8d9e7d531c4639f3d81b9113e648025e779cd6f7434a0326ce5edd6 Uses publication to choose original, registration or correction observations from GitHub events and Git patches.
     pub fn resolve(
         &self,
         repository: &str,
@@ -1195,7 +1241,12 @@ impl units::InitialPublication {
         }
         let mut source = json!({"creation_activity":creation,"publication_activity":publication,
             "repository_id":metadata["id"],"template_id":self.template_id,"actor_id":self.actor_id,"owner_id":self.owner_id});
-        if root_oid != before && first["after"] != before {
+        let path = crate::gather::publication(
+            root_oid == before,
+            first["after"] == before,
+            first["after"] == after,
+        );
+        if matches!(path, Publication::Correction) {
             let Some(path) = self.correction_path.as_deref() else {
                 return Ok(None);
             };
@@ -1237,7 +1288,7 @@ impl units::InitialPublication {
                 return Ok(None);
             }
             source["correction"] = json!({"path":path,"signed_commit":after,"parent":before});
-        } else if root_oid != before || first["after"] != after {
+        } else if matches!(path, Publication::Registration) {
             let (Some(path), Some(registration)) =
                 (self.registration_path.as_deref(), tail.first())
             else {
@@ -1283,6 +1334,7 @@ impl units::InitialPublication {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a26a8c05c6813a5669b4ef33f2c028d0b2f9f4b271908c200066ed6e32d1c0b1 Persists first-publication transport receipts and reports retention failures via baseline_result.
 pub(crate) fn first_publication(
     root: &Path,
     config: &units::Config,
@@ -1320,16 +1372,17 @@ pub(crate) fn first_publication(
         &serde_json::to_vec(&report).map_err(|e| e.to_string())?,
     );
     let closed = access.storage.close();
-    match (result, saved.and(closed)) {
-        (Err(error), Err(retention)) => {
+    match baseline_result(result, saved, closed) {
+        BaselineResult::Both(error, retention) => {
             Err(format!("{error}; first publication evidence: {retention}"))
         }
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Ok(value), Ok(())) => Ok(value),
+        BaselineResult::Reject(error) => Err(error),
+        BaselineResult::Accept(value) => Ok(value),
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f97262e052f06c6697d64b6faee6ebcf8ea9cd42ac646f452a2b381f13db0bd5 Reads Git trees and persists template provenance using baseline_result for both error sources.
 pub(crate) fn generated_template(
     root: &Path,
     config: &units::Config,
@@ -1393,16 +1446,19 @@ pub(crate) fn generated_template(
         &serde_json::to_vec(&report).map_err(|e| e.to_string())?,
     );
     let closed = access.storage.close();
-    match (result, saved.and(closed)) {
-        (Err(error), Err(retention)) => Err(format!("{error}; template evidence: {retention}")),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Ok(source), Ok(())) => Ok(source),
+    match baseline_result(result, saved, closed) {
+        BaselineResult::Both(error, retention) => {
+            Err(format!("{error}; template evidence: {retention}"))
+        }
+        BaselineResult::Reject(error) => Err(error),
+        BaselineResult::Accept(value) => Ok(value),
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl units::Config {
     /// Resolve only a checked source tree from the generating repository recorded by GitHub.
+    // verus-boundary 88bf7517effaa66c3786c379398544054d659722c6f9141583ff780740611d04 Observes template and destination metadata, activity, push_identity and canonical check steps.
     pub fn generated_template_source(
         &self,
         repository: &str,
@@ -1534,15 +1590,16 @@ impl units::Config {
             .as_u64()
             .filter(|n| *n > 0)
             .ok_or("missing template attempt")?;
-        if run["repository"]["id"] != source_id
-            || run["head_repository"]["id"] != source_id
-            || run["event"] != "push"
-            || run["head_branch"] != source_branch
-            || run["path"] != workflow
-            || run["status"] != "completed"
-            || run["conclusion"] != "success"
-            || run["head_commit"]["id"] != sha
-            || run["head_sha"] != sha
+        if !push_identity(
+            run["repository"]["id"] == source_id,
+            run["head_repository"]["id"] == source_id,
+            run["event"] == "push",
+            run["head_branch"] == source_branch,
+            run["path"] == workflow,
+            run["status"] == "completed",
+            run["conclusion"] == "success",
+            run["head_sha"] == sha,
+        ) || run["head_commit"]["id"] != sha
             || run["head_commit"]["tree_id"] != tree
         {
             return Ok(None);
@@ -1589,6 +1646,7 @@ impl units::Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 120a38d5a6c69dd02d246becacfb9cc0f107a110ebda606c073dcc2d6f9a4f74 Records promotion API and Git observations with baseline_result preserving simultaneous failures.
 pub(crate) fn promotion(
     root: &Path,
     config: &units::Config,
@@ -1630,16 +1688,19 @@ pub(crate) fn promotion(
         &serde_json::to_vec(&report).map_err(|e| e.to_string())?,
     );
     let closed = access.storage.close();
-    match (result, saved.and(closed)) {
-        (Err(error), Err(retention)) => Err(format!("{error}; promotion evidence: {retention}")),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Ok(result), Ok(())) => Ok(result),
+    match baseline_result(result, saved, closed) {
+        BaselineResult::Both(error, retention) => {
+            Err(format!("{error}; promotion evidence: {retention}"))
+        }
+        BaselineResult::Reject(error) => Err(error),
+        BaselineResult::Accept(value) => Ok(value),
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl units::Config {
     /// Resolve the immutable event using registered branch names and the read-only GitHub API.
+    // verus-boundary ae6dd626612049e8747a4fefe2f0240d54ca389e341675e3c9519965b7ca7cb5 Reads PR, delivery parents and development runs against pull_request_base and development_check.
     pub fn promotion_source(
         &self,
         event: &str,
@@ -1701,6 +1762,7 @@ impl units::Config {
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a0f252cdd4188afc9e6eb75b455903bfe07eb18da501df0361c7c073c3d83676 Reads all workflow pages through checked_page, then binds push_identity to the checked aggregate job.
 fn development_check(
     config: &units::Config,
     repo: &str,
@@ -1730,10 +1792,12 @@ fn development_check(
         let runs = page["workflow_runs"]
             .as_array()
             .ok_or("promotion source workflow runs missing")?;
-        if page["total_count"].as_u64() != Some(total) {
-            return Err("inconsistent promotion source workflow count".into());
-        }
-        count += runs.len() as u64;
+        count = checked_page(
+            total,
+            page["total_count"].as_u64(),
+            count,
+            runs.len() as u64,
+        )?;
         if selected.is_none() {
             selected = runs
                 .iter()
@@ -1746,13 +1810,16 @@ fn development_check(
     let Some(run) = selected else {
         return Ok(None);
     };
-    if run["head_sha"] != head
-        || run["head_branch"] != development
-        || run["repository"]["full_name"] != repo
-        || run["head_repository"]["full_name"] != repo
-        || run["event"] != "push"
-        || run["path"] != workflow
-    {
+    if !push_identity(
+        run["repository"]["full_name"] == repo,
+        run["head_repository"]["full_name"] == repo,
+        run["event"] == "push",
+        run["head_branch"] == development,
+        run["path"] == workflow,
+        run["status"] == "completed",
+        run["conclusion"] == "success",
+        run["head_sha"] == head,
+    ) {
         return Err("accepted promotion source differs from declared development check".into());
     }
     let id = run["id"]
@@ -1780,6 +1847,7 @@ fn development_check(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d0493fd6ad2bc1d88cbbd2cf5df1f1976eb679e9d44feddb469855b50e62329f Reads native run, fork and base ancestry and records publication history with bind_source_history.
 fn observe_pull(
     access: &mut Transport<'_>,
     c: &units::Config,

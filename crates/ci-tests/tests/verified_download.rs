@@ -54,7 +54,7 @@ fn aggregate_requires_all_originals_and_same_endpoints() {
 fn paired_storage_failures() {
     let both = policy::retained_result(Err::<u8,u8>(1),Err(2));
     let store = policy::retained_result(Ok::<u8,u8>(7),Err(2));
-    let closed = policy::baseline_result(Err(1u8),Ok(()),Err(3u8));
+    let closed = policy::baseline_result(Err::<(),u8>(1u8),Ok(()),Err(3u8));
     let late = policy::download_accepted(false,false,0);
     assert(both == Err::<u8,u8>(1) && store == Err::<u8,u8>(2));
     assert(closed is Both && closed->Both_0 == 1 && closed->Both_1 == 3 && !late);

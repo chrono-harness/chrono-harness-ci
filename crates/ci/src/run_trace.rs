@@ -9,6 +9,7 @@ pub fn archive(duplicate:bool, run:bool, id:Option<u64>, current:bool)
         -> (result:Result<(),bool>)
     ensures result.is_ok() == (!duplicate && run && id.is_some() && id.unwrap() > 0 && current),
         (result == Err::<(),bool>(true)) == (duplicate || !run || id.is_none() || id == Some(0)),
+        (result == Err::<(),bool>(false)) == (!duplicate && run && id.is_some() && id.unwrap() > 0 && !current),
 {
     if duplicate || !run || id.is_none() || id == Some(0) { Err(true) }
     else if !current { Err(false) } else { Ok(()) }
