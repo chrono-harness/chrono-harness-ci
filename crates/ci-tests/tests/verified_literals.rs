@@ -138,6 +138,15 @@ fn storage_short_read_and_host_collision() {
     assert(collision is Collision && keep is Keep && !ambiguous);
 }
 
+fn cache_writers_and_fallbacks() {
+    let read_only = policy::cache_projection::writer(false,true,"bootstrap","work");
+    let early = policy::cache_projection::writer(true,true,"bootstrap","work");
+    let missing = policy::download_projection::fallback(true,false,false,true,true,true);
+    let self_ref = policy::download_projection::fallback(true,true,true,true,true,true);
+    let changed = policy::download_projection::fallback(true,true,false,true,false,true);
+    assert(read_only is None && early == Some("bootstrap") && !missing && !self_ref && !changed);
+}
+
 fn paths_and_action_names() {
     let bad = [97u8,47,46,46,47,98];
     let parent = policy::files::lexical_path(&bad);

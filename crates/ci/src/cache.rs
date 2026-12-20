@@ -5,6 +5,24 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn writer<'a>(save:bool,early:bool,bootstrap:&'a str,work:&'a str) -> (id:Option<&'a str>)
+    ensures id == if save { Some(if early { bootstrap } else { work }) } else { None },
+{
+    if !save { None } else if early { Some(bootstrap) } else { Some(work) }
+}
+
+pub fn cache_steps(bootstrap:usize,work:usize) -> (ok:bool)
+    ensures ok == (bootstrap == 1 && work == 1),
+{
+    bootstrap == 1 && work == 1
+}
+
+pub fn registered_caches(selected:usize,declared:usize,subset:bool) -> (same:bool)
+    ensures same == (selected == declared && subset),
+{
+    subset && selected == declared
+}
+
 pub fn valid_cache_sources(builds: usize, program: bool, config: bool, direct_registry: bool) -> (valid: bool)
     ensures valid == if builds == 0 { !program && !config && direct_registry }
                      else { program && config && !direct_registry },
@@ -82,6 +100,7 @@ pub struct Consumer {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 21fa08f498052a6650b0804422aa482f2302bd28ef5a1106454e5248ef5da75b Projects native planner and job settings into valid_cache_sources, valid_cache_consumer and claim_cache_writer.
 pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String> {
     if c.schema != "chrono-github-cache/v1" || (c.jobs.is_empty() && c.downloads.is_none()) {
         return Err("persistent cache requires nonempty chrono-github-cache/v1".into());
@@ -148,6 +167,7 @@ pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String
 
 /// Resolve references against the host's single cache registry before projecting.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1a6cc06c067a21d1c98c5df8a79cbbe05e39c5ff341d8306a42e52e068990a32 Reads the planner registry for valid_cache_registry and registered_caches subset and cardinality checks.
 pub(crate) fn validate_registry(root: &Path, c: Option<&Config>) -> Result<(), String> {
     let Some(c) = c else {
         return Ok(());
@@ -188,13 +208,16 @@ pub(crate) fn validate_registry(root: &Path, c: Option<&Config>) -> Result<(), S
             })
             .map(|(id, _)| id.as_str())
             .collect::<BTreeSet<_>>();
-        if selected
-            != consumer
-                .caches
-                .iter()
-                .map(String::as_str)
-                .collect::<BTreeSet<_>>()
-        {
+        let declared = consumer
+            .caches
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        if !registered_caches(
+            selected.len(),
+            declared.len(),
+            selected.is_subset(&declared),
+        ) {
             return Err(format!(
                 "persistent cache references differ from consumer {}",
                 consumer.consumer
@@ -206,6 +229,7 @@ pub(crate) fn validate_registry(root: &Path, c: Option<&Config>) -> Result<(), S
 
 #[allow(clippy::too_many_arguments)]
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1e8da7c213c83dacbb657902345054ab913487e839de8cc5bfe908f6f3067fee Formats native restore and save steps with writer, cache_save_event_guard and cache_steps.
 pub(crate) fn project(
     c: Option<&Config>,
     job: &str,
@@ -259,13 +283,13 @@ pub(crate) fn project(
         let key = format!("cache_{index}");
         let step = &key;
         prefix.push_str(&format!("      - name: Restore registered cache {id}\n        id: {step}_restore\n        continue-on-error: true\n        uses: {}\n        with:\n          key: ${{{{ steps.chrono_cache_plan.outputs.{key}_key }}}}\n          path: ${{{{ steps.chrono_cache_plan.outputs.{key}_paths }}}}\n          restore-keys: ${{{{ steps.chrono_cache_plan.outputs.{key}_restore }}}}\n          fail-on-cache-miss: false\n", c.restore_action));
-        if !saves.contains(id) {
+        let Some(producer_step) = writer(
+            saves.contains(id),
+            consumer.save_after_bootstrap.contains(id),
+            bootstrap_id,
+            work_id,
+        ) else {
             continue;
-        }
-        let producer_step = if consumer.save_after_bootstrap.contains(id) {
-            bootstrap_id
-        } else {
-            work_id
         };
         suffix.push_str(&format!("      - name: Save registered cache {id}\n        id: {step}_save\n        if: ${{{{ {event_guard}always() && !cancelled() && steps.chrono_cache_plan.outcome == 'success' && (steps.{producer_step}.outcome == 'success' || (steps.chrono_cache_plan.outputs.{key}_save_on_failure == 'true' && steps.{producer_step}.outcome == 'failure')) && steps.{step}_restore.outputs.cache-matched-key != steps.chrono_cache_plan.outputs.{key}_key && (steps.chrono_cache_plan.outputs.{key}_verification != 'producer-manifest/v1' || steps.chrono_cache_seal.outputs.{key}_sealed == 'true') }}}}\n        continue-on-error: true\n        uses: {}\n        with:\n          key: ${{{{ steps.chrono_cache_plan.outputs.{key}_key }}}}\n          path: ${{{{ steps.chrono_cache_plan.outputs.{key}_paths }}}}\n", c.save_action));
     }
@@ -298,7 +322,10 @@ pub(crate) fn project(
     suffix.insert_str(0, &seal);
     let marker = format!("      - name: {before}\n");
     let work_marker = format!("      - name: {work}\n");
-    if body.matches(&marker).count() != 1 || body.matches(&work_marker).count() != 1 {
+    if !cache_steps(
+        body.matches(&marker).count(),
+        body.matches(&work_marker).count(),
+    ) {
         return Err("persistent cache requires one original bootstrap/work step".into());
     }
     let mut body = if existing_work_id.is_none() {
