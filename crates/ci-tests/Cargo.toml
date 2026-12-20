@@ -42,6 +42,7 @@ name = "active_publisher"
 path = "tests/active_publisher.rs"
 
 [dev-dependencies]
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 serde_yaml_ng = "=0.10.0"
 httpdate = "1"
 regex = "1"
