@@ -58,11 +58,11 @@ Copier 等多个单元使用同一工具链的宿主可在 `job_gating.detector.
 
 当原生单元的已登记平台与汇总端不同时，汇总核对原始输入对的摘要、两端固定政策与来源作业。各单元的报告继续保留业务原件。汇总使用本机登记和支持 `capture-delta --scope collection` 的 chrono-inputs 采集同一对提交。宿主须在 `collection.bootstrap` 安装该投影依赖的本机工具。例如，macOS 汇总读取 Verus 的 Rust sysroot 时，需要在该作业安装对应版本的 Rust。汇总把采集到的输入对保留在登记的 collection 上传目录，并按摘要关联各来源单元。
 
-原生单元的 `check --unit` 用当前安装的 `chrono-inputs` 对固定候选执行带单元的 `capture`，在独立检出的固定基线采集原件，再用 `pair` 写入登记路径。基线已登记同名单元时沿用其范围。首次迁移没有同名单元时采集基线自身的声明。若当前安装无法满足基线的摘要或其他声明，采集返回原错误。首迁移的两个提交均须包含可读取的输入配置。用同一份登记引导安装当前工具，基线临时检出仅用于读取。
+当前 `chrono-inputs` 在固定候选采集单元或变更范围。新采集基线时，CI 在只读基线检出运行 `capture` 或 `capture-delta`，传入绝对候选根 `--candidate-root` 和固定的 `--base`、`--candidate` 与 `--commit`。候选会话提供两端登记，基线检出提供实际 HEAD 和选中的跟踪文件。检出错配会阻止配对。
 
-基线登记的工具链与候选不同时，CI 也能读取发行文件。Verus 使用基线 mise 配方中的官方 ZIP 和 SHA-256。Rust 使用对应版本在 static.rust-lang.org 发布的清单及组件归档。CI 只将所需的普通文件写入本次基线临时目录，按宿主登记逐项核对摘要及已声明的长度。当前 Inputs 和 Registration 依据固定提交、平台与单元选择生成原件。存在受保护原件登记的单元继续使用该次 push 的原件。
+基线安装声明仅作历史数据。新采集不链接或下载旧工具。指定受保护单元原件时，CI 继续校验来源、平台、范围、文件摘要和长度。
 
-启用 `retained_inputs` 后，零单元 DELTA 由 detector 对实际检出的两个固定端点分别执行 `chrono-inputs capture-delta`。所需文件由登记判官针对整个 DELTA 计算。detector 在已有 `evidence_directory` 中发布 pair、原件映射、每个摘要对应的一份 blob 和原命令回执。检测输出固定映射的路径、摘要及实际生产 attempt。引导须提供支持 `capture-delta` 的固定 `chrono-inputs` 和支持 `collection-inputs-v1` 投影的登记判官。detector 的检出须包含固定配置和采集所需的工作区文件。若当前安装不能满足基线声明，采集保留原错误。工具安装不同的端点可能需要各自保留的原件。
+启用 `retained_inputs` 后，零单元 DELTA 由 detector 对实际检出的两个固定端点分别执行 `chrono-inputs capture-delta`。所需文件由登记判官针对整个 DELTA 计算。detector 在已有 `evidence_directory` 中发布 pair、原件映射、每个摘要对应的一份 blob 和原命令回执。检测输出固定映射的路径、摘要及实际生产 attempt。引导须提供支持 `capture-delta` 的固定 `chrono-inputs` 和支持 `collection-inputs-v1` 投影的登记判官。detector 的检出须包含固定配置和采集所需的工作区文件。采集失败时保留原错误。
 
 更换归档形式的编译器时，可以采用上一份成功 push 的单元原件。在 `full_contexts.worktree_origin.baseline_unit_originals` 中以单元 ID 为键，登记基线提交 `commit`、受保护分支 `branch`、GitHub 的 `run`、`attempt`、`artifact_id`、64 位十六进制 `archive_sha256` 和以完整提交固定的 `download_action`（`actions/download-artifact`）。在托管检查配置的 `environment.inherit` 中登记 `RUNNER_TEMP`，让受管输入生产者读取官方 Action 的下载目录。原件必须仍在 GitHub 保留期内。检测器核对端点与来源，单元通过官方 Action 获取该工件，核对有效配置、同一单元的成功报告、原候选快照和各个文件的 SHA-256、长度，再用当前程序配对。此选择只适用于登记的基线提交，迁移落地后可从宿主登记移除。
 

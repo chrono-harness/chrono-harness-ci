@@ -1,6 +1,6 @@
 [package]
 name = "chrono-ci"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 publish = false
 
@@ -15,16 +15,12 @@ test = false
 bench = false
 
 [dependencies]
-flate2 = "1"
-tar = { version = "0.4", default-features = false }
-zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 regex = "1"
 serde_yaml_ng = "=0.10.0"
 litrs = "=1.1.0"
 vstd = "=0.0.0-2026-12-06-0432"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 serde_jcs = "0.4"
 rustix = { version = "1", features = ["net", "fs", "process"] }
 sha1 = "0.11"

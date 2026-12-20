@@ -11,16 +11,6 @@ pub fn inherit(name:&str, credential:bool, transport:bool) -> (keep:bool)
     !credential && !transport && !str::eq(name,"GH_TOKEN") && !str::eq(name,"GITHUB_TOKEN")
 }
 
-pub fn needs_tool<E,F:FnOnce()->Result<bool,E>>(present:bool, changed:bool, different:F)
-        -> (out:Result<bool,E>)
-    requires present && changed ==> different.requires(()),
-    ensures !present ==> out == Ok::<bool,E>(true),
-        present && !changed ==> out == Ok::<bool,E>(false),
-        present && changed ==> different.ensures((),out),
-{
-    if !present { Ok(true) } else if changed { different() } else { Ok(false) }
-}
-
 pub fn stage_blob(existing:Option<bool>) -> (stage:Result<bool,()>)
     ensures stage == match existing { None => Ok(true), Some(true) => Ok(false), Some(false) => Err(()) },
 {
@@ -71,6 +61,13 @@ pub fn baseline_capture_scope(unit: &str, registered: bool) -> (scope: Option<&s
     ensures scope == if registered { Some(unit) } else { None },
 {
     if registered { Some(unit) } else { None }
+}
+
+pub fn baseline_endpoints<'a>(delta: bool, base: &'a str, candidate: &'a str)
+    -> (pair: Option<(&'a str, &'a str)>)
+    ensures pair == if delta { None } else { Some((base, candidate)) },
+{
+    if delta { None } else { Some((base, candidate)) }
 }
 
 }
@@ -334,297 +331,6 @@ mod native {
             }
         }
         args
-    }
-
-    // verus-boundary 6cf98c5e2c4d89ef6c9bc93bb20dab64cc4e9ddbe018ca77dbfc26fa9c2e7ac8 Extracts the present installed program and digest from the environment declaration.
-    fn installed_input<'a>(cfg: &'a Value, program: &str) -> Option<(&'a Value, &'a str)> {
-        let row = cfg["environment"]["inputs"]
-            .as_array()?
-            .iter()
-            .find(|input| input["location"] == program && input["presence"] == "present")?;
-        Some((row, row["sha256"].as_str()?))
-    }
-
-    // verus-boundary 5bac993ad7c20401b014e5ee6232e6d427c36de2c695c8baf3850e6ad1d9963d Maps build target OS and architecture to supported mise manifest keys.
-    fn mise_platform() -> Result<&'static str, String> {
-        Ok(match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("linux", "x86_64") => "linux-x64",
-            ("linux", "aarch64") => "linux-arm64",
-            ("macos", "aarch64") => "macos-arm64",
-            (os, arch) => return Err(format!("unsupported mise platform {os}/{arch}")),
-        })
-    }
-
-    // The host recipe is data: none of its tasks, plugins or historical tools execute.
-    // verus-boundary 2fffc0e2a20a58733229011f4e6c08063ca2d5449cc5c2312da707168b181b7e Reads the fixed baseline recipe and parses its TOML text.
-    fn baseline_recipe(base: &Path, recipe: &str) -> Result<toml::Table, String> {
-        let recipe = no_symlink_parents(base, recipe)?;
-        let text = fs::read_to_string(&recipe).map_err(|e| format!("{}: {e}", recipe.display()))?;
-        toml::from_str(&text).map_err(|e| e.to_string())
-    }
-
-    // verus-boundary c02d6b17b362feb85095a839611c087ce0fe62154184d6b5270edc2c8150f9e9 Reads the TOML HTTP URL and binds the recipe digest to the registered pin.
-    fn baseline_asset(
-        recipe: &toml::Table,
-        name: &str,
-        digest: &str,
-    ) -> Result<Option<String>, String> {
-        let platform = mise_platform()?;
-        let Some(tool) = recipe
-            .get("tools")
-            .and_then(|tools| tools.get(format!("http:{name}")))
-            .filter(|tool| tool.get("bin").and_then(toml::Value::as_str) == Some(name))
-        else {
-            return Ok(None);
-        };
-        let asset = tool
-            .get("platforms")
-            .and_then(|v| v.get(platform))
-            .ok_or_else(|| format!("missing {platform} recipe"))?;
-        let pin = asset
-            .get("checksum")
-            .and_then(toml::Value::as_str)
-            .and_then(|v| v.strip_prefix("sha256:"));
-        if !crate::codec::is_digest(digest) || pin != Some(digest) {
-            return Err(format!(
-                "recipe checksum differs from registered input {digest}"
-            ));
-        }
-        asset
-            .get("url")
-            .and_then(toml::Value::as_str)
-            .filter(|v| v.starts_with("https://") && !v.chars().any(char::is_control))
-            .map(|url| Some(url.to_owned()))
-            .ok_or_else(|| "missing HTTPS asset URL".into())
-    }
-
-    // verus-boundary 3f15d486dd7d7f942c64df5d21b93801af45857cd2f0da2ccfc4e3c492a25438 Downloads into a digest-addressed path and compares file_identity against the pin.
-    fn download_baseline_tool(
-        commands: &Commands<'_>,
-        url: &str,
-        directory: &Path,
-        digest: &str,
-    ) -> Result<PathBuf, String> {
-        let asset = directory.join(digest);
-        // Only files verified during this capture can already occupy this private directory.
-        if !asset.exists() {
-            let output = asset.to_str().ok_or("non-UTF8 baseline tool path")?;
-            commands.run(
-                commands.root,
-                &commands.program("curl")?,
-                &[
-                    "--disable",
-                    "--globoff",
-                    "--fail",
-                    "--silent",
-                    "--show-error",
-                    "--location",
-                    "--proto",
-                    "=https",
-                    "--proto-redir",
-                    "=https",
-                    "--output",
-                    output,
-                    "--",
-                    url,
-                ],
-                &format!("fetch-base-tool-{digest}"),
-            )?;
-        }
-        if file_identity(&asset)?.0 != digest {
-            return Err(format!("downloaded bytes differ from {digest}"));
-        }
-        Ok(asset)
-    }
-
-    // verus-boundary 70a9867f64ca03df86096781f74740e973537c8bc8f83dcac31fb078d7560f42 Reads the Rust distribution metadata and decodes the pinned channel manifest.
-    fn rust_manifest(
-        commands: &Commands<'_>,
-        directory: &Path,
-        release: &str,
-    ) -> Result<toml::Table, String> {
-        let url = format!("https://static.rust-lang.org/dist/channel-rust-{release}.toml");
-        let pin_path = directory.join(format!("rust-{release}.sha256"));
-        commands.run(
-            commands.root,
-            &commands.program("curl")?,
-            &[
-                "--disable",
-                "--globoff",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--location",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-filesize",
-                "1024",
-                "--output",
-                pin_path.to_str().ok_or("Rust checksum path is not UTF-8")?,
-                "--",
-                &format!("{url}.sha256"),
-            ],
-            &format!("fetch-rust-manifest-checksum-{release}"),
-        )?;
-        let pin = fs::read_to_string(pin_path).map_err(|e| e.to_string())?;
-        let digest = pin
-            .split_ascii_whitespace()
-            .next()
-            .filter(|v| crate::codec::is_digest(v))
-            .ok_or("invalid official Rust release checksum")?;
-        let path = download_baseline_tool(commands, &url, directory, digest)?;
-        let data = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        toml::from_str(&data).map_err(|e| format!("official Rust release manifest: {e}"))
-    }
-
-    // Only the isolated base checkout receives these files. A declared protected
-    // unit original is restored by the caller before this acquisition is considered.
-    // verus-boundary 45121e0bc0e29288427308b7ed15e73a77c28ef4a9eeafd7d99d59172f386bea Resolves release recipe, sysroot and archive inputs for baseline tool links.
-    fn release_baseline_links(
-        commands: &Commands<'_>,
-        base: &Path,
-        baseline: &Value,
-        candidate: &Value,
-        recipe: Option<&str>,
-        downloads: &Path,
-    ) -> Result<(BTreeMap<String, PathBuf>, Option<PathBuf>), String> {
-        let Some(recipe) = recipe else {
-            return Ok((BTreeMap::new(), None));
-        };
-        let rows = baseline["environment"]["inputs"]
-            .as_array()
-            .ok_or("missing baseline inputs")?;
-        let next = candidate["environment"]["inputs"]
-            .as_array()
-            .ok_or("missing candidate inputs")?;
-        let differs = |row: &Value| !next.iter().any(|new| new == row);
-        let tools = baseline["tools"]
-            .as_array()
-            .ok_or("missing baseline tools")?;
-        let verus = tools
-            .iter()
-            .find(|t| t["program"] == ".chrono-harness/bin/verus");
-        let needs_zip = verus.is_some_and(|tool| {
-            rows.iter().any(|row| {
-                (row["relative_to_tool"] == tool["id"] || row["location"] == tool["program"])
-                    && differs(row)
-            })
-        });
-        let needs_sysroot = rows.iter().any(|row| {
-            row.get("relative_to_sysroot").is_some()
-                && (differs(row)
-                    || needs_zip
-                    || tools.iter().any(|t| {
-                        t["id"] == row["relative_to_sysroot"]["tool"]
-                            && !candidate["tools"]
-                                .as_array()
-                                .is_some_and(|current| current.contains(t))
-                    }))
-        });
-        let mut links = BTreeMap::new();
-        let directory = downloads.join("toolchains");
-        if needs_sysroot {
-            fs::create_dir(&directory).map_err(|e| e.to_string())?;
-            links = crate::release_inputs::rust(
-                baseline,
-                &directory,
-                |version| rust_manifest(commands, downloads, version),
-                |url, hash| download_baseline_tool(commands, url, downloads, hash),
-            )?;
-        }
-        if needs_zip {
-            let table = baseline_recipe(base, recipe)?;
-            let installed = crate::release_inputs::verus(
-                &table,
-                mise_platform()?,
-                rows,
-                verus
-                    .and_then(|t| t["id"].as_str())
-                    .ok_or("missing Verus ID")?,
-                ".chrono-harness/bin/verus",
-                &downloads.join("verus"),
-                |url, hash| download_baseline_tool(commands, url, downloads, hash),
-            )?;
-            links.insert("verus".into(), installed);
-        }
-        Ok((links, needs_sysroot.then_some(directory)))
-    }
-
-    // verus-boundary c92f5976df8a43d3ce1414a0ae734f5e51dae6677317b1a06756ffe2b31aa3ed Binds installed paths for v5 and consults needs_tool for immutable legacy input restoration.
-    fn install_baseline_links(
-        commands: &Commands<'_>,
-        base: &Path,
-        baseline: &Value,
-        candidate: &Value,
-        recipe: Option<&str>,
-        downloads: &Path,
-    ) -> Result<Option<PathBuf>, String> {
-        // Only an immutable legacy declaration has release members to restore.
-        let recipe = recipe.filter(|_| baseline["schema_version"] != 5);
-        let (mut links, release) =
-            release_baseline_links(commands, base, baseline, candidate, recipe, downloads)?;
-        let rust_catalog = std::cell::OnceCell::new();
-        for tool in baseline["tools"]
-            .as_array()
-            .ok_or("native input tools missing")?
-        {
-            let program = tool["program"]
-                .as_str()
-                .ok_or("native input tool program missing")?;
-            let Some(name) = program.strip_prefix(".chrono-harness/bin/") else {
-                continue;
-            };
-            if let Some(path) = links.remove(name) {
-                output_parent(base, program)?;
-                std::os::unix::fs::symlink(path, base.join(program)).map_err(|e| e.to_string())?;
-                continue;
-            }
-            let mut installed = units::installed_runner_path(commands.root, program)?;
-            let present = installed.is_file();
-            if let (Some(recipe), Some((row, pin))) = (recipe, installed_input(baseline, program)) {
-                let pin_changed =
-                    Some(pin) != installed_input(candidate, program).map(|(_, digest)| digest);
-                if super::needs_tool(present, pin_changed, || {
-                    Ok::<_, String>(file_identity(&installed)?.0 != pin)
-                })? {
-                    let tool_error = |error: String| {
-                        format!("E_NATIVE_INPUTS: baseline tool {program}: {error}")
-                    };
-                    let table = baseline_recipe(base, recipe).map_err(tool_error)?;
-                    installed = match baseline_asset(&table, name, pin).map_err(tool_error)? {
-                        Some(url) => download_baseline_tool(commands, &url, downloads, pin),
-                        // Scoped Inputs capture decides whether an absent unchanged tool is needed.
-                        None if !pin_changed => continue,
-                        None if matches!(name, "cargo" | "rustc") => {
-                            let catalog = rust_catalog
-                                .get_or_init(|| {
-                                    let version = crate::release_inputs::recipe_version(&table)?;
-                                    rust_manifest(commands, downloads, version)
-                                })
-                                .as_ref()
-                                .map_err(|e| tool_error(e.clone()))?;
-                            crate::release_inputs::rust_launcher(
-                                catalog,
-                                name,
-                                row,
-                                &downloads.join("rust-launchers"),
-                                |url, hash| download_baseline_tool(commands, url, downloads, hash),
-                            )
-                        }
-                        None => Err(format!("missing raw HTTP recipe for {name}")),
-                    }
-                    .map_err(tool_error)?;
-                }
-            }
-            if installed.is_file() {
-                output_parent(base, program)?;
-                std::os::unix::fs::symlink(installed, base.join(program))
-                    .map_err(|e| format!("bind baseline input {program}: {e}"))?;
-            }
-        }
-        Ok(release)
     }
 
     // verus-boundary c5631e891ab5c867b6456a13cfa25f883bc6545970c93a22b97e2acb4cafb9e3 Adapts an optional registered output to a pair capture for the requested unit.
@@ -1147,13 +853,6 @@ mod native {
         for key in credentials(&base_root, &commands.runner, baseline)? {
             commands.env.remove(&key);
         }
-        let recipe = c
-            .full_contexts
-            .as_ref()
-            .and_then(|full| full.worktree_origin.as_ref())
-            .and_then(|origin| origin.baseline_tool_recipe.as_deref());
-        let downloads = scratch.join("tool-inputs");
-        fs::create_dir(&downloads).map_err(|e| e.to_string())?;
         let base_scope = if let Some(unit) = unit {
             Capture::Unit(super::baseline_capture_scope(
                 unit,
@@ -1186,20 +885,18 @@ mod native {
                 &base_root, baseline, c, context, unit, source, profile, &current,
             )?;
         } else {
-            let release =
-                install_baseline_links(&commands, &base_root, baseline, &cfg, recipe, &downloads)?;
             let mut args = capture_args(profile, base, SNAPSHOT, base_scope);
-            if let Some(directory) = release.as_ref() {
-                if matches!(base_scope, Capture::Unit(_)) {
-                    args.extend(["--base", base, "--candidate", candidate]);
-                }
-                args.extend([
-                    "--release-toolchains",
-                    directory
-                        .to_str()
-                        .ok_or("baseline release path is not UTF-8")?,
-                ]);
+            if let Some((base, candidate)) = super::baseline_endpoints(
+                matches!(base_scope, Capture::Delta { .. }),
+                base,
+                candidate,
+            ) {
+                args.extend(["--base", base, "--candidate", candidate]);
             }
+            args.extend([
+                "--candidate-root",
+                root.to_str().ok_or("UTF-8 candidate root required")?,
+            ]);
             commands.run(&base_root, &inputs, &args, "capture-base-inputs")?;
         }
         let base_snapshot =
@@ -1233,7 +930,6 @@ mod native {
             &["worktree", "remove", "--force", checkout],
             "release-base-checkout",
         )?;
-        fs::remove_dir_all(downloads).map_err(|e| e.to_string())?;
         fs::remove_dir(scratch).map_err(|e| e.to_string())?;
         file_identity(&no_symlink_parents(root, output)?)?;
         Ok(())

@@ -250,9 +250,6 @@ pub struct NativeOriginInputs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<BranchSource>,
     pub retained_inputs: String,
-    /// Fixed baseline mise HTTP recipe for direct executable inputs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub baseline_tool_recipe: Option<String>,
     /// A protected push may supply its measured candidate inputs for a later toolchain migration.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub baseline_unit_originals: BTreeMap<String, BaselineUnitOriginal>,
@@ -698,9 +695,6 @@ pub fn validate(c: &Config) -> Result<(), String> {
         {
             if let Some(origin) = &contexts.worktree_origin {
                 artifact_path(&origin.retained_inputs)?;
-                if let Some(recipe) = &origin.baseline_tool_recipe {
-                    crate::files::relative_path(recipe)?;
-                }
                 for (unit, source) in &origin.baseline_unit_originals {
                     if let Some(registration) = &source.protected_registration {
                         crate::files::relative_path(&registration.path)?;
