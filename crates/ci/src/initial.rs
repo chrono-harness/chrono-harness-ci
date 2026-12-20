@@ -29,7 +29,7 @@ pub struct Binding {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Profile {
-    // verus-boundary 78d486396925bc5e9da8102f466c1d092bc1d5af7bae830aef23ad1f7bd0713a Projects initial configuration to inventory_header and judge_input, visiting each registered ID and each dependency removal in order.
+    // verus-boundary d20a8d296a4dc08ff142e81c49bef9fa7a3245b6508b07f904c5fbbc70447b1b Projects initial configuration to inventory_header and judge_input, visiting each registered ID and each dependency removal in order.
     pub fn validate(&self) -> Result<(), String> {
         relative_path(&self.host_config)?;
         if !inventory_header(

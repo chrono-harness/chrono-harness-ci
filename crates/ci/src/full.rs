@@ -976,7 +976,7 @@ pub fn automatic_context(
 
 /// Read a cross-platform unit's judge observations against the same fixed candidate as its native run.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3e914ff4f9c8f630f777a26fd8f23e0e538de433c91c0cd19f3a7b9bc45487aa Reads candidate blobs and projects platform selection and registry declarations into unit_policy and all_pins.
+// verus-boundary dd47409a24cf312cd814d8a0374abf80f5dc07ef68e9437c08737d584bff0dcd Reads candidate blobs and projects platform selection and registry declarations into unit_policy and all_pins.
 pub fn verify_unit_judges(
     config_path: &str,
     selector_path: &str,
@@ -1045,7 +1045,7 @@ pub fn verify_unit_judges(
 
 /// Verify transported inputs against each producing platform's fixed endpoint declarations.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e494b85ae4bd250d0c6b1ceb7fed6453f67ec1c601bad433646392b08bb729a3 Reads base and candidate policy bytes for role_policy and compares each endpoint digest.
+// verus-boundary c1683db4a18405a0229a8866f1f54aa2bea57e7ccfd44a50a848895dabe96318 Reads base and candidate policy bytes for role_policy and compares each endpoint digest.
 pub fn verify_native_pair(
     pair: &Value,
     entry: &str,
@@ -1120,7 +1120,7 @@ pub fn verify_native_pair(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 307fbd6bb5c32d19018484813230a11f20e67928e4260233d84f0c74a6cbba54 Decodes the registry into all_pins observations and serializes validated binding digests.
+// verus-boundary d9cc911b2310a14c2a68cae2ed2d068eb75f32b23d29ceb9b0fb1c87fbb312c3 Reads declared or observed judge IDs for all_pins and checks the observation digest format.
 fn judge_ids(raw: &Value, observed: bool) -> Result<Vec<&str>, String> {
     let bindings = raw
         .as_array()
@@ -1165,7 +1165,7 @@ fn judge_ids(raw: &Value, observed: bool) -> Result<Vec<&str>, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6e07a4e44f24601e034811009142ebfa10d7c95639392ca7add3d300a110b402 Queries the runner for the selected schedule and bound executable paths.
+// verus-boundary 317b1023ae2d7105ca632096abe5b789f5fc766def4738a2ff3ad7db6145413b Queries the runner for the selected schedule and bound executable paths.
 pub(crate) fn executable_pins(root: &Path, config: &str, runner: &str) -> Result<Value, String> {
     let cfg = crate::runtime_session::Session::selected_config(root, runner, config)?;
     let path = cfg["registries"]["judges"]
@@ -1195,7 +1195,7 @@ pub(crate) fn executable_pins(root: &Path, config: &str, runner: &str) -> Result
 }
 /// Preserve caller context bytes separately from transport observations. Does not judge its policy.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d93c55c3e26de048f570417626b3026477b1f6f59cc329578183cad3312de6c3 Reads fixed Git inputs in visit order, compares projected workflow bytes and retains the original context.
+// verus-boundary c23475ed97a6ff08e3e6b045dc54207ee9a999f99b30d49602dcb87b211cc87e Reads fixed Git inputs in visit order, compares projected workflow bytes and retains the original context.
 pub fn prepare(
     root: &Path,
     path: &str,
