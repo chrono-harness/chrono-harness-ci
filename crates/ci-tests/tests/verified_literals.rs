@@ -147,6 +147,16 @@ fn cache_writers_and_fallbacks() {
     assert(read_only is None && early == Some("bootstrap") && !missing && !self_ref && !changed);
 }
 
+fn retained_report_paths() {
+    use policy::landed_report::{valid_member,report_input,project_object};
+    let escapes = valid_member(true,false,true);
+    let directory = valid_member(true,true,false);
+    let linked = || -> (result:bool) ensures result == true { true };
+    let indirect = report_input(true,true,linked);
+    let scalar = project_object(Some(123),true);
+    assert(!escapes && !directory && !indirect && !scalar);
+}
+
 fn paths_and_action_names() {
     let bad = [97u8,47,46,46,47,98];
     let parent = policy::files::lexical_path(&bad);
