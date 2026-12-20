@@ -108,6 +108,18 @@ fn unavailable_originals_cannot_be_substituted() {
     assert(both is Both && both->Both_0 == 7 && both->Both_1 == 8);
 }
 
+fn release_dependency_and_member_conflicts() {
+    use policy::release_projection::{dependency,graph_progress,landing};
+    let cycle = graph_progress(1,1,2);
+    let complete = graph_progress(1,2,2);
+    let unknown = dependency(false,false,true);
+    let collision = landing(true,360,true);
+    let duplicate = policy::release_inputs::archive_member("verus",true,false,false);
+    let link = policy::release_inputs::archive_member("verus",true,true,true);
+    assert(cycle.is_err() && complete == Ok::<bool,&str>(true));
+    assert(!unknown && !collision && !duplicate && !link);
+}
+
 fn comparison_and_failed_producer() {
     use policy::branch_creation::{comparison,Comparison,push_tip,complete_range};
     let wrong_count = comparison(true,false,2);

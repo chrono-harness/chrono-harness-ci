@@ -6,6 +6,25 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn dependency(own:bool, known:bool, fresh:bool) -> (ok:bool)
+    ensures ok == (!own && known && fresh),
+{ !own && known && fresh }
+
+pub fn graph_progress(previous:usize, now:usize, total:usize)
+        -> (complete:Result<bool,&'static str>)
+    ensures (complete == Ok::<bool,&str>(true)) == (now == total),
+        (complete == Ok::<bool,&str>(false)) == (previous < now < total),
+        complete.is_err() == (now != total && (now <= previous || now > total)),
+{
+    if now == total { Ok(true) }
+    else if now <= previous || now > total { Err("release dependency cycle") }
+    else { Ok(false) }
+}
+
+pub fn landing(runner:bool,minutes:u32,collision:bool) -> (ok:bool)
+    ensures ok == (runner && 1 <= minutes <= 360 && !collision),
+{ runner && minutes >= 1 && minutes <= 360 && !collision }
+
 pub fn publisher_success_gate(explicit_always: bool, needs_publisher: bool) -> (required: bool)
     ensures required == (!explicit_always && needs_publisher),
 {
@@ -150,6 +169,7 @@ pub struct Download {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8105e311494d952d5fe7c011642e7c1363316c00269229d430989a1ba30390a5 Decodes release schema fields and distinguishes explicitly supplied dependency keys from serde defaults.
 pub(crate) fn decode_config(bytes: &[u8]) -> Result<Config, String> {
     let value: Value = decode(bytes)?;
     if value["schema"] == SCHEMA
@@ -179,6 +199,7 @@ fn literal(value: &str) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 54fa139e5de8c638f788b723ec7cb31bd64b43c628669e1f5fd2a5d593268989 Reads workflow, publisher and path declarations for landing, dependency, publisher_dependencies and graph_progress.
 pub(crate) fn validate(c: &Config) -> Result<(), String> {
     if !super::startup::retention_days_valid(c.cache_diagnostic_retention_days) {
         return Err("release cache diagnostic retention days must be positive".into());
@@ -230,12 +251,12 @@ pub(crate) fn validate(c: &Config) -> Result<(), String> {
                     relative_path(&data.directory)?;
                 }
             }
-            if selection.runs_on.is_empty()
-                || !(1..=360).contains(&selection.timeout_minutes)
-                || ids
-                    .iter()
-                    .any(|id| id.eq_ignore_ascii_case("select_preview"))
-            {
+            if !landing(
+                !selection.runs_on.is_empty(),
+                selection.timeout_minutes,
+                ids.iter()
+                    .any(|id| id.eq_ignore_ascii_case("select_preview")),
+            ) {
                 return Err("invalid landing selection runner, timeout or job collision".into());
             }
         }
@@ -343,7 +364,7 @@ pub(crate) fn validate(c: &Config) -> Result<(), String> {
     for job in &c.jobs {
         let mut needs = BTreeSet::new();
         for need in &job.needs {
-            if need == &job.id || !jobs.contains(need) || !needs.insert(need) {
+            if !dependency(need == &job.id, jobs.contains(need), needs.insert(need)) {
                 return Err("invalid/duplicate release dependency".into());
             }
         }
@@ -391,17 +412,15 @@ pub(crate) fn validate(c: &Config) -> Result<(), String> {
                 done.insert(job.id.clone());
             }
         }
-        if done.len() == c.jobs.len() {
+        if graph_progress(previous, done.len(), c.jobs.len())? {
             break;
-        }
-        if previous == done.len() {
-            return Err("release dependency cycle".into());
         }
     }
     Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fc0086a05b4a0fd997ed659e28d90a4b1aae83276f8b21238438059372b0ac59 Emits workflow YAML using checked trigger, cache, artifact and release unit declarations.
 pub fn render(c: &Config) -> Result<String, String> {
     validate(c)?;
     // Reuse only identical, explicitly registered downloads. Aliases retain one
@@ -530,6 +549,7 @@ pub fn render(c: &Config) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 876092147970950421684e27e8fa12128df5ff5902a0616ef02c89161f8b987f Serializes GitHub expressions, shell and jq for the selected preview inputs and platform outputs.
 fn render_landing_selection(c: &Config, selection: &LandingSelection) -> String {
     let mut workflow = format!(
         r#"  select_preview:
@@ -657,6 +677,7 @@ fn render_landing_selection(c: &Config, selection: &LandingSelection) -> String 
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 332d624b263de831949d50b7340cd15190bfb4e5bc1ce248252bd271317a6189 Projects promotion_job, dependency status and publisher decisions into workflow YAML and download anchors.
 fn render_unit<'a>(
     output: &mut String,
     c: &Config,
@@ -927,6 +948,7 @@ fn render_unit<'a>(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3d22187206052f3487c67da6522797a2dd5663be30d5dfd4526bf1c9ca4fcf11 Compares rendered workflow bytes with the registered file and applies output_change.
 pub(crate) fn generate(root: &Path, c: &Config, verify: bool) -> Result<bool, String> {
     super::cache::validate_registry(root, c.persistent_cache.as_ref())?;
     let output = render(c)?;
@@ -945,6 +967,7 @@ pub(crate) fn generate(root: &Path, c: &Config, verify: bool) -> Result<bool, St
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 88c72d83f78680b5423c6acd04325a9db523f596d684e1c49a80f31f98210b22 Preserves existing release configuration and writes the corresponding registered workflow and missing inputs.
 pub(crate) fn init(root: &Path, incoming: Config) -> Result<bool, String> {
     let target = no_symlink_parents(root, ADOPTED)?;
     let existing = target.exists();
