@@ -179,6 +179,16 @@ fn fixed_platform_policy() {
     assert(fallback && !wrong && !ambiguous && !partial && !stale && leap && !invalid);
 }
 
+fn ambiguous_branch_history_is_rejected() {
+    use policy::full_profile::{target_activity,source_activity,history,observation};
+    let tied = target_activity(false,false,true,true,true);
+    let old = target_activity(false,false,false,true,true);
+    let broken = source_activity(true,false,true,false,false,true,true,true,true,false,true);
+    let stale = history(false,true,true);
+    let missed = observation(true,false,true,false,false);
+    assert(tied is Ambiguous && old is Done && broken is Err && stale is Err && missed is Err);
+}
+
 fn paths_and_action_names() {
     let bad = [97u8,47,46,46,47,98];
     let parent = policy::files::lexical_path(&bad);

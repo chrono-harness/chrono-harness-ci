@@ -534,6 +534,7 @@ pub struct HeadPublication {
 /// Return the native source updates from creation through the fixed PR head. Pages and rows
 /// follow GitHub's descending order. Updates strictly after this observation are irrelevant.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ae53cc0e34441410cfad1f2e85eb68521fe978088c8a646c619a7f1fd48c3a50 Projects GitHub pages and OIDs into source_activity, retaining original rows until the verified creation event.
 pub fn publication_updates(
     birth: &GithubBranchPublication,
     head: &str,
@@ -557,28 +558,26 @@ pub fn publication_updates(
                 continue;
             }
             let id = row["id"].as_u64().unwrap();
-            if !ids.insert(id) || row["after"].as_str() != Some(expected) {
-                return Err("source activity chain is ambiguous or discontinuous".into());
-            }
+            let end = source_activity(
+                ids.insert(id),
+                row["after"].as_str() == Some(expected),
+                id == birth.publication_activity,
+                require_force,
+                forced,
+                time == birth.published_at,
+                row["activity_type"] == "branch_creation",
+                row["before"] == "0000000000000000000000000000000000000000",
+                expected == birth.first_remote_commit,
+                matches!(
+                    row["activity_type"].as_str(),
+                    Some("force_push" | "push" | "pr_merge" | "merge_queue_merge")
+                ),
+                time >= birth.published_at.as_str(),
+            )?;
             updates.push(json!({"id":id,"ref":row["ref"],"timestamp":time,
                 "activity_type":row["activity_type"],"before":row["before"],"after":row["after"]}));
-            if id == birth.publication_activity {
-                if (!require_force || forced)
-                    && time == birth.published_at
-                    && row["activity_type"] == "branch_creation"
-                    && row["before"] == "0000000000000000000000000000000000000000"
-                    && expected == birth.first_remote_commit
-                {
-                    return Ok(updates);
-                }
-                return Err("source activity does not end at its recorded creation".into());
-            }
-            if !matches!(
-                row["activity_type"].as_str(),
-                Some("force_push" | "push" | "pr_merge" | "merge_queue_merge")
-            ) || time < birth.published_at.as_str()
-            {
-                return Err("invalid source update in published branch history".into());
+            if end {
+                return Ok(updates);
             }
             forced |= row["activity_type"] == "force_push";
             expected = row["before"]
@@ -593,6 +592,7 @@ pub fn publication_updates(
 /// Resolve an ordinary PR from its native run and the repository activity API.
 /// The command callback is the registered transport, including its output and time budgets.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 96430abe70fa983936421b8506bbafb00873332436695475e7de2f060d0e3ef8 Reads the PR, run, creation, target activity and comparison API responses for require_all and published_branch_ids.
 pub fn github_pull_publication(
     repo: &str,
     pr: &Value,
@@ -620,18 +620,20 @@ pub fn github_pull_publication(
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     };
-    if !source_repo
-        .split_once('/')
-        .is_some_and(|(owner, r)| valid_part(owner) && valid_part(r))
-        || target["repo"]["full_name"] != repo
-        || run["repository"]["full_name"] != repo
-        || run["head_repository"]["full_name"] != source_repo
-        || run["head_branch"] != source_ref
-        || !source["sha"].as_str().is_some_and(full_oid)
-        || source["sha"] != run["head_sha"]
-    {
-        return Err("published PR repository, branch or head differs from the native run".into());
-    }
+    crate::verified_literals::require_all(
+        &[
+            source_repo
+                .split_once('/')
+                .is_some_and(|(owner, r)| valid_part(owner) && valid_part(r)),
+            target["repo"]["full_name"] == repo,
+            run["repository"]["full_name"] == repo,
+            run["head_repository"]["full_name"] == source_repo,
+            run["head_branch"] == source_ref,
+            source["sha"].as_str().is_some_and(full_oid),
+            source["sha"] == run["head_sha"],
+        ],
+        "published PR repository, branch or head differs from the native run",
+    )?;
     let opened = job_time(pr, "created_at").ok_or("invalid PR creation time")?;
     let observed = job_time(run, "run_started_at").ok_or("invalid native observation time")?;
     if opened > observed {
@@ -710,6 +712,7 @@ pub fn github_pull_publication(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9506b068c271317ac75d00e5ef28fe1b16fbc230995cd2356e790b1642133fac Encodes the fixed GitHub activity query and optional opaque cursor.
 pub(crate) fn activity(repository: &str, branch: &str, cursor: Option<&str>) -> Vec<String> {
     let mut path = format!("repos/{repository}/activity");
     if let Some(cursor) = cursor {
@@ -729,6 +732,7 @@ pub(crate) fn activity(repository: &str, branch: &str, cursor: Option<&str>) -> 
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e8c9de37e79f563f83fe61d4cb5c25e30aa723110393db2c087ea6f6bd4173f6 Reads Link headers and JSON pages, preserving cursor uniqueness and applying target_activity to each timestamp.
 pub(crate) fn branch_tip_before(
     repo: &str,
     target_ref: &str,
@@ -754,22 +758,25 @@ pub(crate) fn branch_tip_before(
         let rows: Vec<Value> = crate::codec::decode(data.as_bytes())?;
         for row in rows {
             let at = activity_time(&row, target_ref)?;
-            if previous.as_deref().is_some_and(|last: &str| at > last) {
-                return Err("target activity is not in descending time order".into());
-            }
-            if (created_at <= at && at <= published_at)
-                || nearest
+            match target_activity(
+                previous.as_deref().is_some_and(|last: &str| at > last),
+                created_at <= at && at <= published_at,
+                nearest
                     .as_ref()
-                    .is_some_and(|prior| prior["timestamp"] == at)
-            {
-                return Err("target branch update time is ambiguous".into());
-            }
-            if nearest.is_some() {
-                break 'pages;
-            }
-            previous = Some(at.to_owned());
-            if at < published_at {
-                nearest = Some(row);
+                    .is_some_and(|prior| prior["timestamp"] == at),
+                nearest.is_some(),
+                at < published_at,
+            ) {
+                Tip::Unordered => {
+                    return Err("target activity is not in descending time order".into());
+                }
+                Tip::Ambiguous => return Err("target branch update time is ambiguous".into()),
+                Tip::Done => break 'pages,
+                Tip::Nearest => {
+                    previous = Some(at.to_owned());
+                    nearest = Some(row);
+                }
+                Tip::Newer => previous = Some(at.to_owned()),
             }
         }
         let link = headers
@@ -812,9 +819,12 @@ pub(crate) fn branch_tip_before(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3fed5cd739eff9900ac6ba5a23a4d9b44d7abf3b64dc29d95df9fa771f4f2a87 Extracts GitHub ref, numeric id and timestamp for activity_id and job_time.
 pub(crate) fn activity_time<'a>(row: &'a Value, branch: &str) -> Result<&'a str, String> {
-    if row["ref"] != format!("refs/heads/{branch}") || !row["id"].as_u64().is_some_and(|id| id > 0)
-    {
+    if !activity_id(
+        row["ref"] == format!("refs/heads/{branch}"),
+        row["id"].as_u64(),
+    ) {
         return Err("GitHub branch activity identity mismatch".into());
     }
     job_time(row, "timestamp").ok_or_else(|| "invalid branch activity timestamp".into())
@@ -831,6 +841,7 @@ pub struct OriginObservation {
 #[cfg(not(verus_keep_ghost))]
 impl OriginObservation {
     /// Verify the native PR head against the source branch's published history.
+    // verus-boundary afc0f6439a8631dd8f218e9722578270625496758223e7d9b11112e52cc005a2 Fetches the history selected by history and serializes the unique fixed push into the origin digest.
     pub fn bind_source_history(
         &mut self,
         source: Option<units::BranchSource>,
@@ -853,10 +864,7 @@ impl OriginObservation {
                 head,
                 &birth.first_remote_commit,
             );
-        if birth.head_publication.is_some() && !fixed {
-            return Err("unexpected fixed head publication".into());
-        }
-        if descendant && !fixed {
+        if !history(fixed, birth.head_publication.is_some(), descendant)? {
             return Ok(Vec::new());
         }
         let mut args = activity(&birth.repository, &birth.source_ref, None);
@@ -889,6 +897,7 @@ impl OriginObservation {
         Ok(updates)
     }
 
+    // verus-boundary 6e96776cfd8ce082ec5af678e2d65acac2b2afd9ff32cd02bb57017bc4083108 Maps native origin and integration evidence through observation into a serialized worktree context.
     pub fn context(
         &self,
         base: &str,
@@ -901,12 +910,16 @@ impl OriginObservation {
                 "automatic worktree context requires fixed endpoints and observation".into(),
             );
         }
-        if self.origin.run_kind == "delivery" && inputs.integration_evidence.is_none() {
-            return Err("delivery requires registered integration evidence".into());
-        }
-        if self.origin.publication.is_none() {
-            return Err("automatic PR context requires a GitHub publication".into());
-        }
+        observation(
+            self.origin.run_kind == "delivery",
+            inputs.integration_evidence.is_some(),
+            self.origin.publication.is_some(),
+            self.origin
+                .publication
+                .as_ref()
+                .is_some_and(|p| p.head_publication.is_some()),
+            inputs.source == Some(units::BranchSource::GithubFixedHeadPublication),
+        )?;
         let mut ctx = json!({
             "schema_version":2, "base":base, "candidate":candidate, "dev_tip":base,
             "branch_ref":self.origin.branch_ref, "fork_point":self.origin.fork_point,
@@ -915,11 +928,6 @@ impl OriginObservation {
             "retained_inputs":inputs.retained_inputs, "integration_evidence":inputs.integration_evidence
         });
         if let Some(publication) = &self.origin.publication {
-            if publication.head_publication.is_some()
-                && inputs.source != Some(units::BranchSource::GithubFixedHeadPublication)
-            {
-                return Err("head publication requires the fixed head source".into());
-            }
             ctx["github_branch_publication"] = json!(publication);
         }
         Ok(ctx)
@@ -1272,6 +1280,66 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 verus! {
+pub enum Tip { Newer, Nearest, Done, Unordered, Ambiguous }
+pub fn target_activity(out_of_order:bool,window:bool,tied:bool,found:bool,older:bool) -> (action:Tip)
+    ensures action == if out_of_order { Tip::Unordered } else if window || tied { Tip::Ambiguous }
+        else if found { Tip::Done } else if older { Tip::Nearest } else { Tip::Newer },
+{
+    if out_of_order { return Tip::Unordered; }
+    if window || tied { return Tip::Ambiguous; }
+    if found { return Tip::Done; }
+    if older { Tip::Nearest } else { Tip::Newer }
+}
+
+pub fn history(fixed:bool,published:bool,descendant:bool) -> (lookup:Result<bool,&'static str>)
+    ensures (lookup is Ok) == (fixed || !published),
+        lookup is Ok ==> lookup.unwrap() == (fixed || !descendant),
+        lookup is Err ==> lookup->Err_0@ == "unexpected fixed head publication"@,
+{
+    if published && !fixed { return Err("unexpected fixed head publication"); }
+    Ok(fixed || !descendant)
+}
+
+pub fn source_activity(unique:bool,continuous:bool,creation:bool,force_required:bool,forced:bool,
+    time:bool,created:bool,zero:bool,first:bool,update:bool,after_birth:bool) -> (end:Result<bool,&'static str>)
+    ensures (end is Ok) == (unique && continuous && if creation {
+        (!force_required || forced) && time && created && zero && first
+    } else { update && after_birth }),
+        end is Ok ==> end.unwrap() == creation,
+        end is Err ==> end->Err_0@ == if !unique || !continuous {
+            "source activity chain is ambiguous or discontinuous"@
+        } else if creation { "source activity does not end at its recorded creation"@ }
+        else { "invalid source update in published branch history"@ },
+{
+    if !unique || !continuous { return Err("source activity chain is ambiguous or discontinuous"); }
+    if creation {
+        if (!force_required || forced) && time && created && zero && first { return Ok(true); }
+        return Err("source activity does not end at its recorded creation");
+    }
+    if !update || !after_birth { return Err("invalid source update in published branch history"); }
+    Ok(false)
+}
+
+pub fn observation(delivery:bool,integration:bool,published:bool,fixed:bool,allowed:bool)
+    -> (out:Result<(),&'static str>)
+    ensures (out is Ok) == ((!delivery || integration) && published && (!fixed || allowed)),
+        out is Err ==> out->Err_0@ == if delivery && !integration {
+            "delivery requires registered integration evidence"@
+        } else if !published { "automatic PR context requires a GitHub publication"@ }
+        else { "head publication requires the fixed head source"@ },
+{
+    if delivery && !integration { return Err("delivery requires registered integration evidence"); }
+    if !published { return Err("automatic PR context requires a GitHub publication"); }
+    if fixed && !allowed { return Err("head publication requires the fixed head source"); }
+    Ok(())
+}
+
+pub fn activity_id(branch:bool,id:Option<u64>) -> (ok:bool)
+    ensures ok == (branch && id is Some && id.unwrap() != 0),
+{
+    branch && match id { Some(n) => n > 0,None => false }
+}
+
 pub fn context_kind(version:bool,kind:Option<&str>,automatic:bool) -> (ok:bool)
     ensures ok == (version && kind is Some && (kind.unwrap()@ == "integration"@ || kind.unwrap()@ == "delivery"@
         || automatic && kind.unwrap()@ == "push"@)),
