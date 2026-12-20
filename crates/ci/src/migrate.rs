@@ -5,6 +5,27 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub enum Output { Keep, Write, Collision }
+pub fn preflight(existing:Option<bool>,owned:bool) -> (change:Output)
+    ensures change is Write <==> existing is None || existing == Some(false) && owned,
+        change is Collision <==> existing == Some(false) && !owned,
+        change is Keep <==> existing == Some(true),
+{
+    match existing { Some(true) => Output::Keep,Some(false) if !owned => Output::Collision,_ => Output::Write }
+}
+
+pub fn retired_source<'a>(old:&'a str,new:&str) -> (retired:Option<&'a str>)
+    ensures retired == if old@ == new@ { None } else { Some(old) },
+{
+    if old == new { None } else { Some(old) }
+}
+
+pub fn target(units:bool,standalone:bool,inventory:bool) -> (allowed:bool)
+    ensures allowed == ((units && !inventory) || (standalone && inventory)),
+{
+    if inventory { standalone } else { units }
+}
+
 pub fn previous_bytes_match(actual: &[u8], expected: &[u8]) -> (matches: bool)
     ensures matches == (actual@ == expected@),
 {
@@ -17,6 +38,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 966b7495cb47d105e17c6a7f246173e956cdc931832be7640bc3137f888867a9 Requires a relative path below the host CI configuration directory.
 fn source_path(path: &str) -> Result<(), String> {
     relative_path(path)?;
     if !path.starts_with(".chrono-harness/ci/") {
@@ -26,6 +48,7 @@ fn source_path(path: &str) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3a634374e4e40125282b4d24a264c1976f89a1e7e6d5924a1caf797a2321a5a7 Decodes the prior projection kind and renders the supported unit or standalone wire format.
 fn previous(
     root: &Path,
     projection: &Projection,
@@ -41,6 +64,7 @@ fn previous(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 356369fec092f4e3f9eb07f26b71aecbc7b928e9999e624cf1e59423bbe5f80f Reads a previous output and requires previous_bytes_match before retirement.
 fn exact(root: &Path, path: &str, expected: &[u8]) -> Result<(), String> {
     let actual = fs::read(no_symlink_parents(root, path)?).map_err(|e| format!("{path}: {e}"))?;
     if !previous_bytes_match(&actual, expected) {
@@ -52,6 +76,7 @@ fn exact(root: &Path, path: &str, expected: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 6983b5e43d1c8a2e2ebd6ffbb0db65ed9c051bbd4cca5ffe4e8f7480a0300cac Uses target, preflight, retired_source and ordered visits to guard native projection writes and removals.
 pub fn migrate(root: &Path, input: &str, old_source: &str, source: &str) -> Result<String, String> {
     relative_path(input)?;
     source_path(old_source)?;
@@ -68,11 +93,11 @@ pub fn migrate(root: &Path, input: &str, old_source: &str, source: &str) -> Resu
         _ => None,
     };
     let new = match decode_projection(&source_bytes)? {
-        Projection::Units(next) if prior_inventory.is_none() => {
+        Projection::Units(next) if target(true, false, prior_inventory.is_some()) => {
             units::profile(root, &next)?;
             units::render_from(&next, source, |path| units::read_lock(root, path))?
         }
-        Projection::Check(next) if prior_inventory.is_some() => {
+        Projection::Check(next) if target(false, true, prior_inventory.is_some()) => {
             let inventory = inventory_output(&next)?.map(|(p, b)| (p.to_owned(), b));
             if inventory != prior_inventory {
                 return Err("standalone short migration must preserve the exact initial inventory declaration".into());
@@ -89,30 +114,40 @@ pub fn migrate(root: &Path, input: &str, old_source: &str, source: &str) -> Resu
 
     // A prior declaration is authority only for its exact still-present projection.
     // Check the complete old and new output sets before the first write or removal.
-    for (path, text) in &old {
+    crate::verified_literals::visit(old.iter(), old.len(), |mut rows, _| {
+        let (path, text) = rows.next().ok_or("missing old workflow")?;
         exact(root, path, text.as_bytes())?;
-    }
-    let mut writes = vec![];
-    for (path, text) in &new {
-        let target = no_symlink_parents(root, path)?;
-        match fs::read(&target) {
-            Ok(bytes) if bytes == text.as_bytes() => {}
-            Ok(_) if old.contains_key(path) => writes.push((path, text)),
-            Ok(_) => {
-                return Err(format!(
-                    "new workflow collision; preserve host file: {path}"
-                ));
+        Ok::<_, String>(rows)
+    })?;
+    let (writes, _) = crate::verified_literals::visit(
+        (Vec::new(), new.iter()),
+        new.len(),
+        |(mut writes, mut rows), _| {
+            let (path, text) = rows.next().ok_or("missing new workflow")?;
+            let path_on_disk = no_symlink_parents(root, path)?;
+            let existing = match fs::read(&path_on_disk) {
+                Ok(bytes) => Some(previous_bytes_match(&bytes, text.as_bytes())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("{path}: {e}")),
+            };
+            match preflight(existing, old.contains_key(path)) {
+                Output::Keep => {}
+                Output::Write => writes.push((path, text)),
+                Output::Collision => {
+                    return Err(format!(
+                        "new workflow collision; preserve host file: {path}"
+                    ));
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => writes.push((path, text)),
-            Err(e) => return Err(format!("{path}: {e}")),
-        }
-    }
+            Ok((writes, rows))
+        },
+    )?;
     let retire: Vec<_> = old
         .keys()
         .filter(|p| !new.contains_key(*p))
         .cloned()
         .collect();
-    let retire_source = (old_source != source).then_some(old_source);
+    let retire_source = retired_source(old_source, source);
     if let Some(path) = retire_source {
         exact(root, path, &old_bytes)?;
     }
@@ -122,15 +157,19 @@ pub fn migrate(root: &Path, input: &str, old_source: &str, source: &str) -> Resu
     let mut written = vec![];
     let mut removed = vec![];
     let result: Result<(), String> = (|| {
-        for (path, text) in writes {
+        crate::verified_literals::visit(&mut written, writes.len(), |written, i| {
+            let (path, text) = writes[i];
             write_file(root, path, text.as_bytes())?;
             written.push(path.clone());
-        }
-        for path in &retire {
+            Ok::<_, String>(written)
+        })?;
+        crate::verified_literals::visit(&mut removed, retire.len(), |removed, i| {
+            let path = &retire[i];
             exact(root, path, old[path].as_bytes())?;
             fs::remove_file(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?;
             removed.push(path.clone());
-        }
+            Ok::<_, String>(removed)
+        })?;
         if let Some(path) = retire_source {
             exact(root, path, &old_bytes)?;
             fs::remove_file(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?;

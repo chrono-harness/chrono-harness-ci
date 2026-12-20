@@ -15,6 +15,16 @@
       "root": "crates/ci",
       "test_project": "ci-tests",
       "actions": {
+        "contracts": {
+          "operation": "ci.rust-contracts",
+          "tool": "chrono-judge-registration",
+          "argv": [
+            "rust-contracts",
+            ".chrono-harness/config.json",
+            "--candidate",
+            "{candidate}"
+          ]
+        },
         "prepare_proof_directory": {
           "operation": "prepare.ci-proof-directory",
           "tool": "bash",
@@ -88,27 +98,8 @@
             "version": "0.2026.12.06.d8ac11a",
             "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
           }
-        }
-      },
-      "language": "rust"
-    },
-    {
-      "id": "ci-tests",
-      "kind": "test",
-      "manifest": "crates/ci-tests/Cargo.toml",
-      "lockfile": "crates/ci-tests/Cargo.lock",
-      "root": "crates/ci-tests",
-      "tests_for": "ci",
-      "actions": {
-        "execute": {
-          "operation": "ci.owner-check",
-          "tool": "bash",
-          "argv": [
-            "./check.sh",
-            "--native"
-          ]
         },
-        "verify_download": {
+        "verify_download_tests": {
           "operation": "verify.ci-downloads-tests",
           "tool": "verus",
           "argv": [
@@ -130,7 +121,7 @@
             "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
           }
         },
-        "verify_literals": {
+        "verify_literals_tests": {
           "operation": "verify.ci-literals-tests",
           "tool": "verus",
           "argv": [
@@ -152,7 +143,7 @@
             "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
           }
         },
-        "verify_inventory": {
+        "verify_inventory_tests": {
           "operation": "verify.ci-inventory-tests",
           "tool": "verus",
           "argv": [
@@ -173,6 +164,25 @@
             "version": "0.2026.12.06.d8ac11a",
             "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
           }
+        }
+      },
+      "language": "rust"
+    },
+    {
+      "id": "ci-tests",
+      "kind": "test",
+      "manifest": "crates/ci-tests/Cargo.toml",
+      "lockfile": "crates/ci-tests/Cargo.lock",
+      "root": "crates/ci-tests",
+      "tests_for": "ci",
+      "actions": {
+        "execute": {
+          "operation": "ci.owner-check",
+          "tool": "bash",
+          "argv": [
+            "./check.sh",
+            "--native"
+          ]
         },
         "verify_deployed_host": {
           "operation": "verify.deployed-host",

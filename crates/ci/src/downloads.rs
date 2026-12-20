@@ -7,6 +7,18 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn fallback(required:bool,present:bool,same:bool,paths:bool,compatibility:bool,layout:bool) -> (ok:bool)
+    ensures ok == (!required || present && !same && paths && compatibility && layout),
+{
+    if !required { true } else { present && !same && paths && compatibility && layout }
+}
+
+pub fn distinct(count:usize,set:usize) -> (valid:bool)
+    ensures valid == (count == set),
+{
+    count == set
+}
+
 pub enum DownloadDomain {
     Files,
     InstallLayout,
@@ -101,6 +113,7 @@ pub struct Entry {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 22e7e78503744ab2a7ad8a7c87543b49ffdc6c7d14186bc4a7d32fb5b036a03b Applies relative_path and valid_download_path to the native cache path spelling.
 fn path(value: &str) -> Result<(), String> {
     relative_path(value.trim_end_matches('/'))?;
     if !policy::valid_download_path(value.as_bytes()) {
@@ -110,11 +123,13 @@ fn path(value: &str) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5026998a30d6ef45354e1f71c5e41e6bb0c57804a6ff5613da45aa9b44b70758 Supplies native string-set cardinality to distinct.
 fn unique(values: &[String]) -> bool {
-    values.iter().collect::<BTreeSet<_>>().len() == values.len()
+    distinct(values.len(), values.iter().collect::<BTreeSet<_>>().len())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a3256af1e229abf5ceecb9aef62e041bfce8991e0873d550009fb3a07fd1aefe Supplies job and registry facts to valid_download_entry, download_domain and fallback.
 pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String> {
     if !policy::valid_download_config(&c.schema, c.entries.len()) {
         return Err("download caches require nonempty chrono-github-downloads/v1".into());
@@ -128,7 +143,7 @@ pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String
     }
     for (id, entry) in &c.entries {
         path(id)?;
-        let fallback = entry.restore_from.as_ref().and_then(|id| c.entries.get(id));
+        let other = entry.restore_from.as_ref().and_then(|id| c.entries.get(id));
         let valid = policy::valid_download_entry(
             entry.paths.len(),
             entry.compatibility_files.len(),
@@ -149,13 +164,14 @@ pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String
                     .save_job
                     .as_ref()
                     .is_none_or(|writer| entry.consumers.contains(writer)),
-            entry.restore_from.is_none()
-                || fallback.is_some_and(|other| {
-                    entry.restore_from.as_ref() != Some(id)
-                        && other.paths == entry.paths
-                        && other.compatibility_files == entry.compatibility_files
-                        && other.release_install_layout == entry.release_install_layout
-                }),
+            fallback(
+                entry.restore_from.is_some(),
+                other.is_some(),
+                entry.restore_from.as_ref() == Some(id),
+                other.is_some_and(|e| e.paths == entry.paths),
+                other.is_some_and(|e| e.compatibility_files == entry.compatibility_files),
+                other.is_some_and(|e| e.release_install_layout == entry.release_install_layout),
+            ),
             !entry.owner.trim().is_empty()
                 && !entry.need.trim().is_empty()
                 && !entry.output_use.trim().is_empty(),
@@ -176,6 +192,7 @@ pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 048d4c6b166e8aedaa79fd95f885f7144cea63fb799371fcf850f00f7fa168ff Reads declared files and projects artifact JSON into valid_download_artifact and single_download_binding.
 pub(crate) fn validate_registry(
     root: &Path,
     c: &Config,
@@ -219,6 +236,7 @@ pub(crate) fn validate_registry(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 6890e38de25e0158f2cf4c8569de03e8fa3964479f1ea331e90e1b1661378d00 Encodes the GitHub hashFiles expression for the supplied paths.
 fn hash(files: &[String]) -> String {
     format!(
         "${{{{ hashFiles({}) }}}}",
@@ -231,6 +249,7 @@ fn hash(files: &[String]) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 137ee2ceaef0722d9672ad957cad6e93bd700fb3e6a3dd6b1d7b58085043f427 Formats the cache key with literal runner expressions.
 fn prefix(c: &Config, id: &str, domain: &str) -> String {
     format!(
         "chrono-download-v1-{}-{id}-${{{{ runner.os }}}}-${{{{ runner.arch }}}}-{}-",
@@ -239,6 +258,7 @@ fn prefix(c: &Config, id: &str, domain: &str) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 240c907f4ec30d5a1a1efd28a16f052f4eca9152322f3a00c752b67e3bf039c8 Emits native YAML restore and save steps after download_projection, download_domain and saves_download.
 pub(crate) fn project(
     parent: &cache::Config,
     job: &str,

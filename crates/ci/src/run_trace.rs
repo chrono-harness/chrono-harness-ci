@@ -5,6 +5,31 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn archive(duplicate:bool, run:bool, id:Option<u64>, current:bool)
+        -> (result:Result<(),bool>)
+    ensures result.is_ok() == (!duplicate && run && id.is_some() && id.unwrap() > 0 && current),
+        (result == Err::<(),bool>(true)) == (duplicate || !run || id.is_none() || id == Some(0)),
+        (result == Err::<(),bool>(false)) == (!duplicate && run && id.is_some() && id.unwrap() > 0 && !current),
+{
+    if duplicate || !run || id.is_none() || id == Some(0) { Err(true) }
+    else if !current { Err(false) } else { Ok(()) }
+}
+
+pub fn bound_report(format_or_digest:bool, request_or_digest:bool, identity:bool, subject:bool, head:bool, base:bool)
+    -> (ok:bool)
+    ensures ok == (format_or_digest && request_or_digest && identity && subject && head && base),
+{
+    format_or_digest && request_or_digest && identity && subject && head && base
+}
+
+pub fn replace_status(resolved:bool, conflict:bool) -> (replace:bool)
+    ensures replace == (resolved || conflict),
+{ resolved || conflict }
+
+pub fn requested(unit_matches:bool, expected:Option<u64>, job:u64) -> (take:bool)
+    ensures take == (unit_matches && (expected.is_none() || expected == Some(job))),
+{ unit_matches && (expected.is_none() || expected == Some(job)) }
+
 pub fn ordered(producer:u64, latest:u64, collection:u64) -> (ok:bool)
     ensures ok == (0 < producer <= latest <= collection),
 {
@@ -41,13 +66,16 @@ mod native {
     type Fault = (&'static str, String);
     type Result<T> = std::result::Result<T, Fault>;
     type ReadGh<'a> = dyn FnMut(&[String]) -> std::result::Result<Vec<u8>, String> + 'a;
+    // verus-boundary a25dc6d5c549673bd7c5c0817ce484fb8fc723b53d698e09a3c35bb3c36d7eb9 Encodes the missing evidence diagnostic.
     fn missing(what: &str) -> Fault {
         ("missing", what.into())
     }
+    // verus-boundary c94fd126d9d604f3eee578dd4a1f129aacb8b8041782b6b601f420665ce15711 Encodes the conflicting evidence diagnostic.
     fn conflict(what: &str) -> Fault {
         ("conflict", what.into())
     }
 
+    // verus-boundary 7292366f9731bf98f880517a80febd1db3ae7050965c132f159090cbec191a0b Loads a retained JSON file and computes its raw digest, preserving missing, transport and decoding faults.
     fn document(root: &Path, name: &str) -> Result<(Value, String)> {
         let path = files::no_symlink_parents(root, name).map_err(|e| conflict(&e))?;
         if !path.is_file() {
@@ -58,21 +86,27 @@ mod native {
         Ok((value, files::sha256(&bytes)))
     }
 
+    // verus-boundary c6abbbd95f9c7f8ba9f541149435d1577cdc9854e7e43eaf8165a4639fbe41b5 Selects the matching JSON row and converts archive conflicts and expiry into trace diagnostics.
     fn artifact<'a>(artifacts: &[&'a Value], name: &str, run: u64) -> Result<&'a Value> {
         let mut matching = artifacts.iter().copied().filter(|r| r["name"] == name);
         let row = matching.next().ok_or_else(|| missing(name))?;
-        if matching.next().is_some()
-            || row["workflow_run"]["id"] != run
-            || row["id"].as_u64().unwrap_or(0) == 0
-        {
-            return Err(conflict(name));
-        }
-        if row["expired"] != false {
-            return Err(missing(name));
-        }
+        super::archive(
+            matching.next().is_some(),
+            row["workflow_run"]["id"] == run,
+            row["id"].as_u64(),
+            row["expired"] == false,
+        )
+        .map_err(|collision| {
+            if collision {
+                conflict(name)
+            } else {
+                missing(name)
+            }
+        })?;
         Ok(row)
     }
 
+    // verus-boundary e46c21a5d43bc42d3e14c52e7e58599234b250cb667ea7e0ba86749729b4206b Formats optional pagination arguments and separates transport failures from malformed JSON.
     fn api(read: &mut ReadGh<'_>, repo: &str, path: &str, paginate: bool) -> Result<Value> {
         let mut args = vec!["api".into(), format!("repos/{repo}/actions/{path}")];
         if paginate {
@@ -84,23 +118,9 @@ mod native {
 
     type Process<'a> = dyn FnMut(&Value) -> std::result::Result<Value, String> + 'a;
 
+    // verus-boundary d9b6708edd9be4285a226a9aedbe418b613a64441eb6a37d0d20a0451cd911ad Reads check.json from a temporary extraction and obtains its actual file identity.
     fn producer_digest(read: &mut ReadGh<'_>, repo: &str, run: u64, name: &str) -> Result<String> {
-        let dir = tempfile::tempdir().map_err(|e| ("transport", e.to_string()))?;
-        read(&[
-            "run".into(),
-            "download".into(),
-            run.to_string(),
-            "--repo".into(),
-            repo.into(),
-            "--name".into(),
-            name.into(),
-            "--dir".into(),
-            dir.path()
-                .to_str()
-                .ok_or_else(|| conflict("non-UTF8 temporary directory"))?
-                .into(),
-        ])
-        .map_err(|e| ("transport", e))?;
+        let dir = download(read, repo, run, name)?;
         let path = files::no_symlink_parents(dir.path(), "check.json").map_err(|e| conflict(&e))?;
         if !path.is_file() {
             return Err(missing("producer check.json"));
@@ -110,6 +130,7 @@ mod native {
             .map_err(|e| ("transport", e))
     }
 
+    // verus-boundary 4d9e202b2fb99d411edf6f08c58ab534147211eb7a5ab06860040f5912ee2ceb Invokes the injected gh reader with a fresh extraction directory bound to repository, run and artifact.
     fn download(
         read: &mut ReadGh<'_>,
         repo: &str,
@@ -135,6 +156,7 @@ mod native {
         Ok(temp)
     }
 
+    // verus-boundary bc06df0a7dab04a7928c65797eef620ca7578853c8b67e61980c63106c602c75 Reads workflow YAML, job timings and standalone report originals for bound_report and operation trace projection.
     fn single(
         request: &Request,
         read: &mut ReadGh<'_>,
@@ -253,13 +275,14 @@ mod native {
         let req = &doc["request"];
         let response = &doc["response"];
         let evidence = &response["evidence"];
-        if doc["schema"] != "chrono-check-report/v1"
-            || req["request_id"].as_str().is_none()
-            || req["request_id"] != response["request_id"]
-            || req["candidate"].as_str().is_none()
-            || req["candidate"] != evidence["candidate"]
-            || req["base"] != evidence["base"]
-        {
+        if !super::bound_report(
+            doc["schema"] == "chrono-check-report/v1",
+            req["request_id"].is_string(),
+            req["request_id"] == response["request_id"],
+            req["candidate"].is_string(),
+            req["candidate"] == evidence["candidate"],
+            req["base"] == evidence["base"],
+        ) {
             return Err(conflict("standalone check identity"));
         }
         out["standalone"] = json!({"artifact":name,"artifact_id":source["id"],"workflow":path,"head_sha":head,"job_id":job["id"],"attempt":attempt,"report":"check.json","report_sha256":digest,"request_id":req["request_id"]});
@@ -313,6 +336,7 @@ mod native {
         Ok(())
     }
 
+    // verus-boundary f32dec66c737d6dda36a365f3e71c53f8e9995af179c24fa158a0b3b1bc48a41 Reads gathered manifests and original archives, applying ordered, requested, bound_report and replace_status to retained observations.
     fn locate(
         request: &Request,
         read: &mut ReadGh<'_>,
@@ -484,9 +508,11 @@ mod native {
                 .as_u64()
                 .filter(|&id| id > 0)
                 .ok_or_else(|| missing("job_id"))?;
-            if request.unit.as_ref().is_some_and(|s| s != unit)
-                || request.job_id.is_some_and(|id| id != job)
-            {
+            if !super::requested(
+                request.unit.as_ref().is_none_or(|s| s == unit),
+                request.job_id,
+                job,
+            ) {
                 continue;
             }
             let producer = identity["attempt"]
@@ -529,13 +555,14 @@ mod native {
                 .and_then(|p| p.strip_prefix(&format!("{prefix}/")))
                 .ok_or_else(|| conflict("report path"))?;
             let (report, hash) = document(root, path)?;
-            if row["sha256"] != hash
-                || identity.get("report_sha256").is_some_and(|v| *v != hash)
-                || report["candidate"] != check["candidate"]
-                || report["base"] != check["base"]
-                || report["execution_scope"]["kind"] != "unit"
-                || report["execution_scope"]["unit"] != unit
-            {
+            if !super::bound_report(
+                row["sha256"] == hash,
+                identity.get("report_sha256").is_none_or(|v| *v == hash),
+                report["execution_scope"]["kind"] == "unit",
+                report["execution_scope"]["unit"] == unit,
+                report["candidate"] == check["candidate"],
+                report["base"] == check["base"],
+            ) {
                 return Err(conflict(&format!("{unit} report identity or digest")));
             }
             let mut operations = vec![];
@@ -607,7 +634,7 @@ mod native {
                     .as_array_mut()
                     .unwrap()
                     .push(diagnostic);
-                if output["status"] == "resolved" || status == "conflict" {
+                if super::replace_status(output["status"] == "resolved", status == "conflict") {
                     output["status"] = json!(status);
                 }
             }
@@ -632,6 +659,7 @@ mod native {
         Ok(())
     }
 
+    // verus-boundary 59f012bd189142c5c3f8279d54a95c471bd93a5436d928d3db58f0ef0243469c Decodes trace request identifiers and serializes evidence and diagnostics from locate.
     pub fn query(
         input: &str,
         mut read: impl FnMut(&[String]) -> std::result::Result<Vec<u8>, String>,
@@ -662,6 +690,7 @@ mod native {
         Ok(out)
     }
 
+    // verus-boundary facc9cc7d5b055be7c7f46051946b735e3c4857aeb1ca443255913c04a35d53a Requests process evidence from the installed runner and propagates capture or exit failures.
     fn process_trace(process: &Value) -> std::result::Result<Value, String> {
         let root = Path::new(".");
         let runner = observed::installed(root)?;
@@ -703,6 +732,7 @@ mod native {
             .ok_or_else(|| "runner rejected process-trace".to_owned())
     }
 
+    // verus-boundary ae72dc7085f5a9b4013c6b7cad8f57748b1fcdf75ac0999d8032f4dff06d4cd1 Bounds stdin and runs the injected trace query with observed gh and runner processes.
     pub(crate) fn dispatch() -> std::result::Result<String, String> {
         let mut input = String::new();
         std::io::stdin()

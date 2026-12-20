@@ -4,7 +4,20 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::{hex_content, hex_digit};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_literals::hex_content;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
+pub fn is_digest(s:&str) -> (ok:bool)
+    ensures ok == (s.spec_bytes().len() == 64 && forall|i:int| 0 <= i < 64 ==> hex_digit(#[trigger] s.spec_bytes()[i])),
+{
+    let b = s.as_bytes();
+    b.len() == 64 && hex_content(b).is_some()
+}
+
 /// RFC 8785's interoperable integer range ends at 2^53 - 1.
 /// Larger JSON integers use the runner's binary64 number representation.
 pub fn needs_binary64(magnitude: u64) -> (convert: bool)
@@ -16,6 +29,7 @@ pub fn needs_binary64(magnitude: u64) -> (convert: bool)
 #[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8fe5d51b1b2680f0dba4ad3bf29f03c45b669990ed6ef2bc37fa5beb62a83ae5 Uses duplicate-rejecting YAML values for serde_json and renders key diagnostics from parser errors.
 pub fn json(bytes: &[u8]) -> Result<Value, String> {
     let value: serde_yaml_ng::Value =
         serde_json::from_slice(bytes).map_err(|error: serde_json::Error| {
@@ -34,20 +48,17 @@ pub fn json(bytes: &[u8]) -> Result<Value, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 07e84e8af8a192d4d1a18cf88b8da235243cdbd3c171297d4a66008963552655 Maps the validated serde value into a native DeserializeOwned target.
 pub fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     serde_json::from_value(json(bytes)?).map_err(|e| e.to_string())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 14f04dfb1251e849451f3f32a63f34783c98581ebbf6038be24e82f89cabca0c Hashes canonical bytes from the JCS serializer.
 pub fn digest<T: serde::Serialize>(value: &T) -> Result<String, String> {
     Ok(crate::files::sha256(
         &serde_jcs::to_vec(value).map_err(|e| e.to_string())?,
     ))
-}
-
-#[cfg(not(verus_keep_ghost))]
-pub(crate) fn is_digest(s: &str) -> bool {
-    s.len() == 64 && crate::verified_literals::hex_content(s.as_bytes()).is_some()
 }
 
 /// Present the same IEEE 754 numbers to JCS as the registered runner, including
@@ -57,6 +68,7 @@ struct WireValue<'a>(&'a Value);
 
 #[cfg(not(verus_keep_ghost))]
 impl serde::Serialize for WireValue<'_> {
+    // verus-boundary 91bd3886a50ce6848e2d8661417e65e681bea4c76be1d5c146121a801cb4dba4 Implements serde visitor calls for JSON types with needs_binary64 governing number conversion.
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
             Value::Number(n) => {
@@ -79,6 +91,7 @@ impl serde::Serialize for WireValue<'_> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4c41268cd191482b14c9328e494ad5c6f0e3f427c5187b172d00e3d8f74e3c80 Wraps serde JSON numbers for the runner's canonical JCS wire representation.
 pub fn value_digest(value: &Value) -> Result<String, String> {
     digest(&WireValue(value))
 }

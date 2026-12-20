@@ -5,6 +5,16 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn available_balance(bits:u64, cap:u64) -> (available:Option<bool>)
+    requires cap < 0x7ff0_0000_0000_0000u64,
+    ensures available.is_none() == (bits > cap && bits != 0x8000_0000_0000_0000u64),
+        (available == Some(true)) == (0 < bits <= cap),
+        (available == Some(false)) == (bits == 0 || bits == 0x8000_0000_0000_0000u64),
+{
+    if !admitted_seconds(bits, cap) { None }
+    else { Some(bits != 0 && bits != 0x8000_0000_0000_0000u64) }
+}
+
 /// Nonnegative finite binary64 encodings are ordered by magnitude. Both zeroes
 /// denote an exhausted allowance. The caller encodes an unsigned integral cap.
 pub fn admitted_seconds(bits: u64, cap: u64) -> (accepted: bool)
@@ -61,6 +71,7 @@ pub fn budget_exit_code(raw: i32, shell_status: bool) -> (code: u8)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 96d9a4cfb649c746a7dc7248d36162860dc9d48458cbd4cb834445e36b993789 Acquires and explicitly releases a native file lock across the supplied IO transaction.
 fn with_locked_allowance<T>(
     mut file: std::fs::File,
     operation: impl FnOnce(&mut std::fs::File) -> Result<T, String>,
@@ -75,6 +86,7 @@ fn with_locked_allowance<T>(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 317a7ddb94fea08b39d3c72afb72789b9a69363b83d588e0ef05d3daa416e3db Reads UTF-8 text through the locked file descriptor.
 fn read_balance(path: &std::path::Path) -> Result<String, String> {
     use std::io::Read;
 
@@ -88,6 +100,7 @@ fn read_balance(path: &std::path::Path) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d402f5d21a0bd10a3f19e1a77a1a776684b1559a46610a5235af0c73e114587c Parses decimal balances and limits, applying admitted_seconds and admitted_charge before file publication or display.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     use std::io::Write;
     use std::path::Path;
@@ -158,6 +171,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
 /// Run an inherited-stdio command on a shared allowance. GNU timeout owns the
 /// child process group and its termination grace period on the host.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 704ef21c556557432fca2d3ec67ee2a72e2a14fdbb02e588a1e62f1150bd369d Holds the file lock over timer and child IO, applying available_balance, settle_balance and settled_status to OS measurements.
 pub fn run_budget(args: &[std::ffi::OsString]) -> Result<u8, String> {
     use std::io::{Read, Seek, Write};
     use std::os::unix::process::ExitStatusExt;
@@ -206,12 +220,9 @@ pub fn run_budget(args: &[std::ffi::OsString]) -> Result<u8, String> {
             .trim()
             .parse()
             .map_err(|_| "invalid remaining seconds")?;
-        if !admitted_seconds(remaining.to_bits(), f64::from(max_seconds).to_bits()) {
-            return Err(format!(
-                "remaining seconds must be finite and in [0, {max_seconds}]"
-            ));
-        }
-        if remaining == 0.0 {
+        let available = available_balance(remaining.to_bits(), f64::from(max_seconds).to_bits())
+            .ok_or_else(|| format!("remaining seconds must be finite and in [0, {max_seconds}]"))?;
+        if !available {
             eprintln!("CI_COMPUTE_BUDGET_EXHAUSTED");
             return Ok(124);
         }

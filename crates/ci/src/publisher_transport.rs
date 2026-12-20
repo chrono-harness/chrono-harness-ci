@@ -19,6 +19,68 @@ use vstd::prelude::*;
 use wait_timeout::ChildExt;
 
 verus! {
+pub fn decimal(bytes:&[u8],positive:bool) -> (ok:bool)
+    ensures ok == (bytes.len() > 0 && (!positive || bytes[0] != 48)
+        && forall|i:int| 0 <= i < bytes.len() ==> 48 <= #[trigger] bytes@[i] <= 57),
+{
+    if bytes.len() == 0 || positive && bytes[0] == 48 { return false; }
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(),forall|j:int| 0 <= j < i ==> 48 <= #[trigger] bytes@[j] <= 57,
+        decreases bytes.len()-i,
+    {
+        if bytes[i] < 48 || bytes[i] > 57 { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub enum Recovery { Limited, Temporary, Stop }
+pub fn recovery(status:Option<u16>,exhausted:bool,after:bool,rate_message:bool,network:bool)
+    -> (choice:Recovery)
+    ensures
+        choice is Limited <==> status == Some(429u16) || status == Some(403u16) && (exhausted || after || rate_message),
+        choice is Temporary <==> match status {
+            Some(s) => s == 404 || s == 408 || s == 500 || s == 502 || s == 503 || s == 504,
+            None => network,
+        },
+{
+    match status {
+        Some(429) => Recovery::Limited,
+        Some(403) if exhausted || after || rate_message => Recovery::Limited,
+        Some(404 | 408 | 500 | 502 | 503 | 504) => Recovery::Temporary,
+        None if network => Recovery::Temporary,
+        _ => Recovery::Stop,
+    }
+}
+
+pub enum Reply { Cached, Invalid(u16), Body, Failure }
+pub fn classify(status:Option<u16>,success:bool) -> (reply:Reply)
+    ensures reply is Cached <==> status == Some(304u16),
+        reply is Body <==> success && (status is None || 200 <= status.unwrap() < 300),
+        reply is Failure <==> !success && status != Some(304u16),
+        reply is Invalid ==> status == Some(reply->Invalid_0),
+{
+    match status {
+        Some(304) => Reply::Cached,
+        _ if !success => Reply::Failure,
+        Some(code) if code < 200 || code >= 300 => Reply::Invalid(code),
+        _ => Reply::Body,
+    }
+}
+
+pub fn retry_slot(attempt:u32,request:Option<(u64,bool)>) -> (slot:Option<(u64,bool)>)
+    ensures slot == if attempt < 3 { request } else { None },
+{
+    if attempt >= 3 { None } else { request }
+}
+
+pub fn backoff(attempt:u32) -> (delay:Option<u64>)
+    ensures delay == match attempt { 1 => Some(1u64), 2 => Some(2u64), 3 => Some(4u64), 4 => Some(8u64), _ => None },
+{
+    match attempt { 1 => Some(1), 2 => Some(2), 3 => Some(4), 4 => Some(8), _ => None }
+}
+
 
 pub(crate) fn retry_delay_fits(delay_ns: u128, remaining_ns: u128) -> (fits: bool)
     ensures fits == (delay_ns < remaining_ns),
@@ -36,6 +98,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const DEADLINE: Duration = Duration::from_secs(65 * 60);
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 02c2fb5c8a1dd9b7acf421ca4315dc8fecb176824eb7a38da9fcaa7d2066a0e8 Binds the current-run GET to the system clock, sleep and native command.
 pub(super) fn read_current_run(endpoint: &str) -> Result<Vec<u8>, String> {
     let mut command = Command::new("gh");
     command
@@ -60,6 +123,7 @@ pub(super) fn read_current_run(endpoint: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 16ad77df35b695c11db8e5e03e1dcff2a0008b27691e519a050dd393b062967e Starts the OS process group and drains temporary output files after wait or termination.
 pub(super) fn request(command: &mut Command, until: Instant) -> io::Result<Output> {
     // File-backed streams can be captured without waiting for pipe EOF after killing gh.
     let mut stdout = tempfile::tempfile()?;
@@ -100,6 +164,7 @@ pub(super) fn request(command: &mut Command, until: Instant) -> io::Result<Outpu
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1c50cb79e973afd88dd454d549681c8bdc84e2ffbc01fae91dd4985f96a0fa61 Samples time, invokes the GET and delays according to classify, retry_slot and retry_delay_fits.
 pub(super) fn read_with_recovery(
     endpoint: &str,
     deadline: Instant,
@@ -113,7 +178,7 @@ pub(super) fn read_with_recovery(
             return Err("GitHub parent check deadline expired".into());
         }
         let until = (started + REQUEST_TIMEOUT).min(deadline);
-        let backoff = 1 << attempt;
+        let backoff = backoff(attempt + 1).ok_or("invalid GET attempt")?;
         let (diagnostic, retry) = match request(until) {
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                 ("gh request timed out".into(), Some((backoff, false)))
@@ -121,19 +186,22 @@ pub(super) fn read_with_recovery(
             Err(error) => return Err(error.to_string()),
             Ok(output) => {
                 let (status, headers, received_body) = split_response(&output.stdout)?;
-                if status == Some(304) {
-                    return Err("unexpected HTTP 304 without a cached observation".into());
-                }
-                if output.status.success() {
-                    if let Some(status) = status.filter(|status| !(200..300).contains(status)) {
+                match classify(status, output.status.success()) {
+                    Reply::Cached => {
+                        return Err("unexpected HTTP 304 without a cached observation".into());
+                    }
+                    Reply::Invalid(status) => {
                         return Err(format!(
                             "unexpected HTTP {status} from successful gh command"
                         ));
                     }
-                    if now() >= deadline {
-                        return Err("GitHub parent check deadline expired".into());
+                    Reply::Body => {
+                        if now() >= deadline {
+                            return Err("GitHub parent check deadline expired".into());
+                        }
+                        return Ok(received_body.to_vec());
                     }
-                    return Ok(received_body.to_vec());
+                    Reply::Failure => {}
                 }
                 static HTTP_STATUS: LazyLock<Regex> =
                     LazyLock::new(|| Regex::new(r"\bHTTP ([0-9]{3})\b").unwrap());
@@ -164,7 +232,7 @@ pub(super) fn read_with_recovery(
                 )
             }
         };
-        let Some((seconds, limited)) = retry.filter(|_| attempt + 1 < ATTEMPTS) else {
+        let Some((seconds, limited)) = retry_slot(attempt, retry) else {
             return Err(diagnostic);
         };
         let delay = Duration::from_secs(seconds);
@@ -188,6 +256,7 @@ pub(super) fn read_with_recovery(
 type Headers = BTreeMap<String, String>;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ca881615c6f5a9fec043a39cf4d8664c579d0eb2948a17386ab9c02f7301ed6e Decodes HTTP response lines and header bytes with decimal status validation.
 pub(super) fn split_response(stdout: &[u8]) -> Result<(Option<u16>, Headers, &[u8]), String> {
     if !stdout.starts_with(b"HTTP/") {
         // gh can fail before receiving an HTTP response.
@@ -199,7 +268,7 @@ pub(super) fn split_response(stdout: &[u8]) -> Result<(Option<u16>, Headers, &[u
     let status = first_text
         .split_ascii_whitespace()
         .nth(1)
-        .filter(|code| code.len() == 3 && code.bytes().all(|byte| byte.is_ascii_digit()))
+        .filter(|code| code.len() == 3 && decimal(code.as_bytes(), false))
         .and_then(|code| code.parse().ok())
         .ok_or("invalid GitHub HTTP status line")?;
     let mut body_start = first.len();
@@ -217,6 +286,7 @@ pub(super) fn split_response(stdout: &[u8]) -> Result<(Option<u16>, Headers, &[u
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c6043e7454a7fd99c6314d5fb719b0aaaec4815451f45a1cb0023642f117635a Reads HTTP date and reset headers and binds native time observations to recovery.
 pub(super) fn retry_delay(
     status: Option<u16>,
     headers: &Headers,
@@ -229,45 +299,50 @@ pub(super) fn retry_delay(
         .get("x-ratelimit-remaining")
         .is_some_and(|value| value == "0");
     let after = headers.get("retry-after");
-    let limited = status == Some(429)
-        || (status == Some(403)
-            && (exhausted || after.is_some() || message.contains("rate limit")));
-    if limited {
-        let mut delay = 60 * backoff;
-        if let Some(after) = after {
-            if let Some(seconds) = decimal_seconds(after) {
-                delay = seconds.max(1);
-            } else if let Ok(date) = httpdate::parse_http_date(after) {
-                let delta = date.duration_since(now).unwrap_or_default();
-                delay = (delta.as_secs() + u64::from(delta.subsec_nanos() > 0)).max(1);
+    let network = status.is_none()
+        && [
+            "timed out",
+            "i/o timeout",
+            "connection reset",
+            "unexpected eof",
+            "tls handshake",
+        ]
+        .into_iter()
+        .any(|reason| message.contains(reason));
+    match recovery(
+        status,
+        exhausted,
+        after.is_some(),
+        message.contains("rate limit"),
+        network,
+    ) {
+        Recovery::Temporary => Some((backoff, false)),
+        Recovery::Stop => None,
+        Recovery::Limited => {
+            let mut delay = 60 * backoff;
+            if let Some(after) = after {
+                if let Some(seconds) = decimal_seconds(after) {
+                    delay = seconds.max(1);
+                } else if let Ok(date) = httpdate::parse_http_date(after) {
+                    let delta = date.duration_since(now).unwrap_or_default();
+                    delay = (delta.as_secs() + u64::from(delta.subsec_nanos() > 0)).max(1);
+                }
             }
+            if let Some(reset) = headers
+                .get("x-ratelimit-reset")
+                .filter(|_| exhausted)
+                .and_then(|value| decimal_seconds(value))
+            {
+                let epoch_seconds = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                delay = delay.max(reset.saturating_add(1).saturating_sub(epoch_seconds));
+            }
+            Some((delay, true))
         }
-        if let Some(reset) = headers
-            .get("x-ratelimit-reset")
-            .filter(|_| exhausted)
-            .and_then(|value| decimal_seconds(value))
-        {
-            let epoch_seconds = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-            delay = delay.max(reset.saturating_add(1).saturating_sub(epoch_seconds));
-        }
-        return Some((delay, true));
     }
-    let temporary = matches!(status, Some(404 | 408 | 500 | 502 | 503 | 504))
-        || (status.is_none()
-            && [
-                "timed out",
-                "i/o timeout",
-                "connection reset",
-                "unexpected eof",
-                "tls handshake",
-            ]
-            .into_iter()
-            .any(|reason| message.contains(reason)));
-    temporary.then_some((backoff, false))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 50eb4d306b31e2b44737a770bc5cb03ab75e05e7130e5ec207ce97bce09553e8 Parses decimal header text into a native u64 after decimal acceptance.
 fn decimal_seconds(value: &str) -> Option<u64> {
-    (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
-        .then(|| value.parse().unwrap_or(u64::MAX))
+    decimal(value.as_bytes(), false).then(|| value.parse().unwrap_or(u64::MAX))
 }

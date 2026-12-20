@@ -118,6 +118,106 @@ pub use crate::event_git::pull_request_base;
 pub use event_inputs::pull_request_base;
 verus! {
 
+/// Visit each input in declaration order and propagate the first failed observation.
+#[verifier::prophetic]
+pub open spec fn visited<S,E,F:Fn(S,usize) -> Result<S,E>>(f:F,start:S,states:Seq<S>) -> bool {
+    states.len() > 0 && states[0] == start &&
+        forall|i:usize| i+1 < states.len() ==> #[trigger] f.ensures((states[i as int],i),Ok(states[i+1]))
+}
+
+pub fn visit<S,E,F:Fn(S,usize) -> Result<S,E>>(start:S,count:usize,f:F) -> (out:Result<S,E>)
+    requires forall|s:S,i:usize| i < count ==> #[trigger] f.requires((s,i)),
+    ensures exists|states:Seq<S>| #[trigger] visited(f,start,states) && match out {
+        Ok(last) => states.len() == count+1 && last == states.last(),
+        Err(e) => states.len() <= count && f.ensures((states.last(),(states.len()-1) as usize),Err(e)),
+    },
+{
+    let mut i = 0;
+    let mut state = start;
+    let ghost mut states = seq![start];
+    while i < count
+        invariant i <= count, states.len() == i+1, states.last() == state, visited(f,start,states),
+            forall|s:S,j:usize| j < count ==> #[trigger] f.requires((s,j)),
+        decreases count-i,
+    {
+        let step = f(state,i);
+        assert(f.ensures((state,i),step));
+        match step {
+            Err(e) => { assert(visited(f,start,states)); return Err(e); }
+            Ok(next) => {
+                proof {
+                    let after = states.push(next);
+                    assert forall|j:usize| j+1 < after.len() implies #[trigger]
+                        f.ensures((after[j as int],j),Ok(after[j+1])) by {
+                        if j < i { assert(f.ensures((states[j as int],j),Ok(states[j+1]))); }
+                    }
+                    states = after;
+                }
+                state = next;
+            }
+        }
+        i += 1;
+    }
+    assert(visited(f,start,states));
+    Ok(state)
+}
+
+pub fn require_all<'a>(facts:&[bool],error:&'a str) -> (out:Result<(),&'a str>)
+    ensures out.is_ok() == (forall|i:int| 0 <= i < facts.len() ==> #[trigger] facts[i]),
+        out.is_err() ==> out == Err::<(),&str>(error),
+{
+    let mut i = 0;
+    while i < facts.len()
+        invariant i <= facts.len(), forall|j:int| 0 <= j < i ==> #[trigger] facts[j],
+        decreases facts.len()-i,
+    {
+        if !facts[i] { assert(!facts[i as int]); return Err(error); }
+        i += 1;
+    }
+    Ok(())
+}
+
+pub fn branch<T,F:FnOnce()->T,G:FnOnce()->T>(condition:bool,yes:F,no:G) -> (out:T)
+    requires condition ==> yes.requires(()), !condition ==> no.requires(()),
+    ensures if condition { yes.ensures((),out) } else { no.ensures((),out) },
+{
+    if condition { yes() } else { no() }
+}
+
+pub fn optional<T,O,E,F:FnOnce(T)->Result<O,E>>(input:Option<T>,f:F) -> (out:Result<Option<O>,E>)
+    requires forall|t:T| input == Some(t) ==> #[trigger] f.requires((t,)),
+    ensures match input {
+        None => out == Ok::<Option<O>,E>(None),
+        Some(t) => exists|r:Result<O,E>| #[trigger] f.ensures((t,),r)
+            && out == match r { Ok(o) => Ok(Some(o)), Err(e) => Err(e) },
+    },
+{
+    let Some(t) = input else { return Ok(None); };
+    let result = f(t);
+    assert(f.ensures((t,),result));
+    match result { Ok(o) => Ok(Some(o)), Err(e) => Err(e) }
+}
+
+pub open spec fn identifier_byte(b:u8, slash:bool) -> bool {
+    48 <= b <= 57 || 65 <= b <= 90 || 97 <= b <= 122 || b == 45 || b == 46 || b == 95 || (slash && b == 47)
+}
+
+pub fn identifier(bytes:&[u8], slash:bool) -> (ok:bool)
+    ensures ok == (bytes.len() > 0 && forall|i:int| 0 <= i < bytes.len() ==> identifier_byte(#[trigger] bytes@[i],slash)),
+{
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(), forall|j:int| 0 <= j < i ==> identifier_byte(#[trigger] bytes@[j],slash),
+        decreases bytes.len()-i,
+    {
+        let b = bytes[i];
+        if !(48 <= b && b <= 57 || 65 <= b && b <= 90 || 97 <= b && b <= 122
+            || b == 45 || b == 46 || b == 95 || (slash && b == 47)) { return false; }
+        i += 1;
+    }
+    i > 0
+}
+
 pub enum NativeJobState { Succeeded, ReadDetail { id: u64 }, Rejected }
 
 pub open spec fn hex_digit(b: u8) -> bool {

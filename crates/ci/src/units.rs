@@ -4,7 +4,123 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::{identifier, identifier_byte};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_literals::identifier;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
+pub fn template_update(same:bool,repository:bool,branch:bool,illegal:bool,range:bool,reflog:bool)
+    -> (decision:Result<bool,&'static str>)
+    ensures (decision is Ok) == (same || repository && branch && !illegal && !range && !reflog),
+        decision is Ok ==> decision.unwrap() == !same,
+        decision is Err ==> decision->Err_0@ == "template answers require a bound repository and valid default branch"@,
+{
+    if same { return Ok(false); }
+    if repository && branch && !(illegal || range || reflog) { Ok(true) }
+    else { Err("template answers require a bound repository and valid default branch") }
+}
+
+pub fn transport_environment(inherited:usize,inherited_set:usize,credentials:usize,credential_set:usize,
+    bad_name:bool,bad_value:bool,missing:bool,overridden:bool,unmarked:bool) -> (valid:bool)
+    ensures valid == (inherited == inherited_set && credentials == credential_set &&
+        !bad_name && !bad_value && !missing && !overridden && !unmarked),
+{
+    inherited == inherited_set && credentials == credential_set &&
+        !(bad_name || bad_value || missing || overridden || unmarked)
+}
+
+pub fn standalone_profile(full:bool,host_path:bool,same:bool) -> (ok:bool)
+    ensures ok == (full && host_path && !same),
+{
+    full && host_path && !same
+}
+
+pub fn publication(event:&str,existing:bool,kept:bool,normal:bool,id:Option<u64>,
+    repo:bool,owner:bool,sender:bool,reference:bool,default:bool) -> (ok:bool)
+    ensures ok == (event@ == "push"@ && existing && kept && normal && id is Some && id.unwrap() > 0 &&
+        repo && owner && sender && reference && default),
+{
+    if let Some(n) = id { event == "push" && existing && kept && normal && n > 0 &&
+        repo && owner && sender && reference && default } else { false }
+}
+
+pub fn promotion_target<'a>(event:&str,same:bool,existing:bool,kept:bool,base_repo:bool,
+    head_repo:bool,pushed:Option<&'a str>,base:Option<&'a str>) -> (target:Option<&'a str>)
+    ensures target == if !same { None }
+        else if event@ == "push"@ && existing && kept { pushed }
+        else if event@ == "pull_request"@ && base_repo && head_repo { base }
+        else { None },
+{
+    if !same { return None; }
+    if event == "push" && existing && kept { return pushed; }
+    if event == "pull_request" && base_repo && head_repo { return base; }
+    None
+}
+
+pub fn promotion_source(event:&str,matched:bool) -> (ok:bool)
+    ensures ok == (event@ == "push"@ || matched),
+{
+    event == "push" || matched
+}
+
+pub fn detector_output(template:bool,initial:bool,promotions:bool) -> (key:Option<&'static str>)
+    ensures (key is Some) == (template || initial || promotions),
+        key is Some ==> key.unwrap()@ == if template || initial { "standalone"@ } else { "promotion"@ },
+{
+    if template || initial { Some("standalone") } else if promotions { Some("promotion") } else { None }
+}
+
+pub fn baseline_artifact(unit:bool,commit:bool,branch:bool,run:u64,attempt:u64,artifact:u64,
+    digest:bool,pinned:bool) -> (ok:bool)
+    ensures ok == (unit && commit && branch && run > 0 && attempt > 0 && artifact > 0 && digest && pinned),
+{
+    unit && commit && branch && run != 0 && attempt != 0 && artifact != 0 && digest && pinned
+}
+
+pub fn retry_policy(attempts:u32,delay:u64,timeout:u64,unique:usize,statuses:&[u16]) -> (ok:bool)
+    ensures ok == (1 <= attempts <= 10 && 1 <= delay <= 60 && delay < timeout && 0 < unique == statuses.len()
+        && forall|i:int| 0 <= i < statuses.len() ==> 400 <= #[trigger] statuses@[i] <= 599),
+{
+    if attempts == 0 || attempts > 10 || delay == 0 || delay > 60 || delay >= timeout ||
+        unique == 0 || unique != statuses.len() { return false; }
+    let mut i = 0;
+    while i < statuses.len()
+        invariant i <= statuses.len(), forall|j:int| 0 <= j < i ==> 400 <= #[trigger] statuses@[j] <= 599,
+        decreases statuses.len()-i,
+    {
+        if statuses[i] < 400 || statuses[i] > 599 { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn separate_upload(inside:bool,overlaps:bool) -> (ok:bool)
+    ensures ok == (inside && !overlaps),
+{
+    inside && !overlaps
+}
+
+pub fn overlaps(a_parent:bool,b_parent:bool) -> (hit:bool)
+    ensures hit == (a_parent || b_parent),
+{
+    a_parent || b_parent
+}
+
+pub fn workflow_path<'a>(reusable:Option<&'a str>,direct:&'a str) -> (selected:&'a str)
+    ensures selected == match reusable { Some(path) => path,None => direct },
+{
+    match reusable { Some(path) => path,None => direct }
+}
+
+pub fn valid_id(s:&str) -> (ok:bool)
+    ensures ok == (s.spec_bytes().len() > 0 && forall|i:int| 0 <= i < s.spec_bytes().len()
+        ==> identifier_byte(#[trigger] s.spec_bytes()[i],false)),
+{
+    identifier(s.as_bytes(),false)
+}
+
 pub fn lock_selected(path: Option<&str>, checkout: &str, upload: &str) -> (result: Result<bool, &'static str>)
     ensures
         result == Ok::<bool, &str>(false) <==> path.is_none(),
@@ -40,6 +156,7 @@ pub enum Scope {
 
 #[cfg(not(verus_keep_ghost))]
 impl Scope {
+    // verus-boundary f8158e437a0757d502c9ac1fb66e7f216238609d3bb1e2d395b05bc5320a3d9c Formats the runner arguments for the declared unit or collector.
     pub(crate) fn short_argv(&self) -> Vec<String> {
         match self {
             Self::Unit { unit } => vec!["--unit".into(), unit.clone()],
@@ -57,31 +174,27 @@ pub(super) struct Unit {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn valid_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
-}
-#[cfg(not(verus_keep_ghost))]
+// verus-boundary d6b21cc36b4a37643d0e22e3b0dbf6dd7c9506be86b740db9348814e08b45baa Renders the invalid unit spelling on valid_id failure.
 pub(crate) fn id(s: &str) -> Result<(), String> {
     valid_id(s)
         .then_some(())
         .ok_or_else(|| format!("invalid CI unit ID: {s:?}"))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 36fafca083e2c815bfdab17a7ff3403a3b72eabc714ee788d946b157eebcdf46 Applies the lexical and host state prefix checks to the artifact path.
 pub(crate) fn artifact_path(path: &str) -> Result<(), String> {
     relative_path(path)?;
-    if !path.starts_with(".chrono-harness/state/") {
-        return Err(
-            "unit reports and collection manifests must reside in .chrono-harness/state/".into(),
-        );
-    }
+    crate::verified_literals::require_all(
+        &[path.starts_with(".chrono-harness/state/")],
+        "unit reports and collection manifests must reside in .chrono-harness/state/",
+    )?;
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary bfa4b35a96e794686f0f6abdd0b5ce9eed60a83df44ec4489affa2e5aa2f65cb Supplies platform path-component prefix observations to overlaps.
 pub(crate) fn path_overlap(a: &str, b: &str) -> bool {
     let (a, b) = (Path::new(a), Path::new(b));
-    a.starts_with(b) || b.starts_with(a)
+    overlaps(a.starts_with(b), b.starts_with(a))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -100,6 +213,7 @@ pub enum BranchSource {
 /// Locate the configured runner, including a file linked to the host's package manager.
 /// Parent directories are part of the host checkout and must be real directories.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary bc9cafc2e3fd429c93e8405337a7d317e509b19494f9659968cea7309fa216f2 Resolves a host-relative executable after checking parent directory metadata.
 pub(crate) fn installed_runner_path(root: &Path, runner: &str) -> Result<PathBuf, String> {
     crate::files::relative_path(runner)?;
     let path = Path::new(runner);
@@ -113,6 +227,7 @@ pub(crate) fn installed_runner_path(root: &Path, runner: &str) -> Result<PathBuf
     Ok(root.join(path))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f1bd366dd63f18957d2b13c3f0c4fc667f25bc112939eb279b9afe528f0d47a7 Obtains the SHA-256 of the resolved runner from file_identity.
 pub fn installed_runner_sha256(root: &Path, runner: &str) -> Result<String, String> {
     Ok(file_identity(&installed_runner_path(root, runner)?)?.0)
 }
@@ -206,6 +321,7 @@ pub struct InitialPublication {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 207677bcacb77f56d67579b75fc0abe74fd44c36d630a32173fd7df8e9e64673 Deserializes an explicit full context configuration.
 fn full_contexts_present<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<FullContexts>, D::Error> {
@@ -263,6 +379,7 @@ pub struct TemplateBranchBinding {
 
 #[cfg(not(verus_keep_ghost))]
 impl TemplateBranchBinding {
+    // verus-boundary 8a235944740ba0bc17977e1c190846302882709a90aedc3e5e7de74ec79b07aa Decodes YAML answers for template_update and escapes literal GitHub branch filters.
     fn project(&self, config: &mut super::Config, bytes: &[u8]) -> Result<(), String> {
         #[derive(Deserialize)]
         struct Answers {
@@ -271,24 +388,20 @@ impl TemplateBranchBinding {
         }
         let answers: Answers = serde_yaml_ng::from_slice(bytes)
             .map_err(|error| format!("{}: {error}", self.answers))?;
-        if answers
-            .repository
-            .eq_ignore_ascii_case(&self.template_repository)
-        {
-            return Ok(());
-        }
-        if answers.repository.is_empty()
-            || answers.dev_branch.is_empty()
-            || answers
+        if !template_update(
+            answers
+                .repository
+                .eq_ignore_ascii_case(&self.template_repository),
+            !answers.repository.is_empty(),
+            !answers.dev_branch.is_empty(),
+            answers
                 .dev_branch
                 .chars()
-                .any(|ch| ch.is_control() || " ~^:?*[\\".contains(ch))
-            || answers.dev_branch.contains("..")
-            || answers.dev_branch.contains("@{")
-        {
-            return Err(
-                "template answers require a bound repository and valid default branch".into(),
-            );
+                .any(|ch| ch.is_control() || " ~^:?*[\\".contains(ch)),
+            answers.dev_branch.contains(".."),
+            answers.dev_branch.contains("@{"),
+        )? {
+            return Ok(());
         }
         // Git ref names can contain literal Actions filter operators such as '+' and '!'.
         let literal = answers
@@ -346,6 +459,7 @@ pub struct DownloadRetry {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 29762f21870d6ad839ad77c7755ee1f1720fc77106b91836f0032a39ce8195c4 Decodes the explicit download retry configuration.
 fn download_retry_present<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<DownloadRetry>, D::Error> {
@@ -383,12 +497,14 @@ pub struct ReusableCaller {
 
 #[cfg(not(verus_keep_ghost))]
 impl Config {
+    // verus-boundary 6635e46678ef304274d9d31dcf444b731d66db0e4c1866173b90364a7cc3eb40 Reads promotion registration presence from the optional native worktree origin.
     pub(crate) fn has_promotions(&self) -> bool {
         self.full_contexts
             .as_ref()
             .and_then(|ctx| ctx.worktree_origin.as_ref())
             .is_some_and(|origin| !origin.promotions.is_empty())
     }
+    // verus-boundary ba1780d770030d0605dca22dfbdde210a7cea0b9ce16775d3172fe98080693ed Borrows the optional publication setting from the decoded worktree origin.
     pub(crate) fn initial_publication(&self) -> Option<&InitialPublication> {
         self.full_contexts
             .as_ref()?
@@ -398,6 +514,7 @@ impl Config {
             .as_ref()
     }
 
+    // verus-boundary b1563302ccd36970b042184b8425759608cb00ea36fa66b9fb94bd703e2846a1 Projects push JSON and the bound GitHub IDs into publication.
     pub fn initial_publication_event(
         &self,
         event: &str,
@@ -407,29 +524,33 @@ impl Config {
         let policy = self.initial_publication()?;
         let reference = &self.collection.branch_creation_base_ref;
         let repo = &payload["repository"];
-        (event == "push"
-            && payload["created"] == false
-            && payload["deleted"] == false
-            && payload["forced"] == false
-            && repo["id"].as_u64().is_some_and(|id| id > 0)
-            && repo["full_name"] == repository
-            && repo["owner"]["id"] == policy.owner_id
-            && payload["sender"]["id"] == policy.actor_id
-            && payload["ref"] == *reference
-            && reference
+        publication(
+            event,
+            payload["created"] == false,
+            payload["deleted"] == false,
+            payload["forced"] == false,
+            repo["id"].as_u64(),
+            repo["full_name"] == repository,
+            repo["owner"]["id"] == policy.owner_id,
+            payload["sender"]["id"] == policy.actor_id,
+            payload["ref"] == *reference,
+            reference
                 .strip_prefix("refs/heads/")
-                .is_some_and(|branch| repo["default_branch"] == branch))
+                .is_some_and(|branch| repo["default_branch"] == branch),
+        )
         .then_some(policy)
     }
 
+    // verus-boundary c8cbbfb1ba025fce6f356ad346151d21f9949da219f713385b13f89f4349be46 Borrows registered sources for the detector_output selection.
     pub(crate) fn standalone_detection_output(&self) -> Option<&'static str> {
-        if self.generated_template_baseline || self.initial_publication().is_some() {
-            Some("standalone")
-        } else {
-            self.has_promotions().then_some("promotion")
-        }
+        detector_output(
+            self.generated_template_baseline,
+            self.initial_publication().is_some(),
+            self.has_promotions(),
+        )
     }
 
+    // verus-boundary 64690a736891ff56c7c7664495301c0df4ec988cf7c8ce57547bdc0a2138b080 Looks up the promotion_target in configured branch pairs and checks promotion_source.
     pub fn promotion_branches<'a>(
         &'a self,
         event: &str,
@@ -442,25 +563,23 @@ impl Config {
             .worktree_origin
             .as_ref()?
             .promotions;
-        if payload["repository"]["full_name"] != repository {
-            return None;
-        }
         let pr = &payload["pull_request"];
-        let target = match event {
-            "push" if payload["created"] == false && payload["deleted"] == false => {
-                payload["ref"].as_str()?.strip_prefix("refs/heads/")?
-            }
-            "pull_request"
-                if pr["base"]["repo"]["full_name"] == repository
-                    && pr["head"]["repo"]["full_name"] == repository =>
-            {
-                pr["base"]["ref"].as_str()?
-            }
-            _ => return None,
-        };
+        let target = promotion_target(
+            event,
+            payload["repository"]["full_name"] == repository,
+            payload["created"] == false,
+            payload["deleted"] == false,
+            pr["base"]["repo"]["full_name"] == repository,
+            pr["head"]["repo"]["full_name"] == repository,
+            payload["ref"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("refs/heads/")),
+            pr["base"]["ref"].as_str(),
+        )?;
         let (target, source) = branches.get_key_value(target)?;
-        (event == "push" || pr["head"]["ref"] == source.as_str()).then_some((target, source))
+        promotion_source(event, pr["head"]["ref"] == source.as_str()).then_some((target, source))
     }
+    // verus-boundary 23892f70db1ffd0362c4aef56475bc36c3248ecf431c0e12ea40ed8e65382e3c Reads the registered unit original for the exact base selected by text_is.
     pub(crate) fn baseline_unit_original(
         &self,
         unit: &str,
@@ -472,15 +591,20 @@ impl Config {
             .as_ref()?
             .baseline_unit_originals
             .get(unit)
-            .filter(|source| Some(source.commit.as_str()) == base)
+            .filter(|source| crate::verified_literals::text_is(base, &source.commit))
     }
 
+    // verus-boundary 3ce4e1d3232dc9d2e137db9df338b678a566f26a8b5273cc1ee0d37cbcff254b Chooses a borrowed caller or collection path using workflow_path.
     pub fn run_workflow(&self) -> &str {
-        self.reusable_caller
-            .as_ref()
-            .map_or(&self.collection.workflow_path, |caller| &caller.workflow)
+        workflow_path(
+            self.reusable_caller
+                .as_ref()
+                .map(|caller| caller.workflow.as_str()),
+            &self.collection.workflow_path,
+        )
     }
 
+    // verus-boundary 9186a6a1bf2ff07447b0f75a6e85b1afce8797db10b18dbf0b46cb93bddf6b35 Formats the native job name with an optional reusable caller prefix.
     pub fn run_job_name(&self, name: &str) -> String {
         match &self.reusable_caller {
             Some(caller) => format!("{} / {name}", caller.job),
@@ -488,6 +612,7 @@ impl Config {
         }
     }
 
+    // verus-boundary 05173e3118761899b6b1d4be9bd1dd4b26beec8c24c135cd178e5c507de0fa68 Materializes the registered unit overrides on the native workflow config.
     pub fn workflow(&self, unit: Option<&str>) -> Result<super::Config, String> {
         let mut c = self.collection.clone();
         if let Some(unit) = unit {
@@ -502,6 +627,7 @@ impl Config {
         Ok(c)
     }
 
+    // verus-boundary 135f155ab954173d4f596cb6638c7577bb039d4fb0b3563f3f8de22eebb90e5c Constructs the serialized unit or manifest scope from the requested unit.
     pub fn scope(&self, unit: Option<&str>) -> Scope {
         match unit {
             Some(unit) => Scope::Unit { unit: unit.into() },
@@ -513,16 +639,18 @@ impl Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ef2af61709d8ab64a77f7eb2e5fd17bedcf63c59868824d71fada682067bb4a4 Maps host paths, credentials, baseline pins and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
 pub fn validate(c: &Config) -> Result<(), String> {
     if c.generated_template_baseline && c.standalone_profile.is_none() {
         return Err("generated template comparison requires a standalone profile".into());
     }
     if let Some(path) = &c.standalone_profile {
         relative_path(path)?;
-        if c.schema != FULL_SCHEMA
-            || !path.starts_with(".chrono-harness/ci/")
-            || path == &c.collection.check_config
-        {
+        if !standalone_profile(
+            c.schema == FULL_SCHEMA,
+            path.starts_with(".chrono-harness/ci/"),
+            path == &c.collection.check_config,
+        ) {
             return Err(
                 "standalone profile must name a separate scoped CI policy for full units".into(),
             );
@@ -595,18 +723,19 @@ pub fn validate(c: &Config) -> Result<(), String> {
                             ));
                         }
                     }
-                    if !c.units.contains_key(unit)
-                        || !super::full_oid(&source.commit)
-                        || !c.collection.push_branches.contains(&source.branch)
-                        || source.run == 0
-                        || source.attempt == 0
-                        || source.artifact_id == 0
-                        || !crate::codec::is_digest(&source.archive_sha256)
-                        || !source
+                    if !baseline_artifact(
+                        c.units.contains_key(unit),
+                        super::full_oid(&source.commit),
+                        c.collection.push_branches.contains(&source.branch),
+                        source.run,
+                        source.attempt,
+                        source.artifact_id,
+                        crate::codec::is_digest(&source.archive_sha256),
+                        source
                             .download_action
                             .strip_prefix("actions/download-artifact@")
-                            .is_some_and(|pin| pin.len() == 40 && super::full_oid(pin))
-                    {
+                            .is_some_and(|pin| pin.len() == 40 && super::full_oid(pin)),
+                    ) {
                         return Err(format!(
                             "invalid protected baseline artifact for unit {unit}"
                         ));
@@ -695,9 +824,10 @@ pub fn validate(c: &Config) -> Result<(), String> {
             }
             for (path, workflow) in inputs {
                 crate::units::artifact_path(path)?;
-                if !Path::new(path).starts_with(&workflow.artifact_directory)
-                    || crate::units::path_overlap(path, &workflow.context_path)
-                {
+                if !separate_upload(
+                    Path::new(path).starts_with(&workflow.artifact_directory),
+                    path_overlap(path, &workflow.context_path),
+                ) {
                     return Err("full context must be a separate declared upload input".into());
                 }
             }
@@ -785,33 +915,35 @@ pub fn validate(c: &Config) -> Result<(), String> {
     .validate()?;
     let inherited: BTreeSet<_> = c.gather.inherit_environment.iter().collect();
     let credentials: BTreeSet<_> = c.gather.credential_environment.iter().collect();
-    if inherited.len() != c.gather.inherit_environment.len()
-        || credentials.len() != c.gather.credential_environment.len()
-        || c.gather
+    if !transport_environment(
+        c.gather.inherit_environment.len(),
+        inherited.len(),
+        c.gather.credential_environment.len(),
+        credentials.len(),
+        c.gather
             .inherit_environment
             .iter()
             .chain(c.gather.environment.keys())
-            .any(|s| s.is_empty() || s.contains(['=', '\0']))
-        || c.gather.environment.values().any(|s| s.contains('\0'))
-        || credentials.iter().any(|s| !inherited.contains(s))
-        || c.gather.environment.keys().any(|s| credentials.contains(s))
-        || ["GH_TOKEN", "GITHUB_TOKEN"].iter().any(|key| {
+            .any(|s| s.is_empty() || s.contains(['=', '\0'])),
+        c.gather.environment.values().any(|s| s.contains('\0')),
+        credentials.iter().any(|s| !inherited.contains(s)),
+        c.gather.environment.keys().any(|s| credentials.contains(s)),
+        ["GH_TOKEN", "GITHUB_TOKEN"].iter().any(|key| {
             inherited.iter().any(|s| s.as_str() == *key)
                 && !credentials.iter().any(|s| s.as_str() == *key)
-        })
-    {
+        }),
+    ) {
         return Err("invalid transport environment or credential omission declaration".into());
     }
     if let Some(retry) = &c.gather.download_retry {
         let statuses: BTreeSet<_> = retry.http_statuses.iter().copied().collect();
-        if !(1..=10).contains(&retry.max_attempts)
-            || retry.delay_seconds == 0
-            || retry.delay_seconds > 60
-            || retry.delay_seconds >= c.gather.timeout_seconds
-            || statuses.is_empty()
-            || statuses.len() != retry.http_statuses.len()
-            || statuses.iter().any(|status| !(400..=599).contains(status))
-        {
+        if !retry_policy(
+            retry.max_attempts,
+            retry.delay_seconds,
+            c.gather.timeout_seconds,
+            statuses.len(),
+            &retry.http_statuses,
+        ) {
             return Err("invalid bounded artifact download retry policy".into());
         }
     }
@@ -850,6 +982,7 @@ pub(super) struct ScopedProfile {
     pub retained_reference: bool,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 745775462d5220b1b18278891908591eec642bb8e8c8ffa23be41c1a2b47f7d6 Requests the scoped profile through the retained-artifacts-v1 capability.
 pub(super) fn scoped_profile(root: &Path, c: &Config) -> Result<ScopedProfile, String> {
     crate::runtime_session::Session::query(
         root,
@@ -866,6 +999,7 @@ pub(super) struct Profile {
     pub judge: Option<crate::observed::CommandSpec>,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f4454786f9c90fa2d9a7c106b9af02a8dc3a3e1abc82c96f79758e967a29894d Decodes the installed check profile, comparing registered units and report paths with separate_upload.
 pub(super) fn profile(root: &Path, c: &Config) -> Result<Profile, String> {
     if let Some(path) = &c.standalone_profile {
         let scoped: ScopedProfile = crate::runtime_session::Session::query(
@@ -926,9 +1060,10 @@ pub(super) fn profile(root: &Path, c: &Config) -> Result<Profile, String> {
     }
     for (id, unit) in units {
         crate::units::artifact_path(&unit.report_path)?;
-        if !Path::new(&unit.report_path).starts_with(&c.units[id].artifact_directory)
-            || crate::units::path_overlap(&unit.report_path, &c.units[id].context_path)
-        {
+        if !separate_upload(
+            Path::new(&unit.report_path).starts_with(&c.units[id].artifact_directory),
+            path_overlap(&unit.report_path, &c.units[id].context_path),
+        ) {
             return Err("unit report must be uploaded and separate from context".into());
         }
     }
@@ -967,6 +1102,7 @@ pub(super) fn profile(root: &Path, c: &Config) -> Result<Profile, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary acbe23acb466a2c797b6fee7476d246a95e85dcb78ca2031aa4dd87eebd08f3e Binds rendering without a lock reader to an explicit missing lock diagnostic.
 pub fn render(c: &Config, config_path: &str) -> Result<BTreeMap<String, String>, String> {
     render_from(c, config_path, |_| {
         Err("unit rendering requires the registered actions_lock input".into())
@@ -974,6 +1110,7 @@ pub fn render(c: &Config, config_path: &str) -> Result<BTreeMap<String, String>,
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5258a705c82fe46b4a9bd6d7bf6a5474e2c90cdc8091d8755d748553c986f678 Supplies YAML and lock file bytes to template_update and the locked reference resolver.
 pub fn render_from(
     c: &Config,
     config_path: &str,
@@ -985,15 +1122,15 @@ pub fn render_from(
         return Err("unit source must belong to host CI configuration".into());
     }
     let mut resolved = c.clone();
-    if let Some(binding) = &c.template_branch_binding {
+    crate::verified_literals::optional(c.template_branch_binding.as_ref(), |binding| {
         relative_path(&binding.answers)?;
         if binding.template_repository.split('/').count() != 2
             || binding.template_repository.split('/').any(str::is_empty)
         {
             return Err("template branch binding requires the template owner/repository".into());
         }
-        binding.project(&mut resolved.collection, &read(&binding.answers)?)?;
-    }
+        binding.project(&mut resolved.collection, &read(&binding.answers)?)
+    })?;
     if let Some(path) = &c.actions_lock {
         let (checkout, upload) =
             super::actions_lock::resolve(&read(path)?, &c.collection.workflow_path)?;
@@ -1004,11 +1141,13 @@ pub fn render_from(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c6abf2ead3e720b1dfea2af31e87bc9f433a897e88bb1b0284658dd86b8dfbae Reads the lock after native symlink checks.
 pub(crate) fn read_lock(root: &Path, path: &str) -> Result<Vec<u8>, String> {
     fs::read(no_symlink_parents(root, path)?).map_err(|e| format!("{path}: {e}"))
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1c77b9a18877d37354dc8d04c7fd43b6c3484d726bf05c4acab932c7d5f39375 Visits every generated output for native preflight and output_change before writing.
 fn projection_changes(
     root: &Path,
     path: &str,
@@ -1019,18 +1158,26 @@ fn projection_changes(
     profile(root, c)?;
     super::cache::validate_registry(root, c.persistent_cache.as_ref())?;
     let outputs = render_from(c, path, read)?;
-    let mut writes = vec![];
-    for (path, bytes) in &outputs {
-        let same = output_preflight(root, path, bytes, super::gating::MARKER)?;
-        match output_change(same, verify) {
-            OutputChange::Keep => {}
-            OutputChange::Drift => return Err(format!("generated unit workflow drift: {path}")),
-            OutputChange::Write => writes.push((path.clone(), bytes.clone())),
-        }
-    }
+    let (writes, _) = crate::verified_literals::visit(
+        (Vec::new(), outputs.iter()),
+        outputs.len(),
+        |(mut writes, mut outputs), _| {
+            let (path, bytes) = outputs.next().ok_or("projection output missing")?;
+            let same = output_preflight(root, path, bytes, super::gating::MARKER)?;
+            match output_change(same, verify) {
+                OutputChange::Keep => {}
+                OutputChange::Drift => {
+                    return Err(format!("generated unit workflow drift: {path}"));
+                }
+                OutputChange::Write => writes.push((path.clone(), bytes.clone())),
+            }
+            Ok((writes, outputs))
+        },
+    )?;
     Ok(writes)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9e789368146443dc9a81d5168fd4cb443b6b41bd48cd01656aa3d86b53fa333c Invokes projection verification with the caller's fixed byte reader.
 pub(crate) fn verify_fixed(
     root: &Path,
     path: &str,
@@ -1041,24 +1188,27 @@ pub(crate) fn verify_fixed(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5f9692ab97263aad64583c702c5731ea8c060afc9ffa1793579f1cb886dce3f6 Writes preflighted workflows in visit order and propagates the first write failure.
 pub fn generate(root: &Path, path: &str, c: &Config, verify: bool) -> Result<bool, String> {
     let writes = projection_changes(root, path, c, verify, |input| read_lock(root, input))?;
     // Preflight every output before modifying any of them; I/O failure is reported, never atomicity claimed.
-    for (path, bytes) in &writes {
-        write_file(root, path, bytes.as_bytes())?;
-    }
+    crate::verified_literals::visit((), writes.len(), |(), i| {
+        let (path, bytes) = &writes[i];
+        write_file(root, path, bytes.as_bytes())
+    })?;
     Ok(!writes.is_empty())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ea36456b52ec49ba9acd7ea374f9976638c4eab8c2d0420c7577ac90efa5d718 Reads or creates the host configuration through branch and the same projection preflight.
 pub fn init(root: &Path, incoming: Config) -> Result<bool, String> {
     let path = ".chrono-harness/ci/units.json";
     let existing = no_symlink_parents(root, path)?.exists();
-    let c: Config = if existing {
-        decode(&fs::read(root.join(path)).map_err(|e| e.to_string())?)?
-    } else {
-        incoming
-    };
+    let c: Config = crate::verified_literals::branch(
+        existing,
+        || decode(&fs::read(root.join(path)).map_err(|e| e.to_string())?),
+        || Ok(incoming),
+    )?;
     if !existing {
         projection_changes(root, path, &c, false, |input| read_lock(root, input))?;
         write_file(
@@ -1071,6 +1221,7 @@ pub fn init(root: &Path, incoming: Config) -> Result<bool, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c9028e4b23d3ec43c40eddf1f3e80029a74b945be349e88bd6e2c9717eeb3fb4 Binds a native unit or collection scope to the event input producer.
 pub fn prepare(
     root: &Path,
     path: &str,
@@ -1092,6 +1243,7 @@ pub fn prepare(
     )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2239ab240267532ddbf01481e19a2ed3804fac6f853dc1d96c74b5612f289e98 Binds the bare check to the same fixed event producer without a unit scope.
 pub(crate) fn prepare_all(
     root: &Path,
     path: &str,
@@ -1104,6 +1256,7 @@ pub(crate) fn prepare_all(
 }
 #[cfg(not(verus_keep_ghost))]
 #[allow(clippy::too_many_arguments)]
+// verus-boundary 32828b081a1da25952ac8a4b0e34e3bab6596ac9121ce07a46b9d6ef4887b584 Reads fixed Git blobs in visit order, compares checkout bytes with equal_bytes and serializes the prepared scope.
 fn prepare_scope(
     root: &Path,
     path: &str,
@@ -1149,18 +1302,21 @@ fn prepare_scope(
         .to_string();
     let candidate = candidate_owned.as_str();
     let facts = event_git::EventGit::new(root, &w, candidate)?;
-    for input in [path, w.check_config.as_str(), w.workflow_path.as_str()]
+    let inputs = [path, w.check_config.as_str(), w.workflow_path.as_str()]
         .into_iter()
-        .chain(c.actions_lock.as_deref())
-    {
-        if facts.show(candidate, input)?.as_bytes()
-            != fs::read(root.join(input)).map_err(|e| e.to_string())?
-        {
+        .chain(c.actions_lock.as_deref());
+    crate::verified_literals::visit(inputs.clone(), inputs.count(), |mut inputs, _| {
+        let input = inputs.next().ok_or("missing provider input")?;
+        if !crate::incremental_receipts::equal_bytes(
+            facts.show(candidate, input)?.as_bytes(),
+            &fs::read(root.join(input)).map_err(|e| e.to_string())?,
+        ) {
             return Err(format!(
                 "unit provider input differs from fixed candidate: {input}"
             ));
         }
-    }
+        Ok(inputs)
+    })?;
     let pins = if let Some(judge) = &profile.judge {
         let judge = crate::files::resolve_program(root, &judge.program, None)?;
         json!({"runner_sha256":installed_runner_sha256(root, &w.runner)?,"judge_sha256":file_identity(&judge)?.0})

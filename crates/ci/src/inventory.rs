@@ -6,6 +6,15 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn inventory_config(schema:&str, duration:bool, positive:bool, limit:usize) -> (ok:Result<(),&'static str>)
+    ensures ok.is_ok() == (schema@ == "chrono-workflow-inventory/v1"@ && duration && positive && limit > 0),
+        schema@ != "chrono-workflow-inventory/v1"@ ==> ok == Err::<(),&str>("unsupported inventory schema"),
+{
+    if !str::eq(schema, "chrono-workflow-inventory/v1") { return Err("unsupported inventory schema"); }
+    if !duration || !positive || limit == 0 { return Err("invalid inventory process bounds"); }
+    Ok(())
+}
+
 pub fn listing_status<S, E>(listing: &Result<S, E>) -> (status: &'static str)
     ensures status@ == if listing.is_ok() { "passed"@ } else { "failed"@ },
 {
@@ -63,6 +72,7 @@ struct Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0f9dc030c68a9413c746a56ab2d1414c08a82915096f35f85bb9b351be09e91b Decodes stdin sets and formats symmetric differences from decide_result_partition.
 pub(crate) fn result_partition(input: impl std::io::Read) -> Result<String, String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -83,6 +93,7 @@ pub(crate) fn result_partition(input: impl std::io::Read) -> Result<String, Stri
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e31f7ea9a1c64dea77bdaf472e97fa6c61c0d60a5bae71bd381eb3b5ebac5083 Borrows an inventory string from a serde JSON value.
 fn string(value: &Value) -> Result<&str, String> {
     value
         .as_str()
@@ -90,6 +101,7 @@ fn string(value: &Value) -> Result<&str, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 92de63aff584d1e04ba829ee787acff3f48571b38ce2daae8e3e3d4c1087d1bc Parses Cargo stderr and libtest stdout into verified name sequence, suite count and complete listing checks.
 fn parse_listing(
     stdout: &str,
     stderr: &str,
@@ -180,6 +192,7 @@ struct Inventory<'a> {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Inventory<'_> {
+    // verus-boundary 2033b76885863063932bf26d5c7971c7af827cea58a6f452afe75483a1646e0d Publishes original bytes to managed storage or an unpublished output directory.
     fn write(&self, name: &str, bytes: &[u8]) -> Result<String, String> {
         let path = format!("{}/{name}", self.config.report_directory);
         let destination = no_symlink_parents(self.root, &path)?;
@@ -197,6 +210,7 @@ impl Inventory<'_> {
         fs::write(destination, bytes).map_err(|e| e.to_string())?;
         Ok(path)
     }
+    // verus-boundary 797c5edf68859caf8fe26e14763613872462356b052ee4036c12cc27a36db0c0 Runs the registered listing tool and retains streams and process receipts before checking capture_error and parsing.
     fn listing(&mut self, action: &str, ignored: bool) -> Result<BTreeSet<String>, String> {
         let row = &self.project["actions"][action];
         let tool = string(&row["tool"])?;
@@ -278,6 +292,7 @@ impl Inventory<'_> {
                 .ok_or("inventory action binaries missing")?,
         )
     }
+    // verus-boundary 11495a196e051c8383ea78c3b811f0c17394e9da34ef6638146e1d206286633d Acquires full, ignored and grouped listings for check_inventory_partition and writes its report.
     fn collect(&mut self, config_bytes: &[u8], projects_bytes: &[u8]) -> Result<Value, String> {
         let all = self.config.unfiltered_action.clone();
         let groups = self.config.groups.clone();
@@ -308,19 +323,17 @@ impl Inventory<'_> {
 
 /// Consume only the declared project, actions, groups, tool bindings and bounds.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 502c57527b2aea8a9dbd6f3cba994235a31928f72072655081ec88bf796c2a0b Reads bound inventory configuration and storage receipts, using inventory_config and inventory_summary for validation and publication failures.
 pub fn execute(root: &Path, path: &str) -> Result<String, String> {
     let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
     let config_bytes = fs::read(no_symlink_parents(&root, path)?).map_err(|e| e.to_string())?;
     let mut config: Config = decode(&config_bytes)?;
-    if config.schema != "chrono-workflow-inventory/v1" {
-        return Err("unsupported inventory schema".into());
-    }
-    if Duration::try_from_secs_f64(config.timeout_seconds).is_err()
-        || config.timeout_seconds <= 0.0
-        || config.output_limit_bytes == 0
-    {
-        return Err("invalid inventory process bounds".into());
-    }
+    inventory_config(
+        &config.schema,
+        Duration::try_from_secs_f64(config.timeout_seconds).is_ok(),
+        config.timeout_seconds > 0.0,
+        config.output_limit_bytes,
+    )?;
     no_symlink_parents(&root, &config.report_directory)?;
     let projects_bytes =
         fs::read(no_symlink_parents(&root, &config.projects)?).map_err(|e| e.to_string())?;

@@ -6,6 +6,42 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn section(name:&str,valid_parts:bool) -> (ok:bool)
+    ensures ok == (name@ == "*"@ || valid_parts),
+{
+    name == "*" || valid_parts
+}
+
+pub fn pattern(name:&str,unsupported:bool) -> (ok:bool)
+    ensures ok == (name@ != ""@ && name@ != "!"@ && !unsupported),
+{
+    !unsupported && name != "" && name != "!"
+}
+
+pub fn manifest_shape(bytes:&[u8]) -> (result:Result<bool,&'static str>)
+    ensures (result is Ok) == (bytes.len() == 0 || bytes[bytes.len()-1] == 0),
+        result is Ok ==> result.unwrap() == (bytes.len() > 0),
+        result is Err ==> result->Err_0@ == "unterminated changed path list"@,
+{
+    if bytes.len() == 0 { Ok(false) }
+    else if bytes[bytes.len()-1] == 0 { Ok(true) }
+    else { Err("unterminated changed path list") }
+}
+
+pub enum Dispatch { Read, All, Single, Usage, Invalid }
+
+pub fn request(op:&str,count:usize) -> (action:Dispatch)
+    ensures action == if op@ == "read-changed-paths"@ { if count == 2 { Dispatch::Read } else { Dispatch::Usage } }
+        else if op@ == "select-path-unit"@ && count == 3 { Dispatch::Single }
+        else if op@ == "select-path-units"@ && count == 2 { Dispatch::All }
+        else { Dispatch::Invalid },
+{
+    if op == "read-changed-paths" { if count == 2 { Dispatch::Read } else { Dispatch::Usage } }
+    else if op == "select-path-unit" && count == 3 { Dispatch::Single }
+    else if op == "select-path-units" && count == 2 { Dispatch::All }
+    else { Dispatch::Invalid }
+}
+
 pub fn valid_changed_component(part: &[u8]) -> (valid: bool)
     ensures valid == (part@.len() > 0
         && !(part@.len() == 1 && part@[0] == 46)
@@ -35,20 +71,25 @@ pub fn selects_path(matches: &[(bool, bool)]) -> (hit: bool)
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
+    use crate::verified_literals::{require_all, visit};
     use regex::{RegexSet, RegexSetBuilder};
     use serde::Serializer;
     use std::collections::BTreeSet;
+    // verus-boundary cf09f63d276ce0c22a6d159bfe0814015f227eaa9fc78aff9c8be57796a6ec3c Visits registered lines and compiles escaped regexes after pattern validation.
     fn patterns(lines: &[String], exclude: bool) -> Result<RegexSet, String> {
-        let mut expressions = Vec::new();
-        for line in lines.iter().filter(|line| line.starts_with('!') == exclude) {
+        let expressions = visit(Vec::new(), lines.len(), |mut expressions, i| {
+            let line = &lines[i];
+            if line.starts_with('!') != exclude {
+                return Ok(expressions);
+            }
             let pattern = line.strip_prefix('!').unwrap_or(line);
-            if pattern.is_empty()
-                || pattern == "!"
-                || pattern
+            if !super::pattern(
+                pattern,
+                pattern
                     .chars()
-                    .any(|ch| ch.is_ascii_control() || "[]{}()|\\@".contains(ch))
-            {
-                return Err(format!("unsupported CI pattern {line:?}").into());
+                    .any(|ch| ch.is_ascii_control() || "[]{}()|\\@".contains(ch)),
+            ) {
+                return Err(format!("unsupported CI pattern {line:?}"));
             }
             let mut expression = String::from(r"\A");
             for ch in pattern.chars() {
@@ -60,7 +101,8 @@ mod native {
             }
             expression.push_str(r"\z");
             expressions.push(expression);
-        }
+            Ok(expressions)
+        })?;
         RegexSetBuilder::new(expressions)
             .dot_matches_new_line(true)
             .build()
@@ -73,20 +115,24 @@ mod native {
     }
 
     impl PathScope {
+        // verus-boundary 1d9dbabfa60baf41d3f9222732853e91cac3dfc946765594f5e8a0ff04f535e4 Compiles included and excluded native pattern sets with require_all enforcing include presence.
         pub(crate) fn from_lines(lines: &[String]) -> Result<Self, String> {
-            if !lines.iter().any(|line| !line.starts_with('!')) {
-                return Err("path scope has no include".into());
-            }
+            require_all(
+                &[lines.iter().any(|line| !line.starts_with('!'))],
+                "path scope has no include",
+            )?;
             Ok(Self {
                 includes: patterns(lines, false)?,
                 excludes: patterns(lines, true)?,
             })
         }
 
+        // verus-boundary 4974a1b87bcf32691d45bace57679650dbe43b8c572b98868afd06726d495336 Decodes the raw Git paths for the registered path selector.
         pub(crate) fn selects(&self, bytes: &[u8]) -> Result<bool, String> {
             Ok(self.selects_paths(&changed_paths(bytes)?))
         }
 
+        // verus-boundary aa3c820b1a35b47814a6437e8a087929c28ed438e78003853f50e3fb1dddd988 Supplies include and exclude glob matches to selects_path.
         fn selects_paths(&self, paths: &[&str]) -> bool {
             let observations: Vec<_> = paths
                 .iter()
@@ -101,6 +147,7 @@ mod native {
         units: Vec<(&'a str, BTreeSet<String>)>,
     }
 
+    // verus-boundary 2b23a6a096e4b591d1a1c0f3cafe585d6e94502ed711848196465eb2dca46842 Parses Unicode section and pattern lines using section and set insertions for uniqueness.
     fn registration(rules: &[String]) -> Result<Registration<'_>, String> {
         let mut sections = Vec::new();
         let mut names = BTreeSet::new();
@@ -123,14 +170,15 @@ mod native {
                     .strip_prefix('[')
                     .and_then(|s| s.strip_suffix(']'))
                     .ok_or("invalid section")?;
-                if name != "*"
-                    && !name.split('-').all(|part| {
+                if !super::section(
+                    name,
+                    name.split('-').all(|part| {
                         !part.is_empty()
                             && part
                                 .bytes()
                                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                    })
-                {
+                    }),
+                ) {
                     return Err(format!("invalid section {line:?}").into());
                 }
                 if !names.insert(name) {
@@ -149,18 +197,18 @@ mod native {
             .position(|(name, _)| *name == "*")
             .map(|i| sections.remove(i).1)
             .unwrap_or_default();
-        if shared.iter().any(|line| line.starts_with('!')) {
-            return Err("shared exclusions are unsupported".into());
-        }
-        if sections.is_empty() {
-            return Err("no registered path unit".into());
-        }
+        require_all(
+            &[!shared.iter().any(|line| line.starts_with('!'))],
+            "shared exclusions are unsupported",
+        )?;
+        require_all(&[!sections.is_empty()], "no registered path unit")?;
         Ok(Registration {
             shared,
             units: sections,
         })
     }
 
+    // verus-boundary 3b750c7d16db2b2716beea5f06316e544a9421930ff2a12440e8da5d9f45d355 Passes shared and local patterns to the native glob compiler.
     fn scope(
         shared: &BTreeSet<String>,
         mut patterns: BTreeSet<String>,
@@ -170,16 +218,12 @@ mod native {
         PathScope::from_lines(&lines)
     }
 
+    // verus-boundary 6cd5e9675885d953b616fb18783435f00318d60799e3f3aed1eb71ed32f23e38 Decodes NUL-framed UTF-8 Git paths with manifest_shape and valid_changed_component.
     fn changed_paths(bytes: &[u8]) -> Result<Vec<&str>, String> {
-        if bytes.is_empty() {
+        if !super::manifest_shape(bytes)? {
             return Ok(Vec::new());
         }
-        let list = std::str::from_utf8(
-            bytes
-                .strip_suffix(&[0])
-                .ok_or("unterminated changed path list")?,
-        )
-        .map_err(|e| e.to_string())?;
+        let list = std::str::from_utf8(&bytes[..bytes.len() - 1]).map_err(|e| e.to_string())?;
         let paths: Vec<_> = list.split('\0').collect();
         if paths.iter().any(|path| {
             !path
@@ -191,6 +235,7 @@ mod native {
         Ok(paths)
     }
 
+    // verus-boundary 57b0a9cfa2ed57b609d85b97eadc2be440d9fa21bc36cd7310fc0a5ae8fcc855 Returns native file contents as JSON using null only for OS NotFound.
     pub(super) fn read_manifest(manifest: &str) -> Result<String, String> {
         match std::fs::read(manifest) {
             Ok(bytes) => serde_json::to_string(&changed_paths(&bytes)?).map_err(|e| e.to_string()),
@@ -199,6 +244,7 @@ mod native {
         }
     }
 
+    // verus-boundary 22f5f9bb988dc5565f90095034f334e1a5c671080e20b4a7efba9fd98a336cc5 Feeds the declaration order and Git path bytes to visit and selects_path before JSON encoding.
     pub(super) fn select(unit: Option<&str>, manifest: &str) -> Result<String, String> {
         let rules: Vec<String> =
             serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
@@ -216,11 +262,17 @@ mod native {
                 .to_string());
         }
 
-        let mut hits = Vec::with_capacity(registered.units.len());
-        for (name, patterns) in registered.units {
-            let selected = scope(&registered.shared, patterns)?.selects_paths(&paths);
-            hits.push((name, selected));
-        }
+        let count = registered.units.len();
+        let (hits, _) = visit(
+            (Vec::with_capacity(count), registered.units.into_iter()),
+            count,
+            |(mut hits, mut units), _| {
+                let (name, patterns) = units.next().ok_or("registered unit missing")?;
+                let selected = scope(&registered.shared, patterns)?.selects_paths(&paths);
+                hits.push((name, selected));
+                Ok::<_, String>((hits, units))
+            },
+        )?;
         let mut output = Vec::new();
         serde_json::Serializer::new(&mut output)
             .collect_map(hits)
@@ -233,12 +285,13 @@ mod native {
 pub(crate) use native::PathScope;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7167803b42c9f2469ff6203afc53bd465befd201c7ba573b607671bd704584c9 Maps the verified request variant to file and stdin operations.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
-    match args {
-        [op, manifest] if op == "read-changed-paths" => native::read_manifest(manifest),
-        [op, ..] if op == "read-changed-paths" => Err("usage: read-changed-paths CHANGED_PATHS".into()),
-        [op, unit, manifest] if op == "select-path-unit" => native::select(Some(unit), manifest),
-        [op, manifest] if op == "select-path-units" => native::select(None, manifest),
-        _ => Err("usage: select-path-unit UNIT CHANGED_PATHS or select-path-units CHANGED_PATHS (read pattern lines as JSON on stdin)".into()),
+    match request(args.first().map_or("",String::as_str),args.len()) {
+        Dispatch::Read => native::read_manifest(&args[1]),
+        Dispatch::Usage => Err("usage: read-changed-paths CHANGED_PATHS".into()),
+        Dispatch::Single => native::select(Some(&args[1]),&args[2]),
+        Dispatch::All => native::select(None,&args[1]),
+        Dispatch::Invalid => Err("usage: select-path-unit UNIT CHANGED_PATHS or select-path-units CHANGED_PATHS (read pattern lines as JSON on stdin)".into()),
     }
 }

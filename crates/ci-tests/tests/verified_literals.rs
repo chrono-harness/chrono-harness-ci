@@ -80,6 +80,188 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn reject_invalid_observations() {
+    use policy::check_inputs::{detector_receipt,provider};
+    let future = detector_receipt(true,true,true,true,true,Some(3),2);
+    let reused = detector_receipt(true,true,true,true,true,Some(1),2);
+    let local_unit = provider(false,false,true,true,false);
+    let hidden = policy::input_siblings::visible_match(true,false,true);
+    let outside = policy::input_siblings::recursive_path(false,false,true,false);
+    let looped = policy::input_siblings::recursive_path(true,false,true,true);
+    let mismatch = policy::scoped::consistent_process(1,true,false,true,true,true);
+    let excess = policy::allocation::accumulate_weight(u64::MAX-1,1,1);
+    let zero = policy::budget::available_balance(0x8000_0000_0000_0000u64,0);
+    assert(!future && reused && local_unit is Units);
+    assert(!hidden && outside.is_err() && looped == Ok::<(bool,bool),&str>((true,false)));
+    assert(!mismatch && excess.is_none() && zero == Some(false));
+}
+
+fn unavailable_originals_cannot_be_substituted() {
+    use policy::native_inputs::{inherit,stage_blob,successful_baseline,composition_receipt,receipt};
+    let token = inherit("GH_TOKEN",false,false);
+    let conflict = stage_blob(Some(false));
+    let other = successful_baseline(false,Some("pass"));
+    let warned = successful_baseline(true,Some("warn"));
+    let mismatch = composition_receipt(true,false,true,true,true);
+    let both = receipt(Err(7u8),Err(8u8));
+    assert(!token && conflict.is_err() && !other && warned && !mismatch);
+    assert(both is Both && both->Both_0 == 7 && both->Both_1 == 8);
+}
+
+fn release_dependency_and_member_conflicts() {
+    use policy::release_projection::{dependency,graph_progress,landing};
+    let cycle = graph_progress(1,1,2);
+    let complete = graph_progress(1,2,2);
+    let unknown = dependency(false,false,true);
+    let collision = landing(true,360,true);
+    let duplicate = policy::release_inputs::archive_member("verus",true,false,false);
+    let link = policy::release_inputs::archive_member("verus",true,true,true);
+    assert(cycle.is_err() && complete == Ok::<bool,&str>(true));
+    assert(!unknown && !collision && !duplicate && !link);
+}
+
+fn manual_and_standalone_ranges() {
+    use policy::single_projection::{initial_branch,manual_base,policy_owned,inventory_match};
+    let wrong = manual_base(true,false);
+    let absent = manual_base(false,true);
+    let root = initial_branch(true,false, || Err::<bool,u8>(1));
+    let state = policy_owned(true,true,true,false,true);
+    let conflict = inventory_match(true,false);
+    let invalid = policy::cli_completion::needs_log(false,true,false);
+    assert(wrong.is_err() && absent == Ok::<bool,&str>(false));
+    assert(root == Ok::<bool,u8>(true) && !state && conflict.is_err() && invalid);
+}
+
+fn comparison_and_failed_producer() {
+    use policy::branch_creation::{comparison,Comparison,push_tip,complete_range};
+    let wrong_count = comparison(true,false,2);
+    let empty = comparison(false,true,1);
+    let remote = comparison(false,false,1);
+    let first = comparison(true,true,1);
+    let missing = push_tip(false,false,true,true,true);
+    let partial = complete_range(1,2,"","");
+    let failed = policy::incremental_receipts::supplied_receipt("ok",false);
+    proof { reveal_strlit("ok"); reveal_strlit(""); }
+    assert(wrong_count is Err && empty is Err && remote.unwrap() is Remote && first.unwrap() is Parent);
+    assert(!missing && !partial && failed is Err);
+}
+
+fn path_manifest_framing_and_judge_dependencies() {
+    let empty = policy::path_units::manifest_shape(&[]);
+    let cut = policy::path_units::manifest_shape(&[97u8]);
+    let whole = policy::path_units::manifest_shape(&[97u8,0]);
+    let duplicate = policy::initial_profile::judge_input(true,true,true,true,"every-initial",true,false);
+    let invalid = policy::initial_profile::judge_input(true,false,true,true,"every-initial",true,true);
+    assert(empty == Ok::<bool,&str>(false) && cut is Err && whole == Ok::<bool,&str>(true));
+    assert(duplicate is Err && invalid is Err);
+}
+
+fn aggregate_requires_registered_originals(head:&str,revision:&str) {
+    use policy::gating::{event_inputs,retained_input,share_inputs};
+    proof { reveal_strlit("pull_request"); reveal_strlit("push"); }
+    let pull = event_inputs("pull_request",None,Some(head),revision);
+    let push = event_inputs("push",Some(head),None,revision);
+    let absent = retained_input::<u64>(true,true,true,false,None,false,false);
+    let extra = retained_input(false,true,true,false,Some(1u64),true,true);
+    let corrupt = retained_input(false,true,true,true,Some(1u64),true,false);
+    let reused = share_inputs(true,true,2,true);
+    assert(pull == Some((head,revision)) && push == Some((head,head)));
+    assert(absent is Err && extra is Err && corrupt is Err && !reused);
+}
+
+fn unit_source_and_budget_limits() {
+    use policy::units::{promotion_target,baseline_artifact,retry_policy};
+    let fork = promotion_target("pull_request",true,false,false,true,false,None,Some("dev"));
+    let invalid = baseline_artifact(true,true,true,1,0,1,true,true);
+    let exact = retry_policy(1,60,60,1,&[500u16]);
+    let fits = retry_policy(10,60,61,2,&[400u16,599]);
+    let repeated = retry_policy(3,1,2,1,&[429u16,429]);
+    assert(fork is None && !invalid && !exact && fits && !repeated);
+}
+
+fn storage_short_read_and_host_collision() {
+    let partial = policy::retained_descriptors::transferred(32,32,7,6);
+    let overflow = policy::retained_descriptors::transferred(usize::MAX,32,32,32);
+    let end = policy::retained_descriptors::transferred(32,32,7,7);
+    let collision = policy::migrate::preflight(Some(false),false);
+    let keep = policy::migrate::preflight(Some(true),false);
+    let ambiguous = policy::startup::steps(1,Some(2));
+    assert(partial is Err && overflow is Err && end is Ok && end.unwrap() is None);
+    assert(collision is Collision && keep is Keep && !ambiguous);
+}
+
+fn cache_writers_and_fallbacks() {
+    let read_only = policy::cache_projection::writer(false,true,"bootstrap","work");
+    let early = policy::cache_projection::writer(true,true,"bootstrap","work");
+    let missing = policy::download_projection::fallback(true,false,false,true,true,true);
+    let self_ref = policy::download_projection::fallback(true,true,true,true,true,true);
+    let changed = policy::download_projection::fallback(true,true,false,true,false,true);
+    assert(read_only is None && early == Some("bootstrap") && !missing && !self_ref && !changed);
+}
+
+fn retained_report_paths() {
+    use policy::landed_report::{valid_member,report_input,project_object};
+    let escapes = valid_member(true,false,true);
+    let directory = valid_member(true,true,false);
+    let linked = || -> (result:bool) ensures result == true { true };
+    let indirect = report_input(true,true,linked);
+    let scalar = project_object(Some(123),true);
+    assert(!escapes && !directory && !indirect && !scalar);
+}
+
+fn two_ended_git_records() {
+    let renamed = policy::worktree_manifest::path_count(Some(82));
+    let copied = policy::worktree_manifest::path_count(Some(67));
+    let removed = policy::worktree_manifest::path_count(Some(68));
+    let truncated = policy::selected_checkout::scope_bytes(true,&[49,48,49],2);
+    let malformed = policy::selected_checkout::scope_bytes(true,&[49,50],1);
+    let linked = policy::selected_checkout::disposable(2);
+    assert(renamed == 2 && copied == 2 && removed == 1 && !truncated && !malformed && !linked);
+}
+
+fn fixed_platform_policy() {
+    use policy::full_profile::{role_policy,all_pins,context_range,date_valid};
+    let fallback = role_policy(true,0,false,true,true);
+    let wrong = role_policy(false,0,false,true,true);
+    let ambiguous = role_policy(false,2,true,true,true);
+    let partial = all_pins(7,6,false);
+    let stale = context_range(true,false,true,false);
+    let leap = date_valid(2000,2,29,true);
+    let invalid = date_valid(1900,2,29,true);
+    assert(fallback && !wrong && !ambiguous && !partial && !stale && leap && !invalid);
+}
+
+fn ambiguous_branch_history_is_rejected() {
+    use policy::full_profile::{target_activity,source_activity,history,observation};
+    let tied = target_activity(false,false,true,true,true);
+    let old = target_activity(false,false,false,true,true);
+    let broken = source_activity(true,false,true,false,false,true,true,true,true,false,true);
+    let stale = history(false,true,true);
+    let missed = observation(true,false,true,false,false);
+    assert(tied is Ambiguous && old is Done && broken is Err && stale is Err && missed is Err);
+}
+
+fn paths_and_action_names() {
+    let bad = [97u8,47,46,46,47,98];
+    let parent = policy::files::lexical_path(&bad);
+    assert(policy::files::unsafe_position(bad@,2));
+    assert(!parent);
+    let name = policy::files::lexical_path(&[97u8,47,46,46,98]);
+    let absolute = policy::files::lexical_path(&[47u8,97]);
+    let action = policy::identifier(&[97u8,47,98],true);
+    let label = [97u8,47,98];
+    let unit = policy::identifier(&label,false);
+    assert(!policy::identifier_byte(label@[1],false));
+    assert(!unit);
+    let duplicate = policy::actions_lock::choose_action(true,true,true);
+    let overflow = policy::files::stream_total(u64::MAX,1);
+    assert(name);
+    assert(!absolute);
+    assert(action);
+    assert(duplicate is None);
+    assert(overflow is None);
+}
+
 fn native_pull_source_identity() {
     proof {
         reveal_strlit("integration/source");
@@ -249,6 +431,20 @@ fn source_replay_cannot_replace_a_pin_or_a_required_current_profile(historical: 
     assert(pinned == Some(true));
     assert(required.is_none());
     assert(replay == Some(false));
+}
+
+#[cfg(verus_keep_ghost)]
+fn detector_and_role_failures_precede_unit_acceptance() {
+    use policy::selected_jobs::{admitted_dependency,admitted_job,after_detection,observed_result};
+    let cancelled = observed_result(Some("cancelled"),false);
+    let absent = observed_result(None,true);
+    let malformed = observed_result(Some("unknown"),false);
+    let detector = admitted_job("detect","detect",false,false);
+    let cycle = admitted_dependency("dep",false,"unit","detect",false,false,true);
+    let outcome = after_detection(3u8,|| -> (code:u8) requires false, { 0 },
+        || -> (code:u8) ensures code == 1, { 1 });
+    assert(cancelled == Some(3u8) && absent == Some(0u8) && malformed.is_none());
+    assert(!detector && !cycle && outcome == 1);
 }
 
 #[cfg(verus_keep_ghost)]

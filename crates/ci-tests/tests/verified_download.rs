@@ -20,6 +20,66 @@ mod mock_publisher_gh;
 mod run_trace;
 
 verus! {
+#[cfg(verus_keep_ghost)]
+fn conflicting_trace_evidence() {
+    use policy::run_trace::{archive, bound_report, replace_status, requested};
+    let duplicate = archive(true,true,Some(1),false);
+    let expired = archive(false,true,Some(1),false);
+    let different_base = bound_report(true,true,true,true,true,false);
+    let wrong_job = requested(true,Some(3),4);
+    let conflict = replace_status(false,true);
+    assert(duplicate == Err::<(),bool>(true));
+    assert(expired == Err::<(),bool>(false));
+    assert(!different_base && !wrong_job && conflict);
+}
+
+#[cfg(verus_keep_ghost)]
+fn aggregate_requires_all_originals_and_same_endpoints() {
+    use policy::{composition,check_context,producer_matches,native_parent};
+    let missing = composition(2,1,2,false,false,true);
+    let failed = composition(2,2,2,true,true,true);
+    let empty = composition(0,0,0,false,false,false);
+    let cross = composition(1,1,1,false,true,true);
+    let same = composition(1,1,1,false,false,true);
+    let changed = check_context(false,true,true,true,true);
+    let stale = native_parent(true,7,7,true,1,2);
+    let future = producer_matches("chrono-ci-production/v1","r","r",7,7,"u","u",1,4,3,"a","a",true,true);
+    let absent = producer_matches("chrono-ci-production/v1","r","r",7,7,"u","u",1,3,3,"a","a",true,false);
+    assert(missing is Err && failed is Err && empty is Ok && empty.unwrap() is None);
+    assert(cross is Ok && cross.unwrap() is Capture && same is Ok && same.unwrap() is Compose);
+    assert(changed is Err && !stale && !future && !absent);
+}
+
+#[cfg(verus_keep_ghost)]
+fn paired_storage_failures() {
+    let both = policy::retained_result(Err::<u8,u8>(1),Err(2));
+    let store = policy::retained_result(Ok::<u8,u8>(7),Err(2));
+    let closed = policy::baseline_result(Err::<(),u8>(1u8),Ok(()),Err(3u8));
+    let late = policy::download_accepted(false,false,0);
+    assert(both == Err::<u8,u8>(1) && store == Err::<u8,u8>(2));
+    assert(closed is Both && closed->Both_0 == 1 && closed->Both_1 == 3 && !late);
+}
+
+#[cfg(verus_keep_ghost)]
+fn observed_failures() {
+    use policy::observed::{frame,process_matches,streams_match,completed,Frame};
+    let end = frame(79,2,3,0,5);
+    let excess = frame(69,2,0,4,5);
+    let overflow = frame(79,1,usize::MAX,0,usize::MAX);
+    let huge = frame(84,2097153,0,0,0);
+    let foreign = process_matches(7,Some(8),Some(1),"","");
+    let absent = process_matches(7,Some(7),None,"","");
+    let truncated = streams_match(0,(4,5),(4,4),true,true);
+    let suffix = streams_match(1,(4,5),(4,5),true,true);
+    let bad_digest = streams_match(0,(4,5),(4,5),true,false);
+    let diagnostic = || -> (n:u8) ensures n == 3 { 3u8 };
+    let error = completed(false,diagnostic,Err(2u8),Err::<u8,u8>(1u8));
+    assert(end == Ok::<Frame,&str>(Frame::Stdout(5)));
+    assert(excess is Err && overflow is Err && huge is Err);
+    assert(!foreign && !absent && !truncated && !suffix && !bad_digest);
+    assert(error == Err::<u8,u8>(3u8));
+}
+
 
 #[cfg(verus_keep_ghost)]
 fn requirements_only_decode_complete_success<'a>(original: &'a str, exit: i32,

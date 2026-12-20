@@ -5,6 +5,33 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn startup_input(schema:&str,host:bool,slash:bool,doubled:bool,unsafe_name:bool,expression:bool,
+    width:usize,id:bool,count:usize) -> (ok:bool)
+    ensures ok == (schema@ == "chrono-shared-startup/v1"@ && host && slash && !doubled &&
+        !unsafe_name && !expression && width <= 128 && id && count > 0),
+{
+    schema == "chrono-shared-startup/v1" && host && slash && !(doubled || unsafe_name || expression)
+        && width <= 128 && id && count != 0
+}
+
+pub fn distinct_artifact(name:&str,unit:bool) -> (ok:bool)
+    ensures ok == (name@ != "chrono-collection"@ && name@ != "chrono-detector-evidence"@ && !unit),
+{
+    !unit && name != "chrono-collection" && name != "chrono-detector-evidence"
+}
+
+pub fn consumer_binding(job:bool,need:bool,usage:bool,install:bool,unsafe_arg:bool) -> (ok:bool)
+    ensures ok == (job && need && usage && install && !unsafe_arg),
+{
+    job && need && usage && install && !unsafe_arg
+}
+
+pub fn steps(first:usize,second:Option<usize>) -> (valid:bool)
+    ensures valid == (first == 1 && (second is Some ==> second.unwrap() == 1)),
+{
+    first == 1 && match second { None => true, Some(count) => count == 1 }
+}
+
 pub fn retention_days_valid(days: Option<u16>) -> (valid: bool)
     ensures valid == (days != Some(0u16)),
 {
@@ -47,20 +74,22 @@ pub struct Consumer {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 45b4a952fc1cf84d9ec123b5efba1e9c671db0771650c63c74458a19ff626779 Maps host path, job and command registrations to startup_input, distinct_artifact and consumer_binding.
 pub(crate) fn validate(c: &units::Config, s: &Config) -> Result<(), String> {
     let directory = s.directory.trim_end_matches('/');
     relative_path(directory)?;
-    if s.schema != "chrono-shared-startup/v1"
-        || !s.directory.starts_with(".chrono-harness/")
-        || !s.directory.ends_with('/')
-        || s.directory.ends_with("//")
-        || s.directory
-            .contains(['\0', '\r', '\n', '*', '?', '[', ']', '!'])
-        || s.directory.contains("${{")
-        || s.artifact.len() > 128
-        || !crate::units::valid_id(&s.artifact)
-        || s.consumers.is_empty()
-    {
+    if !startup_input(
+        &s.schema,
+        s.directory.starts_with(".chrono-harness/"),
+        s.directory.ends_with('/'),
+        s.directory.ends_with("//"),
+        s.directory
+            .contains(['\0', '\r', '\n', '*', '?', '[', ']', '!']),
+        s.directory.contains("${{"),
+        s.artifact.len(),
+        crate::units::valid_id(&s.artifact),
+        s.consumers.len(),
+    ) {
         return Err(
             "startup requires a literal host transfer directory, artifact and consumers".into(),
         );
@@ -69,14 +98,12 @@ pub(crate) fn validate(c: &units::Config, s: &Config) -> Result<(), String> {
         return Err("startup artifact retention_days must be positive".into());
     }
     action(&s.download_action, "actions/download-artifact")?;
-    if matches!(
-        s.artifact.as_str(),
-        "chrono-collection" | "chrono-detector-evidence"
-    ) || c
-        .units
-        .keys()
-        .any(|unit| s.artifact == format!("chrono-unit-{unit}"))
-    {
+    if !distinct_artifact(
+        &s.artifact,
+        c.units
+            .keys()
+            .any(|unit| s.artifact == format!("chrono-unit-{unit}")),
+    ) {
         return Err("startup artifact collides with an evidence artifact".into());
     }
     let g = &c.job_gating;
@@ -99,28 +126,37 @@ pub(crate) fn validate(c: &units::Config, s: &Config) -> Result<(), String> {
         .map(|id| gating::job_id(id))
         .chain(["aggregate".into()])
         .collect();
-    for (job, consumer) in &s.consumers {
-        if !jobs.contains(job)
-            || consumer.need.trim().is_empty()
-            || consumer.output_use.trim().is_empty()
-            || consumer.install.is_empty()
-            || consumer.install[0].trim().is_empty()
-            || consumer
+    crate::verified_literals::visit(s.consumers.iter(), s.consumers.len(), |mut rows, _| {
+        let (job, consumer) = rows.next().ok_or("missing startup consumer")?;
+        if !consumer_binding(
+            jobs.contains(job),
+            !consumer.need.trim().is_empty(),
+            !consumer.output_use.trim().is_empty(),
+            consumer
+                .install
+                .first()
+                .is_some_and(|s| !s.trim().is_empty()),
+            consumer
                 .install
                 .iter()
-                .any(|s| s.contains(['\0', '\r', '\n']) || s.contains("${{"))
-        {
+                .any(|s| s.contains(['\0', '\r', '\n']) || s.contains("${{")),
+        ) {
             return Err(format!("invalid startup consumer for job {job}"));
         }
-    }
+        Ok(rows)
+    })?;
     Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2672d527850e4f5597454ced3823d1cc70722cf4762add83cefbdbcd7521db65 Emits YAML upload fields at the two producer anchors accepted by steps.
 pub(crate) fn producer(c: &units::Config, s: &Config, body: String) -> Result<String, String> {
     let marker = "      - name: Bootstrap registered detector tools\n";
     let detection = "      - name: Detect required units from fixed Git endpoints\n";
-    if body.matches(marker).count() != 1 || body.matches(detection).count() != 1 {
+    if !steps(
+        body.matches(marker).count(),
+        Some(body.matches(detection).count()),
+    ) {
         return Err("startup requires one detector bootstrap and detection step".into());
     }
     let mut upload = format!(
@@ -138,6 +174,7 @@ pub(crate) fn producer(c: &units::Config, s: &Config, body: String) -> Result<St
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 6768d4fc62ae347198779fff39db6fa1fbb868041859ea3ca71dc5bd37116e34 Escapes registered install arguments at the unique consumer anchor checked by steps.
 pub(crate) fn consumer(
     s: &Config,
     job: &str,
@@ -148,7 +185,7 @@ pub(crate) fn consumer(
         return Ok(body);
     };
     let marker = format!("      - name: {before}\n");
-    if body.matches(&marker).count() != 1 {
+    if !steps(body.matches(&marker).count(), None) {
         return Err("startup requires one original consumer step".into());
     }
     let command = consumer

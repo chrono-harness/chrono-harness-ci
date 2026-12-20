@@ -9,6 +9,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5e764ce63241ae8d2483d634f06d4d2501de2f09bf73d7df6b9c095b5d6a3d5c Maps OS help arguments and exact locale spellings to embedded text resources.
 pub fn help(args: &[std::ffi::OsString]) -> Option<&'static str> {
     match args {
         [flag] if flag == "--help" => Some(include_str!("help.txt")),
@@ -21,6 +22,7 @@ pub fn help(args: &[std::ffi::OsString]) -> Option<&'static str> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 92ebfa85032f701d01cbf0087be0b90bf62e709487fc3f26a8dcead8e6628580 Adapts OS arguments, stdout and diagnostic events to registered commands and failure_code.
 fn work(
     arguments: &[OsString],
     mut event: impl FnMut(Value) -> Result<(), String>,
@@ -123,17 +125,21 @@ fn work(
                     )
                 )
             });
-            Ok(if scope_error { 2 } else { 1 })
+            Ok(failure_code(scope_error))
         }
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b3c3c8f91ee7ad4ded767e776db9382502037d12f26f11d302b9123d02a5c943 Opens the optional diagnostics subprocess through needs_log and checks its handshake and exit via complete_line and diagnostic_exit.
 fn logged(root: &Path, arguments: &[OsString]) -> Result<u8, String> {
     let operation = arguments.get(1).and_then(|a| a.to_str()).unwrap_or("");
-    let invalid = operation != "run-budget" && arguments.iter().any(|a| a.to_str().is_none());
+    let invalid = arguments.iter().any(|a| a.to_str().is_none());
     match root.join(".chrono-harness/logging.json").symlink_metadata() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !invalid => {
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && !needs_log(operation == "run-budget", invalid, false) =>
+        {
             return work(arguments, |_| Ok(()));
         }
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.to_string()),
@@ -187,6 +193,7 @@ fn logged(root: &Path, arguments: &[OsString]) -> Result<u8, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5e910df52d6f6146ade610d5dae8e0b49b147cfa9afae7c8d9c26593545b767e Resolves the requested host root and converts logged command results or runtime errors to OS exit codes.
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().collect();
     let options = if arguments.get(1).is_some_and(|arg| arg == "run-budget") {
@@ -216,6 +223,14 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 verus! {
+pub fn failure_code(scope:bool) -> (code:u8)
+    ensures code == if scope { 2u8 } else { 1u8 },
+{ if scope { 2 } else { 1 } }
+
+pub fn needs_log(budget:bool, invalid_utf8:bool, registered:bool) -> (log:bool)
+    ensures log == (registered || (!budget && invalid_utf8)),
+{ registered || (!budget && invalid_utf8) }
+
 pub fn diagnostic_exit(work: u8, observed: Option<i32>) -> (agrees: bool)
     ensures agrees == (observed == Some(work as i32)),
 {

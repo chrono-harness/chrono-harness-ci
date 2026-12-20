@@ -5,6 +5,14 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub enum Source { Explicit, Scoped, Default }
+
+pub fn adjudicator(explicit:bool, scoped:bool) -> (source:Source)
+    ensures source == if explicit { Source::Explicit } else if scoped { Source::Scoped } else { Source::Default },
+{
+    if explicit { Source::Explicit } else if scoped { Source::Scoped } else { Source::Default }
+}
+
 
 pub enum Reply<'a> {
     Failed(&'a str),
@@ -38,6 +46,7 @@ use crate::{
 use std::time::Duration;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 99682c5b89f232a9309c18531086e352281842c949d583dba9e07c41aec705e6 Serializes the profile for the selected adjudicator and decodes only query_reply output from observed IO.
 pub(crate) fn request(
     root: &Path,
     config: &units::Config,
@@ -45,16 +54,25 @@ pub(crate) fn request(
     remaining: Option<Duration>,
 ) -> Result<Value, String> {
     let installed;
-    let (program, path) = match &config.requirements_program {
-        Some(program) => (program.as_str(), None),
-        None if config.schema == units::SCHEMA => {
+    let (program, path) = match adjudicator(
+        config.requirements_program.is_some(),
+        config.schema == units::SCHEMA,
+    ) {
+        Source::Explicit => (
+            config
+                .requirements_program
+                .as_deref()
+                .ok_or("missing requirements program")?,
+            None,
+        ),
+        Source::Scoped => {
             installed = units::scoped_profile(root, config)?.judge;
             (
                 installed.program.as_str(),
                 installed.env.get("PATH").map(String::as_str),
             )
         }
-        None => ("chrono-judge-ci", None),
+        Source::Default => ("chrono-judge-ci", None),
     };
     let executable = resolve_program(root, program, path)?;
     let timeout = Duration::from_secs(u64::from(config.collection.timeout_minutes) * 60);

@@ -11,6 +11,87 @@ use super::cache_action::path_part;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+fn runner_location(standalone:bool,profile:bool) -> (location:(usize,usize))
+    ensures location.0 == (if profile { 33int } else { 38int }) + if standalone { 0int } else { 6int },
+        location.1 == if standalone { 2int } else { 0int },
+{
+    (if profile { if standalone { 33 } else { 39 } } else if standalone { 38 } else { 44 },
+        if standalone { 2 } else { 0 })
+}
+
+fn runner_marker<'a>(minor:u32,profile:bool,rejected:bool,call:&'a str) -> (marked:&'a str)
+    ensures marked@ == if minor >= 14 && profile && rejected { ""@ } else { call@ },
+{
+    if minor >= 14 && profile && rejected { "" } else { call }
+}
+
+fn config_marker<'a>(json:bool,calls:bool,reader:&'a str,loads:&'a str) -> (mark:&'a str)
+    ensures mark@ == if !json { reader@ } else if calls { ""@ } else { loads@ },
+{
+    if json && calls { "" } else if json { loads } else { reader }
+}
+
+fn modern_diagnostic(minor:u32) -> (flags:(bool,bool,bool))
+    ensures flags.0 == (minor >= 11), flags.1 == (minor >= 12), flags.2 == (minor >= 13),
+{
+    (minor >= 11,minor >= 12,minor >= 13)
+}
+
+pub fn valid_member(link:bool,inside:bool,file:bool) -> (ok:bool)
+    ensures ok == (link && inside && file),
+{
+    link && inside && file
+}
+
+pub fn report_input<F:FnOnce()->bool>(canonical:bool,literal:bool,symlink:F) -> (ok:bool)
+    requires canonical && literal ==> symlink.requires(()),
+    ensures if canonical && literal { symlink.ensures((),!ok) } else { !ok },
+{
+    if !canonical || !literal { return false; }
+    let linked = symlink();
+    assert(symlink.ensures((),linked));
+    !linked
+}
+
+pub fn report_flags(runner:&str,upload:&str) -> (ok:bool)
+    ensures ok == (runner@ == "--runner"@ && upload@ == "--upload-prefix"@),
+{
+    runner == "--runner" && upload == "--upload-prefix"
+}
+
+pub fn project_object(first:Option<u8>,leaf:bool) -> (project:bool)
+    ensures project == (first == Some(123u8) && !leaf),
+{
+    !leaf && first == Some(123)
+}
+
+pub enum Operand { List, StringValue, Null, Boolean, Float, Integer }
+
+pub fn operand_kind(first:u8,floating:bool) -> (kind:Operand)
+    ensures kind == if first == 91 { Operand::List } else if first == 34 { Operand::StringValue }
+        else if first == 110 { Operand::Null } else if first == 116 || first == 102 { Operand::Boolean }
+        else if floating { Operand::Float } else { Operand::Integer },
+{
+    match first {
+        91 => Operand::List,34 => Operand::StringValue,110 => Operand::Null,
+        116 | 102 => Operand::Boolean,_ if floating => Operand::Float,_ => Operand::Integer,
+    }
+}
+
+pub fn scanner_needed<F:FnOnce()->bool>(bytes:usize,limit:usize,valid_encoding:F) -> (scan:bool)
+    requires bytes > limit ==> valid_encoding.requires(()),
+    ensures if bytes > limit { valid_encoding.ensures((),scan) } else { !scan },
+{
+    if bytes <= limit { false } else { valid_encoding() }
+}
+
+pub fn diagnostic_source(origin:&str) -> (registration:Option<bool>)
+    ensures registration == if origin@ == "copier"@ { Some(false) }
+        else if origin@ == "registration"@ { Some(true) } else { None },
+{
+    if origin == "copier" { Some(false) } else if origin == "registration" { Some(true) } else { None }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PythonArguments { MissingBoth, MissingCandidate, Range, DuplicatePaths }
 
@@ -2205,6 +2286,7 @@ mod native {
     }
 
     impl From<String> for ReportError {
+        // verus-boundary 93a2f44e67e4ddecebd5a8dbaf9aa58524934c61855657a80ac83c8855f43f38 Formats a native ValueError diagnostic for the Python wire format.
         fn from(native: String) -> Self {
             Self {
                 site: ReportSite::Unknown,
@@ -2215,17 +2297,20 @@ mod native {
     }
 
     impl From<&str> for ReportError {
+        // verus-boundary f40f6db8e61e68cca94ba3a53b8d366b0317420d9c03e8675f58c08a64c56630 Owns a borrowed native diagnostic for ReportError conversion.
         fn from(native: &str) -> Self {
             native.to_owned().into()
         }
     }
 
     impl ReportError {
+        // verus-boundary 86a761c7d45c592450492d4313238c2f1e5aaa1233e50eb55afbba09575fc335 Attaches the native diagnostic site to the reported error.
         fn at(mut self, site: ReportSite) -> Self {
             self.site = site;
             self
         }
 
+        // verus-boundary 55b9293e03bfff72436c12843ce5e992aa5f8a9b106a41194c7b5a6db6b75f91 Formats a missing JSON key using the Python diagnostic quoting rules.
         fn key(native: &str, key: &str) -> Self {
             Self {
                 native: native.into(),
@@ -2234,6 +2319,7 @@ mod native {
             }
         }
 
+        // verus-boundary b5668ea94e12efd2cffcb1e3442cd648d6452ad54ff04bd4beb2e2217ac860dc Formats a native filesystem error for both command interfaces.
         fn file(path: &Path, error: std::io::Error, minor: u32) -> Self {
             Self {
                 native: format!("{}: {error}", path.display()),
@@ -2245,17 +2331,19 @@ mod native {
 
     // A string-key lookup on a non-object depends only on its Python type.
     // Preserve that type when a valid JSON value exceeds serde_json's representation.
+    // verus-boundary f2d71cfebfac9646b498a70a7c5515273d0d1d20adab8ac033304a91fbe6549a Materializes native JSON placeholders according to operand_kind and python_float_token.
     fn subscript_operand(bytes: &[u8]) -> Value {
-        match bytes[0] {
-            b'[' => Value::Array(Vec::new()),
-            b'"' => Value::String(String::new()),
-            b'n' => Value::Null,
-            b't' | b'f' => Value::Bool(false),
-            _ if python_float_token(bytes) => json!(0.0),
-            _ => json!(0),
+        match operand_kind(bytes[0], python_float_token(bytes)) {
+            Operand::List => Value::Array(Vec::new()),
+            Operand::StringValue => Value::String(String::new()),
+            Operand::Null => Value::Null,
+            Operand::Boolean => Value::Bool(false),
+            Operand::Float => json!(0.0),
+            Operand::Integer => json!(0),
         }
     }
 
+    // verus-boundary bc1a0119659edc2bf2468750f43fde57eeb894447f9dbf4e1babfd87e5359e3e Decodes keys and retains borrowed field slices at scan_member offsets with ConfigShape::member.
     fn config_members(
         bytes: &[u8],
         shape: ConfigShape,
@@ -2275,6 +2363,7 @@ mod native {
         Some(retained)
     }
 
+    // verus-boundary adbd980d8a0da4f64955071b56de8dbd8ced6c3a972065c4dbd3b8f661238630 Constructs native serde values from type_only_receiver and project_object projections.
     fn projected_config(bytes: &[u8], shape: ConfigShape) -> Option<Value> {
         if shape.type_only_receiver(*bytes.first()?) {
             return Some(subscript_operand(bytes));
@@ -2282,7 +2371,7 @@ mod native {
         if let Ok(value) = serde_json::from_slice(bytes) {
             return Some(value);
         }
-        if bytes.first() != Some(&b'{') || matches!(shape, ConfigShape::Leaf) {
+        if !project_object(bytes.first().copied(), matches!(shape, ConfigShape::Leaf)) {
             return None;
         }
         let retained = config_members(bytes, shape)?;
@@ -2293,6 +2382,7 @@ mod native {
         Some(Value::Object(result))
     }
 
+    // verus-boundary 567f2681ec9bfabc298a452ca01e7635bba5e98e453ffe5eb233f128cfe86a44 Supplies native UTF-8 bytes and parser diagnostics to scan_json and the shape-specific field decoder.
     fn legacy_config_json(
         bytes: &[u8],
         mut error: ReportError,
@@ -2327,6 +2417,7 @@ mod native {
         Err(error)
     }
 
+    // verus-boundary 8a652b18d15eb5e3f8c623f71f502489d24ef9e62099ce907dfaae55489f2348 Decodes UTF-8, UTF-16 or UTF-32 with standard codecs according to config_encoding.
     fn config_text(bytes: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
         use std::borrow::Cow;
         let (encoding, prefix) = config_encoding(bytes);
@@ -2377,6 +2468,7 @@ mod native {
         max_depth: Option<usize>,
     }
 
+    // verus-boundary a3a8c7dff9c1d00ca12af2b4d7e6a8077ce092952663881f89b45dbe2b0a84d3 Reads filesystem bytes and maps wide_decode_error, scanner_needed and scan_json outcomes to the original error sites.
     fn read_json(
         root: &Path,
         path: &Path,
@@ -2428,7 +2520,7 @@ mod native {
         let bytes = decoded.as_deref().unwrap_or(&bytes);
         if let Some(depth) = max_depth {
             // The interpreter decodes the entire byte input before entering its JSON scanner.
-            if bytes.len() > depth && std::str::from_utf8(bytes).is_ok() {
+            if scanner_needed(bytes.len(), depth, || std::str::from_utf8(bytes).is_ok()) {
                 if let (JsonFailure::Recursion(object), _) =
                     scan_json(bytes, 0, false, max_digits, Some(depth))
                 {
@@ -2485,6 +2577,7 @@ mod native {
     }
 
     // CPython 3.13 reports the comma itself when a closing bracket follows it.
+    // verus-boundary 32f44ba2352fdf7caf2d01fc1b628bbdca46e4de0177fbf8eee6bdd189934a14 Maps select_trailing_comma and native token locations into a JSON diagnostic.
     fn trailing_comma_diagnostic(bytes: &[u8], previous: &str) -> Option<String> {
         let reason = previous.strip_prefix("json.decoder.JSONDecodeError: ")?;
         let offset: usize = reason
@@ -2512,6 +2605,7 @@ mod native {
 
     // CPython str.isprintable excludes separators and other characters except
     // for ASCII space. The assigned set belongs to the invoking interpreter.
+    // verus-boundary 86ebd04ec82319a1ce36ed26f11ca1c698dc3fa5fac5a4b4654470bf9273b87c Uses Unicode properties and interpreter version to provide the printability callback.
     fn python_printable(c: char, minor: u32) -> bool {
         if c.is_ascii() {
             return c == ' ' || c.is_ascii_graphic();
@@ -2526,10 +2620,12 @@ mod native {
         class.is_match(c.encode_utf8(&mut [0; 4]))
     }
 
+    // verus-boundary 9e56f61b7370d38e08815a3af338ffbb70116495f93320dcb013e9b6c54aaf5f Supplies native Unicode printability to the diagnostic quoting function.
     fn python_string(value: &str, minor: u32) -> String {
         quoted_python_string(value, |c| python_printable(c, minor))
     }
 
+    // verus-boundary de379ca98f953d8c656282648c7dac328a4cd45ab2fec04360132f0e8158db41 Maps serde JSON variants to native scalar display and verified repr_member and repr_container formatting.
     fn python_repr(value: &Value, minor: u32) -> String {
         match value {
             Value::String(s) => python_string(s, minor),
@@ -2556,6 +2652,7 @@ mod native {
         }
     }
 
+    // verus-boundary 119f78c820fdd9c64561f62bbf0fd8c73bceabf24abb20563e296a529943c984 Renders platform filesystem errors for the command diagnostic wire format.
     fn file_diagnostic(path: &Path, error: &std::io::Error, minor: u32) -> String {
         use rustix::io::Errno;
         let Some(code) = error.raw_os_error() else {
@@ -2583,6 +2680,7 @@ mod native {
         )
     }
 
+    // verus-boundary f3a4051b84dc578edcbb3958ae1981f98b844fc656bac3989a1fca740b5a9696 Uses the standard UTF-8 decoder offset and decode_reason to render invalid bytes.
     fn invalid_utf8(bytes: &[u8], error: std::str::Utf8Error) -> String {
         let first = error.valid_up_to();
         let last = first + error.error_len().unwrap_or(bytes.len() - first) - 1;
@@ -2590,6 +2688,7 @@ mod native {
         unicode_decode_error(bytes, "utf-8", first, last + 1, reason)
     }
 
+    // verus-boundary 2cdceaa340c8fb99cc0e3d2ce92bd5fc617b7b844ed4a9b436923bbf7d3ee094 Formats the range of bytes reported by the native Unicode decoder.
     fn unicode_decode_error(
         bytes: &[u8],
         encoding: &str,
@@ -2605,6 +2704,7 @@ mod native {
         format!("UnicodeDecodeError: '{encoding}' codec can't decode {where_}: {reason}")
     }
 
+    // verus-boundary 1fb447ba2eab2ef8f40bce147a0af9ba8061904546bdf79631abfe0ee016079c Maps platform-specific rustix signal constants to their operating system names.
     fn signal_name(number: i32) -> Option<&'static str> {
         use rustix::process::Signal;
         Some(match Signal::from_named_raw(number)? {
@@ -2649,6 +2749,7 @@ mod native {
         })
     }
 
+    // verus-boundary 89da198ded2be7d26bc1648940693890db3b4d004acb820938e32a8e01d116ea Formats child status and byte diagnostics with platform-specific signal names.
     pub fn child_diagnostic(
         runner: &str,
         capability: &str,
@@ -2677,6 +2778,7 @@ mod native {
         )
     }
 
+    // verus-boundary b9f5e199887bcbb5156e204aa22c07ec4b1b9718b05599a8b30f4f2a2b0a1cbf Strips the UTF-8 byte order mark before JSON decoding.
     fn parse_json(bytes: &[u8], max_digits: usize) -> Result<Value, ReportError> {
         parse_json_contents(
             bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes),
@@ -2684,8 +2786,13 @@ mod native {
         )
     }
 
+    // verus-boundary 34af677e52cd34e6d87cdf22ad3cb69b8e603b53f1f3c5c47d0a775a1c1ced09 Calls serde after scanner_needed and scan_json enforce numeric limits.
     fn parse_json_contents(bytes: &[u8], max_digits: usize) -> Result<Value, ReportError> {
-        if max_digits > 0 && bytes.len() > max_digits && std::str::from_utf8(bytes).is_ok() {
+        if max_digits > 0
+            && scanner_needed(bytes.len(), max_digits, || {
+                std::str::from_utf8(bytes).is_ok()
+            })
+        {
             if let (JsonFailure::IntegerLimit(width), _) =
                 scan_json(bytes, 0, false, max_digits, None)
             {
@@ -2707,6 +2814,7 @@ mod native {
 
     // On a syntax failure serde_json reports a byte position after scanning the token.
     // The original command reports the character where the Python JSON token began.
+    // verus-boundary 0217e117f04cf71dbfa7c9c54b51ccb095f783cb950c6559ac79e3801643fe59 Translates scan_document and diagnostic_position results to the command error format.
     fn json_diagnostic(text: &str) -> String {
         let (failure, offset) = scan_document(text.as_bytes());
         let reason = match failure {
@@ -2732,6 +2840,7 @@ mod native {
         )
     }
 
+    // verus-boundary eed55c0cb6f6ac0a11ac17e489172f0f70a5cea381ef9a16202c2767ddec85fc Borrows serde map members and renders the original missing key or type diagnostic.
     fn field<'a>(object: &'a Value, key: &str) -> Result<&'a Value, ReportError> {
         if let Some(value) = object.get(key) {
             return Ok(value);
@@ -2752,6 +2861,7 @@ mod native {
         })
     }
 
+    // verus-boundary 5fd19a8e5bdd509a2af5de710746f514a24444b1ebaa0f0153f759b2bb1754f2 Returns the Python wire name of the deserialized JSON variant.
     fn python_type(value: &Value) -> &'static str {
         match value {
             Value::Null => "NoneType",
@@ -2764,6 +2874,7 @@ mod native {
         }
     }
 
+    // verus-boundary 7c9432142c79c4617314193351108b7eef0773bd369bea61e8549c382e50e86a Extracts the settings object and formats a missing map diagnostic for the original expression.
     fn settings_members<'a>(
         value: &'a Value,
         expression: &'static str,
@@ -2778,28 +2889,33 @@ mod native {
         })
     }
 
+    // verus-boundary efde0a47e4b5ea6d4c6ac3af044418fe11d63f7c51a62640ef101d938f2b131c Requires a serde string and borrows its content.
     fn text(value: &Value) -> Result<&str, String> {
         value
             .as_str()
             .ok_or_else(|| "expected a JSON string".into())
     }
 
+    // verus-boundary 8648362651f2579f6fc9a21733a1f60fe3b3778457cea3a91ad8acb697759aa0 Passes the JSON string bytes to the configured parser.
     fn decode(max_digits: usize, value: Value) -> Result<Value, ReportError> {
         parse_json(text(&value)?.as_bytes(), max_digits)
     }
 
+    // verus-boundary 2d8850182b7f688e7e02bf2eed9dd124885e82c7d4dfaf33e970df767cbfe553 Supplies OS ancestor metadata to report_input after canonical_state_path and artifact_name.
     fn path(root: &Path, name: &str) -> Result<PathBuf, String> {
         let p = Path::new(name);
         let invalid = || format!("invalid landed check artifact path: {name}");
-        if !canonical_state_path(name.as_bytes())
-            || !artifact_name(name.as_bytes())
-            || p.ancestors().any(|part| root.join(part).is_symlink())
-        {
+        let canonical = canonical_state_path(name.as_bytes());
+        let literal = artifact_name(name.as_bytes());
+        if !report_input(canonical, literal, || {
+            p.ancestors().any(|part| root.join(part).is_symlink())
+        }) {
             return Err(invalid());
         }
         Ok(p.into())
     }
 
+    // verus-boundary 6829f4064bdf94ca0b83fb5fcd2756eed6fcdb5399e4fd4521f0bfd51f094a73 Provides native metadata and original reader callbacks to read_charged.
     fn original(
         root: &Path,
         reference: &Value,
@@ -2831,6 +2947,7 @@ mod native {
         )
     }
 
+    // verus-boundary 24e6b6a87b37a2e360e4cc48609108818a3a8d52e5489747d93a0ab6f2c527c9 Projects JSON into retained_publication, publication_paths and retained_streams with a shared byte budget.
     fn retained(
         root: &Path,
         check: &Value,
@@ -2972,6 +3089,7 @@ mod native {
     const LOCAL_SLOT: &str = ".chrono-harness/state/report.json";
     const HOST_CONFIG: &str = ".chrono-harness/config.json";
 
+    // verus-boundary 9d755dabb22f245312d545542861665d3f1437af8117bda13eacb34242851df8 Reads filesystem directory entries and checks non-regular members against valid_member.
     fn snapshot_contents(dir: &Path) -> Result<(), String> {
         let mut dirs = vec![dir.to_owned()];
         while let Some(current) = dirs.pop() {
@@ -2982,7 +3100,7 @@ mod native {
                     dirs.push(entry.path());
                 } else if !kind.is_file() {
                     let target = entry.path().canonicalize().map_err(|e| e.to_string())?;
-                    if !kind.is_symlink() || !target.starts_with(dir) || !target.is_file() {
+                    if !valid_member(kind.is_symlink(), target.starts_with(dir), target.is_file()) {
                         return Err(format!(
                             "unsupported published snapshot member: {}",
                             entry.path().display()
@@ -2994,6 +3112,7 @@ mod native {
         Ok(())
     }
 
+    // verus-boundary ef22e42ed410cf4716b9d4b263778b7218c97199e535a560b12f46d0df9e9ffb Reads and identifies the original publication and visits all judge JSON records for confirms_range, confirm_judge and full_verdict.
     fn full_report(
         root: &Path,
         limits: ConfigLimits,
@@ -3071,39 +3190,44 @@ mod native {
         let judges = report["judges"]
             .as_array()
             .ok_or("expected full judge results")?;
-        let mut executed = HashSet::new();
-        let mut warning = false;
-        for judge in judges {
-            let response = &judge["response"];
-            let process = &judge["process"];
-            let id = text(&judge["id"])?;
-            let verdict = text(&response["status"])?;
-            if !confirm_judge(
-                &mut executed,
-                &mut warning,
-                id,
-                verdict == "warn",
-                bindings
-                    .iter()
-                    .any(|b| b["id"] == id && b == &judge["binding"]),
-                response["judge_id"] == id,
-                judge["state"] == "executed",
-                confirms_range(
-                    report["base"] == base && request["base"]["commit"] == base,
-                    report["candidate"] == candidate && request["candidate"]["commit"] == candidate,
-                    judge["request_id"].is_string()
-                        && judge["request_id"] == response["request_id"],
-                    judge["exit_code"] == 0 && process["exit_code"] == 0,
-                    receipt["exit_code"] == 0
-                        && receipt.get("snapshot_failure") == Some(&Value::Null),
-                    process.get("failure") == Some(&Value::Null),
-                    process["owned_work_joined"] == true,
-                    matches!(verdict, "pass" | "warn"),
-                ),
-            ) {
-                return Err(format!("full check does not confirm landed judge {id}").into());
-            }
-        }
+        let (executed, warning) = crate::verified_literals::visit(
+            (HashSet::new(), false),
+            judges.len(),
+            |(mut executed, mut warning), i| {
+                let judge = &judges[i];
+                let response = &judge["response"];
+                let process = &judge["process"];
+                let id = text(&judge["id"])?;
+                let verdict = text(&response["status"])?;
+                if !confirm_judge(
+                    &mut executed,
+                    &mut warning,
+                    id,
+                    verdict == "warn",
+                    bindings
+                        .iter()
+                        .any(|b| b["id"] == id && b == &judge["binding"]),
+                    response["judge_id"] == id,
+                    judge["state"] == "executed",
+                    confirms_range(
+                        report["base"] == base && request["base"]["commit"] == base,
+                        report["candidate"] == candidate
+                            && request["candidate"]["commit"] == candidate,
+                        judge["request_id"].is_string()
+                            && judge["request_id"] == response["request_id"],
+                        judge["exit_code"] == 0 && process["exit_code"] == 0,
+                        receipt["exit_code"] == 0
+                            && receipt.get("snapshot_failure") == Some(&Value::Null),
+                        process.get("failure") == Some(&Value::Null),
+                        process["owned_work_joined"] == true,
+                        matches!(verdict, "pass" | "warn"),
+                    ),
+                ) {
+                    return Err(format!("full check does not confirm landed judge {id}").into());
+                }
+                Ok::<_, ReportError>((executed, warning))
+            },
+        )?;
         if !full_verdict(
             report["status"] == "warn",
             report["status"] == "pass",
@@ -3115,6 +3239,7 @@ mod native {
         Ok(())
     }
 
+    // verus-boundary a11461a5e021d608025785b3f401864b9528942b704835fde1b7611ef4b55190 Adapts caller IO errors to the native landed-report interface.
     pub fn collect(
         root: &Path,
         base: &str,
@@ -3135,6 +3260,7 @@ mod native {
         .map_err(|error| error.native)
     }
 
+    // verus-boundary bd8206e99a6e9de537aee0011512c206e5e177b1419edeac7836916a572d9ec5 Reads the selected profile and report for scope_with_slot and ordered_range_verdict and supplies observed field values.
     fn collect_report(
         root: &Path,
         limits: ConfigLimits,
@@ -3269,6 +3395,7 @@ mod native {
         Ok(())
     }
 
+    // verus-boundary 09142d8079aa126d19249b3d861fd8ac723230be57ebee99aa0aa278325fd08e Projects wire slots and streams into ReferenceOrder::observe.
     fn observe_reference_response(
         order: &mut ReferenceOrder<serde_yaml_ng::Value>,
         operation: &str,
@@ -3313,10 +3440,12 @@ mod native {
         );
     }
 
+    // verus-boundary 676bd3319b72ac844797192895d560599ac0547f4ea56ced08de1ffc87b10e41 Serializes the command JSON with the registered serde formatter.
     fn python_json(value: &impl serde::Serialize) -> String {
         use std::io::{self, Write};
         struct Spaces;
         impl serde_json::ser::Formatter for Spaces {
+            // verus-boundary 9124b9bff74eb4401c60368fd86b7fd698739f3089b9bf53763bbd3ecd72046b Emits the native serde separator between JSON members.
             fn begin_array_value<W: ?Sized + Write>(
                 &mut self,
                 writer: &mut W,
@@ -3328,6 +3457,7 @@ mod native {
                     writer.write_all(b", ")
                 }
             }
+            // verus-boundary 55fe838267b8ea0bc09761b7310934af7638a6d4974f5b753f4bc4386ac62eee Uses the same serde formatting callback as array members.
             fn begin_object_key<W: ?Sized + Write>(
                 &mut self,
                 writer: &mut W,
@@ -3335,6 +3465,7 @@ mod native {
             ) -> io::Result<()> {
                 self.begin_array_value(writer, first)
             }
+            // verus-boundary a4b8dc115d22b8c27de8b8b9b90e3286d22d1d338e5476c15663ab0f49b476d3 Emits the colon and space to the serde writer.
             fn begin_object_value<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
                 writer.write_all(b": ")
             }
@@ -3346,6 +3477,7 @@ mod native {
         String::from_utf8(serializer.into_inner()).expect("encoded JSON is UTF-8")
     }
 
+    // verus-boundary 5dadea2b00aa208d2660b4468707ebf2e9207d5856649d8d91d1becfdd9a1132 Feeds serialized request fields to request_bytes, preserving retained key order.
     fn python_request(input: &Value, original: Option<serde_yaml_ng::Value>) -> Vec<u8> {
         let field = |name: &str| {
             input.get(name).map(|value| match value.as_str() {
@@ -3367,6 +3499,7 @@ mod native {
         )
     }
 
+    // verus-boundary d2e3f5bcd24ff42aa2e13f47b77386b5a3e3a52f937955748d50522972415746 Executes the retained runner and decodes replies through process_outcome, runner_reply and ReferenceOrder.
     fn retained_query(
         root: &Path,
         limits: ConfigLimits,
@@ -3450,6 +3583,7 @@ mod native {
         Ok(value.clone())
     }
 
+    // verus-boundary 46566f2e6ece4447ddbc49437a7831cd83fc219520de3bd87613141bf5a53491 Appends PathOutput::encode bytes to the native GitHub output descriptor.
     fn publish_paths(prefix: &str, paths: Vec<PathBuf>, minor: u32) -> Result<(), ReportError> {
         // Only validated artifact names and their parent directories reach publication.
         let names: Vec<_> = paths
@@ -3474,6 +3608,7 @@ mod native {
             .map_err(|e| ReportError::file(target, e, minor))
     }
 
+    // verus-boundary f5ba024b1129790ea2cc665faec7e59fef664a6da5dce27c7efd548bfdfb4cbe Binds report collection and path publication IO to final_result and chained_diagnostic.
     fn run(
         root: &Path,
         base: &str,
@@ -3529,6 +3664,7 @@ mod native {
         }
     }
 
+    // verus-boundary 8a8de9cca762eff6ce23738b039d941d99f2db126fe9fc39d30c77d01e3f4f63 Renders original argument errors for python_arguments or submits the selected range.
     fn python_report(
         root: &Path,
         args: &[String],
@@ -3562,6 +3698,7 @@ mod native {
         })
     }
 
+    // verus-boundary 054a5d0cc893505dbf5e681d60a962a3bbdc44ec106080c3b932d1b16c9abe78 Returns the Python-facing command diagnostic on failure.
     pub fn python_command(root: &Path, args: &[String]) -> Result<(), String> {
         python_report(root, args, ConfigLimits::default()).map_err(|error| error.python)
     }
@@ -3578,10 +3715,12 @@ mod native {
     }
 
     impl Trace<'_> {
+        // verus-boundary be7f8b0457b3b9e6627c6c9008bea76283fbdf003ad6daa451b587d2bba32248 Applies trace_text to the native terminal color option.
         fn styled(&self, code: &str, text: &str) -> String {
             trace_text(self.color, code, text)
         }
 
+        // verus-boundary 8193e0c6e3547823206473b046a6e7cbc70568524719c41a49091949de9cdead Formats a trace header from the native filename, line and function.
         fn header(&self, out: &mut String, filename: &str, line: usize, function: &str) {
             trace_header(
                 out,
@@ -3591,6 +3730,7 @@ mod native {
             );
         }
 
+        // verus-boundary 4fb5dd3877ec69a994567a4d745a37cb06a127321f49e403bef7bbd9b1450ce9 Formats traceback locations with frame_offset and traceback_marker_prefix.
         fn frame(
             &self,
             out: &mut String,
@@ -3618,6 +3758,7 @@ mod native {
             self.mark_line(out, source, start, expression, prefix);
         }
 
+        // verus-boundary b960a195d5301f0a03817564aab050f46ca32a5002eb10f68050cd66767224b0 Appends styled source and caret bytes through trace_source at the supplied offsets.
         fn mark_line(
             &self,
             out: &mut String,
@@ -3642,6 +3783,7 @@ mod native {
             );
         }
 
+        // verus-boundary b2ea740361f4abe9daca5b4fe1d9e1fce0c31d46618feb3744177cd9b5a5f5fe Formats the module entry frame at the interpreter-specific script location.
         fn script_start(&self, out: &mut String) {
             let statement = "landed_report(*sys.argv[1:], paths=paths)";
             self.frame(
@@ -3654,6 +3796,7 @@ mod native {
             );
         }
 
+        // verus-boundary 3c8108b0dfe3f65e676b57e9f9e94b0813b0f4a917e3c60ed2396a79530fbd98 Reads installed standard library source locations for the traceback renderer.
         fn std_frame(
             &self,
             out: &mut String,
@@ -3706,6 +3849,7 @@ mod native {
             None
         }
 
+        // verus-boundary e526bc4251df4218e2b46125b7b818956d3f08a24f79ae40d15d5058f2736df2 Renders range lookup errors using RangeField keys and the source-specific statement.
         fn range_lookup_frames(
             &self,
             out: &mut String,
@@ -3807,6 +3951,7 @@ mod native {
             Some(())
         }
 
+        // verus-boundary fa19f7d54b6570f2d7405d2af395335c3a798ec9d030927f48c22e1fbea37495 Formats runner IO errors with runner_location and runner_marker.
         fn runner_frames(
             &self,
             out: &mut String,
@@ -3815,27 +3960,25 @@ mod native {
         ) -> Option<()> {
             use std::fmt::Write;
             let standalone = self.main_line == 95;
-            let (line, source, call) = if profile {
+            let (line, shift) = runner_location(standalone, profile);
+            let (source, call) = if profile {
                 (
-                    if standalone { 33 } else { 39 },
                     "profile = read({\"operation\": \"scoped-check-profile\", \"path\": profile_path})",
                     "read({\"operation\": \"scoped-check-profile\", \"path\": profile_path})",
                 )
             } else {
                 (
-                    if standalone { 38 } else { 44 },
                     "check = json.loads(read({\"operation\": \"read-bounded-text\", \"path\": str(slot), \"limit\": limit}))",
                     "read({\"operation\": \"read-bounded-text\", \"path\": str(slot), \"limit\": limit})",
                 )
             };
-            let marked = if self.minor >= 14 && profile && matches!(issue, RunnerFailure::Rejected)
-            {
-                ""
-            } else {
-                call
-            };
+            let marked = runner_marker(
+                self.minor,
+                profile,
+                matches!(issue, RunnerFailure::Rejected),
+                call,
+            );
             self.frame(out, self.script, line, "landed_report", source, marked);
-            let shift = if standalone { 2 } else { 0 };
             match issue {
                 RunnerFailure::Exit => {
                     let long = matches!(self.markers, Markers::Calls);
@@ -3890,6 +4033,7 @@ mod native {
             }
         }
 
+        // verus-boundary 1f9d66454c2d98b0944c35676f9911b9a45fb8fdb73d1fa8b544fd405942e69e Formats retained original errors using artifact_lines and installed pathlib source.
         fn retained_frames(
             &self,
             out: &mut String,
@@ -4066,6 +4210,7 @@ mod native {
             None
         }
 
+        // verus-boundary 32f52e09032fb2960406306cf5638e147900540820338725e92f373327c4d01e Maps JSON and Unicode diagnostics to locations in the installed interpreter sources.
         fn json_frames(&self, out: &mut String, diagnostic: &str) -> Option<()> {
             if diagnostic.starts_with("UnicodeDecodeError: ") {
                 let decode = "s.decode(detect_encoding(s), 'surrogatepass')";
@@ -4126,6 +4271,7 @@ mod native {
             self.std_frame(out, "json/decoder.py", "raw_decode", line, mark, false)
         }
 
+        // verus-boundary bcf6645941db4e7aad36711b6eb1c72f9d87b4c69e263071524dd58c5262cd06 Renders the reported error site with modern_diagnostic, trace markers and chained_diagnostic.
         fn failure(&self, error: &ReportError, arity: bool) -> String {
             use ReportSite::*;
             if let During(cause, publication) = &error.site {
@@ -4134,18 +4280,17 @@ mod native {
                     &self.failure(publication, false),
                 );
             }
+            let (names, paths, commas) = modern_diagnostic(self.minor);
             let path_diagnostic;
             let diagnostic = match &error.site {
-                ProfilePath(name) if self.minor >= 12 => {
+                ProfilePath(name) if paths => {
                     path_diagnostic = format!(
                         "TypeError: argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{name}'"
                     );
                     &path_diagnostic
                 }
-                ConfigJson(_, Some(modern)) if self.minor >= 13 => modern,
-                _ if self.minor >= 11
-                    && error.python == "TypeError: string indices must be integers" =>
-                {
+                ConfigJson(_, Some(modern)) if commas => modern,
+                _ if names && error.python == "TypeError: string indices must be integers" => {
                     "TypeError: string indices must be integers, not 'str'"
                 }
                 _ => &error.python,
@@ -4299,6 +4444,7 @@ mod native {
             out
         }
 
+        // verus-boundary eacf611ffc9491e9666a2c8a76e27d096cac35e7696cdf835c824b597b53f6f4 Reads installed pathlib source for the profile conversion error frame.
         fn invalid_profile_frames(&self, out: &mut String) -> Option<()> {
             use std::fmt::Write;
             let line = self.config_line + 5;
@@ -4361,6 +4507,7 @@ mod native {
             Some(())
         }
 
+        // verus-boundary 947ab1fef6c17326c930d71a713991fe1c1a0cae98cdcefa10772e6fa50d837a Locates native configuration-reader source lines and applies config_marker.
         fn config_frames(
             &self,
             out: &mut String,
@@ -4383,13 +4530,7 @@ mod native {
                     "json.loads(Path(profile_path).read_bytes())",
                 )
             };
-            let mark = if json && matches!(self.markers, Markers::Calls) {
-                ""
-            } else if json {
-                loads
-            } else {
-                reader
-            };
+            let mark = config_marker(json, matches!(self.markers, Markers::Calls), reader, loads);
             self.frame(out, self.script, line, "landed_report", statement, mark);
             if json {
                 return self.json_frames(out, diagnostic);
@@ -4436,6 +4577,7 @@ mod native {
         }
     }
 
+    // verus-boundary 95eb7fa7d4f6adf35e6e437165dce8552a609a081da0e1b799c29090d591097d Parses native interpreter provenance for diagnostic_source, scanner_depth, trace_markers and python_report.
     pub fn traced_python_command(root: &Path, input: &[String]) -> Result<(), String> {
         let [
             origin,
@@ -4450,11 +4592,8 @@ mod native {
         else {
             return Err("missing Python diagnostic provenance".into());
         };
-        let (main_line, config_line) = match origin.as_str() {
-            "copier" => legacy_line_numbers(false),
-            "registration" => legacy_line_numbers(true),
-            _ => return Err("unknown landed report source".into()),
-        };
+        let (main_line, config_line) =
+            legacy_line_numbers(diagnostic_source(origin).ok_or("unknown landed report source")?);
         let minor = version
             .split('.')
             .nth(1)
@@ -4497,13 +4636,14 @@ mod native {
         python_report(root, args, limits).map_err(|error| trace.failure(&error, args.len() != 2))
     }
 
+    // verus-boundary db043b1e7194ea9a7e525c3ff221dabb6e74aeacfd96cd65a5ad90a32f35a1ce Decodes runner and upload CLI fields through report_flags and artifact_name and renders native report errors.
     pub fn command(args: &[String]) -> Result<String, String> {
         let [_, base, candidate, runner_flag, runner, prefix_flag, prefix] = args else {
             return Err(
                 "usage: landed-report BASE CANDIDATE --runner PATH --upload-prefix DIR".into(),
             );
         };
-        if runner_flag != "--runner" || prefix_flag != "--upload-prefix" {
+        if !report_flags(runner_flag, prefix_flag) {
             return Err("expected --runner PATH --upload-prefix DIR".into());
         }
         crate::files::relative_path(prefix)?;

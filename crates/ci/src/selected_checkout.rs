@@ -11,6 +11,48 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+pub fn scope_bytes(success:bool,bytes:&[u8],entries:usize) -> (valid:bool)
+    ensures valid == (success && bytes.len() == 2 * entries && forall|i:int| 0 <= i < bytes.len()
+        ==> 48 <= #[trigger] bytes@[i] <= 49),
+{
+    if !success || bytes.len()/2 != entries || bytes.len()%2 != 0 { return false; }
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(),forall|j:int| 0 <= j < i ==> 48 <= #[trigger] bytes@[j] <= 49,
+        decreases bytes.len()-i,
+    {
+        if bytes[i] != 48 && bytes[i] != 49 { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn replay(mode:&str,value:&str,head:&str) -> (historical:Option<bool>)
+    ensures historical == if mode@ == "--controller"@ && object_id(value.spec_bytes()) {
+        Some(head@ != value@)
+    } else if mode@ == "--exact"@ && value@ == "true"@ { Some(true) }
+      else if mode@ == "--exact"@ && value@ == "false"@ { Some(false) } else { None },
+{
+    if mode == "--controller" && full_oid(value) { Some(head != value) }
+    else if mode == "--exact" && value == "true" { Some(true) }
+    else if mode == "--exact" && value == "false" { Some(false) } else { None }
+}
+
+pub fn disposable(count:usize) -> (ok:bool)
+    ensures ok == (count == 1),
+{
+    count == 1
+}
+
+pub fn base_matches(expected:Option<&str>,base:Option<&str>) -> (ok:bool)
+    ensures ok == match expected {
+        None => true,
+        Some(e) => match base { Some(b) => b@ == e@,None => e@ == ""@ },
+    },
+{
+    match expected { None => true,Some(e) => match base { Some(b) => b == e,None => e == "" } }
+}
+
 /// The before field may be all zeros on branch creation.
 pub fn github_push_before(value: &str) -> (ok: bool)
     ensures ok == (value.spec_bytes().len() == 40
@@ -75,6 +117,7 @@ mod native {
     }
 
     impl Scope {
+        // verus-boundary 31d78314a0e50d5cf4901afabbd75dd09cd807749505abeaa88d83847da58937 Compiles registered patterns or retains Bash syntax for native matching.
         fn new(text: &str) -> Result<Self, String> {
             let lines: Vec<String> = text
                 .lines()
@@ -91,6 +134,7 @@ mod native {
             })
         }
 
+        // verus-boundary f07c97c9e1d49465ceb3624d423ae0ec075cfc8a64b821e42c9cdad63fd09076 Validates the Bash response using scope_bytes and supplies matching pairs to selects_path.
         fn selects(&self, list: &str) -> Result<bool, String> {
             let patterns = match self {
                 Self::Registered(scope) => return scope.selects(list.as_bytes()),
@@ -129,11 +173,7 @@ done
                 .output()
                 .map_err(|e| e.to_string())?;
             let count = list.as_bytes().iter().filter(|c| **c == 0).count();
-            if !output.status.success()
-                || output.stdout.len() / 2 != count
-                || output.stdout.len() % 2 != 0
-                || output.stdout.iter().any(|b| !matches!(b, b'0' | b'1'))
-            {
+            if !super::scope_bytes(output.status.success(), &output.stdout, count) {
                 return Err("could not match the supplied Bash path patterns".into());
             }
             let observations: Vec<_> = output
@@ -154,6 +194,7 @@ done
         },
     }
 
+    // verus-boundary baaa80676ac2704c44f7d2aea21bca05937010954741e2673b88447fde211faf Fetches a missing comparison commit through the registered Git executable.
     fn fetch_base(root: &Path, base: &str) -> Result<(), String> {
         if git(root, &["cat-file", "-e", &format!("{base}^{{commit}}")]).is_err() {
             git(
@@ -164,6 +205,7 @@ done
         Ok(())
     }
 
+    // verus-boundary d6a851cd53dd21f9ff362344ba773e289e79b6f33dbed6fa4d592329aaebb169 Supplies Git checkout and event facts for pull_request_base, base_matches, optional_hit and disposable before isolating the native checkout.
     fn isolate(
         root: &Path,
         event: &str,
@@ -227,8 +269,11 @@ done
             }
             _ => None,
         };
-        if matches!(&mode, Checkout::Required { expected: Some(expected), .. } if base.as_deref().unwrap_or_default() != *expected)
-        {
+        let expected = match &mode {
+            Checkout::Required { expected, .. } => *expected,
+            _ => None,
+        };
+        if !super::base_matches(expected, base.as_deref()) {
             return Err("candidate base differs from detection".into());
         }
         let observation = match (base.as_deref(), mode) {
@@ -264,12 +309,12 @@ done
 
         // Remote configuration belongs to the common repository, including all linked worktrees.
         let worktrees = git(root, &["worktree", "list", "--porcelain", "-z"])?;
-        if worktrees
-            .split("\0\0")
-            .filter(|entry| !entry.is_empty())
-            .count()
-            != 1
-        {
+        if !super::disposable(
+            worktrees
+                .split("\0\0")
+                .filter(|entry| !entry.is_empty())
+                .count(),
+        ) {
             return Err(
                 "remote removal requires a disposable checkout without linked worktrees".into(),
             );
@@ -288,6 +333,7 @@ done
         Ok(format!("hit={hit}\nbase={base}\n"))
     }
 
+    // verus-boundary c2ed8f20c44f2ae2fb8bbe1af792c8f1a0a085e8aa527dc15d6ca8bf3d18c007 Reads tracked profile metadata for replay and source_tool_pinned.
     pub(crate) fn source_tool(args: &[String]) -> Result<String, String> {
         let [_, profile, mode, value] = args else {
             return Err(
@@ -301,12 +347,8 @@ done
         if !crate::verified_literals::full_oid(head) {
             return Err("expected a full checkout commit".into());
         }
-        let historical = match (mode.as_str(), value.as_str()) {
-            ("--controller", sha) if crate::verified_literals::full_oid(sha) => head != sha,
-            ("--exact", "true") => true,
-            ("--exact", "false") => false,
-            _ => return Err("expected --controller SHA or --exact true|false".into()),
-        };
+        let historical = super::replay(mode, value, head)
+            .ok_or("expected --controller SHA or --exact true|false")?;
         let mode = git(
             root,
             &[
@@ -337,6 +379,7 @@ done
         }
     }
 
+    // verus-boundary b509e4317a945b632d044ed802527a54c4a9ff7c75d3b69e58991f1b0b61d60f Decodes the CLI signatures into the requested Git checkout and manifest operations.
     pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         match args {
             [command, event, candidate, revision] if command == "isolate-selected-job" =>

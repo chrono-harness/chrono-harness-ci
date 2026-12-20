@@ -119,6 +119,7 @@ struct NativeJob {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 45841f2952c00fc2085c194b2f7f4a7b6bf3a80a0c1659d9f595d5313f87c785 Visits actions for registration, output_path and output_change before a separate ordered visit writes preflighted files.
 pub(crate) fn generate(
     root: &Path,
     config_path: &str,
@@ -152,62 +153,67 @@ pub(crate) fn generate(
     let jobs = cfg.jobs.keys().cloned().collect();
     cache::validate(&cfg.persistent_cache, &jobs)?;
     cache::validate_registry(root, Some(&cfg.persistent_cache))?;
-    let mut outputs = BTreeSet::new();
-    let mut changed = Vec::new();
-    for (job, native) in &cfg.jobs {
-        let path = &native.action_path;
-        relative_path(path)?;
-        if !output_path(path.as_bytes(), outputs.insert(path)) {
-            return Err(format!(
-                "expected a distinct .github/actions/*/action.yml for {job}"
-            ));
-        }
-        let args = native
-            .command
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        if !verified_literals::valid_cache_preparation(&args) {
-            return Err(format!(
-                "expected a nonempty literal native command for {job}"
-            ));
-        }
-        let cmd = args
-            .iter()
-            .map(|arg| crate::shell(arg))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let label = "Run registered native command";
-        let command_step = format!(
-            "      - name: {label}\n        shell: bash\n        run: |\n          {cmd}\n"
-        );
-        // Existing projection supplies restore, recovery, original command, seal and save steps.
-        let steps = cache::project(
-            Some(&cfg.persistent_cache),
-            job,
-            command_step,
-            "",
-            label,
-            label,
-            None,
-            None,
-            None,
-        )?;
-        let name = crate::scalar(job);
-        let desc = crate::scalar(&cfg.persistent_cache.jobs[job].output_use);
-        let action = format!(
-            "{MARKER}name: {name}\ndescription: {desc}\nruns:\n  using: composite\n  steps:\n{steps}"
-        );
-        match output_change(output_preflight(root, path, &action, MARKER)?, verify) {
-            OutputChange::Keep => {}
-            OutputChange::Drift => {
-                return Err(format!("generated native cache action drift: {path}"));
+    let (_, changed, _) = verified_literals::visit(
+        (BTreeSet::new(), Vec::new(), cfg.jobs.iter()),
+        cfg.jobs.len(),
+        |(mut outputs, mut changed, mut jobs), _| {
+            let (job, native) = jobs.next().ok_or("native job missing")?;
+            let path = &native.action_path;
+            relative_path(path)?;
+            if !output_path(path.as_bytes(), outputs.insert(path)) {
+                return Err(format!(
+                    "expected a distinct .github/actions/*/action.yml for {job}"
+                ));
             }
-            OutputChange::Write => changed.push((path, action)),
-        }
-    }
-    for (path, action) in &changed {
-        write_file(root, path, action.as_bytes())?;
-    }
+            let args = native
+                .command
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            if !verified_literals::valid_cache_preparation(&args) {
+                return Err(format!(
+                    "expected a nonempty literal native command for {job}"
+                ));
+            }
+            let cmd = args
+                .iter()
+                .map(|arg| crate::shell(arg))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let label = "Run registered native command";
+            let command_step = format!(
+                "      - name: {label}\n        shell: bash\n        run: |\n          {cmd}\n"
+            );
+            // Existing projection supplies restore, recovery, original command, seal and save steps.
+            let steps = cache::project(
+                Some(&cfg.persistent_cache),
+                job,
+                command_step,
+                "",
+                label,
+                label,
+                None,
+                None,
+                None,
+            )?;
+            let name = crate::scalar(job);
+            let desc = crate::scalar(&cfg.persistent_cache.jobs[job].output_use);
+            let action = format!(
+                "{MARKER}name: {name}\ndescription: {desc}\nruns:\n  using: composite\n  steps:\n{steps}"
+            );
+            match output_change(output_preflight(root, path, &action, MARKER)?, verify) {
+                OutputChange::Keep => {}
+                OutputChange::Drift => {
+                    return Err(format!("generated native cache action drift: {path}"));
+                }
+                OutputChange::Write => changed.push((path, action)),
+            }
+            Ok((outputs, changed, jobs))
+        },
+    )?;
+    verified_literals::visit((), changed.len(), |(), i| {
+        let (path, action) = &changed[i];
+        write_file(root, path, action.as_bytes())
+    })?;
     Ok(!changed.is_empty())
 }

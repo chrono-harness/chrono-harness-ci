@@ -5,6 +5,21 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn recursive_path(inside:bool, at_root:bool, has_tail:bool, visited:bool)
+    -> (steps:Result<(bool,bool), &'static str>)
+    ensures steps.is_ok() == inside,
+        inside ==> steps == Ok::<(bool,bool),&str>((!at_root || has_tail, !visited)),
+{
+    if !inside { return Err("input pattern leaves its working directory"); }
+    Ok((!at_root || has_tail, !visited))
+}
+
+pub fn visible_match(hidden:bool, explicit:bool, matched:bool) -> (keep:bool)
+    ensures keep == (matched && (hidden ==> explicit)),
+{
+    matched && (!hidden || explicit)
+}
+
 pub fn sibling_name(name: &[u8], suffix: &[u8]) -> (selected: bool)
     ensures selected == (0 < suffix.len() <= name.len()
         && super::cache_action::path_part(name@, name.len() - suffix.len(), suffix@)),
@@ -24,6 +39,7 @@ pub(crate) mod native {
 
     // A repeated star inside a name has the same meaning as a single star.
     // An unmatched opening bracket denotes a literal bracket.
+    // verus-boundary d3b1152e51297154d9e8a9f71c5c106b9e471f3d545cfb7935ac04c2e4989daf Adapts glob syntax errors by escaping unmatched brackets and collapsing adjacent stars at native pattern offsets.
     fn name_pattern(input: &str) -> Result<Pattern, String> {
         let mut chars: Vec<_> = input.chars().collect();
         loop {
@@ -43,11 +59,13 @@ pub(crate) mod native {
         }
     }
 
+    // verus-boundary e331540084d2a4ead8b395011f96167cb5ebf6852038564ca2ae6fb8370d81b3 Exposes successfully read OS directory entries.
     fn entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
         fs::read_dir(dir).into_iter().flatten().flatten()
     }
 
     // Follow repository aliases with their original spelling. Track ancestors to stop cycles.
+    // verus-boundary a14105e62cc2c115adbff41811ad7b76ac57961998632974014aa6a1405d440c Walks directory entries with native glob and canonical path observations constrained by recursive_path and visible_match.
     fn expand(
         dir: &Path,
         parts: &[&str],
@@ -64,14 +82,18 @@ pub(crate) mod native {
         let Ok(real) = dir.canonicalize() else {
             return Ok(());
         };
-        if !real.starts_with(root) {
-            return Err("input pattern leaves its working directory".into());
-        }
-        if *head == "**" {
-            if dir != Path::new(".") || !tail.is_empty() {
+        let recursive = *head == "**";
+        let (advance, descend) = super::recursive_path(
+            real.starts_with(root),
+            dir == Path::new("."),
+            !tail.is_empty(),
+            recursive && visited.contains(&real),
+        )?;
+        if recursive {
+            if advance {
                 expand(dir, tail, root, &mut Vec::new(), parents)?;
             }
-            if visited.contains(&real) {
+            if !descend {
                 return Ok(());
             }
             visited.push(real);
@@ -94,7 +116,11 @@ pub(crate) mod native {
                 let Some(name) = name.to_str() else {
                     continue;
                 };
-                if (!name.starts_with('.') || head.starts_with('.')) && pattern.matches(name) {
+                if super::visible_match(
+                    name.starts_with('.'),
+                    head.starts_with('.'),
+                    pattern.matches(name),
+                ) {
                     expand(&entry.path(), tail, root, &mut Vec::new(), parents)?;
                 }
             }
@@ -107,6 +133,7 @@ pub(crate) mod native {
         Ok(())
     }
 
+    // verus-boundary c4b620f85dcdf434b979a3d4d4d980f5429d3f53303118b6fea200eac53b626a Resolves pattern roots, checks canonical parents and deduplicates paths admitted by sibling_name.
     pub(crate) fn select(suffix: &str, patterns: &[String]) -> Result<Vec<PathBuf>, String> {
         if suffix.is_empty() || suffix.contains(['/', '\0']) {
             return Err("expected a filename suffix".into());

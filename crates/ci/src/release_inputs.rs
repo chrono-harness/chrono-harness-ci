@@ -5,6 +5,33 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn archive_member(prefix:&str, file:bool, link:bool, fresh:bool) -> (admit:bool)
+    ensures admit == (prefix@.len() > 0 && prefix@ != "."@ && prefix@ != ".."@ && file && !link && fresh),
+{
+    !prefix.is_empty() && !str::eq(prefix,".") && !str::eq(prefix,"..") && file && !link && fresh
+}
+
+pub fn version_part(bytes:&[u8]) -> (ok:bool)
+    ensures ok == (bytes.len() > 0 && forall|i:int| 0 <= i < bytes.len() ==> 48 <= #[trigger] bytes@[i] <= 57),
+{
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(), forall|j:int| 0 <= j < i ==> 48 <= #[trigger] bytes@[j] <= 57,
+        decreases bytes.len()-i,
+    {
+        if bytes[i] < 48 || bytes[i] > 57 {
+            assert(!(48 <= bytes@[i as int] <= 57));
+            return false;
+        }
+        i += 1;
+    }
+    !bytes.is_empty()
+}
+
+pub fn member_identity(expected:u64, actual:u64, digest:bool) -> (ok:bool)
+    ensures ok == (expected == actual && digest),
+{ expected == actual && digest }
+
 
 pub(crate) fn release_member_length_matches(expected: Option<u64>, size: u64) -> (matches: bool)
     ensures matches == (expected is None || expected == Some(size)),
@@ -44,6 +71,7 @@ struct Member {
 type Members = BTreeMap<String, Member>;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 71856724b0e1f7f7531c37461eb993e6bf2708dad36b3eec8643adf4e4a07a64 Decodes the release member digest and optional byte count from the environment row.
 fn pin(row: &Value) -> Result<Member> {
     let digest = row["sha256"]
         .as_str()
@@ -56,6 +84,7 @@ fn pin(row: &Value) -> Result<Member> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d2126e812920067c905921088c663016d324a47ea589c7d78c6ad08740ba66bb Normalizes a registered member path and indexes its pin, rejecting conflicting declarations.
 fn select(members: &mut Members, name: &str, row: &Value) -> Result<()> {
     crate::files::relative_path(name)?;
     if name.split('/').any(|part| part.is_empty() || part == ".") {
@@ -72,6 +101,7 @@ fn select(members: &mut Members, name: &str, row: &Value) -> Result<()> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3136581a84471b77a09411171abba615c608a01d5e842ea1b7c01a41caa48055 Streams archive contents into a fresh file, checking release_member_length_matches and member_identity.
 fn extract(root: &Path, name: &str, expected: &Member, size: u64, input: impl Read) -> Result<()> {
     if !release_member_length_matches(expected.length, size) {
         return Err(format!("release member length differs: {name}"));
@@ -81,13 +111,14 @@ fn extract(root: &Path, name: &str, expected: &Member, size: u64, input: impl Re
         .map_err(|e| e.to_string())?;
     let output = File::create_new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let identity = copy_hashed(input.take(size.saturating_add(1)), output)?;
-    if identity != (expected.digest.clone(), size) {
+    if !member_identity(size, identity.1, identity.0 == expected.digest) {
         return Err(format!("release member digest or length differs: {name}"));
     }
     Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1523b6d71be0bff015caef1ed20e334bbf6b191295db8ed19af06dd06a4d527f Feeds native ZIP filenames, modes and uniqueness to archive_member and extracts every selected pin.
 fn unzip(archive: &Path, root: &Path, members: &Members) -> Result<()> {
     let input = File::open(archive).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(input).map_err(|e| e.to_string())?;
@@ -101,14 +132,14 @@ fn unzip(archive: &Path, root: &Path, members: &Members) -> Result<()> {
         let Some(expected) = members.get(name) else {
             continue;
         };
-        if prefix.is_empty()
-            || matches!(prefix, "." | "..")
-            || !member.is_file()
-            || member
+        if !archive_member(
+            prefix,
+            member.is_file(),
+            member
                 .unix_mode()
-                .is_some_and(|mode| mode & 0o170000 == 0o120000)
-            || !found.insert(name.to_owned())
-        {
+                .is_some_and(|mode| mode & 0o170000 == 0o120000),
+            found.insert(name.to_owned()),
+        ) {
             return Err(format!("ambiguous release ZIP member: {name}"));
         }
         let name = name.to_owned();
@@ -121,6 +152,7 @@ fn unzip(archive: &Path, root: &Path, members: &Members) -> Result<()> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 37bc3ce6613c0063e0c2651229be0551badd03821cfbd38cc0f1c0d28d29c564 Reads the platform ZIP recipe and selected tool members including the Verus launcher.
 pub(crate) fn verus(
     recipe: &toml::Table,
     platform: &str,
@@ -183,6 +215,7 @@ pub(crate) fn verus(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 91f5b89d5c04994c6a4c1e26b9bb2a7a95447c2e987f9a998fa8c43cfdd33a1e Reads regular TAR entries and extracts selected members against their expected byte identities.
 fn unpack_component(
     archive: &Path,
     root: &Path,
@@ -210,6 +243,7 @@ fn unpack_component(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c62d1daf39aee26dbddab9f056d4f8c3581e8d9c7fe60441aea3efa3c42698fa Maps native OS and architecture to the Rust distribution target.
 fn rust_target() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
@@ -219,18 +253,16 @@ fn rust_target() -> Result<&'static str> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1c705b5868b2df4f0d4ce21fc12ebda70af4eaec24ffa2e217a19422bac31254 Splits a Rust release string into three decimal fields for version_part.
 fn fixed_version(version: &str) -> Result<&str> {
-    if version.split('.').count() != 3
-        || !version
-            .split('.')
-            .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
-    {
+    if version.split('.').count() != 3 || !version.split('.').all(|n| version_part(n.as_bytes())) {
         return Err("unsupported baseline Rust release or target".into());
     }
     Ok(version)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 78f91f8c835fd947bf11cad848a67c5ca48fcfede88e7a681d80c2259d5b622a Resolves a component URL and expected digest from the pinned Rust channel table.
 fn component_asset<'a>(
     catalog: &'a toml::Table,
     target: &str,
@@ -257,6 +289,7 @@ fn component_asset<'a>(
 
 /// Direct launcher pins need only their own component, even without a sysroot selector.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 53c30c9016085ea6d5308bde99494c2d6b444f53914a51cdbb99aceafff3cf67 Extracts the selected launcher from a fetched Rust component and returns its location.
 pub(crate) fn rust_launcher(
     catalog: &toml::Table,
     name: &str,
@@ -277,6 +310,7 @@ pub(crate) fn rust_launcher(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary aa2033fca521966e6e299c0766394069dcb51343ea139d7f3d93624e721b04ed Reads the configured Rust version from TOML and checks fixed_version.
 pub(crate) fn recipe_version(recipe: &toml::Table) -> Result<&str> {
     let version = recipe
         .get("tools")
@@ -289,6 +323,7 @@ pub(crate) fn recipe_version(recipe: &toml::Table) -> Result<&str> {
 
 /// Return tool links for native rustc and a directory containing all selected sysroots.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 01ec9a59f30b8a0dcabc9ad141f2794162ae6328b351a16a3c2f1ff74819bb57 Resolves target and version specific sysroot members, extracting only declared pins from Rust component archives.
 pub(crate) fn rust(
     baseline: &Value,
     directory: &Path,

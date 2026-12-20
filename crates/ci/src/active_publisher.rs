@@ -12,6 +12,22 @@ use vstd::prelude::*;
 pub(crate) mod transport;
 
 verus! {
+pub fn dispatch_inputs(run:&[u8],attempt:&[u8],batch:&[u8],width:usize,hex:bool) -> (ok:bool)
+    ensures ok == (width == 40 && hex && run.len() > 0 && attempt.len() > 0 && batch.len() > 0 &&
+        run[0] != 48 && attempt[0] != 48 && batch[0] != 48 &&
+        (forall|i:int| 0 <= i < run.len() ==> 48 <= #[trigger] run@[i] <= 57) &&
+        (forall|i:int| 0 <= i < attempt.len() ==> 48 <= #[trigger] attempt@[i] <= 57) &&
+        (forall|i:int| 0 <= i < batch.len() ==> 48 <= #[trigger] batch@[i] <= 57)),
+{
+    width == 40 && hex && transport::decimal(run,true) && transport::decimal(attempt,true) && transport::decimal(batch,true)
+}
+
+pub fn policy_valid(branch:bool,invalid_event:bool,invalid_actor:bool) -> (ok:bool)
+    ensures ok == (branch && !invalid_event && !invalid_actor),
+{
+    branch && !(invalid_event || invalid_actor)
+}
+
 
 pub struct PublisherPolicy<'a> {
     pub workflow: &'a str,
@@ -141,6 +157,7 @@ struct Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4e7baccee7702820c3f09b1551fc4ba081e3d42aa825cc77738c3bd51fc97953 Decodes HTTP dispatch observations and emits a JSON action from backoff and dispatch_decision.
 pub(crate) fn classify_dispatch() -> Result<String, String> {
     use serde_json::{Value, json};
     use std::time::{Duration, UNIX_EPOCH};
@@ -156,9 +173,8 @@ pub(crate) fn classify_dispatch() -> Result<String, String> {
     }
     let data: Observation = serde_json::from_reader(std::io::stdin().lock())
         .map_err(|error| format!("invalid dispatch observation: {error}"))?;
-    if !(1..=4).contains(&data.attempt) {
-        return Err("expected a dispatch attempt from 1 through 4".into());
-    }
+    let backoff =
+        transport::backoff(data.attempt).ok_or("expected a dispatch attempt from 1 through 4")?;
     let now = UNIX_EPOCH
         .checked_add(Duration::from_secs(data.now))
         .ok_or("invalid observation time")?;
@@ -175,9 +191,8 @@ pub(crate) fn classify_dispatch() -> Result<String, String> {
                 .and_then(Value::as_u64)
         })
         .unwrap_or(0);
-    let limited =
-        transport::retry_delay(status, &headers, &data.stderr, 1 << (data.attempt - 1), now)
-            .filter(|(_, limited)| *limited);
+    let limited = transport::retry_delay(status, &headers, &data.stderr, backoff, now)
+        .filter(|(_, limited)| *limited);
     let decision = dispatch_decision(
         data.success,
         run,
@@ -204,6 +219,7 @@ pub(crate) fn classify_dispatch() -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f7570c3d315c6ac8e837ff62791dd6de6ee67f167236875217ab841b034f5ed0 Reads policy, repository and publisher API fields for dispatch_inputs, policy_valid and admits.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     use crate::{codec, verified_literals::hex_content};
 
@@ -211,16 +227,13 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         return Err("expected verify-active-publisher RUN ATTEMPT SOURCE BATCH".into());
     };
     let invalid_inputs = "invalid publisher dispatch inputs";
-    let positive_decimal = |text: &str| {
-        matches!(text.as_bytes().first(), Some(b'1'..=b'9'))
-            && text.bytes().all(|byte| byte.is_ascii_digit())
-    };
-    if !positive_decimal(run)
-        || !positive_decimal(attempt)
-        || !positive_decimal(batch)
-        || source.len() != 40
-        || hex_content(source.as_bytes()).is_none()
-    {
+    if !dispatch_inputs(
+        run.as_bytes(),
+        attempt.as_bytes(),
+        batch.as_bytes(),
+        source.len(),
+        hex_content(source.as_bytes()).is_some(),
+    ) {
         return Err(invalid_inputs.into());
     }
     let run = run.parse::<u64>().map_err(|_| invalid_inputs)?;
@@ -228,9 +241,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let repository = std::env::var("GITHUB_REPOSITORY").map_err(|_| "missing GITHUB_REPOSITORY")?;
     let segment = |part: &str| {
         !matches!(part, "" | "." | "..")
-            && part
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            && crate::verified_literals::identifier(part.as_bytes(), false)
     };
     if !repository
         .split_once('/')
@@ -243,16 +254,17 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let config: Config = codec::decode(config.as_bytes())
         .map_err(|error| format!("invalid publisher policy: {error}"))?;
     crate::files::relative_path(&config.workflow)?;
-    if config.default_branch.trim().is_empty()
-        || config
+    if !policy_valid(
+        !config.default_branch.trim().is_empty(),
+        config
             .automatic_events
             .iter()
-            .any(|event| event.trim().is_empty() || event == "workflow_dispatch")
-        || config
+            .any(|event| event.trim().is_empty() || event == "workflow_dispatch"),
+        config
             .manual_actor
             .as_ref()
-            .is_some_and(|login| login.trim().is_empty())
-    {
+            .is_some_and(|login| login.trim().is_empty()),
+    ) {
         return Err("invalid publisher branch, events or manual actor".into());
     }
     let automatic_events: Vec<_> = config.automatic_events.iter().map(String::as_str).collect();

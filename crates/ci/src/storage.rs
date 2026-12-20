@@ -16,15 +16,23 @@ use std::{
     rc::{Rc, Weak},
 };
 #[cfg(not(verus_keep_ghost))]
-thread_local! { static ACTIVE:RefCell<BTreeMap<(PathBuf, PathBuf),Weak<RefCell<Session>>>> = RefCell::new(BTreeMap::new()); }
+type Sessions = BTreeMap<(PathBuf, PathBuf), Weak<RefCell<Session>>>;
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary fe3ecdbfd5f9afb7b3a812123e2efd83ee3f585efdb83b09c41cfc5b06382bd5 Borrows the thread-local table of live native sessions.
+fn active<T>(access: impl FnOnce(&RefCell<Sessions>) -> T) -> T {
+    thread_local! { static ACTIVE: RefCell<Sessions> = RefCell::new(BTreeMap::new()); }
+    ACTIVE.with(access)
+}
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone)]
 pub(crate) struct Storage(Rc<RefCell<Session>>);
 #[cfg(not(verus_keep_ghost))]
 impl Storage {
+    // verus-boundary 5a0dbc1cc5bef1cec48b6bc671f04650f9873c36489494d40e1a056d87f557e3 Upgrades live native session handles or opens retained-artifacts-v1 with the same root and program.
     pub fn open(root: &Path, program: &Path) -> Result<Self, String> {
         let key = (root.to_owned(), program.to_owned());
-        if let Some(session) = ACTIVE.with(|all| all.borrow().get(&key).and_then(Weak::upgrade)) {
+        if let Some(session) = active(|all| all.borrow().get(&key).and_then(Weak::upgrade)) {
             return Ok(Self(session));
         }
         let session = Rc::new(RefCell::new(Session::open(
@@ -32,29 +40,34 @@ impl Storage {
             program,
             "retained-artifacts-v1",
         )?));
-        ACTIVE.with(|all| {
+        active(|all| {
             let mut all = all.borrow_mut();
             all.retain(|_, weak| weak.strong_count() > 0);
             all.insert(key, Rc::downgrade(&session));
         });
         Ok(Self(session))
     }
+    // verus-boundary ac1c99a59393ab66401168b5c446412eefadb9b954ae0d34e100bc979c770757 Reaps the runner on release of the final shared handle.
     pub fn close(self) -> Result<(), String> {
         match Rc::try_unwrap(self.0) {
             Ok(session) => session.into_inner().close(),
             Err(_) => Ok(()),
         }
     }
+    // verus-boundary a2e3f8b6728983c8a8c54195589509af5bd021c920aca805009285531587c649 Borrows the shared native session for a single operation.
     pub fn call<T: DeserializeOwned>(&self, op: Value) -> Result<T, String> {
         self.0.borrow_mut().call(op)
     }
+    // verus-boundary a3c91a450e8fc8e0d1f7913de2316577dec01fa1fde82e321f1ae75ff11b0cfb Sends a JSON publication request to the installed storage owner.
     pub fn publication<T: DeserializeOwned>(&self, action: Value) -> Result<T, String> {
         self.call(json!({"operation":"publication","action":action}))
     }
+    // verus-boundary f28cc10ac637ed765709234ec25ea6dca1ee2080052ae975f90e7b749361cef6 Reads the adoption fact returned by retained inventory.
     pub fn adopted(&self) -> Result<bool, String> {
         let value:Value=self.call(json!({"operation":"inventory","fact":{"action":"adoption","producers":["check-original"]}}))?;
         Ok(!value.is_null())
     }
+    // verus-boundary e63b0fe775b7633e3d850f68762f439e62d6a78d9875c7ab662fe92d628daa17 Creates directories through the owning publication channel or the native filesystem.
     pub fn directory(
         &self,
         root: &Path,
@@ -73,6 +86,7 @@ impl Storage {
             std::fs::create_dir_all(target).map_err(|e| e.to_string())
         }
     }
+    // verus-boundary c8471f6389222c57e121a1e46bf41a7f845303a6997db6dda654a0f6fba6023d Decodes the retained publication path and adoption flag from storage.
     pub fn start(
         &self,
         parent: &str,
@@ -88,6 +102,7 @@ impl Storage {
         let created:Created=self.publication(json!({"kind":"create","parent":parent,"prefix":prefix,"producer":"check-original","consumer_prefix":consumer,"outcome":outcome}))?;
         Ok((created.path, created.adopted))
     }
+    // verus-boundary c66d3c8a91b0d6a47e8317ec0755b113517d917ace7f36143f5eece23e1f9428 Reserves a write with the storage owner, opens without following links and syncs bytes.
     pub fn replace(&self, path: &str, member: &str, bytes: &[u8]) -> Result<(), String> {
         let path: PathBuf = self.publication(
             json!({"kind":"reserve-write","path":path,"name":member,"length":bytes.len()}),
@@ -106,9 +121,10 @@ impl Storage {
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a792eb45dd9a199afdd7299a954c2ed83afc18a562b6d625b6f97f5188a43fdc Forwards OS ownership descriptors to the child exec wrapper with process-local close-on-exec semantics.
 pub(crate) fn command(program: &Path) -> Result<Command, String> {
     let mut descriptors = Vec::new();
-    ACTIVE.with(|all| -> Result<(), String> {
+    active(|all| -> Result<(), String> {
         for session in all.borrow().values().filter_map(Weak::upgrade) {
             session.borrow_mut().append_descriptors(&mut descriptors)?;
         }
@@ -144,6 +160,7 @@ pub(crate) fn command(program: &Path) -> Result<Command, String> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Session {
+    // verus-boundary b9d2db46c7e2ca8bb4b28e3632abc60aa0b45cbc3b588080b1c31e194ec00b63 Supplies recvmsg ancillary data to descriptor_batch, transfer_marker and transferred for each offset.
     fn append_descriptors(&mut self, result: &mut Vec<OwnedFd>) -> Result<(), String> {
         use rustix::net::{
             RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, recvmsg,
@@ -153,11 +170,8 @@ impl Session {
         let mut offset = 0;
         loop {
             let n: usize = self.call(json!({"operation":"scoped-descriptors","offset":offset}))?;
-            if n == 0 {
+            if !descriptor_batch(n, BATCH)? {
                 return Ok(());
-            }
-            if n > BATCH {
-                return Err("invalid retained descriptor count".into());
             }
             let mut marker = [0u8];
             let mut buffer = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(BATCH))];
@@ -190,13 +204,10 @@ impl Session {
                     }
                 }
             }
-            if result.len() - before != n {
-                return Err("incomplete retained descriptor transfer".into());
+            match transferred(offset, BATCH, n, result.len() - before)? {
+                None => return Ok(()),
+                Some(next) => offset = next,
             }
-            if n < BATCH {
-                return Ok(());
-            }
-            offset += n;
         }
     }
 }
@@ -206,6 +217,25 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 verus! {
+pub fn descriptor_batch(n:usize,capacity:usize) -> (read:Result<bool,&'static str>)
+    ensures (read is Ok) == (n <= capacity), read is Ok ==> read.unwrap() == (n > 0),
+        read is Err ==> read->Err_0@ == "invalid retained descriptor count"@,
+{
+    if n > capacity { Err("invalid retained descriptor count") } else { Ok(n != 0) }
+}
+
+pub fn transferred(offset:usize,capacity:usize,expected:usize,received:usize)
+    -> (next:Result<Option<usize>,&'static str>)
+    ensures (next is Ok) == (expected == received && (expected < capacity || offset+expected <= usize::MAX)),
+        next is Ok ==> (next.unwrap() is Some) == (expected >= capacity),
+        next is Ok && next.unwrap() is Some ==> next.unwrap().unwrap() == offset+expected,
+{
+    if received != expected { return Err("incomplete retained descriptor transfer"); }
+    if expected < capacity { return Ok(None); }
+    if expected > usize::MAX - offset { return Err("retained descriptor offset overflow"); }
+    Ok(Some(offset + expected))
+}
+
 pub fn transfer_marker(bytes: usize, marker: u8, truncated: bool) -> (valid: bool)
     ensures valid == (bytes == 1 && marker == 1u8 && !truncated),
 {
