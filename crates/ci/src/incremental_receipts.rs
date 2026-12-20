@@ -105,6 +105,7 @@ mod native {
             Ok(())
         }
 
+        // verus-boundary 51c0c5284d13112d376cfafd480874c2836184b1be0496366f3d24342b3a1ad9 Serializes the exact unit and binding tuple for required_passes.
         fn identity(&self, unit: &str) -> Result<Vec<u8>> {
             serde_json::to_vec(&(self, unit)).map_err(|e| e.to_string())
         }

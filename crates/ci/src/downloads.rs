@@ -101,6 +101,7 @@ pub struct Entry {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 22e7e78503744ab2a7ad8a7c87543b49ffdc6c7d14186bc4a7d32fb5b036a03b Applies relative_path and valid_download_path to the native cache path spelling.
 fn path(value: &str) -> Result<(), String> {
     relative_path(value.trim_end_matches('/'))?;
     if !policy::valid_download_path(value.as_bytes()) {
@@ -231,6 +232,7 @@ fn hash(files: &[String]) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 137ee2ceaef0722d9672ad957cad6e93bd700fb3e6a3dd6b1d7b58085043f427 Formats the cache key with literal runner expressions.
 fn prefix(c: &Config, id: &str, domain: &str) -> String {
     format!(
         "chrono-download-v1-{}-{id}-${{{{ runner.os }}}}-${{{{ runner.arch }}}}-{}-",

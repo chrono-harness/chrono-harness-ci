@@ -41,9 +41,11 @@ mod native {
     type Fault = (&'static str, String);
     type Result<T> = std::result::Result<T, Fault>;
     type ReadGh<'a> = dyn FnMut(&[String]) -> std::result::Result<Vec<u8>, String> + 'a;
+    // verus-boundary a25dc6d5c549673bd7c5c0817ce484fb8fc723b53d698e09a3c35bb3c36d7eb9 Encodes the missing evidence diagnostic.
     fn missing(what: &str) -> Fault {
         ("missing", what.into())
     }
+    // verus-boundary c94fd126d9d604f3eee578dd4a1f129aacb8b8041782b6b601f420665ce15711 Encodes the conflicting evidence diagnostic.
     fn conflict(what: &str) -> Fault {
         ("conflict", what.into())
     }

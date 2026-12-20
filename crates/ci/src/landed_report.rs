@@ -2205,6 +2205,7 @@ mod native {
     }
 
     impl From<String> for ReportError {
+        // verus-boundary 93a2f44e67e4ddecebd5a8dbaf9aa58524934c61855657a80ac83c8855f43f38 Formats a native ValueError diagnostic for the Python wire format.
         fn from(native: String) -> Self {
             Self {
                 site: ReportSite::Unknown,
@@ -2215,17 +2216,20 @@ mod native {
     }
 
     impl From<&str> for ReportError {
+        // verus-boundary f40f6db8e61e68cca94ba3a53b8d366b0317420d9c03e8675f58c08a64c56630 Owns a borrowed native diagnostic for ReportError conversion.
         fn from(native: &str) -> Self {
             native.to_owned().into()
         }
     }
 
     impl ReportError {
+        // verus-boundary 86a761c7d45c592450492d4313238c2f1e5aaa1233e50eb55afbba09575fc335 Attaches the native diagnostic site to the reported error.
         fn at(mut self, site: ReportSite) -> Self {
             self.site = site;
             self
         }
 
+        // verus-boundary 55b9293e03bfff72436c12843ce5e992aa5f8a9b106a41194c7b5a6db6b75f91 Formats a missing JSON key using the Python diagnostic quoting rules.
         fn key(native: &str, key: &str) -> Self {
             Self {
                 native: native.into(),
@@ -2234,6 +2238,7 @@ mod native {
             }
         }
 
+        // verus-boundary b5668ea94e12efd2cffcb1e3442cd648d6452ad54ff04bd4beb2e2217ac860dc Formats a native filesystem error for both command interfaces.
         fn file(path: &Path, error: std::io::Error, minor: u32) -> Self {
             Self {
                 native: format!("{}: {error}", path.display()),
@@ -2526,6 +2531,7 @@ mod native {
         class.is_match(c.encode_utf8(&mut [0; 4]))
     }
 
+    // verus-boundary 9e56f61b7370d38e08815a3af338ffbb70116495f93320dcb013e9b6c54aaf5f Supplies native Unicode printability to the diagnostic quoting function.
     fn python_string(value: &str, minor: u32) -> String {
         quoted_python_string(value, |c| python_printable(c, minor))
     }
@@ -2677,6 +2683,7 @@ mod native {
         )
     }
 
+    // verus-boundary b9f5e199887bcbb5156e204aa22c07ec4b1b9718b05599a8b30f4f2a2b0a1cbf Strips the UTF-8 byte order mark before JSON decoding.
     fn parse_json(bytes: &[u8], max_digits: usize) -> Result<Value, ReportError> {
         parse_json_contents(
             bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes),
@@ -2778,12 +2785,14 @@ mod native {
         })
     }
 
+    // verus-boundary efde0a47e4b5ea6d4c6ac3af044418fe11d63f7c51a62640ef101d938f2b131c Requires a serde string and borrows its content.
     fn text(value: &Value) -> Result<&str, String> {
         value
             .as_str()
             .ok_or_else(|| "expected a JSON string".into())
     }
 
+    // verus-boundary 8648362651f2579f6fc9a21733a1f60fe3b3778457cea3a91ad8acb697759aa0 Passes the JSON string bytes to the configured parser.
     fn decode(max_digits: usize, value: Value) -> Result<Value, ReportError> {
         parse_json(text(&value)?.as_bytes(), max_digits)
     }
@@ -3328,6 +3337,7 @@ mod native {
                     writer.write_all(b", ")
                 }
             }
+            // verus-boundary 55fe838267b8ea0bc09761b7310934af7638a6d4974f5b753f4bc4386ac62eee Uses the same serde formatting callback as array members.
             fn begin_object_key<W: ?Sized + Write>(
                 &mut self,
                 writer: &mut W,
@@ -3335,6 +3345,7 @@ mod native {
             ) -> io::Result<()> {
                 self.begin_array_value(writer, first)
             }
+            // verus-boundary a4b8dc115d22b8c27de8b8b9b90e3286d22d1d338e5476c15663ab0f49b476d3 Emits the colon and space to the serde writer.
             fn begin_object_value<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
                 writer.write_all(b": ")
             }
@@ -3562,6 +3573,7 @@ mod native {
         })
     }
 
+    // verus-boundary 054a5d0cc893505dbf5e681d60a962a3bbdc44ec106080c3b932d1b16c9abe78 Returns the Python-facing command diagnostic on failure.
     pub fn python_command(root: &Path, args: &[String]) -> Result<(), String> {
         python_report(root, args, ConfigLimits::default()).map_err(|error| error.python)
     }
@@ -3578,10 +3590,12 @@ mod native {
     }
 
     impl Trace<'_> {
+        // verus-boundary be7f8b0457b3b9e6627c6c9008bea76283fbdf003ad6daa451b587d2bba32248 Applies trace_text to the native terminal color option.
         fn styled(&self, code: &str, text: &str) -> String {
             trace_text(self.color, code, text)
         }
 
+        // verus-boundary 8193e0c6e3547823206473b046a6e7cbc70568524719c41a49091949de9cdead Formats a trace header from the native filename, line and function.
         fn header(&self, out: &mut String, filename: &str, line: usize, function: &str) {
             trace_header(
                 out,

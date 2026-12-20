@@ -83,10 +83,12 @@ mod native {
             })
         }
 
+        // verus-boundary 4974a1b87bcf32691d45bace57679650dbe43b8c572b98868afd06726d495336 Decodes the raw Git paths for the registered path selector.
         pub(crate) fn selects(&self, bytes: &[u8]) -> Result<bool, String> {
             Ok(self.selects_paths(&changed_paths(bytes)?))
         }
 
+        // verus-boundary aa3c820b1a35b47814a6437e8a087929c28ed438e78003853f50e3fb1dddd988 Supplies include and exclude glob matches to selects_path.
         fn selects_paths(&self, paths: &[&str]) -> bool {
             let observations: Vec<_> = paths
                 .iter()
@@ -161,6 +163,7 @@ mod native {
         })
     }
 
+    // verus-boundary 3b750c7d16db2b2716beea5f06316e544a9421930ff2a12440e8da5d9f45d355 Passes shared and local patterns to the native glob compiler.
     fn scope(
         shared: &BTreeSet<String>,
         mut patterns: BTreeSet<String>,

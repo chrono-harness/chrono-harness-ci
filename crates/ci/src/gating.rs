@@ -157,6 +157,7 @@ pub struct Config {
     pub startup: Option<super::startup::Config>,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4826130832905f6b01bf86640eeb6d131b6960d6c3dbf224abd2f72f3bf1bd31 Uses serde to distinguish present startup configuration from omission.
 fn startup_present<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<super::startup::Config>, D::Error> {
@@ -703,6 +704,7 @@ pub struct Detection {
     pub selection_sha256: String,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 78046d735650d28a7ebfb0888e1cc8337b70ac3dd45e5d17bc7f8c59b3cefade Reads a named environment binding and maps OS errors.
 pub(crate) fn env(key: &str) -> Result<String, String> {
     std::env::var(key).map_err(|_| format!("missing native job binding {key}"))
 }
@@ -981,6 +983,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f10c84a1ef3b0f36ce3fd395b3b60271977562c97748d392965b9128e53c9970 Supplies the native worktree origin setting to needs_pull_publication.
 fn requires_publication(c: &units::Config, event: &str) -> bool {
     crate::verified_literals::needs_pull_publication(
         event,
@@ -1057,6 +1060,7 @@ fn shared_unit<'a>(c: &'a units::Config, d: &Detection) -> Option<&'a str> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0c32b7febc721d29e8999d872c2b28b730f3edcb4c5d8069c373b4dea3fe2d29 Supplies registered output presence and required count to detector_captures_inputs.
 fn needs_detector_inputs(c: &units::Config, d: &Detection) -> bool {
     crate::native_inputs::detector_captures_inputs(
         crate::native_inputs::registered_output(c).is_some(),

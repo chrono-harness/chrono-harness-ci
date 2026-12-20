@@ -196,10 +196,12 @@ struct ArtifactPage<'a>(&'a [Value]);
 
 #[cfg(not(verus_keep_ghost))]
 impl crate::verified_download::ArtifactPage for ArtifactPage<'_> {
+    // verus-boundary 88025b3ff8352f2dd17e9fdd83d25dd2e27240a3533e98e72fb882771e6654c6 Exposes API page length to the verified artifact reader.
     fn len(&self) -> usize {
         self.0.len()
     }
 
+    // verus-boundary f67823eda64ebe50da70ffb12ac723b7916806f1e0a64a33df96a9459e28b1ec Borrows one artifact name from the API page's JSON.
     fn name(&self, i: usize) -> Option<&str> {
         self.0[i]["name"].as_str()
     }
@@ -207,6 +209,7 @@ impl crate::verified_download::ArtifactPage for ArtifactPage<'_> {
 
 #[cfg(not(verus_keep_ghost))]
 impl AcquisitionBudget<Instant> {
+    // verus-boundary af59a0fd7d6642a8eeb2e6ad0dc0689022efbfc63ea8978ee2605d5a01856f06 Samples the monotonic clock for available_time.
     fn remaining(&self) -> Result<Duration, String> {
         let value = self.deadline.saturating_duration_since(Instant::now());
         Ok(available_time(value, value.as_nanos())?)
@@ -406,6 +409,7 @@ impl<'a> Transport<'a> {
         Ok(p)
     }
 
+    // verus-boundary 2871d5df218d805204548dc3d20315aa3b380929d4e1a19733014c3e48d1af7d Computes the OS-clock deadline for AcquisitionBudget::start.
     fn begin_artifact(&mut self) -> Result<(), String> {
         let deadline = Instant::now().checked_add(Duration::from_secs(self.config.timeout_seconds));
         self.acquisition = Some(AcquisitionBudget::start(
@@ -644,6 +648,7 @@ fn github_ancestor(
 
 #[cfg(not(verus_keep_ghost))]
 impl Transport<'_> {
+    // verus-boundary 83c6a4fb0f57bf9ec90edc8526ee0726eaa4762d558219fa4865263a5f8114e0 Binds GitHub ancestry requests to the native transport.
     fn ancestry(&mut self, repo: &str, ancestor: &str, head: &str) -> Result<bool, String> {
         github_ancestor(&mut |args| self.run(args), repo, ancestor, head)
     }

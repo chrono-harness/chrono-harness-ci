@@ -241,12 +241,14 @@ pub struct InitialInventory {
     pub profile: initial::Profile,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5c96fae6c62115650a0cf1e6f4b1d4019903f028d4d71bc242e8811176e28846 Deserializes an explicitly supplied initial inventory.
 fn inventory_present<'de, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Option<InitialInventory>, D::Error> {
     InitialInventory::deserialize(d).map(Some)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7323e6c065f3315342f11252382ec213f00c0021cd03486a36d845b275b8b121 Distinguishes a serialized string from an absent field.
 fn string_present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     String::deserialize(d).map(Some)
 }
@@ -258,6 +260,7 @@ pub struct PushBaseline {
     pub base_ref: String,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary bf7df4ec09330cab37b11503845e6a2ecb5696a46756ee4ebb70c943bdb9f02a Quotes a YAML scalar via serde_json string escaping.
 fn scalar(s: &str) -> String {
     serde_json::to_string(s).expect("string serialization")
 }
@@ -270,6 +273,7 @@ fn artifact_hidden_files(enabled: bool) -> &'static str {
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e03b82a60d26dcb5c8dbb53c3f1ab8e211492d85a6e11a64d59d18c6f41c07f0 Escapes single quotes for the generated shell command.
 fn shell(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
@@ -291,6 +295,7 @@ fn overlap(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8477c1513dc77dee8ced78b3e9e2da2a7fc36fbfc93e9cfa495fa2c055c3cb7a Reads a filesystem configuration and decodes it before policy validation.
 pub fn load(path: &Path) -> Result<Config, String> {
     let c: Config = decode(&fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)?;
     validate(&c)?;
@@ -305,6 +310,7 @@ enum Projection {
     Release(release::Config),
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 887e72947f18e656643221450bd8022cfc7c4ff8e414ba1c6c470c61e8259c8c Reads the host file for projection decoding.
 fn load_projection(path: &Path) -> Result<Projection, String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     decode_projection(&bytes)

@@ -70,6 +70,7 @@ use crate::units::Scope;
 use std::{collections::BTreeMap, io::Read};
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0f8c9824d9ae2565a0375e37da26fa52d5d701dfb9f858b24bb30955be7d4e31 Delegates output persistence to the provider's file writer.
 pub(crate) fn publish(root: &Path, path: &str, bytes: &[u8]) -> Result<(), String> {
     super::write_file(root, path, bytes)
 }

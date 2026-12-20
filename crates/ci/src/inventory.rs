@@ -83,6 +83,7 @@ pub(crate) fn result_partition(input: impl std::io::Read) -> Result<String, Stri
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e31f7ea9a1c64dea77bdaf472e97fa6c61c0d60a5bae71bd381eb3b5ebac5083 Borrows an inventory string from a serde JSON value.
 fn string(value: &Value) -> Result<&str, String> {
     value
         .as_str()

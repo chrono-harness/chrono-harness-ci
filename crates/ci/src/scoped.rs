@@ -73,6 +73,7 @@ mod native {
         codec::json(&reply.stdout)
     }
 
+    // verus-boundary 13902571a28725228646a7758a5433f633adbbbeafe9b9d781b9e6e84b55c30d Serializes and writes scoped evidence at the requested path.
     fn retain(dir: &Path, name: &str, value: &Value) -> Result<()> {
         fs::write(
             dir.join(name),

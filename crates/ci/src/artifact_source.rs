@@ -166,6 +166,7 @@ mod native {
             }
             Ok(result.stdout_bytes)
         }
+        // verus-boundary fd28d447f31feaf3696b1e10a83ee6b89b3e7cdc094b3dfd23d275a10af93037 Parses the bounded API response with serde_json.
         fn document(&self, path: String) -> Result<Value> {
             Ok(serde_json::from_slice(
                 &self.read(path, self.request.metadata_bytes)?,
@@ -427,6 +428,7 @@ mod native {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 48fc5c66019d629867aec7629965d67f1309595a1c2656eedc57f745f89fb16c Passes the OS directory to acquisition and renders native errors.
 pub(crate) fn run(parent: &str) -> Result<String, String> {
     native::acquire(std::path::Path::new(parent)).map_err(|e| e.to_string())
 }

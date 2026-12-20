@@ -61,6 +61,7 @@ pub fn budget_exit_code(raw: i32, shell_status: bool) -> (code: u8)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 96d9a4cfb649c746a7dc7248d36162860dc9d48458cbd4cb834445e36b993789 Acquires and explicitly releases a native file lock across the supplied IO transaction.
 fn with_locked_allowance<T>(
     mut file: std::fs::File,
     operation: impl FnOnce(&mut std::fs::File) -> Result<T, String>,
@@ -75,6 +76,7 @@ fn with_locked_allowance<T>(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 317a7ddb94fea08b39d3c72afb72789b9a69363b83d588e0ef05d3daa416e3db Reads UTF-8 text through the locked file descriptor.
 fn read_balance(path: &std::path::Path) -> Result<String, String> {
     use std::io::Read;
 

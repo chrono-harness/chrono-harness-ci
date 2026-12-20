@@ -43,6 +43,7 @@ pub(crate) mod native {
         }
     }
 
+    // verus-boundary e331540084d2a4ead8b395011f96167cb5ebf6852038564ca2ae6fb8370d81b3 Exposes successfully read OS directory entries.
     fn entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
         fs::read_dir(dir).into_iter().flatten().flatten()
     }

@@ -170,6 +170,7 @@ pub(crate) fn decode_config(bytes: &[u8]) -> Result<Config, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 288585c93073e6a421d236a44e0377ad683e86fb0e126d1f4cdfa7c55f58eca3 Maps valid_literal rejection to the release settings diagnostic.
 fn literal(value: &str) -> Result<(), String> {
     if !crate::verified_literals::valid_literal(value.as_bytes()) {
         return Err("release settings must be literal single-line values".into());

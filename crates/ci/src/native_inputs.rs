@@ -54,6 +54,7 @@ mod native {
 
     const SNAPSHOT: &str = ".chrono-harness/state/ci-base-inputs.json";
 
+    // verus-boundary 9641eb4632bcd0f164f943c0041a460417c91554bfeb5be61bbe4f1b5bc69754 Formats the native input manifest path for the detector.
     pub(crate) fn detector_manifest_path(directory: &str) -> String {
         format!("{directory}native-inputs/manifest.json")
     }
@@ -109,6 +110,7 @@ mod native {
             })
         }
 
+        // verus-boundary 490a1601c6a2d719b62467cb32a0f8836b2b3c36a716ad2403d911faec1f4c9b Resolves the executable using the declared PATH from the native environment.
         fn program(&self, name: &str) -> Result<PathBuf, String> {
             resolve_program(
                 self.root,
@@ -224,6 +226,7 @@ mod native {
         Ok((endpoint("base")?, endpoint("candidate")?))
     }
 
+    // verus-boundary f3578e037bbd76f43a1db52d5fe4ca22693ed2407e4ab0c224d73d6cf5012bd8 Creates the native output directory after no_symlink_parents.
     fn output_parent(root: &Path, path: &str) -> Result<(), String> {
         let path = no_symlink_parents(root, path)?;
         fs::create_dir_all(path.parent().ok_or("native input output parent missing")?)
@@ -293,6 +296,7 @@ mod native {
     }
 
     // The host recipe is data: none of its tasks, plugins or historical tools execute.
+    // verus-boundary 2fffc0e2a20a58733229011f4e6c08063ca2d5449cc5c2312da707168b181b7e Reads the fixed baseline recipe and parses its TOML text.
     fn baseline_recipe(base: &Path, recipe: &str) -> Result<toml::Table, String> {
         let recipe = no_symlink_parents(base, recipe)?;
         let text = fs::read_to_string(&recipe).map_err(|e| format!("{}: {e}", recipe.display()))?;
@@ -566,6 +570,7 @@ mod native {
         capture_pair(root, c, Producer::Unit(unit), context, output)
     }
 
+    // verus-boundary 24283dbc02c11ae3cbf8e2814120fc752cf059035e87720c2402071142386f0f Delegates detector capture and returns the retained original.
     pub fn capture_detector(root: &Path, c: &Config, context: &Value) -> Result<Original, String> {
         capture_detector_unit(root, c, context, None).map(|(original, _)| original)
     }
@@ -727,6 +732,7 @@ mod native {
         Ok(())
     }
 
+    // verus-boundary c6f7a154d8f42b2cba524cdaa99cbbe1e91ed5764d3a724e4d952c93a14467be Borrows the evidence directory from deserialized job settings.
     fn detector_directory(c: &Config) -> Result<&str, String> {
         c.job_gating
             .detector
@@ -735,6 +741,7 @@ mod native {
             .ok_or_else(|| "E_NATIVE_INPUTS: detector evidence directory missing".into())
     }
 
+    // verus-boundary 673b771d795d6081bfcbd439068a8e8f0ee71253b5a65c70a4277d49efd54868 Encodes the storage identity, digest and length for the retained blob wire format.
     fn retained_blob(storage: &str, digest: &str, length: u64) -> Value {
         json!({"schema":"chrono-retained-blob/v1","storage":storage,"sha256":digest,"length":length})
     }

@@ -53,6 +53,7 @@ pub enum Scope {
 
 #[cfg(not(verus_keep_ghost))]
 impl Scope {
+    // verus-boundary f8158e437a0757d502c9ac1fb66e7f216238609d3bb1e2d395b05bc5320a3d9c Formats the runner arguments for the declared unit or collector.
     pub(crate) fn short_argv(&self) -> Vec<String> {
         match self {
             Self::Unit { unit } => vec!["--unit".into(), unit.clone()],
@@ -70,6 +71,7 @@ pub(super) struct Unit {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d6b21cc36b4a37643d0e22e3b0dbf6dd7c9506be86b740db9348814e08b45baa Renders the invalid unit spelling on valid_id failure.
 pub(crate) fn id(s: &str) -> Result<(), String> {
     valid_id(s)
         .then_some(())
@@ -120,6 +122,7 @@ pub(crate) fn installed_runner_path(root: &Path, runner: &str) -> Result<PathBuf
     Ok(root.join(path))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f1bd366dd63f18957d2b13c3f0c4fc667f25bc112939eb279b9afe528f0d47a7 Obtains the SHA-256 of the resolved runner from file_identity.
 pub fn installed_runner_sha256(root: &Path, runner: &str) -> Result<String, String> {
     Ok(file_identity(&installed_runner_path(root, runner)?)?.0)
 }
@@ -213,6 +216,7 @@ pub struct InitialPublication {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 207677bcacb77f56d67579b75fc0abe74fd44c36d630a32173fd7df8e9e64673 Deserializes an explicit full context configuration.
 fn full_contexts_present<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<FullContexts>, D::Error> {
@@ -353,6 +357,7 @@ pub struct DownloadRetry {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 29762f21870d6ad839ad77c7755ee1f1720fc77106b91836f0032a39ce8195c4 Decodes the explicit download retry configuration.
 fn download_retry_present<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<DownloadRetry>, D::Error> {
@@ -396,6 +401,7 @@ impl Config {
             .and_then(|ctx| ctx.worktree_origin.as_ref())
             .is_some_and(|origin| !origin.promotions.is_empty())
     }
+    // verus-boundary ba1780d770030d0605dca22dfbdde210a7cea0b9ce16775d3172fe98080693ed Borrows the optional publication setting from the decoded worktree origin.
     pub(crate) fn initial_publication(&self) -> Option<&InitialPublication> {
         self.full_contexts
             .as_ref()?
@@ -488,6 +494,7 @@ impl Config {
             .map_or(&self.collection.workflow_path, |caller| &caller.workflow)
     }
 
+    // verus-boundary 9186a6a1bf2ff07447b0f75a6e85b1afce8797db10b18dbf0b46cb93bddf6b35 Formats the native job name with an optional reusable caller prefix.
     pub fn run_job_name(&self, name: &str) -> String {
         match &self.reusable_caller {
             Some(caller) => format!("{} / {name}", caller.job),
@@ -857,6 +864,7 @@ pub(super) struct ScopedProfile {
     pub retained_reference: bool,
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 745775462d5220b1b18278891908591eec642bb8e8c8ffa23be41c1a2b47f7d6 Requests the scoped profile through the retained-artifacts-v1 capability.
 pub(super) fn scoped_profile(root: &Path, c: &Config) -> Result<ScopedProfile, String> {
     crate::runtime_session::Session::query(
         root,
@@ -1011,6 +1019,7 @@ pub fn render_from(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c6abf2ead3e720b1dfea2af31e87bc9f433a897e88bb1b0284658dd86b8dfbae Reads the lock after native symlink checks.
 pub(crate) fn read_lock(root: &Path, path: &str) -> Result<Vec<u8>, String> {
     fs::read(no_symlink_parents(root, path)?).map_err(|e| format!("{path}: {e}"))
 }
@@ -1038,6 +1047,7 @@ fn projection_changes(
     Ok(writes)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9e789368146443dc9a81d5168fd4cb443b6b41bd48cd01656aa3d86b53fa333c Invokes projection verification with the caller's fixed byte reader.
 pub(crate) fn verify_fixed(
     root: &Path,
     path: &str,

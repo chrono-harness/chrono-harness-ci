@@ -390,6 +390,7 @@ mod native {
         .to_string())
     }
 
+    // verus-boundary 574b25a0431bf57542a3f6e9a64d5db33f554292bde72358cc15570ba5a65a39 Decodes the stdin JSON request and serializes the computed allocations.
     pub(super) fn run() -> Result<String, String> {
         let request =
             serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;

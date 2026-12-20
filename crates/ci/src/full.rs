@@ -24,6 +24,7 @@ const MARKER: &str = "# chrono-ci: owned github-full-ci/v1\n";
 const ADOPTED: &str = ".chrono-harness/ci/full.json";
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 837302b77ae90f1bef77cd2da829c0e23588defdd15ef78ded744147990dc7f8 Formats the YAML source marker with the escaped path.
 fn marker(path: &str) -> String {
     format!("{MARKER}# chrono-ci: full source {}\n", scalar(path))
 }
@@ -56,11 +57,13 @@ pub struct Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8ecf66ce3d15dc851746b058f56b74f87ba6799dea61cc0fb12e8176e6cacc7a Delegates a present scope to serde deserialization.
 fn scope_present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Scope>, D::Error> {
     Scope::deserialize(d).map(Some)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7b7ff4a273386dc564f2df3ec19784c4178a97e0c209cc7500c0086540fd89b9 Formats valid_literal rejection for a full check profile.
 fn literal(value: &str) -> Result<(), String> {
     if !crate::verified_literals::valid_literal(value.as_bytes()) {
         return Err("full CI settings must be literal single-line values".into());
@@ -301,6 +304,7 @@ fn matching_output(root: &Path, path: &str, bytes: &[u8]) -> Result<bool, String
 
 /// The dispatch and automatic units consumers share exact full context parsing.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 61ea4fad03a6e8da41a25db5efc91ba1c0e9faf9f61fb4351d4cfce6198e691e Feeds supplied JSON bytes to the external context parser.
 pub(crate) fn context_input(bytes: &[u8]) -> Result<Value, String> {
     parse_context(bytes, false)
 }

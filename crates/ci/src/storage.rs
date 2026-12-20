@@ -19,6 +19,7 @@ use std::{
 type Sessions = BTreeMap<(PathBuf, PathBuf), Weak<RefCell<Session>>>;
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fe3ecdbfd5f9afb7b3a812123e2efd83ee3f585efdb83b09c41cfc5b06382bd5 Borrows the thread-local table of live native sessions.
 fn active<T>(access: impl FnOnce(&RefCell<Sessions>) -> T) -> T {
     thread_local! { static ACTIVE: RefCell<Sessions> = RefCell::new(BTreeMap::new()); }
     ACTIVE.with(access)
@@ -45,18 +46,22 @@ impl Storage {
         });
         Ok(Self(session))
     }
+    // verus-boundary ac1c99a59393ab66401168b5c446412eefadb9b954ae0d34e100bc979c770757 Reaps the runner on release of the final shared handle.
     pub fn close(self) -> Result<(), String> {
         match Rc::try_unwrap(self.0) {
             Ok(session) => session.into_inner().close(),
             Err(_) => Ok(()),
         }
     }
+    // verus-boundary a2e3f8b6728983c8a8c54195589509af5bd021c920aca805009285531587c649 Borrows the shared native session for a single operation.
     pub fn call<T: DeserializeOwned>(&self, op: Value) -> Result<T, String> {
         self.0.borrow_mut().call(op)
     }
+    // verus-boundary a3c91a450e8fc8e0d1f7913de2316577dec01fa1fde82e321f1ae75ff11b0cfb Sends a JSON publication request to the installed storage owner.
     pub fn publication<T: DeserializeOwned>(&self, action: Value) -> Result<T, String> {
         self.call(json!({"operation":"publication","action":action}))
     }
+    // verus-boundary f28cc10ac637ed765709234ec25ea6dca1ee2080052ae975f90e7b749361cef6 Reads the adoption fact returned by retained inventory.
     pub fn adopted(&self) -> Result<bool, String> {
         let value:Value=self.call(json!({"operation":"inventory","fact":{"action":"adoption","producers":["check-original"]}}))?;
         Ok(!value.is_null())

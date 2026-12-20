@@ -223,6 +223,7 @@ mod native {
 
     type HashObject = fn(&str, &[u8]) -> Vec<u8>;
 
+    // verus-boundary a4fff481c2942fa2a8dbb31076fc63b9b6b6e71697ce01f655bdce3f9cad4917 Feeds a Git object header and content to the selected digest implementation.
     fn object_id<D: Digest>(kind: &str, bytes: &[u8]) -> Vec<u8> {
         let mut hasher = D::new();
         hasher.update(format!("{kind} {}\0", bytes.len()));
@@ -230,6 +231,7 @@ mod native {
         hasher.finalize().to_vec()
     }
 
+    // verus-boundary d66554bde892bc0d879d566b4cd9187843ff5fb73a43a32c52d8c8a75f474e09 Formats each object digest byte with the native hexadecimal writer.
     fn hex_id(bytes: &[u8]) -> String {
         let mut hex = String::with_capacity(bytes.len() * 2);
         for byte in bytes {
@@ -238,6 +240,7 @@ mod native {
         hex
     }
 
+    // verus-boundary f3581cd8d8d921f18a984326e5f4727e5f89a6c6000a45618860ea473b439a2e Reads OS link bytes and requires a UTF-8 target.
     fn read_link(path: &Path) -> Result<String, String> {
         fs::read_link(path)
             .map_err(|e| format!("read {}: {e}", path.display()))?
@@ -315,6 +318,7 @@ mod native {
         unreachable!("root directory is always present")
     }
 
+    // verus-boundary 604adf323fe68a69d528dd3d47d94e723e556ae6b1dd70ac7ba4da8d32b93875 Serializes NUL-separated path bytes and writes the native manifest.
     pub(crate) fn write_manifest(file: &Path, paths: &[String]) -> Result<(), String> {
         let mut bytes = Vec::new();
         for path in paths {
