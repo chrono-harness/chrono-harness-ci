@@ -32,6 +32,25 @@ pub fn member_identity(expected:u64, actual:u64, digest:bool) -> (ok:bool)
     ensures ok == (expected == actual && digest),
 { expected == actual && digest }
 
+pub(crate) fn member_segment(part: &str) -> (ok: bool)
+    ensures ok == (part@.len() != 0 && part@ != "."@),
+{
+    !part.is_empty() && !str::eq(part, ".")
+}
+
+pub(crate) fn member_declaration(
+    prior: Option<(&str, Option<u64>)>, digest: &str, length: Option<u64>,
+) -> (ok: bool)
+    ensures ok == match prior {
+        None => true,
+        Some((sha, size)) => sha@ == digest@ && size == length,
+    },
+{
+    match prior {
+        None => true,
+        Some((sha, size)) => str::eq(sha, digest) && size == length,
+    }
+}
 
 pub(crate) fn release_member_length_matches(expected: Option<u64>, size: u64) -> (matches: bool)
     ensures matches == (expected is None || expected == Some(size)),
@@ -84,17 +103,19 @@ fn pin(row: &Value) -> Result<Member> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d2126e812920067c905921088c663016d324a47ea589c7d78c6ad08740ba66bb Normalizes a registered member path and indexes its pin, rejecting conflicting declarations.
+// verus-boundary abbfbf816e6649dd605389211f3994cafc103fb6ab8fe6e4074fe995f4234021 Splits the path for member_segment and passes the prior native map entry to member_declaration.
 fn select(members: &mut Members, name: &str, row: &Value) -> Result<()> {
     crate::files::relative_path(name)?;
-    if name.split('/').any(|part| part.is_empty() || part == ".") {
+    if !name.split('/').all(member_segment) {
         return Err(format!("invalid release member path: {name}"));
     }
     let identity = pin(row)?;
-    if members
-        .insert(name.into(), identity.clone())
-        .is_some_and(|prior| prior != identity)
-    {
+    let prior = members.insert(name.into(), identity.clone());
+    if !member_declaration(
+        prior.as_ref().map(|p| (p.digest.as_str(), p.length)),
+        &identity.digest,
+        identity.length,
+    ) {
         return Err(format!("conflicting release member declarations: {name}"));
     }
     Ok(())

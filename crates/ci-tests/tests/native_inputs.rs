@@ -5,6 +5,27 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn release_member_declarations() {
+    use super::policy::release_inputs::{member_declaration, member_segment};
+    proof {
+        reveal_strlit("");
+        reveal_strlit(".");
+        reveal_strlit(".data");
+        reveal_strlit("a");
+        reveal_strlit("b");
+    }
+    let empty = member_segment("");
+    let dot = member_segment(".");
+    let ordinary = member_segment(".data");
+    assert(!empty && !dot && ordinary);
+    let first = member_declaration(None, "a", None);
+    let repeated = member_declaration(Some(("a", Some(0))), "a", Some(0));
+    let unknown = member_declaration(Some(("a", None)), "a", Some(0));
+    let changed = member_declaration(Some(("a", Some(1))), "a", Some(0));
+    let replaced = member_declaration(Some(("a", None)), "b", None);
+    assert(first && repeated && !unknown && !changed && !replaced);
+}
+
 fn release_member_length_contract(declared: u64, actual: u64) {
     use super::policy::release_inputs::release_member_length_matches;
     let unspecified = release_member_length_matches(None, actual);
