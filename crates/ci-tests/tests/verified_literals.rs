@@ -104,6 +104,19 @@ fn path_manifest_framing_and_judge_dependencies() {
     assert(duplicate is Err && invalid is Err);
 }
 
+fn aggregate_requires_registered_originals(head:&str,revision:&str) {
+    use policy::gating::{event_inputs,retained_input,share_inputs};
+    proof { reveal_strlit("pull_request"); reveal_strlit("push"); }
+    let pull = event_inputs("pull_request",None,Some(head),revision);
+    let push = event_inputs("push",Some(head),None,revision);
+    let absent = retained_input::<u64>(true,true,true,false,None,false,false);
+    let extra = retained_input(false,true,true,false,Some(1u64),true,true);
+    let corrupt = retained_input(false,true,true,true,Some(1u64),true,false);
+    let reused = share_inputs(true,true,2,true);
+    assert(pull == Some((head,revision)) && push == Some((head,head)));
+    assert(absent is Err && extra is Err && corrupt is Err && !reused);
+}
+
 fn paths_and_action_names() {
     let bad = [97u8,47,46,46,47,98];
     let parent = policy::files::lexical_path(&bad);
