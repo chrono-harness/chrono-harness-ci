@@ -81,14 +81,24 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 
 fn paths_and_action_names() {
-    let parent = policy::files::lexical_path(&[97u8,47,46,46,47,98]);
+    let bad = [97u8,47,46,46,47,98];
+    let parent = policy::files::lexical_path(&bad);
+    assert(policy::files::unsafe_position(bad@,2));
+    assert(!parent);
     let name = policy::files::lexical_path(&[97u8,47,46,46,98]);
     let absolute = policy::files::lexical_path(&[47u8,97]);
     let action = policy::identifier(&[97u8,47,98],true);
-    let unit = policy::identifier(&[97u8,47,98],false);
+    let label = [97u8,47,98];
+    let unit = policy::identifier(&label,false);
+    assert(!policy::identifier_byte(label@[1],false));
+    assert(!unit);
     let duplicate = policy::actions_lock::choose_action(true,true,true);
     let overflow = policy::files::stream_total(u64::MAX,1);
-    assert(!parent && name && !absolute && action && !unit && duplicate is None && overflow is None);
+    assert(name);
+    assert(!absolute);
+    assert(action);
+    assert(duplicate is None);
+    assert(overflow is None);
 }
 
 fn native_pull_source_identity() {
