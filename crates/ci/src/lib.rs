@@ -16,6 +16,64 @@ pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 use vstd::string::StringExecFns;
 
 verus! {
+fn artifact_hidden_files(enabled: bool) -> (yaml:&'static str)
+    ensures yaml@ == if enabled { "          include-hidden-files: true\n"@ } else { ""@ },
+{
+    if enabled { "          include-hidden-files: true\n" } else { "" }
+}
+
+fn under(path:&[u8], parent:&[u8]) -> (inside:bool)
+    ensures inside == (parent.len() < path.len() && path@[parent.len() as int] == 47 &&
+        cache_action::path_part(path@,0,parent@)),
+{
+    parent.len() < path.len() && path[parent.len()] == 47 && cache_action::has_part(path,0,parent)
+}
+
+fn overlap(a:&str,b:&str) -> (shared:bool)
+    ensures shared == (a@ == b@ ||
+        (a.spec_bytes().len() < b.spec_bytes().len() && b.spec_bytes()[a.spec_bytes().len() as int] == 47 &&
+         cache_action::path_part(b.spec_bytes(),0,a.spec_bytes())) ||
+        (b.spec_bytes().len() < a.spec_bytes().len() && a.spec_bytes()[b.spec_bytes().len() as int] == 47 &&
+         cache_action::path_part(a.spec_bytes(),0,b.spec_bytes()))),
+{
+    str::eq(a,b) || under(a.as_bytes(),b.as_bytes()) || under(b.as_bytes(),a.as_bytes())
+}
+
+pub fn initial_branch<E,F:FnOnce()->Result<bool,E>>(same_ref:bool,standalone:bool,root:F)
+    -> (initial:Result<bool,E>)
+    requires !same_ref && standalone ==> root.requires(()),
+    ensures same_ref ==> initial == Ok::<bool,E>(true),
+        !same_ref && !standalone ==> initial == Ok::<bool,E>(false),
+        !same_ref && standalone ==> root.ensures((),initial),
+{
+    if same_ref { Ok(true) } else if standalone { root() } else { Ok(false) }
+}
+
+pub fn manual_base(initial:bool,empty:bool) -> (out:Result<bool,&'static str>)
+    ensures out.is_err() == (initial && !empty),
+        out.is_ok() ==> out.unwrap() == !empty,
+{
+    if initial && !empty { Err("manual initial cannot include base") } else { Ok(!empty) }
+}
+
+pub fn policy_owned(full:bool, host:bool, state:bool, ci:bool, context:bool) -> (ok:bool)
+    ensures ok == (context && if full { host && !state } else { ci }),
+{ context && if full { host && !state } else { ci } }
+
+pub fn inventory_match(adopting:bool, equal:bool) -> (same:Result<bool,()>)
+    ensures same.is_err() == (adopting && !equal), same.is_ok() ==> same.unwrap() == equal,
+{
+    if adopting && !equal { Err(()) } else { Ok(equal) }
+}
+
+pub fn cli_option(name:&str, fresh:bool) -> (allowed:bool)
+    ensures allowed == (fresh && (name@ == "--host-root"@ || name@ == "--config"@
+        || name@ == "--from"@ || name@ == "--previous-config"@)),
+{
+    fresh && (str::eq(name,"--host-root") || str::eq(name,"--config")
+        || str::eq(name,"--from") || str::eq(name,"--previous-config"))
+}
+
 pub fn version_line(version: &str) -> (line: String)
     ensures line@ == "chrono-ci "@ + version@,
 {
@@ -265,14 +323,6 @@ fn scalar(s: &str) -> String {
     serde_json::to_string(s).expect("string serialization")
 }
 #[cfg(not(verus_keep_ghost))]
-fn artifact_hidden_files(enabled: bool) -> &'static str {
-    if enabled {
-        "          include-hidden-files: true\n"
-    } else {
-        ""
-    }
-}
-#[cfg(not(verus_keep_ghost))]
 // verus-boundary e03b82a60d26dcb5c8dbb53c3f1ab8e211492d85a6e11a64d59d18c6f41c07f0 Escapes single quotes for the generated shell command.
 fn shell(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
@@ -280,6 +330,7 @@ fn shell(s: &str) -> String {
 #[cfg(not(verus_keep_ghost))]
 use verified_literals::full_oid;
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 555ff27d6ef5d5a756ba6d22c18fb4f3e7ef01b8c2312c04d9291bc2d5443569 Parses an action repository prefix and enforces a 40-byte full_oid.
 fn action(s: &str, repo: &str) -> Result<(), String> {
     let prefix = format!("{repo}@");
     if !s
@@ -289,10 +340,6 @@ fn action(s: &str, repo: &str) -> Result<(), String> {
         return Err(format!("expected pinned {repo}@full-commit"));
     }
     Ok(())
-}
-#[cfg(not(verus_keep_ghost))]
-fn overlap(a: &str, b: &str) -> bool {
-    a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 8477c1513dc77dee8ced78b3e9e2da2a7fc36fbfc93e9cfa495fa2c055c3cb7a Reads a filesystem configuration and decodes it before policy validation.
@@ -316,6 +363,7 @@ fn load_projection(path: &Path) -> Result<Projection, String> {
     decode_projection(&bytes)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5d3f69d9f8c655d202cf5b050a72e81dc7b8867b154f67c31ef894237155e73a Selects the serde projection type from the declared JSON schema.
 fn decode_projection(bytes: &[u8]) -> Result<Projection, String> {
     let value: Value = decode(bytes)?;
     if matches!(
@@ -343,11 +391,13 @@ fn decode_projection(bytes: &[u8]) -> Result<Projection, String> {
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7a3b3cfeba694a2a00fa9f630c3f9e931950f4e3f1852030d4de9f51fab23290 Adapts the decoded single-check configuration to action pin and host policy checks.
 fn validate(c: &Config) -> Result<(), String> {
     validate_action_pins(c)?;
     validate_policy(c, false)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 41e36baed9b87260dcd8472ccddadf8133508d4ef76926b63c052af127f0069f Reads both required action fields in checkout and upload order for action pin validation.
 fn validate_action_pins(c: &Config) -> Result<(), String> {
     action(&c.checkout_action, "actions/checkout")?;
     action(&c.upload_artifact_action, "actions/upload-artifact")
@@ -358,10 +408,12 @@ const EVENT_DEFAULT: &str = ":default";
 
 #[cfg(not(verus_keep_ghost))]
 impl Config {
+    // verus-boundary 7f993f7c279b3658f070e0d9afbc57244d1fae826c235308a2374c650db5640b Projects the configured branch list into names_batch with the event-default sentinel.
     fn selects_event_default(branches: &[String]) -> bool {
-        branches.iter().any(|branch| branch == EVENT_DEFAULT)
+        crate::allocation::names_batch(branches, EVENT_DEFAULT)
     }
 
+    // verus-boundary b3cd314e09fd84bd92e0f0debb1b9609719f7b1aa590c0c9c67dfb06091a8ec9 Resolves the configured literal or reads the default branch from the GitHub payload.
     pub fn branch_creation_reference(&self, payload: &Value) -> Result<String, String> {
         if self.branch_creation_base_ref != EVENT_DEFAULT {
             return Ok(self.branch_creation_base_ref.clone());
@@ -373,6 +425,7 @@ impl Config {
         Ok(format!("refs/heads/{branch}"))
     }
 
+    // verus-boundary 623f9f51914c86aeedf36121feae5d7a581340eac8051eb2cf8468c185314177 Renders branch expressions for events selecting the live repository default.
     fn event_condition(&self) -> String {
         let mut terms = vec!["github.event.deleted != true".to_owned()];
         for (event, name, branches) in [
@@ -405,6 +458,7 @@ impl Config {
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 424a2da6783620a059970c9f5b40ab018b868b2ff43dc4e1d747539da4af685b Reads host paths and branch declarations, applying policy_owned and overlap to check configured output ownership.
 fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
     if c.schema != "chrono-github-ci/v4" || c.facts_config.is_none() {
         return Err("unsupported CI provider/schema".into());
@@ -421,13 +475,13 @@ fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
     if !c.workflow_path.starts_with(".github/workflows/") || !c.workflow_path.ends_with(".yml") {
         return Err("workflow must be .github/workflows/*.yml".into());
     }
-    let valid_policy = if full_policy {
-        c.check_config.starts_with(".chrono-harness/")
-            && !c.check_config.starts_with(".chrono-harness/state/")
-    } else {
-        c.check_config.starts_with(".chrono-harness/ci/")
-    };
-    if !valid_policy || !c.context_path.starts_with(".chrono-harness/") {
+    if !policy_owned(
+        full_policy,
+        c.check_config.starts_with(".chrono-harness/"),
+        c.check_config.starts_with(".chrono-harness/state/"),
+        c.check_config.starts_with(".chrono-harness/ci/"),
+        c.context_path.starts_with(".chrono-harness/"),
+    ) {
         return Err("CI host configuration/context ownership invalid".into());
     }
     for directory in std::iter::once(&c.artifact_directory).chain(&c.failure_artifact_directory) {
@@ -533,6 +587,7 @@ fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ec3acd784c23c18826e2ea7543823872f56aeab01898d26d9b4545c04b3c0cbb Encodes the validated single-check configuration and optional single_check_cache projection as YAML.
 pub fn render(c: &Config, config_path: &str) -> Result<String, String> {
     validate_action_pins(c)?;
     let job = render_job(c, config_path, None, "chrono-check", false, None)?;
@@ -551,6 +606,7 @@ pub fn render(c: &Config, config_path: &str) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 6d93b41ff24ad2272d75a839da3d29b4ada9bfa0f28b06e137fbf8bcbb529e1f Serializes permissions and the selected workflow triggers including collection dispatch.
 fn render_header(
     c: &Config,
     scope: Option<&crate::units::Scope>,
@@ -612,6 +668,7 @@ on:
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 75f382d4f378e2e996a643e013eb14b3ee00f10b776d8f8c85b4ecf73fb6046a Formats the selected scope, pinned checkout and artifact_hidden_files decisions for the GitHub job.
 fn render_job(
     c: &Config,
     config_path: &str,
@@ -745,6 +802,7 @@ fn render_job(
     Ok(rendered)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4506ae0bb98fd8c05f28a50a020558d8159d0c92249c7ea0d5a9162ae1b4811d Reads generated file contents and supplies workflow_size_allowed and loaded_output with the expected bytes and marker.
 fn output_preflight(root: &Path, path: &str, expected: &str, marker: &str) -> Result<bool, String> {
     if !workflow_size_allowed(path, expected.len()) {
         return Err(format!(
@@ -773,6 +831,7 @@ fn output_preflight(root: &Path, path: &str, expected: &str, marker: &str) -> Re
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 11cece5142570aa55a7c760ddd0697d725a58766ac622b60d025892c7e28f2c4 Stages output bytes under checked parents and publishes a generated file by rename.
 fn write_file(root: &Path, path: &str, bytes: &[u8]) -> Result<(), String> {
     let target = no_symlink_parents(root, path)?;
     let parent = target.parent().ok_or("no output parent")?;
@@ -796,6 +855,7 @@ fn write_file(root: &Path, path: &str, bytes: &[u8]) -> Result<(), String> {
     result
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4d43580f666e1d667aa661de48140d6ab8f83094085052efc4ca4ca0e6203c1d Serializes an optional registered initial inventory profile as newline-terminated JSON.
 fn inventory_output(c: &Config) -> Result<Option<(&str, Vec<u8>)>, String> {
     c.initial_inventory
         .as_ref()
@@ -807,6 +867,7 @@ fn inventory_output(c: &Config) -> Result<Option<(&str, Vec<u8>)>, String> {
         .transpose()
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 367be0e2f062cb9a72a84855860c582389bc7fad0da587258fe9df1be1ca71a4 Classifies filesystem errors and feeds existing inventory bytes to inventory_match.
 fn inventory_preflight(
     root: &Path,
     path: &str,
@@ -815,15 +876,14 @@ fn inventory_preflight(
 ) -> Result<bool, String> {
     let target = no_symlink_parents(root, path)?;
     match fs::read(target) {
-        Ok(bytes) if adopting && bytes != expected => {
-            Err(format!("initial inventory adoption collision: {path}"))
-        }
-        Ok(bytes) => Ok(bytes == expected),
+        Ok(bytes) => inventory_match(adopting, bytes == expected)
+            .map_err(|()| format!("initial inventory adoption collision: {path}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.to_string()),
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a9f0f07e999292026e19ffddb1da1e9a18dd1c6d99362c061566890b2d5c58a7 Routes decoded projections to registered generators and executes workflow and inventory output_change decisions.
 pub fn generate(root: &Path, config_path: &str, verify: bool) -> Result<bool, String> {
     relative_path(config_path)?;
     let c = match load_projection(&no_symlink_parents(root, config_path)?)? {
@@ -850,13 +910,14 @@ pub fn generate(root: &Path, config_path: &str, verify: bool) -> Result<bool, St
     if matches!(workflow_change, OutputChange::Drift) {
         return Err(format!("generated workflow drift: {}", c.workflow_path));
     }
-    if verify && !initial_same {
+    let inventory_change = output_change(initial_same, verify);
+    if matches!(inventory_change, OutputChange::Drift) {
         return Err(format!(
             "generated initial inventory drift: {}",
             initial.as_ref().unwrap().0
         ));
     }
-    if !verify && !initial_same {
+    if matches!(inventory_change, OutputChange::Write) {
         let (path, bytes) = initial.as_ref().unwrap();
         write_file(root, path, bytes)?;
     }
@@ -866,6 +927,7 @@ pub fn generate(root: &Path, config_path: &str, verify: bool) -> Result<bool, St
     Ok(!same || !initial_same)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 14cc15f0a13f32ca36c45b45ceaa5a34fa8e88a41e08559b5e5518b4b0112db8 Reads existing host configuration and adopts initial inventory and rendered workflow after preflight checks.
 pub fn init(root: &Path, input: &Path) -> Result<bool, String> {
     let incoming = match load_projection(input)? {
         Projection::Check(c) => c,
@@ -908,6 +970,7 @@ pub fn init(root: &Path, input: &Path) -> Result<bool, String> {
     Ok(!existing || !same || !initial_same)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 06dce60a8cebabcbff9cb4bc674f2f64e3918ee338c01765d804100e96fec90d Checks native action pins before invoking the single-check event input adapter.
 pub fn prepare(
     root: &Path,
     c: &Config,
@@ -919,6 +982,7 @@ pub fn prepare(
     prepare_policy(root, c, event, payload, workflow_revision, false)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 62beccb7cecef16b3469d5ef47f37f6a62d75e8b461c5ce837c9a34e23af3f33 Supplies the native event and workflow revision to fixed preparation without a detector override.
 fn prepare_policy(
     root: &Path,
     c: &Config,
@@ -940,6 +1004,7 @@ fn prepare_policy(
 }
 #[allow(clippy::too_many_arguments)]
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 01266210552c40b5d15b284b7c47c3cebaa5303a2cfb964c86335eb7644687cc Reads Git commits, refs and parents for full_oid, initial_branch and manual_base and retains the observed check range.
 fn prepare_policy_fixed(
     root: &Path,
     c: &Config,
@@ -1019,9 +1084,9 @@ fn prepare_policy_fixed(
                     } else if creation {
                         let event_ref = event_ref.unwrap();
                         let baseline = c.branch_creation_reference(payload)?;
-                        if event_ref == baseline
-                            || (standalone_branch && facts.parents(&candidate)?.is_empty())
-                        {
+                        if initial_branch(event_ref == baseline, standalone_branch, || {
+                            Ok::<_, String>(facts.parents(&candidate)?.is_empty())
+                        })? {
                             (true, None, candidate, "baseline-creation-initial-inventory")
                         } else {
                             let base = facts.remote_baseline(&baseline)?;
@@ -1049,16 +1114,10 @@ fn prepare_policy_fixed(
                         _ => return Err("manual initial must be explicit boolean".into()),
                     };
                     let base = payload["inputs"]["base"].as_str().unwrap_or("");
-                    if initial && !base.is_empty() {
-                        return Err("manual initial cannot include base".into());
-                    }
+                    let use_base = manual_base(initial, base.is_empty())?;
                     (
                         initial,
-                        if base.is_empty() {
-                            None
-                        } else {
-                            Some(base.to_string())
-                        },
+                        use_base.then(|| base.to_string()),
                         string(&payload["inputs"]["candidate"])?,
                         "manual-explicit",
                     )
@@ -1097,6 +1156,7 @@ fn prepare_policy_fixed(
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ae3433a548faa91e791f9c11f9b7cc4bc445e5291db32045fb415ba85d145de3 Routes CLI command spellings, stdin and paired options through cli_option to registered native operations.
 pub fn dispatch(args: &[String]) -> Result<String, String> {
     if matches!(args, [name] if name == "classify-workflow-dispatch") {
         return active_publisher::classify_dispatch();
@@ -1228,9 +1288,7 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
     while i < args.len() {
         let k = &args[i];
         let v = args.get(i + 1).ok_or("missing option value")?;
-        if !["--host-root", "--config", "--from", "--previous-config"].contains(&k.as_str())
-            || opts.insert(k.as_str(), v.as_str()).is_some()
-        {
+        if !cli_option(k, opts.insert(k.as_str(), v.as_str()).is_none()) {
             return Err(format!("unknown/duplicate option {k}"));
         }
         i += 2

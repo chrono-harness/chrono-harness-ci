@@ -120,6 +120,18 @@ fn release_dependency_and_member_conflicts() {
     assert(!unknown && !collision && !duplicate && !link);
 }
 
+fn manual_and_standalone_ranges() {
+    use policy::single_projection::{initial_branch,manual_base,policy_owned,inventory_match};
+    let wrong = manual_base(true,false);
+    let absent = manual_base(false,true);
+    let root = initial_branch(true,false, || Err::<bool,u8>(1));
+    let state = policy_owned(true,true,true,false,true);
+    let conflict = inventory_match(true,false);
+    let invalid = policy::cli_completion::needs_log(false,true,false);
+    assert(wrong.is_err() && absent == Ok::<bool,&str>(false));
+    assert(root == Ok::<bool,u8>(true) && !state && conflict.is_err() && invalid);
+}
+
 fn comparison_and_failed_producer() {
     use policy::branch_creation::{comparison,Comparison,push_tip,complete_range};
     let wrong_count = comparison(true,false,2);
