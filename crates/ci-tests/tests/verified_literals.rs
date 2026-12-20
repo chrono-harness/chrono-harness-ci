@@ -117,6 +117,16 @@ fn aggregate_requires_registered_originals(head:&str,revision:&str) {
     assert(absent is Err && extra is Err && corrupt is Err && !reused);
 }
 
+fn unit_source_and_budget_limits() {
+    use policy::units::{promotion_target,baseline_artifact,retry_policy};
+    let fork = promotion_target("pull_request",true,false,false,true,false,None,Some("dev"));
+    let invalid = baseline_artifact(true,true,true,1,0,1,true,true);
+    let exact = retry_policy(1,60,60,1,&[500u16]);
+    let fits = retry_policy(10,60,61,2,&[400u16,599]);
+    let repeated = retry_policy(3,1,2,1,&[429u16,429]);
+    assert(fork is None && !invalid && !exact && fits && !repeated);
+}
+
 fn paths_and_action_names() {
     let bad = [97u8,47,46,46,47,98];
     let parent = policy::files::lexical_path(&bad);
