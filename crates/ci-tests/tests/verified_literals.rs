@@ -94,6 +94,16 @@ fn comparison_and_failed_producer() {
     assert(!missing && !partial && failed is Err);
 }
 
+fn path_manifest_framing_and_judge_dependencies() {
+    let empty = policy::path_units::manifest_shape(&[]);
+    let cut = policy::path_units::manifest_shape(&[97u8]);
+    let whole = policy::path_units::manifest_shape(&[97u8,0]);
+    let duplicate = policy::initial_profile::judge_input(true,true,true,true,"every-initial",true,false);
+    let invalid = policy::initial_profile::judge_input(true,false,true,true,"every-initial",true,true);
+    assert(empty == Ok::<bool,&str>(false) && cut is Err && whole == Ok::<bool,&str>(true));
+    assert(duplicate is Err && invalid is Err);
+}
+
 fn paths_and_action_names() {
     let bad = [97u8,47,46,46,47,98];
     let parent = policy::files::lexical_path(&bad);
