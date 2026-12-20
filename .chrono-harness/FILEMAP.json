@@ -2914,6 +2914,16 @@
     },
     {
       "kind": "runtime-input",
+      "from": "tool:chrono-judge-registration",
+      "to": "project:ci"
+    },
+    {
+      "kind": "runtime-input",
+      "from": "input:chrono-judge-registration",
+      "to": "project:ci"
+    },
+    {
+      "kind": "runtime-input",
       "from": "tool:verus",
       "to": "project:ci"
     },
@@ -3061,6 +3071,7 @@
   "execution_plans": {
     "test:ci-tests": {
       "operations": [
+        "ci.rust-contracts",
         "prepare.ci-proof-directory",
         "verify.ci-literals",
         "verify.ci-downloads",

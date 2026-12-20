@@ -331,6 +331,15 @@
         ]
       },
       {
+        "id": "contracts-ci",
+        "consumer": "project:ci",
+        "kind": "installed-executable",
+        "inputs": [
+          "tool:chrono-judge-registration",
+          "input:chrono-judge-registration"
+        ]
+      },
+      {
         "id": "verify-ci",
         "consumer": "project:ci",
         "kind": "verus-library-verification",
