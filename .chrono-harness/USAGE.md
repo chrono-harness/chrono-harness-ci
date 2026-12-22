@@ -12,9 +12,9 @@ mise trust
 mise run harness-setup
 ```
 
-Setup installs the [pinned versions and platform checksums](../.config/mise/conf.d/chrono-harness.toml) and refreshes [CLAUDE.md](../CLAUDE.md), also available at [AGENTS.md](../AGENTS.md). Reread the guide after setup. If synchronization fails, the previous rules remain available. Restore access to the upstream source and run setup again.
+Setup resolves the latest stable Chrono releases, verifies the platform checksums and refreshes [CLAUDE.md](../CLAUDE.md), also available at [AGENTS.md](../AGENTS.md). Reread the guide after setup. If synchronization fails, the previous rules remain available. Restore access to the upstream source and run setup again.
 
-[Template answers](template-answers.yml) select the pinned policy. The `tool_versions` map accepts `stable`, `preview` or an exact release tag per tool. For a temporary switch, run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`. This selects the latest preview of each selected organization tool. Substitute `stable` or an exact `v` tag when appropriate. Repeat ordinary setup to restore the repository selection. [The CI installer](ci/install.sh) installs the registered check tools. Version selection applies equally to branches, tags and detached HEAD.
+[Template answers](template-answers.yml) select `stable`. Keep the [installation request](installer/request.json) in sync. The [mise selector](../.config/mise/conf.d/selected-chrono-harness.toml) reads versions and platform checksums from the receipt. The `tool_versions` map accepts `stable`, `preview` or an exact release tag per tool. For a temporary switch, run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`. This selects the latest preview of each selected organization tool. Substitute `stable` or an exact `v` tag when appropriate. Repeat ordinary setup to restore the repository selection. [The CI installer](ci/install.sh) installs the registered check tools. Version selection applies equally to branches, tags and detached HEAD.
 
 <a id="本仓验证"></a>
 ## Check a change

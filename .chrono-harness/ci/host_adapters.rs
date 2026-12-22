@@ -103,9 +103,9 @@ pub fn deployed_ci_installer() -> (&'static str, &'static str) {
 }
 
 pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
-    ensures accepted == (digest@ == "80fa3984f7f3638d39e37ea3e51bfb4ee131dad710700f4c2c713da0fe4e8a18"@),
+    ensures accepted == (digest@ == "e99d897a77cabfd49e82a788ff47d7af7e783d8b7eeb590ccfbd2bda289a19f8"@),
 {
-    *digest == "80fa3984f7f3638d39e37ea3e51bfb4ee131dad710700f4c2c713da0fe4e8a18".to_string()
+    *digest == "e99d897a77cabfd49e82a788ff47d7af7e783d8b7eeb590ccfbd2bda289a19f8".to_string()
 }
 
 pub fn deployed_roadmap() -> (&'static str, &'static str) {
@@ -245,6 +245,15 @@ mod native {
 
     #[test]
     fn installed_assets_use_the_verified_platforms() {
+        let answers: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(include_str!("../template-answers.yml")).unwrap();
+        let request: serde_json::Value =
+            serde_json::from_str(include_str!("../installer/request.json")).unwrap();
+        assert_eq!(answers["tool_install_channels"], "stable");
+        assert!(answers["tool_versions"].as_mapping().unwrap().is_empty());
+        assert_eq!(request["selection"], "receipt");
+        assert_eq!(request["bind_registered"], true);
+        let requested = request["tools"].as_array().unwrap();
         let document: toml::Value = toml::from_str(installed_config()).unwrap();
         assert_eq!(
             document["vars"]["chrono_selection"].as_str(),
@@ -256,6 +265,7 @@ mod native {
         );
         let entries = document["tools"].as_table().unwrap();
         assert_eq!(entries.len(), 21);
+        assert_eq!(requested.len(), entries.len());
         for (key, tool) in entries {
             let command = key.strip_prefix("http:").unwrap();
             let repository = match command {
@@ -282,6 +292,12 @@ mod native {
                 "chrono-worktree" => "chrono-harness/chrono-harness-worktree",
                 _ => panic!("unexpected selected tool {command}"),
             };
+            let row = requested
+                .iter()
+                .find(|row| row["command"] == command)
+                .unwrap_or_else(|| panic!("missing request for {command}"));
+            assert_eq!(row["repository"], repository, "{command}");
+            assert_eq!(row["selector"], "stable", "{command}");
             let variable = format!("selected_{}", command.replace('-', "_"));
             assert_eq!(
                 document["vars"][&variable].as_str(),

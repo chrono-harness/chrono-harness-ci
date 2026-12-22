@@ -94,8 +94,5 @@ required_check: check
 roadmap_actions_lock: false
 strict_host_adapters:
     verus_macro_crate: verus_builtin_macros
-tool_install_channels: pinned
-tool_versions:
-    chrono-judge-registration: v0.2.2
-    chrono-worktree: v0.2.2
-
+tool_install_channels: stable
+tool_versions: {}
