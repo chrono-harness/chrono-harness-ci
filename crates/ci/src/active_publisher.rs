@@ -53,6 +53,31 @@ pub open spec fn field_is(observed: Option<&str>, expected: &str) -> bool {
     observed is Some && observed.unwrap()@ == expected@
 }
 
+/// A missing field makes no claim. A present but invalid field supplies zero.
+/// A reply can identify one run only when all supplied fields agree.
+pub(crate) fn dispatch_id(workflow:Option<u64>,run:Option<u64>,id:Option<u64>) -> (out:u64)
+    ensures
+        out > 0 ==> (workflow == Some(out) || run == Some(out) || id == Some(out)),
+        out > 0 ==> (workflow is None || workflow == Some(out))
+            && (run is None || run == Some(out)) && (id is None || id == Some(out)),
+        out == match (workflow,run,id) {
+            (Some(n),b,c) => if (b is None || b == Some(n)) && (c is None || c == Some(n)) {n} else {0u64},
+            (None,Some(n),c) => if c is None || c == Some(n) {n} else {0u64},
+            (None,None,Some(n)) => n,
+            _ => 0u64,
+        },
+{
+    let chosen = match (workflow,run,id) {
+        (Some(n),_,_) => n,
+        (_,Some(n),_) => n,
+        (_,_,Some(n)) => n,
+        _ => return 0,
+    };
+    if let Some(n) = run { if n != chosen { return 0; } }
+    if let Some(n) = id { if n != chosen { return 0; } }
+    chosen
+}
+
 enum DispatchDecision {
     Run,
     Observe,
@@ -63,7 +88,8 @@ enum DispatchDecision {
 fn dispatch_decision(success: bool, run: u64, status: u16, limited: bool, attempt: u32)
     -> (decision: DispatchDecision)
     ensures
-        decision is Run <==> success && run > 0,
+        decision is Run <==> success && run > 0
+            && (status == 0 || (200 <= status < 300 && status != 204 && status != 205)),
         decision is Retry <==> !success && (status == 403 || status == 429)
             && limited && 1 <= attempt < 4,
         decision is Reject <==> !success && !(decision is Retry)
@@ -73,7 +99,9 @@ fn dispatch_decision(success: bool, run: u64, status: u16, limited: bool, attemp
         decision is Observe <==> !(decision is Run || decision is Retry || decision is Reject),
 {
     if success {
-        if run > 0 { DispatchDecision::Run } else { DispatchDecision::Observe }
+        if run > 0 && (status == 0 || (status >= 200 && status < 300 && status != 204 && status != 205)) {
+            DispatchDecision::Run
+        } else { DispatchDecision::Observe }
     } else if (status == 403 || status == 429) && limited && attempt >= 1 && attempt < 4 {
         DispatchDecision::Retry
     } else if matches!(status, 400 | 401 | 403 | 404 | 405 | 410 | 413 | 415 | 422 | 429) {
@@ -157,9 +185,9 @@ struct Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4e7baccee7702820c3f09b1551fc4ba081e3d42aa825cc77738c3bd51fc97953 Decodes HTTP dispatch observations and emits a JSON action from backoff and dispatch_decision.
+// verus-boundary 933a9a598a08a5db2da3c76538efc94e2b7b22ef407baef58433b83b5acef5f5 Read unique JSON fields via codec, pass supplied IDs to dispatch_id, then encode the dispatch_decision and native delay.
 pub(crate) fn classify_dispatch() -> Result<String, String> {
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::time::{Duration, UNIX_EPOCH};
 
     #[derive(serde::Deserialize)]
@@ -182,15 +210,10 @@ pub(crate) fn classify_dispatch() -> Result<String, String> {
     let Ok((status, headers, body)) = transport::split_response(data.stdout.as_bytes()) else {
         return Ok(format!("{}\n", json!({"action":"observe"})));
     };
-    let run = serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|reply| {
-            ["workflow_run_id", "run_id", "id"]
-                .iter()
-                .find_map(|key| reply.get(*key))
-                .and_then(Value::as_u64)
-        })
-        .unwrap_or(0);
+    let run = crate::codec::json(body).ok().map_or(0, |reply| {
+        let number = |name: &str| reply.get(name).map(|v| v.as_u64().unwrap_or(0));
+        dispatch_id(number("workflow_run_id"), number("run_id"), number("id"))
+    });
     let limited = transport::retry_delay(status, &headers, &data.stderr, backoff, now)
         .filter(|(_, limited)| *limited);
     let decision = dispatch_decision(

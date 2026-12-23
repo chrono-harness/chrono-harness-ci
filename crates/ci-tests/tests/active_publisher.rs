@@ -7,6 +7,23 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn only_unambiguous_dispatch_responses_name_a_run() {
+    use policy::active_publisher::dispatch_id;
+    use policy::active_publisher::transport::status_tokens;
+    let good = status_tokens(&[50u8,46,48], &[52u8,50,57]);
+    let short = status_tokens(&[50u8], &[50u8,48,48]);
+    let empty = status_tokens(&[], &[52u8,50,57]);
+    let junk = status_tokens(&[50u8,120,48], &[52u8,50,57]);
+    let wrong = status_tokens(&[50u8], &[52u8,50,120]);
+    assert(good && short && !empty && !junk && !wrong);
+    let absent = dispatch_id(None,None,None);
+    let one = dispatch_id(None,None,Some(19));
+    let same = dispatch_id(Some(19),Some(19),Some(19));
+    let different = dispatch_id(Some(17),Some(29),None);
+    let invalid = dispatch_id(None,Some(17),Some(0));
+    assert(absent == 0 && one == 19 && same == 19 && different == 0 && invalid == 0);
+}
+
 fn denied_and_expired_requests_stop() {
     use policy::active_publisher::transport::{classify,recovery,retry_slot,backoff};
     let denied = recovery(Some(403),false,false,false,true);
@@ -144,6 +161,37 @@ mod native {
             classify(false, 2, "HTTP/2 429 Busy\n\n", "")["seconds"],
             120
         );
+        let mut uncertain = Vec::new();
+        for wire in [
+            "HTTP/unknown 429 Busy\r\n\r\n",
+            "HTTP/ 429 Busy\n\n",
+            "HTTP/2x 403 Denied\nRetry-After: 3\n\n",
+            "HTTP/2.0.0 429 Busy\n\n",
+            "HTTP/2 0429 Busy\n\n",
+        ] {
+            uncertain.push(classify(false, 1, wire, ""));
+        }
+        for wire in [
+            "HTTP/2 200 OK\r\n\r\n{\"id\":17,\"id\":29}",
+            "HTTP/2 200 OK\r\n\r\n{\"id\":17,\"\\u0069d\":29}",
+            "HTTP/2 429 Busy\r\n\r\n{\"id\":19}",
+            "HTTP/2 204 No Content\r\n\r\n{\"id\":19}",
+            "{\"workflow_run_id\":17,\"run_id\":29}",
+            "{\"run_id\":17,\"id\":0}",
+        ] {
+            uncertain.push(classify(true, 1, wire, ""));
+        }
+        assert!(
+            uncertain.iter().all(|reply| reply["action"] == "observe"),
+            "{uncertain:?}"
+        );
+        for wire in [
+            "HTTP/1.1 200 OK\r\n\r\n{\"workflow_run_id\":19,\"id\":19}",
+            "HTTP/2.0 200 OK\n\n{\"id\":19,\"run_id\":19}",
+            "HTTP/2 200 OK\r\n\r\n{\"run_id\":19}",
+        ] {
+            assert_eq!(classify(true, 1, wire, ""), json!({"action":"run","id":19}));
+        }
     }
 
     impl Replay {
@@ -482,6 +530,10 @@ mod native {
             br#"{"status":"completed"}"#,
         );
         for (wire, diagnostic) in [
+            (
+                "HTTP/bogus 200 OK\r\n\r\n{}",
+                "invalid GitHub HTTP status line",
+            ),
             ("HTTP/2 304\r\n\r\n", "unexpected HTTP 304"),
             (
                 "HTTP/2 503\r\nRetry-After: 5",
