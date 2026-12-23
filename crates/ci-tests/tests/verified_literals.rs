@@ -83,6 +83,54 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn equal_tail_keeps_the_first_large_batch(rows: &[policy::allocation::Batch])
+    requires rows.len() == 2,
+        rows[0].size == 10, rows[1].size == 10,
+        rows[0].load == 5, rows[0].tail_weight == 0, rows[1].tail_weight == 15,
+{
+    use policy::allocation::{append_weight,choose_tail};
+    let chosen = choose_tail(rows, 8);
+    assert(chosen == (Some(0usize),Some(0usize)));
+    let first = append_weight(&rows[0], 0, chosen, 9, 1, 2);
+    assert(first == Some((13u64,0u32,true)));
+    let overflow = append_weight(&rows[0], 0, chosen, 9, u64::MAX-11, 2);
+    assert(overflow.is_none());
+}
+
+fn allowance_routing_and_totals(name: String, extra: String)
+    requires name@ == "batch-dependencies"@,
+{
+    use policy::allocation::{command,distribute};
+    let mut args = Vec::new();
+    let empty = command(&args);
+    assert(empty is Invalid);
+    args.push(name);
+    let single = command(&args);
+    assert(single is Dependencies);
+    args.push(extra);
+    let invalid = command(&args);
+    assert(invalid is Invalid);
+    let empty_shares = distribute(&[], 7);
+    assert(empty_shares matches Ok(v) && v.len() == 0);
+}
+
+fn prior_ids_exclude_a_peer(rows: &[policy::allocation::ScheduledBatch])
+    requires rows.len() == 3,
+        rows[0].phase == [0u32,1u32], rows[1].phase == [1u32,0u32],
+        rows[2].phase == rows[1].phase,
+        rows[2].inputs.len() == 1 && rows[2].inputs[0]@ == rows[1].id@,
+{
+    use policy::allocation::{dependencies,prior_ids,uses};
+    let (prior, later, needed) = dependencies(rows, 1);
+    proof {
+        reveal_with_fuel(prior_ids, 4);
+        assert(uses(rows[2],rows[1].id@));
+        assert(needed);
+        assert(!later);
+        assert(prior@ == seq![&rows[0].id]);
+    }
+}
+
 fn reject_invalid_observations() {
     use policy::check_inputs::{detector_receipt,provider};
     let future = detector_receipt(true,true,true,true,true,Some(3),2);
@@ -1537,6 +1585,13 @@ fn allocate_batches_uses_ordered_costs_and_fails_before_writing() {
         serde_json::from_slice::<Value>(&tie.stdout).unwrap(),
         json!({"big":expected(16,0,true),"other":expected(9,1,false)})
     );
+    // Equal sizes preserve the first incumbent. Equal tail weights cannot displace it.
+    let same = run(json!([[big, batch("peer", 10, 5, 15)]]), 45);
+    assert_eq!(same.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&same.stdout).unwrap(),
+        json!({"big":expected(20,0,true),"peer":expected(25,1,false)})
+    );
     // Large weights force the cumulative product above u64::MAX.
     let large_a = batch("a", u32::MAX, u32::MAX, 0);
     let large_b = batch("b", u32::MAX, u32::MAX, 0);
@@ -1804,10 +1859,48 @@ fn scheduled_batch_inputs_preserve_declared_order_and_peer_boundaries() {
         );
     }
     let duplicate = json!([schedule[0], schedule[0]]);
-    for (selected, request) in [("missing", &schedule), ("later", &duplicate)] {
+    let late_duplicate = json!([
+        schedule[1],
+        schedule[3],
+        schedule[0],
+        schedule[3],
+        schedule[1]
+    ]);
+    for (selected, request, message) in [
+        ("missing", &schedule, "unknown selected batch"),
+        ("later", &duplicate, "duplicate batch ID later"),
+        ("missing", &late_duplicate, "duplicate batch ID a"),
+        ("z", &late_duplicate, "duplicate batch ID a"),
+    ] {
         let result = run(selected, request);
         assert_eq!(result.status.code(), Some(1));
         assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(message));
+    }
+    let peer = run(
+        "a",
+        &json!([
+            {"id":"a","phase":[0,0],"inputs":[]},
+            {"id":"b","phase":[0,0],"inputs":["a"]}
+        ]),
+    );
+    assert_eq!(peer.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&peer.stdout).unwrap(),
+        json!({"inputs":[],"prior":[],"has_later":false,"is_prerequisite":true})
+    );
+    for name in [
+        "allocate-batches",
+        "allocate-weighted-seconds",
+        "batch-dependencies",
+    ] {
+        let extra = run_stdin_command(root.path(), &[name, "extra"], "");
+        assert_eq!(extra.status.code(), Some(1));
+        assert!(extra.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&extra.stderr)
+                .contains(&format!("{name} reads its request on stdin"))
+        );
     }
 }
 
