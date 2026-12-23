@@ -48,6 +48,76 @@ pub(crate) fn status_tokens(version:&[u8],code:&[u8]) -> (valid:bool)
         && code.len() == 3 && code[0] >= b'1' && code[0] <= b'5' && decimal(code,false)
 }
 
+/// Both the CRLF HTTP wire form and gh's LF output separate headers from the body.
+pub(crate) fn end_of_headers(line:&[u8]) -> (end:bool)
+    ensures end == (line@ == seq![10u8] || line@ == seq![13u8,10u8]),
+{
+    let end = (line.len() == 1 && line[0] == 10)
+        || (line.len() == 2 && line[0] == 13 && line[1] == 10);
+    proof {
+        if end && line.len() == 1 { assert(line@ =~= seq![10u8]); }
+        if end && line.len() == 2 { assert(line@ =~= seq![13u8,10u8]); }
+    }
+    end
+}
+
+/// Only 403 and 429 responses use these fields for rate-limit recovery.
+/// The adapter lowercases names and trims values before comparing repeats.
+pub(crate) fn conflicting_rate(status:u16, name:&str, prior:Option<&str>, value:&str) -> (conflict:bool)
+    ensures conflict == ((status == 403 || status == 429) && (name@ == "retry-after"@ || name@ == "x-ratelimit-remaining"@
+          || name@ == "x-ratelimit-reset"@) && prior is Some && prior.unwrap()@ != value@),
+{
+    if status != 403 && status != 429 { return false; }
+    if let Some(previous) = prior {
+        (str::eq(name,"retry-after") || str::eq(name,"x-ratelimit-remaining")
+            || str::eq(name,"x-ratelimit-reset")) && !str::eq(previous,value)
+    } else { false }
+}
+
+/// A nondecimal value is not an interval. Overflow of a syntactically valid
+/// integer must never shorten the requested delay.
+pub(crate) fn seconds_value(digits:bool, parsed:Option<u64>) -> (out:Option<u64>)
+    ensures out == if !digits { None } else if parsed is Some { parsed } else { Some(u64::MAX) },
+{
+    if !digits { None } else { match parsed { Some(n) => Some(n), None => Some(u64::MAX) } }
+}
+
+/// Only a positive fraction requires waiting another whole second.
+pub(crate) fn round_up(seconds:u64, fractional:bool) -> (out:u64)
+    ensures out == if fractional && seconds < u64::MAX { seconds+1 } else { seconds as int },
+{
+    if fractional && seconds < u64::MAX { seconds+1 } else { seconds }
+}
+
+/// A reset applies only to an exhausted primary quota. A secondary limit
+/// can specify a longer wait, so neither bound may shorten the other.
+pub(crate) fn rate_delay(backoff:u64, after:Option<u64>, exhausted:bool, reset:Option<u64>, now:u64)
+    -> (out:u64)
+    ensures ({
+        let base = match after {
+            Some(n) => if n == 0 { 1int } else { n as int },
+            None => if backoff * 60 > u64::MAX { u64::MAX as int } else { backoff * 60 },
+        };
+        let deadline = if exhausted && reset is Some {
+            if reset.unwrap() == u64::MAX { u64::MAX as int } else { reset.unwrap() + 1 }
+        } else { 0int };
+        out == if deadline - now > base { deadline - now } else { base }
+    }),
+{
+    let delay = match after {
+        Some(0) => 1,
+        Some(n) => n,
+        None => if backoff > u64::MAX / 60 { u64::MAX } else { backoff*60 },
+    };
+    if exhausted {
+        if let Some(until) = reset {
+            let end = if until == u64::MAX { until } else { until+1 };
+            if end > now && end - now > delay { return end-now; }
+        }
+    }
+    delay
+}
+
 pub enum Recovery { Limited, Temporary, Stop }
 pub fn recovery(status:Option<u16>,exhausted:bool,after:bool,rate_message:bool,network:bool)
     -> (choice:Recovery)
@@ -269,7 +339,7 @@ pub(super) fn read_with_recovery(
 type Headers = BTreeMap<String, String>;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 08478eb971a315a94ba8cb41c4354aaeb0798da4807e4072fa2f8edb623c9109 Decode header fields and pass the HTTP version and status to status_tokens before parsing the code.
+// verus-boundary 540b93f9d2d80705aa762b8293434aa0caf855a450fa84f7c38bf73d01d2ce90 Use status_tokens, end_of_headers and conflicting_rate on the original lines and normalized header values.
 pub(super) fn split_response(stdout: &[u8]) -> Result<(Option<u16>, Headers, &[u8]), String> {
     if !stdout.starts_with(b"HTTP/") {
         // gh can fail before receiving an HTTP response.
@@ -292,18 +362,23 @@ pub(super) fn split_response(stdout: &[u8]) -> Result<(Option<u16>, Headers, &[u
     let mut headers = Headers::new();
     for line in lines {
         body_start += line.len();
-        if matches!(line, b"\r\n" | b"\n") {
+        if end_of_headers(line) {
             return Ok((Some(status), headers, &stdout[body_start..]));
         }
         if let Some((name, value)) = String::from_utf8_lossy(line).split_once(':') {
-            headers.insert(name.to_ascii_lowercase(), value.trim().into());
+            let key = name.to_ascii_lowercase();
+            let value = value.trim();
+            if conflicting_rate(status, &key, headers.get(&key).map(String::as_str), value) {
+                return Err("conflicting GitHub rate limit headers".into());
+            }
+            headers.insert(key, value.into());
         }
     }
     Err("missing GitHub HTTP header terminator".into())
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c6043e7454a7fd99c6314d5fb719b0aaaec4815451f45a1cb0023642f117635a Reads HTTP date and reset headers and binds native time observations to recovery.
+// verus-boundary c034c95600c93f665a61a066723793f67c570177c78987096d0cef7fb4e5f903 Pass native dates, reset values and message observations to recovery, round_up and rate_delay.
 pub(super) fn retry_delay(
     status: Option<u16>,
     headers: &Headers,
@@ -315,7 +390,15 @@ pub(super) fn retry_delay(
     let exhausted = headers
         .get("x-ratelimit-remaining")
         .is_some_and(|value| value == "0");
-    let after = headers.get("retry-after");
+    let after = headers.get("retry-after").and_then(|text| {
+        decimal_seconds(text).or_else(|| {
+            let delta = httpdate::parse_http_date(text)
+                .ok()?
+                .duration_since(now)
+                .unwrap_or_default();
+            Some(round_up(delta.as_secs(), delta.subsec_nanos() != 0))
+        })
+    });
     let network = status.is_none()
         && [
             "timed out",
@@ -336,30 +419,20 @@ pub(super) fn retry_delay(
         Recovery::Temporary => Some((backoff, false)),
         Recovery::Stop => None,
         Recovery::Limited => {
-            let mut delay = 60 * backoff;
-            if let Some(after) = after {
-                if let Some(seconds) = decimal_seconds(after) {
-                    delay = seconds.max(1);
-                } else if let Ok(date) = httpdate::parse_http_date(after) {
-                    let delta = date.duration_since(now).unwrap_or_default();
-                    delay = (delta.as_secs() + u64::from(delta.subsec_nanos() > 0)).max(1);
-                }
-            }
-            if let Some(reset) = headers
+            let reset = headers
                 .get("x-ratelimit-reset")
-                .filter(|_| exhausted)
-                .and_then(|value| decimal_seconds(value))
-            {
-                let epoch_seconds = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                delay = delay.max(reset.saturating_add(1).saturating_sub(epoch_seconds));
-            }
-            Some((delay, true))
+                .and_then(|value| decimal_seconds(value));
+            let epoch_seconds = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            Some((
+                rate_delay(backoff, after, exhausted, reset, epoch_seconds),
+                true,
+            ))
         }
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 50eb4d306b31e2b44737a770bc5cb03ab75e05e7130e5ec207ce97bce09553e8 Parses decimal header text into a native u64 after decimal acceptance.
+// verus-boundary 194c36d9c66e68dc608ea4c1c8eaac8ff29b89ba1899a336c67aec6e8dcf3712 Report the native u64 parse and decimal validation to seconds_value for overflow handling.
 fn decimal_seconds(value: &str) -> Option<u64> {
-    decimal(value.as_bytes(), false).then(|| value.parse().unwrap_or(u64::MAX))
+    seconds_value(decimal(value.as_bytes(), false), value.parse().ok())
 }

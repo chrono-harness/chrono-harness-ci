@@ -7,6 +7,40 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn only_coherent_rate_fields_can_extend_the_delay() {
+    use policy::active_publisher::transport::{conflicting_rate,rate_delay,round_up,seconds_value};
+    use policy::active_publisher::transport::end_of_headers;
+    let a:&[u8]=&[10u8];
+    let b:&[u8]=&[13u8,10];
+    let c:&[u8]=&[13u8];
+    assert(a@ =~= seq![10u8]);
+    assert(b@ =~= seq![13u8,10u8]);
+    assert(c@[0] != seq![10u8][0] && c.len() != seq![13u8,10u8].len());
+    let lf=end_of_headers(a);
+    let crlf=end_of_headers(b);
+    let truncated=end_of_headers(c);
+    assert(lf && crlf && !truncated);
+    let conflict = conflicting_rate(403,"retry-after",Some("5"),"1");
+    let same = conflicting_rate(403,"retry-after",Some("5"),"5");
+    let fresh = conflicting_rate(403,"retry-after",None,"5");
+    let throttled = conflicting_rate(429,"retry-after",Some("5"),"1");
+    let body = conflicting_rate(200,"retry-after",Some("5"),"1");
+    assert(throttled && !body);
+    assert(conflict && !same && !fresh);
+    let from_date = round_up(1,true);
+    let exact = round_up(2,false);
+    assert(from_date == 2 && exact == 2);
+    let primary=rate_delay(1,Some(30),true,Some(200),100);
+    let secondary=rate_delay(1,Some(140),true,Some(200),100);
+    let other=rate_delay(2,None,false,Some(500),100);
+    let zero=rate_delay(1,Some(0),true,Some(99),101);
+    let limit=rate_delay(u64::MAX,None,true,Some(u64::MAX),100);
+    assert(primary==101 && secondary==140 && other==120 && zero==1 && limit==u64::MAX);
+    let overflowing=seconds_value(true,None);
+    let invalid=seconds_value(false,Some(8));
+    assert(overflowing==Some(u64::MAX) && invalid is None);
+}
+
 fn only_unambiguous_dispatch_responses_name_a_run() {
     use policy::active_publisher::dispatch_id;
     use policy::active_publisher::transport::status_tokens;
@@ -143,6 +177,40 @@ mod native {
                 "observe"
             );
         }
+        for (name, left, right) in [
+            ("x-ratelimit-remaining", "5", "0"),
+            ("retry-after", "15", "1"),
+            ("x-ratelimit-reset", "111", "500"),
+        ] {
+            for (a, b) in [(left, right), (right, left)] {
+                let wire = format!(
+                    "HTTP/2 403 Forbidden\r\n{name}: {a}\r\n{}: {b}\r\n\r\n",
+                    name.to_ascii_uppercase()
+                );
+                let actual = classify(false, 1, &wire, "");
+                assert_eq!(actual["action"], "observe", "{wire:?} {actual}");
+            }
+        }
+        for after in ["", "bogus", "-1"] {
+            let wire = format!("HTTP/2 403 Forbidden\nRetry-After: {after}\n\n");
+            assert_eq!(classify(false, 1, &wire, "")["action"], "reject");
+        }
+        for (headers, seconds) in [
+            ("Retry-After: 13\nretry-after: 13\n", 13),
+            ("Retry-After: Thu, 01 Jan 1970 00:01:42 GMT\n", 2),
+            ("Link: first\nLink: second\nX-RateLimit-Remaining: 0\n", 60),
+            (
+                "Retry-After: invalid\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: 200\n",
+                101,
+            ),
+        ] {
+            let wire = format!("HTTP/2 403 Forbidden\n{headers}\n");
+            let reply = classify(false, 1, &wire, "");
+            assert_eq!(reply["action"], "retry", "{wire:?} {reply}");
+            assert_eq!(reply["seconds"], seconds);
+        }
+        let delayed = classify(false, 1, "HTTP/2 429 Busy\nRetry-After: nope\n\n", "");
+        assert_eq!(delayed["seconds"], 60);
         let limited = "HTTP/2.0 403 Forbidden\r\nRetry-After: 17\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 500\r\nX-GitHub-Request-Id: A:B\r\n\r\n";
         let reply = classify(false, 3, limited, "truncated");
         assert_eq!(reply["action"], "retry");
@@ -442,12 +510,14 @@ mod native {
             ("8", 8),
             ("Thu, 01 Jan 1970 00:01:42 GMT", 2),
             ("Thu, 01 Jan 1970 00:01:00 GMT", 1),
-            ("invalid", 120),
             ("999999999999999999999999", u64::MAX),
         ] {
             headers.insert("retry-after".into(), after.into());
             assert_eq!(retry(Some(403), &headers, ""), Some((seconds, true)));
         }
+        headers.insert("retry-after".into(), "invalid".into());
+        assert_eq!(retry(Some(429), &headers, ""), Some((120, true)));
+        assert_eq!(retry(Some(403), &headers, ""), None);
         headers.insert("retry-after".into(), "5".into());
         headers.insert("x-ratelimit-remaining".into(), "0".into());
         headers.insert("x-ratelimit-reset".into(), "110".into());
@@ -513,7 +583,7 @@ mod native {
             response(1, "HTTP/1.1 503 Service Unavailable\n\n{}", "HTTP 403"),
             response(
                 0,
-                "HTTP/2.0 200 OK\r\nDate: test\r\n\r\n{\"status\":\"completed\"}",
+                "HTTP/2.0 200 OK\r\nDate: test\r\nRetry-After: 10\r\nRetry-After: 5\r\n\r\n{\"status\":\"completed\"}",
                 "",
             ),
         ]
@@ -528,6 +598,23 @@ mod native {
             )
             .unwrap(),
             br#"{"status":"completed"}"#,
+        );
+        let conflict = transport::read_with_recovery(
+            "fixture",
+            start + Duration::from_secs(120),
+            || start,
+            |_| panic!("conflicting rate headers must not retry"),
+            |_| {
+                response(
+                    1,
+                    "HTTP/2 403 Forbidden\nX-RateLimit-Remaining: 1\nX-Ratelimit-Remaining: 0\n\n",
+                    "",
+                )
+            },
+        );
+        assert_eq!(
+            conflict.unwrap_err(),
+            "conflicting GitHub rate limit headers"
         );
         for (wire, diagnostic) in [
             (
