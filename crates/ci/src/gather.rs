@@ -471,36 +471,63 @@ impl AcquisitionBudget<Instant> {
     }
 }
 
+verus! {
 /// The gather report retains each opened artifact, including failed acquisitions.
-#[cfg(not(verus_keep_ghost))]
-#[derive(Default)]
+#[cfg_attr(not(verus_keep_ghost), derive(Default))]
 pub struct GatherOriginals {
     pub paths: Vec<String>,
     pub storage_error: Option<String>,
 }
 
-#[cfg(not(verus_keep_ghost))]
 impl GatherOriginals {
-    // verus-boundary 638220c3cf8b7ff55b9118cfac5c8c9c3f277a58ba9556d87e44a687349742f7 Allocates and records the native destination, using retained_result for paired download and completion failures.
-    pub fn acquire(
-        &mut self,
-        create: impl FnOnce() -> Result<(String, bool), String>,
-        download: impl FnOnce(&str, Option<&str>) -> Result<String, String>,
-        complete: impl FnOnce(&str, &Result<String, String>) -> Result<(), String>,
-    ) -> Result<String, String> {
-        let (path, adopted) = create()?;
+    pub fn acquire<C, D, F>(&mut self, create: C, download: D, complete: F)
+        -> (out: Result<String, String>)
+        where C: FnOnce() -> Result<(String, bool), String>,
+            D: FnOnce(&str, Option<&str>) -> Result<String, String>,
+            F: FnOnce(&str, &Result<String, String>) -> Result<(), String>,
+        requires create.requires(()),
+            forall|name: &str, publication: Option<&str>| download.requires((name, publication)),
+            forall|name: &str, result: &Result<String, String>| complete.requires((name, result)),
+        ensures
+            (out is Err && create.ensures((), Err(out->Err_0)) && *final(self) == *old(self)) ||
+            exists|path: String, adopted: bool, name: &str, result: Result<String, String>,
+                publication: Option<&str>|
+                #[trigger] create.ensures((), Ok((path, adopted))) && name@ == path@ &&
+                final(self).paths@ == old(self).paths@.push(path) &&
+                publication == (if adopted { Some(name) } else { None }) &&
+                #[trigger] download.ensures((name, publication), result) &&
+                if adopted {
+                    exists|storage: Result<(), String>|
+                        #[trigger] complete.ensures((name, &result), storage) &&
+                        final(self).storage_error == (match storage {
+                            Err(error) => Some(error), Ok(()) => old(self).storage_error,
+                        }) &&
+                        out == match (result, storage) {
+                            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+                            (Ok(value), Ok(())) => Ok(value),
+                        }
+                } else { out == result && final(self).storage_error == old(self).storage_error },
+    {
+        let created = create();
+        assert(create.ensures((), created));
+        let (path, adopted) = match created {
+            Ok(pair) => pair,
+            Err(error) => return Err(error),
+        };
+        assert(create.ensures((), Ok((path, adopted))));
         self.paths.push(path.clone());
-        let result = download(&path, adopted.then_some(path.as_str()));
-        let storage =
-            crate::verified_literals::optional(adopted.then_some(path.as_str()), |name| {
-                complete(name, &result)
-            })
-            .map(|_| ());
+        let name = path.as_str();
+        let publication = if adopted { Some(name) } else { None };
+        let result = download(name, publication);
+        assert(download.ensures((name, publication), result));
+        let storage = if adopted { complete(name, &result) } else { Ok(()) };
+        assert(adopted ==> complete.ensures((name, &result), storage));
         if let Err(error) = &storage {
             self.storage_error = Some(error.clone());
         }
         retained_result(result, storage)
     }
+}
 }
 
 /// Keep each process and its matching download decision together, including failed reads.
