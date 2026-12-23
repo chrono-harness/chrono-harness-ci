@@ -21,6 +21,25 @@ mod run_trace;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn failed_acquisition_keeps_the_original_and_both_errors(
+    originals: &mut policy::GatherOriginals, path: String, transfer: String, close: String,
+) {
+    let create = || -> (r: Result<(String, bool), String>)
+        ensures r == Ok::<(String, bool), String>((path, true))
+        { Ok((path, true)) };
+    let download = |dir: &str, publication: Option<&str>| -> (r: Result<String, String>)
+        ensures r == Err::<String, String>(transfer)
+        { Err(transfer) };
+    let complete = |name: &str, result: &Result<String, String>| -> (r: Result<(), String>)
+        ensures r == Err::<(), String>(close)
+        { Err(close) };
+    let observed = originals.acquire(create, download, complete);
+    assert(observed == Err::<String, String>(transfer));
+    assert(originals.paths@ == old(originals).paths@.push(path));
+    assert(originals.storage_error == Some(close));
+}
+
+#[cfg(verus_keep_ghost)]
 fn conflicting_trace_evidence() {
     use policy::run_trace::{archive, bound_report, replace_status, requested};
     let duplicate = archive(true,true,Some(1),false);
@@ -265,6 +284,24 @@ fn fixed_download_preserves_the_first_outage_and_each_attempt_duration() {
         rows[1]["download"]["artifact"].as_str(),
         artifact
     ));
+
+    let mut terminal = rows[0].clone();
+    policy::record_download(
+        &mut terminal,
+        artifact,
+        "run/attempt-2",
+        (2, 2),
+        Duration::from_micros(1_003_999),
+        Some(503),
+        (false, false),
+    );
+    assert_eq!(
+        terminal,
+        json!({"exit_code":1,"stderr_bytes":b"HTTP 503: unavailable".to_vec(),"download":{
+            "artifact":artifact,"attempt":2,"max_attempts":2,"directory":"run/attempt-2",
+            "elapsed_ms":1003,"http_status":503,"action":"failed"
+        }})
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1022,4 +1059,24 @@ fn gather_retains_failed_originals_and_separates_download_and_storage_errors() {
     );
     assert_eq!(create_failure.unwrap_err(), "cannot create");
     assert_eq!(originals.paths, ["unmanaged", "last-unit"]);
+    assert_eq!(originals.storage_error.as_deref(), Some("close failed"));
+
+    let mut completed = false;
+    let download_failure = originals.acquire(
+        || Ok(("detector".into(), true)),
+        |directory, publication| {
+            assert_eq!((directory, publication), ("detector", Some("detector")));
+            Err("missing data".into())
+        },
+        |name, result| {
+            assert_eq!(name, "detector");
+            assert_eq!(result.as_ref().unwrap_err(), "missing data");
+            completed = true;
+            Ok(())
+        },
+    );
+    assert!(completed);
+    assert_eq!(download_failure.unwrap_err(), "missing data");
+    assert_eq!(originals.paths, ["unmanaged", "last-unit", "detector"]);
+    assert_eq!(originals.storage_error.as_deref(), Some("close failed"));
 }
