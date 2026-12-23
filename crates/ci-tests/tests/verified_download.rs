@@ -141,12 +141,21 @@ fn github_transport_reports_an_explicit_commit_pull_permission_denial() {
     let request = ["api", &endpoint, "--paginate", "--slurp"].map(str::to_owned);
     let denied = b"gh: Resource not accessible by integration (HTTP 403)\n";
     let generic = "GitHub transport failed; original bounded process evidence retained";
+    let specific = "GitHub denied GET /commits/{sha}/pulls (HTTP 403). This endpoint requires pull-requests: read. Original bounded process evidence retained.";
     let failed = |stderr| query_reply(None, 1, b"", stderr);
+    for complete in [
+        denied.as_slice(),
+        b"gh: Resource not accessible by integration (HTTP 403)",
+        b"gh: Resource not accessible by integration (HTTP 403)\r\n",
+    ] {
+        assert_eq!(
+            transport_failure(&request, failed(complete)),
+            Some(specific)
+        );
+    }
     assert_eq!(
-        transport_failure(&request, failed(denied)),
-        Some(
-            "GitHub denied GET /commits/{sha}/pulls (HTTP 403). This endpoint requires pull-requests: read. Original bounded process evidence retained."
-        ),
+        transport_failure(&request, query_reply(None, 2, b"", denied)),
+        Some(generic),
     );
     assert_eq!(
         transport_failure(&request, query_reply(None, 0, b"[]", denied)),
@@ -157,6 +166,10 @@ fn github_transport_reports_an_explicit_commit_pull_permission_denial() {
         b"gh: Resource not accessible by personal access token (HTTP 403)\n",
         b"gh: Resource not accessible by integration (HTTP 404)\n",
         b"gh: Resource not accessible by integration (HTTP 403)\nHTTP 502\n",
+        b"gh: Resource not accessible by integration (HTTP 403)\n\n",
+        b"gh: Resource not accessible by integration (HTTP 403)\r",
+        b"gh: Resource not accessible by integration (HTTP 403)\n\xff",
+        b"",
     ] {
         assert_eq!(transport_failure(&request, failed(stderr)), Some(generic),);
     }
@@ -167,10 +180,31 @@ fn github_transport_reports_an_explicit_commit_pull_permission_denial() {
         ),
         Some(generic),
     );
-    for endpoint in ["repos/o/r/pulls/1", "repos/o/r/commits/not-an-oid/pulls"] {
-        let request = ["api", endpoint, "--paginate", "--slurp"].map(str::to_owned);
+    for invalid in [
+        "repos/o/r/pulls/1".to_string(),
+        "repos/o/r/commits/not-an-oid/pulls".to_string(),
+        format!("repos//r/commits/{commit}/pulls"),
+        format!("repos/o//commits/{commit}/pulls"),
+        format!("repos/o/r/extra/commits/{commit}/pulls"),
+        format!("repos/o/r/commits/{commit}/pulls/1"),
+        format!("repos/o/r/commits/{}/pulls", "0".repeat(40)),
+        format!("other/o/r/commits/{commit}/pulls"),
+    ] {
+        let request = ["api", &invalid, "--paginate", "--slurp"].map(str::to_owned);
         assert_eq!(transport_failure(&request, failed(denied)), Some(generic),);
     }
+    for (index, bad) in [(0, "other"), (2, "--silent"), (3, "--verbose")] {
+        let mut changed = request.clone();
+        changed[index] = bad.into();
+        assert_eq!(transport_failure(&changed, failed(denied)), Some(generic));
+    }
+    assert_eq!(
+        transport_failure(&request[..3], failed(denied)),
+        Some(generic)
+    );
+    let mut extra = request.to_vec();
+    extra.push("--verbose".into());
+    assert_eq!(transport_failure(&extra, failed(denied)), Some(generic));
     let write_request = ["api", &endpoint, "--method", "POST"].map(str::to_owned);
     assert_eq!(
         transport_failure(&write_request, failed(denied)),

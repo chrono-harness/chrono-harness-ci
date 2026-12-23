@@ -1,4 +1,5 @@
 //! GitHub transports fixed unit artifacts. The scoped judge decides their acceptance.
+use super::requirements::Reply;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -66,6 +67,35 @@ pub fn download_accepted(time:bool,error:bool,exit:i32) -> (ok:bool)
     time && !error && exit == 0
 }
 
+/// The native adapter decodes stderr and supplies the first line and any trailing line.
+pub fn transport_observation(reply: &Reply, lines: Option<(&str, bool)>) -> (observed: (bool, bool))
+    ensures observed.0 == (*reply is Output),
+        observed.1 == (*reply is Exited && reply->Exited_0 == 1 && lines is Some &&
+            lines.unwrap().0@ == "gh: Resource not accessible by integration (HTTP 403)"@ &&
+            !lines.unwrap().1),
+{
+    let denied = match (reply, lines) {
+        (Reply::Exited(1, _), Some((first, more))) =>
+            !more && first == "gh: Resource not accessible by integration (HTTP 403)",
+        _ => false,
+    };
+    (matches!(reply, Reply::Output(_)), denied)
+}
+
+/// Only the registered paginated read can use the commit-specific diagnostic.
+pub fn requested_pulls(denied: bool, args: &[String]) -> (endpoint: Option<&str>)
+    ensures (endpoint is Some) == (denied && args.len() == 4 && args[0]@ == "api"@ &&
+            args[2]@ == "--paginate"@ && args[3]@ == "--slurp"@),
+        endpoint is Some ==> endpoint.unwrap()@ == args[1]@,
+{
+    if denied && args.len() == 4 && args[0].as_str() == "api" &&
+        args[2].as_str() == "--paginate" && args[3].as_str() == "--slurp" {
+        Some(args[1].as_str())
+    } else {
+        None
+    }
+}
+
 pub fn transport_error(output:bool,denied:bool,commit_pulls:bool) -> (message:Option<&'static str>)
     ensures (message is None) == output,
         message is Some ==> message.unwrap()@ == if denied && commit_pulls {
@@ -78,10 +108,14 @@ pub fn transport_error(output:bool,denied:bool,commit_pulls:bool) -> (message:Op
     } else { Some("GitHub transport failed; original bounded process evidence retained") }
 }
 
-pub fn pulls_route(commit:bool,owner:bool,repo:bool,extra:bool) -> (ok:bool)
-    ensures ok == (commit && owner && repo && !extra),
+pub fn pulls_route(parts: Option<(&str, &str, bool, bool)>) -> (ok:bool)
+    ensures ok == (parts is Some && parts.unwrap().0@ != ""@ && parts.unwrap().1@ != ""@ &&
+        parts.unwrap().2 && !parts.unwrap().3),
 {
-    commit && owner && repo && !extra
+    match parts {
+        Some((owner, repo, commit, extra)) => owner != "" && repo != "" && commit && !extra,
+        None => false,
+    }
 }
 
 pub fn ancestry_result(ancestor:bool,base:bool,different:bool,negative:bool) -> (result:Result<bool,&'static str>)
@@ -487,40 +521,36 @@ pub fn record_download(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f8e851d1824c2a3edd02a266df882d7bb548688a23947c2ee104f45b3bfede85 Extracts the process and stderr observations for transport_error.
+// verus-boundary 5f64659463bc0245c60e8c79f7b015b67611b025bd52cb6bd6c6edbc36439323 Decode stderr lines for transport_observation and check the endpoint supplied by requested_pulls before reporting transport_error.
 pub fn transport_failure(
     args: &[String],
     reply: crate::requirements::Reply<'_>,
 ) -> Option<&'static str> {
-    use crate::requirements::Reply;
-    const DENIED: &str = "gh: Resource not accessible by integration (HTTP 403)";
-    let output = matches!(reply, Reply::Output(_));
-    let denied = matches!(reply,Reply::Exited(1,stderr) if std::str::from_utf8(stderr).is_ok_and(|text|text.lines().eq([DENIED])));
-    let pulls = denied
-        && matches!(args, [command, endpoint, paginate, slurp]
-        if command == "api" && paginate == "--paginate" && slurp == "--slurp" && commit_pulls_endpoint(endpoint));
+    let lines = match reply {
+        Reply::Exited(_, stderr) => std::str::from_utf8(stderr).ok().and_then(|text| {
+            let mut lines = text.lines();
+            Some((lines.next()?, lines.next().is_some()))
+        }),
+        _ => None,
+    };
+    let (output, denied) = transport_observation(&reply, lines);
+    let pulls = requested_pulls(denied, args).is_some_and(commit_pulls_endpoint);
     transport_error(output, denied, pulls)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 88a5b7a0e89366cd86af6e77af7ee730b2b97f95388dea1eda1836d9c168631f Parses API path segments for pulls_route and full_oid.
+// verus-boundary 3aff34486bdd9c65374420ae29376f0e65ea16bdf483b17e69489c4e4f4dd6de Split the GitHub path, pass the owner, name, full_oid result and extra separators to pulls_route.
 fn commit_pulls_endpoint(endpoint: &str) -> bool {
     let path = endpoint.split_once('?').map_or(endpoint, |(path, _)| path);
-    let Some((repository, commit)) = path
+    let parts = path
         .strip_prefix("repos/")
         .and_then(|path| path.strip_suffix("/pulls"))
         .and_then(|path| path.rsplit_once("/commits/"))
-    else {
-        return false;
-    };
-    repository.split_once('/').is_some_and(|(owner, name)| {
-        pulls_route(
-            full_oid(commit),
-            !owner.is_empty(),
-            !name.is_empty(),
-            name.contains('/'),
-        )
-    })
+        .and_then(|(repository, commit)| {
+            let (owner, name) = repository.split_once('/')?;
+            Some((owner, name, full_oid(commit), name.contains('/')))
+        });
+    pulls_route(parts)
 }
 
 #[cfg(not(verus_keep_ghost))]
