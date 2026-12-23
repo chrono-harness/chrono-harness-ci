@@ -35,6 +35,19 @@ pub fn decimal(bytes:&[u8],positive:bool) -> (ok:bool)
     true
 }
 
+/// gh prints a major version or a dotted HTTP version before the status.
+pub(crate) fn status_tokens(version:&[u8],code:&[u8]) -> (valid:bool)
+    ensures valid == (
+        (version.len() == 1 || (version.len() == 3 && version[1] == 46 && 48 <= version[2] <= 57))
+        && 49 <= version[0] <= 57
+        && code.len() == 3 && 49 <= code[0] <= 53 && 48 <= code[1] <= 57 && 48 <= code[2] <= 57),
+{
+    (version.len() == 1 || (version.len() == 3 && version[1] == b'.'
+        && version[2] >= b'0' && version[2] <= b'9'))
+        && version[0] >= b'1' && version[0] <= b'9'
+        && code.len() == 3 && code[0] >= b'1' && code[0] <= b'5' && decimal(code,false)
+}
+
 pub enum Recovery { Limited, Temporary, Stop }
 pub fn recovery(status:Option<u16>,exhausted:bool,after:bool,rate_message:bool,network:bool)
     -> (choice:Recovery)
@@ -256,7 +269,7 @@ pub(super) fn read_with_recovery(
 type Headers = BTreeMap<String, String>;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ca881615c6f5a9fec043a39cf4d8664c579d0eb2948a17386ab9c02f7301ed6e Decodes HTTP response lines and header bytes with decimal status validation.
+// verus-boundary 08478eb971a315a94ba8cb41c4354aaeb0798da4807e4072fa2f8edb623c9109 Decode header fields and pass the HTTP version and status to status_tokens before parsing the code.
 pub(super) fn split_response(stdout: &[u8]) -> Result<(Option<u16>, Headers, &[u8]), String> {
     if !stdout.starts_with(b"HTTP/") {
         // gh can fail before receiving an HTTP response.
@@ -265,10 +278,14 @@ pub(super) fn split_response(stdout: &[u8]) -> Result<(Option<u16>, Headers, &[u
     let mut lines = stdout.split_inclusive(|byte| *byte == b'\n');
     let first = lines.next().ok_or("missing GitHub HTTP status line")?;
     let first_text = String::from_utf8_lossy(first);
-    let status = first_text
-        .split_ascii_whitespace()
-        .nth(1)
-        .filter(|code| code.len() == 3 && decimal(code.as_bytes(), false))
+    let mut fields = first_text.split_ascii_whitespace();
+    let version = fields
+        .next()
+        .and_then(|v| v.strip_prefix("HTTP/"))
+        .unwrap_or_default();
+    let status = fields
+        .next()
+        .filter(|code| status_tokens(version.as_bytes(), code.as_bytes()))
         .and_then(|code| code.parse().ok())
         .ok_or("invalid GitHub HTTP status line")?;
     let mut body_start = first.len();
