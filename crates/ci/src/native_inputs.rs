@@ -1,4 +1,8 @@
 //! Produce fixed endpoint originals in native jobs and compose them in collection.
+#[cfg(verus_keep_ghost)]
+use super as policy;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_literals as policy;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -49,6 +53,41 @@ pub fn native_collection_has_sources(selected: usize) -> (available: bool)
     ensures available == (selected > 0),
 {
     selected > 0
+}
+
+// Reject an empty collection before acquiring the endpoints or the composer.
+pub(crate) fn needs_source_jobs(count: usize) -> (mode: Result<bool, &'static str>)
+    ensures mode.is_ok() == (count > 0),
+        mode is Ok ==> mode.unwrap() == (count > 1),
+        mode is Err ==> mode->Err_0@ == "E_NATIVE_INPUTS: no original sources for collection"@,
+{
+    if !native_collection_has_sources(count) {
+        return Err("E_NATIVE_INPUTS: no original sources for collection");
+    }
+    Ok(count > 1)
+}
+
+// For multiple sources the collector identity takes precedence over missing job fields.
+pub(crate) fn collection_job<'a>(collector: Option<&'a str>, present: &[bool])
+    -> (job: Result<&'a str, &'static str>)
+    ensures ({
+        let named = collector is Some && collector.unwrap()@ != ""@;
+        let complete = forall|i:int| 0 <= i < present.len() ==> #[trigger] present[i];
+        &&& job.is_ok() == (named && complete)
+        &&& (job is Ok ==> job.unwrap() == collector.unwrap())
+        &&& (job is Err ==> job->Err_0@ == if !named {
+            "E_NATIVE_INPUTS: collection job identity missing"@
+        } else {
+            "E_NATIVE_INPUTS: multi-unit composition requires all source jobs"@
+        })
+    }),
+{
+    let name = match collector {
+        Some(s) if !str::eq(s, "") => s,
+        _ => return Err("E_NATIVE_INPUTS: collection job identity missing"),
+    };
+    policy::require_all(present, "E_NATIVE_INPUTS: multi-unit composition requires all source jobs")?;
+    Ok(name)
 }
 
 pub fn detector_captures_inputs(registered: bool, selected: usize) -> (capture: bool)
@@ -935,7 +974,7 @@ mod native {
         Ok(())
     }
 
-    // verus-boundary 358eb838ef09a567489cd239a4e0b221bfdc35eed53d2da0806cda10f25d1c2f Calls the native composer with registered sources, checking native_collection_has_sources and composition_receipt before returning the retained original.
+    // verus-boundary bb41c1446fdcb474a5d96e331dbc5268ab061d0e9b514781ff58ef2d0d98178b Projects JSON job fields into needs_source_jobs and collection_job, invokes the composer and binds the observed output via text_is and composition_receipt.
     pub fn compose_collection(
         root: &Path,
         c: &Config,
@@ -943,9 +982,7 @@ mod native {
         sources: Vec<Value>,
     ) -> Result<Original, String> {
         let output = registered_output(c).ok_or("native inputs not registered")?;
-        if !super::native_collection_has_sources(sources.len()) {
-            return Err("E_NATIVE_INPUTS: no original sources for collection".into());
-        }
+        let multiple = super::needs_source_jobs(sources.len())?;
         let (base, candidate) = endpoints(context)?;
         let profile = &c.collection.check_config;
         let cfg = Session::selected_config(root, &c.collection.runner, profile)?;
@@ -960,19 +997,12 @@ mod native {
         let manifest = format!("{}native-input-sources.json", commands.evidence);
         let receipt = format!("{}native-input-composition.json", commands.evidence);
         let mut document = json!({"schema":"chrono-input-composition/v1","sources":sources});
-        if sources.len() > 1 {
-            let job = context["native_run"]["job"]
-                .as_str()
-                .filter(|job| !job.is_empty())
-                .ok_or("E_NATIVE_INPUTS: collection job identity missing")?;
-            if sources
+        if multiple {
+            let present: Vec<_> = sources
                 .iter()
-                .any(|source| source.get("unit_job").is_none())
-            {
-                return Err(
-                    "E_NATIVE_INPUTS: multi-unit composition requires all source jobs".into(),
-                );
-            }
+                .map(|source| source.get("unit_job").is_some())
+                .collect();
+            let job = super::collection_job(context["native_run"]["job"].as_str(), &present)?;
             document["collection_job"] = json!(job);
         } else if let Some(source) = document["sources"][0].as_object_mut() {
             // A sole unit or detector already supplies an unambiguous endpoint environment.
@@ -1009,12 +1039,16 @@ mod native {
         let raw = fs::read(no_symlink_parents(root, &receipt)?).map_err(|e| e.to_string())?;
         let proof: Value = decode(&raw)?;
         let actual = file_identity(&no_symlink_parents(root, output)?)?.0;
+        use crate::verified_literals::text_is;
         if !super::composition_receipt(
-            proof["schema"] == "chrono-input-composition-result/v1",
-            proof["base"] == base,
-            proof["candidate"] == candidate,
-            proof["output"]["path"] == output,
-            proof["output"]["sha256"] == actual,
+            text_is(
+                proof["schema"].as_str(),
+                "chrono-input-composition-result/v1",
+            ),
+            text_is(proof["base"].as_str(), base),
+            text_is(proof["candidate"].as_str(), candidate),
+            text_is(proof["output"]["path"].as_str(), output),
+            text_is(proof["output"]["sha256"].as_str(), &actual),
         ) {
             return Err(
                 "E_NATIVE_INPUTS: composition receipt does not identify the fixed output".into(),
@@ -1042,13 +1076,14 @@ mod native {
         )
     }
 
-    // verus-boundary 7b8c226349c0b6860e515033a0fd2d5e719d3a2f46e1d6ef3f41df418196681c Compares manifest bytes with the detector original before serializing the composition source.
+    // verus-boundary f77e689bc204d3ce2e064ca88cb801dd57f9b5f7c3eed5e2c628dc12a07478dd Binds the raw detector manifest digest with text_is before decoding the pair for composition_source.
     pub fn detector_composition_source(
         original: &Original,
         manifest: &str,
         transport: &Value,
     ) -> Result<Value, String> {
-        if crate::files::sha256(manifest.as_bytes()) != original.sha256 {
+        let observed = crate::files::sha256(manifest.as_bytes());
+        if !crate::verified_literals::text_is(Some(&observed), &original.sha256) {
             return Err("E_NATIVE_INPUTS: detector manifest differs from original output".into());
         }
         let report: Value = decode(manifest.as_bytes())?;

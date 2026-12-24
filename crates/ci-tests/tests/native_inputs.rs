@@ -5,6 +5,37 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn composition_source_identity() {
+    use super::policy::native_inputs::{needs_source_jobs, collection_job};
+    let empty = needs_source_jobs(0);
+    let single = needs_source_jobs(1);
+    let multiple = needs_source_jobs(2);
+    assert(empty is Err && single == Ok::<bool,&str>(false) && multiple == Ok::<bool,&str>(true));
+    let missing = collection_job(None, &[false, true]);
+    let blank = collection_job(Some(""), &[true, true]);
+    let first = collection_job(Some("aggregate"), &[false, true]);
+    let last = collection_job(Some("aggregate"), &[true, false]);
+    let all = collection_job(Some("aggregate"), &[true, true]);
+    assert(missing is Err && missing->Err_0@ == "E_NATIVE_INPUTS: collection job identity missing"@);
+    assert(blank is Err && first is Err && last is Err);
+    assert(last->Err_0@ == "E_NATIVE_INPUTS: multi-unit composition requires all source jobs"@);
+    assert(all is Ok && all.unwrap()@ == "aggregate"@);
+}
+
+fn composition_output_identity() {
+    use super::policy::{native_inputs::composition_receipt, text_is};
+    let same = text_is(Some("original"), "original");
+    let changed = text_is(Some("source"), "output");
+    let absent = text_is(None, "original");
+    let valid = composition_receipt(true, true, true, true, same);
+    let schema = composition_receipt(absent, true, true, true, true);
+    let base = composition_receipt(true, changed, true, true, true);
+    let candidate = composition_receipt(true, true, changed, true, true);
+    let path = composition_receipt(true, true, true, changed, true);
+    let digest = composition_receipt(true, true, true, true, changed);
+    assert(valid && !schema && !base && !candidate && !path && !digest);
+}
+
 fn native_retained_inputs_scope() {
     let plain = super::policy::native_inputs::baseline_endpoints(false, "base", "candidate");
     let delta = super::policy::native_inputs::baseline_endpoints(true, "base", "candidate");
@@ -49,6 +80,11 @@ mod native {
     const PAIR: &str = ".chrono-harness/state/inputs/pair.json";
     const UNIT_OUT: &str = ".chrono-harness/state/ci/preparation";
     const AGGREGATE_OUT: &str = ".chrono-harness/state/collection/preparation";
+    const RECEIPT: &str =
+        ".chrono-harness/state/collection/preparation/native-input-composition.json";
+    const SOURCES: &str = ".chrono-harness/state/collection/preparation/native-input-sources.json";
+    const MANIFEST_CHANGED: &str =
+        "E_NATIVE_INPUTS: detector manifest differs from original output";
     const DETECTOR: &str = ".chrono-harness/state/detector/";
     const BASE_TOOL: &[u8] = b"old registered binary";
     const NEW_TOOL: &[u8] = b"new registered binary";
@@ -285,10 +321,12 @@ mod native {
                     ]
                 );
                 let member = "native-inputs/manifest.json";
-                publish(
-                    &Path::new(&args[8]).join(member),
-                    &fs::read(Path::new(DETECTOR).join(member)).unwrap(),
-                );
+                let mut bytes = fs::read(Path::new(DETECTOR).join(member)).unwrap();
+                if env.get("MOCK_GATHER") == Some(&json!("changed-manifest")) {
+                    // Equivalent JSON, different original.
+                    bytes.push(b'\n');
+                }
+                publish(&Path::new(&args[8]).join(member), &bytes);
             }
             "capture" => {
                 assert!(
@@ -476,8 +514,32 @@ mod native {
                 fs::remove_dir_all(&args[3]).unwrap();
             }
             "compose" => {
-                assert_eq!(get("--base"), BASE);
-                assert_eq!(get("--candidate"), CANDIDATE);
+                assert!(
+                    command["program"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("/chrono-inputs")
+                );
+                assert_eq!(
+                    args,
+                    [
+                        "compose",
+                        "--host-root",
+                        ".",
+                        "--config",
+                        PROFILE,
+                        "--base",
+                        BASE,
+                        "--candidate",
+                        CANDIDATE,
+                        "--manifest",
+                        SOURCES,
+                        "--output",
+                        PAIR,
+                        "--receipt",
+                        RECEIPT
+                    ]
+                );
                 let manifest: Value =
                     serde_json::from_slice(&fs::read(get("--manifest")).unwrap()).unwrap();
                 assert_eq!(manifest["schema"], "chrono-input-composition/v1");
@@ -508,6 +570,7 @@ mod native {
                     );
                 }
                 if script == "compose-jobs" {
+                    assert_eq!(manifest["sources"].as_array().unwrap().len(), 2);
                     assert_eq!(manifest["collection_job"], "aggregate");
                     assert_eq!(
                         manifest["sources"][0]["unit_job"],
@@ -519,16 +582,34 @@ mod native {
                     );
                 } else {
                     assert!(manifest.get("collection_job").is_none());
+                    assert_eq!(manifest["sources"].as_array().unwrap().len(), 1);
+                    assert!(manifest["sources"][0].get("unit_job").is_none());
                 }
                 if script == "compose-failure" {
                     (exit, stdout, stderr) =
                         (2, b"", b"E_COMPOSE_ORIGINAL: missing original blob\n");
                 } else {
                     publish(Path::new(get("--output")), b"composed pair");
-                    publish(Path::new(get("--receipt")), &serde_json::to_vec(&json!({
-                    "schema":"chrono-input-composition-result/v1","base":BASE,"candidate":CANDIDATE,
-                    "output":{"path":get("--output"),"sha256":digest(b"composed pair")}
-                })).unwrap());
+                    let mut receipt = json!({
+                        "schema":"chrono-input-composition-result/v1","base":BASE,"candidate":CANDIDATE,
+                        "output":{"path":PAIR,"sha256":digest(b"composed pair")}
+                    });
+                    match script {
+                        "compose-bad-schema" => {
+                            receipt["schema"] = json!("chrono-input-composition/v1")
+                        }
+                        "compose-bad-base" => receipt["base"] = json!(CANDIDATE),
+                        "compose-bad-candidate" => receipt["candidate"] = json!(BASE),
+                        "compose-bad-path" => receipt["output"]["path"] = json!(SOURCES),
+                        "compose-bad-digest" => {
+                            receipt["output"]["sha256"] = json!(digest(b"unit pair"))
+                        }
+                        _ => {}
+                    }
+                    // Re-encoding the parsed receipt would lose these bytes.
+                    let mut raw = serde_json::to_vec_pretty(&receipt).unwrap();
+                    raw.push(b'\n');
+                    publish(Path::new(get("--receipt")), &raw);
                 }
             }
             other => panic!("unexpected mock command {other}"),
@@ -813,7 +894,17 @@ mod native {
             let original = original.unwrap();
             let manifest = fs::read_to_string(manifest_path).unwrap();
             let transport = json!({"source_directory":DETECTOR,"directory":".chrono-harness/state/collection/downloads/detect/41/2/"});
-            assert!(detector_composition_source(&original, "", &transport).is_err());
+            assert_eq!(original.sha256, digest(manifest.as_bytes()));
+            assert_eq!(
+                detector_composition_source(&original, "", &transport).unwrap_err(),
+                MANIFEST_CHANGED
+            );
+            let mut other = original.clone();
+            other.sha256 = digest(b"{}");
+            assert_eq!(
+                detector_composition_source(&other, "{}", &transport).unwrap_err(),
+                "E_NATIVE_INPUTS: detector pair reference missing"
+            );
             let source = detector_composition_source(&original, &manifest, &transport).unwrap();
             let artifacts = source["artifacts"].as_object().unwrap();
             assert_eq!(artifacts.len(), 2);
@@ -959,20 +1050,54 @@ mod native {
                 .unwrap_err()
                 .contains("no original sources")
         );
-        let sources = if matches!(case, "compose-jobs" | "compose-missing-job") {
+        let mut context = context;
+        let sources = if matches!(
+            case,
+            "compose-jobs"
+                | "compose-missing-job"
+                | "compose-no-collector"
+                | "compose-empty-collector"
+        ) {
             let mut first = source.clone();
             first["unit_job"] = json!({"unit":"ci","job":"unit_ci"});
             let mut second = source;
-            if case == "compose-jobs" {
+            if matches!(case, "compose-jobs" | "compose-empty-collector") {
                 second["unit_job"] = json!({"unit":"consumer","job":"unit_consumer"});
+            }
+            if case == "compose-no-collector" {
+                // Both identities are missing. The collector error must win.
+                context["native_run"] = json!({});
+            } else if case == "compose-empty-collector" {
+                context["native_run"]["job"] = json!("");
             }
             vec![first, second]
         } else {
+            let mut source = source;
+            if case == "compose" {
+                source["unit_job"] = json!({"unit":"ci","job":"unit_ci"});
+            }
             vec![source]
         };
         let result = compose_collection(&root, &config, &context, sources);
-        if case == "compose-missing-job" {
-            assert!(result.unwrap_err().contains("requires all source jobs"));
+        if matches!(
+            case,
+            "compose-missing-job" | "compose-no-collector" | "compose-empty-collector"
+        ) {
+            assert_eq!(
+                result.unwrap_err(),
+                if case == "compose-missing-job" {
+                    "E_NATIVE_INPUTS: multi-unit composition requires all source jobs"
+                } else {
+                    "E_NATIVE_INPUTS: collection job identity missing"
+                }
+            );
+            assert!(!root.join(SOURCES).exists());
+            assert!(
+                !root
+                    .join(AGGREGATE_OUT)
+                    .join("compose-native-inputs.json")
+                    .exists()
+            );
             return;
         }
         if case == "compose-failure" {
@@ -990,8 +1115,21 @@ mod native {
                 b"E_COMPOSE_ORIGINAL: missing original blob\n"
             );
             assert!(!path.exists());
+        } else if case.starts_with("compose-bad-") {
+            assert_eq!(
+                result.expect_err(case),
+                "E_NATIVE_INPUTS: composition receipt does not identify the fixed output",
+                "{case}"
+            );
+            assert!(root.join(RECEIPT).is_file());
+            assert_eq!(fs::read(path).unwrap(), b"composed pair");
         } else {
-            result.unwrap();
+            let original = result.unwrap();
+            assert_eq!(original.path, RECEIPT);
+            assert_eq!(
+                original.sha256,
+                digest(&fs::read(root.join(RECEIPT)).unwrap())
+            );
             assert_eq!(fs::read(path).unwrap(), b"composed pair");
         }
     }
@@ -1715,7 +1853,15 @@ mod native {
             assert!(original["result"].is_null());
             let processes = original["processes"].as_array().unwrap();
             assert_eq!(processes.len(), requests, "{fault}");
-            assert!(processes.iter().all(|p| p["argv"][0] == "api"), "{fault}");
+            if fault == "changed-manifest" {
+                assert!(processes[..3].iter().all(|p| p["argv"][0] == "api"));
+                assert_eq!(processes[3]["argv"][0], "run");
+                assert_eq!(processes[3]["exit_code"], 0);
+                assert!(!root.join(SOURCES).exists());
+                assert!(!root.join(RECEIPT).exists());
+            } else {
+                assert!(processes.iter().all(|p| p["argv"][0] == "api"), "{fault}");
+            }
             if expected == TRANSPORT_ERROR {
                 let p = &processes[0];
                 assert_eq!(
@@ -1838,7 +1984,10 @@ mod native {
             }
         );
         if collect {
-            assert!(report["input_composition"]["sha256"].is_string());
+            let receipt =
+                json!({"path":RECEIPT, "sha256":digest(&fs::read(root.join(RECEIPT)).unwrap())});
+            assert_eq!(report["input_composition"], receipt);
+            assert!(prepared["originals"].as_array().unwrap().contains(&receipt));
             let manifest: Value = serde_json::from_slice(
                 &fs::read(root.join(".chrono-harness/state/collection/manifest.json")).unwrap(),
             )
@@ -2041,6 +2190,7 @@ mod native {
                     ("newer-failure", 2, job),
                     ("duplicate", 3, identity),
                     ("artifact-shape", 3, "artifact metadata list missing"),
+                    ("changed-manifest", 4, MANIFEST_CHANGED),
                 ] {
                     check_native_inputs(PushCase::Reject(case, requests, expected)).unwrap_err();
                 }
@@ -2092,6 +2242,13 @@ mod native {
                     "compose-failure",
                     "compose-jobs",
                     "compose-missing-job",
+                    "compose-no-collector",
+                    "compose-empty-collector",
+                    "compose-bad-schema",
+                    "compose-bad-base",
+                    "compose-bad-candidate",
+                    "compose-bad-path",
+                    "compose-bad-digest",
                 ] {
                     let root = tempfile::tempdir().unwrap();
                     let path = root.path().join(".chrono-harness/bin");
