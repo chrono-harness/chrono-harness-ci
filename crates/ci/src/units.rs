@@ -114,6 +114,24 @@ pub fn workflow_path<'a>(reusable:Option<&'a str>,direct:&'a str) -> (selected:&
     match reusable { Some(path) => path,None => direct }
 }
 
+/// GitHub prefixes displayed job names in a reusable workflow with the caller job.
+pub(crate) fn displayed_job(caller: Option<&str>, name: &str) -> (out: String)
+    ensures out@ == match caller {
+        Some(job) => job@ + " / "@ + name@,
+        None => name@,
+    },
+{
+    match caller {
+        Some(job) => {
+            let mut out = job.to_owned();
+            out.push_str(" / ");
+            out.push_str(name);
+            out
+        },
+        None => name.to_owned(),
+    }
+}
+
 pub fn valid_id(s:&str) -> (ok:bool)
     ensures ok == (s.spec_bytes().len() > 0 && forall|i:int| 0 <= i < s.spec_bytes().len()
         ==> identifier_byte(#[trigger] s.spec_bytes()[i],false)),
@@ -601,12 +619,14 @@ impl Config {
         )
     }
 
-    // verus-boundary 9186a6a1bf2ff07447b0f75a6e85b1afce8797db10b18dbf0b46cb93bddf6b35 Formats the native job name with an optional reusable caller prefix.
+    // verus-boundary 3974bf72a59b878769f41f0f7e5b98069b2c2aae4129efd902f90a9802bcdad7 Borrow the caller job from the decoded configuration for displayed_job.
     pub fn run_job_name(&self, name: &str) -> String {
-        match &self.reusable_caller {
-            Some(caller) => format!("{} / {name}", caller.job),
-            None => name.to_owned(),
-        }
+        displayed_job(
+            self.reusable_caller
+                .as_ref()
+                .map(|caller| caller.job.as_str()),
+            name,
+        )
     }
 
     // verus-boundary 05173e3118761899b6b1d4be9bd1dd4b26beec8c24c135cd178e5c507de0fa68 Materializes the registered unit overrides on the native workflow config.
