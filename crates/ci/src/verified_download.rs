@@ -41,14 +41,14 @@ pub use crate::run_trace;
 #[path = "gather.rs"]
 mod gather;
 #[cfg(verus_keep_ghost)]
-pub(crate) use self::gather::successful_job;
-#[cfg(verus_keep_ghost)]
 pub use self::gather::{
     AcquisitionBudget, GatherOriginals, LatestAttempt, available_time, baseline_result,
     check_context, composition, download_accepted, execution_identity, latest_attempt,
     native_parent, obligations, original_attempt, original_field, producer_matches,
     retained_result, transport_limits,
 };
+#[cfg(verus_keep_ghost)]
+pub(crate) use self::gather::{successful_job, transport_error, transport_observation};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::gather::{
     AcquisitionBudget, GatherOriginals, LatestAttempt, available_time, execution_identity,
