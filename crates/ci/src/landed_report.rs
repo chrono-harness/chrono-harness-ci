@@ -1136,6 +1136,16 @@ spec fn wire_text(text: &str) -> Seq<u8> {
     wire_prefix(text@, text@.len() as int)
 }
 
+/// Serde supplies the position within each nested array or object.
+pub(crate) fn member_separator<E, W: FnOnce(&'static str) -> Result<(), E>>(
+    first: bool, write: W,
+) -> (out: Result<(), E>)
+    requires !first ==> write.requires((", ",)),
+    ensures if first { out == Ok(()) } else { write.ensures((", ",), out) },
+{
+    if first { Ok(()) } else { write(", ") }
+}
+
 spec fn request_field(prefix: Seq<u8>, key: &str, json: Option<&str>) -> Seq<u8> {
     match json {
         None => prefix,
@@ -3440,22 +3450,18 @@ mod native {
         );
     }
 
-    // verus-boundary 676bd3319b72ac844797192895d560599ac0547f4ea56ced08de1ffc87b10e41 Serializes the command JSON with the registered serde formatter.
+    // verus-boundary 9352a856e97f83c84b4d7b36e1473b6b4bb74d8eed02ac975cd52d4d55570879 Serializes the command JSON with the registered serde formatter.
     fn python_json(value: &impl serde::Serialize) -> String {
         use std::io::{self, Write};
         struct Spaces;
         impl serde_json::ser::Formatter for Spaces {
-            // verus-boundary 9124b9bff74eb4401c60368fd86b7fd698739f3089b9bf53763bbd3ecd72046b Emits the native serde separator between JSON members.
+            // verus-boundary ea342bb143e1479d3eeed58c044fe28122a17504f1db0c631a80801358bf95df Pass serde's first-member flag and the original writer to member_separator.
             fn begin_array_value<W: ?Sized + Write>(
                 &mut self,
                 writer: &mut W,
                 first: bool,
             ) -> io::Result<()> {
-                if first {
-                    Ok(())
-                } else {
-                    writer.write_all(b", ")
-                }
+                member_separator(first, |text| writer.write_all(text.as_bytes()))
             }
             // verus-boundary 55fe838267b8ea0bc09761b7310934af7638a6d4974f5b753f4bc4386ac62eee Uses the same serde formatting callback as array members.
             fn begin_object_key<W: ?Sized + Write>(

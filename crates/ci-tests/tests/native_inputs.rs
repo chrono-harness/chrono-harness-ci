@@ -1092,7 +1092,15 @@ mod native {
     fn traced_report_runner() {
         let raw = std::io::stdin().lock().lines().next().unwrap().unwrap();
         let retained = Path::new("ordered-reference").is_file();
-        match serde_json::from_str::<Value>(&raw).unwrap()["operation"].as_str() {
+        let request = serde_json::from_str::<Value>(&raw).unwrap();
+        match request["operation"].as_str() {
+            Some("scoped-check-profile") if request["path"].is_array() => {
+                assert_eq!(
+                    raw,
+                    r#"{"operation": "scoped-check-profile", "path": ["a", "b"]}"#
+                );
+                println!("{}", json!({"Err":"observed array profile"}));
+            }
             Some("scoped-check-profile") => {
                 if Path::new("invalid-slot").is_file() {
                     println!(
@@ -1228,11 +1236,9 @@ mod native {
         let bin = root.join(".chrono-harness/bin");
         fs::create_dir_all(&bin).unwrap();
         symlink(env::current_exe().unwrap(), bin.join("chrono-harness")).unwrap();
-        fs::write(
-            root.join(".chrono-harness/config.json"),
-            r#"{"canonical_check":{"profile":"profileé.json"}}"#,
-        )
-        .unwrap();
+        let config = root.join(".chrono-harness/config.json");
+        let profile = r#"{"canonical_check":{"profile":"profileé.json"}}"#;
+        fs::write(&config, profile).unwrap();
         fs::write(root.join("profileé.json"), r#"{"policy":{}}"#).unwrap();
         let run = |target: &Path| {
             Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
@@ -1312,6 +1318,18 @@ mod native {
             assert!(!absent.exists());
         }
         fs::remove_file(root.join("invalid-slot")).unwrap();
+        // Discovery receives the original value before the deferred path error.
+        fs::write(&config, r#"{"canonical_check":{"profile":["a","b"]}}"#).unwrap();
+        let array = run(&absent);
+        assert_eq!(array.status.code(), Some(1));
+        assert!(array.stdout.is_empty());
+        let diagnostic = String::from_utf8(array.stderr).unwrap();
+        assert!(
+            diagnostic.contains("ValueError: observed array profile"),
+            "{diagnostic}"
+        );
+        assert!(!absent.exists());
+        fs::write(&config, profile).unwrap();
         fs::write(root.join("ordered-reference"), b"").unwrap();
         fs::create_dir_all(root.join(".chrono-harness/state")).unwrap();
         fs::write(root.join(".chrono-harness/state/original"), b"").unwrap();

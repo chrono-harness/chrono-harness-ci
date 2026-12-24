@@ -248,6 +248,26 @@ fn cache_writers_and_fallbacks() {
     assert(read_only is None && early == Some("bootstrap") && !missing && !self_ref && !changed);
 }
 
+fn nested_members_preserve_the_separator_and_writer_error() {
+    use policy::landed_report::member_separator;
+    let reject = |text: &'static str| -> (r: Result<(), &'static str>)
+        ensures r == Err(text)
+    { Err(text) };
+    let first = member_separator(true, reject);
+    let later = member_separator(false, reject);
+    let written = member_separator(false, |_: &'static str| -> (r: Result<(), u8>)
+        ensures r == Ok(())
+    { Ok(()) });
+    assert(first == Ok(()) && later == Err(", ") && written == Ok(()));
+}
+
+fn direct_and_reusable_job_names(caller: &str, name: &str) {
+    let direct = policy::units::displayed_job(None, name);
+    let nested = policy::units::displayed_job(Some(caller), name);
+    assert(direct@ == name@);
+    assert(nested@ == caller@ + " / "@ + name@);
+}
+
 fn retained_report_paths() {
     use policy::landed_report::{valid_member,report_input,project_object};
     let escapes = valid_member(true,false,true);
