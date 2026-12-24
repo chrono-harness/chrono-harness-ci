@@ -1990,7 +1990,7 @@ fn source_tool_route_uses_the_selected_checkout_and_declared_replay() {
         if entry == "error" {
             assert_eq!(
                 result.stderr,
-                b"E_CI: git ls-tree: cannot read fixture mode\n"
+                b"E_CI: git --literal-pathspecs: cannot read fixture mode\n"
             );
         }
     };
