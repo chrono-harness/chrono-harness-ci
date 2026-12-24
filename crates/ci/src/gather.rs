@@ -267,21 +267,27 @@ pub enum LatestAttempt {
     Selected(usize),
 }
 
+pub open spec fn tied_latest(attempts: Seq<Option<u64>>) -> bool {
+    exists|i:int,j:int| 0 <= i < attempts.len() && 0 <= j < attempts.len()
+        && i != j && attempts[i] is Some && attempts[j] == attempts[i]
+        && forall|k:int| 0 <= k < attempts.len() && attempts[k] is Some
+            ==> attempts[k].unwrap() <= attempts[i].unwrap()
+}
+
+pub open spec fn newest(attempts: Seq<Option<u64>>, i: usize) -> bool {
+    i < attempts.len() && attempts[i as int] is Some
+        && forall|j: int| 0 <= j < attempts.len() && j != i && attempts[j] is Some
+            ==> attempts[j].unwrap() < attempts[i as int].unwrap()
+}
+
 /// GitHub job pages may contain earlier executions and carry successful jobs forward.
 pub fn latest_attempt(attempts: &[Option<u64>]) -> (result: LatestAttempt)
     ensures
         match result {
             LatestAttempt::Missing =>
                 forall|i: int| 0 <= i < attempts.len() ==> attempts@[i] is None,
-            LatestAttempt::Ambiguous =>
-                exists|i: int, j: int| 0 <= i < attempts.len() && 0 <= j < attempts.len()
-                    && i != j && attempts@[i] is Some && attempts@[j] == attempts@[i]
-                    && forall|k: int| 0 <= k < attempts.len() && attempts@[k] is Some
-                        ==> attempts@[k].unwrap() <= attempts@[i].unwrap(),
-            LatestAttempt::Selected(i) =>
-                i < attempts.len() && attempts@[i as int] is Some
-                    && forall|j: int| 0 <= j < attempts.len() && j != i && attempts@[j] is Some
-                        ==> attempts@[j].unwrap() < attempts@[i as int].unwrap(),
+            LatestAttempt::Ambiguous => tied_latest(attempts@),
+            LatestAttempt::Selected(i) => newest(attempts@, i),
         },
 {
     let mut latest: Option<(usize, u64)> = None;
@@ -326,6 +332,41 @@ pub fn latest_attempt(attempts: &[Option<u64>]) -> (result: LatestAttempt)
             }
         }
     }
+}
+
+/// A tie rejects the job before any one of its rows can supply a verdict.
+pub(crate) fn successful_job<F: FnOnce(usize) -> (bool,bool)>(
+    attempts: &[Option<u64>], observe: F,
+) -> (out: Result<usize, &'static str>)
+    requires forall|i:usize| i < attempts.len() ==> #[trigger] observe.requires((i,)),
+    ensures match out {
+        Ok(i) => newest(attempts@,i) && observe.ensures((i,),(true,true)),
+        Err(e) => if (forall|i:int| 0 <= i < attempts.len() ==> attempts@[i] is None) {
+            e@ == "registered job API execution missing"@
+        } else {
+            e@ == "latest registered job execution did not uniquely succeed"@ && (
+                tied_latest(attempts@)
+                || (exists|i:usize,a:bool,b:bool| newest(attempts@,i)
+                    && #[trigger] observe.ensures((i,),(a,b)) && !(a && b)))
+        },
+    },
+{
+    match latest_attempt(attempts) {
+        LatestAttempt::Missing => return Err("registered job API execution missing"),
+        LatestAttempt::Ambiguous => {
+            assert(exists|j:int| 0 <= j < attempts.len() && attempts@[j] is Some);
+        },
+        LatestAttempt::Selected(i) => {
+            let facts = observe(i);
+            assert(observe.ensures((i,),facts));
+            if facts.0 && facts.1 { return Ok(i); }
+            assert(attempts@[i as int] is Some);
+            assert(observe.ensures((i,),(facts.0,facts.1)));
+            assert(exists|j:usize,a:bool,b:bool| newest(attempts@,j)
+                && #[trigger] observe.ensures((j,),(a,b)) && !(a && b));
+        },
+    }
+    Err("latest registered job execution did not uniquely succeed")
 }
 
 pub fn execution_identity(
@@ -700,7 +741,7 @@ impl<'a> Transport<'a> {
         Ok(())
     }
 
-    // verus-boundary 91046752570167ab4c8e16b3cb2acd390019572d8a5569f1561cfe5b56a38d96 Exposes paginated JSON and a fixed archive endpoint for unique_artifact and admit_artifact.
+    // verus-boundary 5b45050103eb6c20a8d2b2e701b7edcea2fe95c3e4daddb99f7f5e4824b32556 Decode pages with visit and supply the selected_artifact row and canonical URL to admit_artifact.
     fn artifact_metadata(
         pages: &Value,
         run: u64,
@@ -708,39 +749,43 @@ impl<'a> Transport<'a> {
         name: &str,
         candidate: &str,
     ) -> Result<(), String> {
-        use crate::verified_download::{ArtifactError, admit_artifact, unique_artifact};
+        use crate::verified_download::{ArtifactError, admit_artifact, selected_artifact};
 
-        let pages = pages
-            .as_array()
-            .ok_or("artifact metadata pages missing")?
-            .iter()
-            .map(|page| {
-                page["artifacts"]
-                    .as_array()
-                    .map(|rows| ArtifactPage(rows))
-                    .ok_or("artifact metadata list missing")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let identity = "artifact missing/ambiguous/expired or run/source binding differs";
-        let (page, row) = unique_artifact(&pages, name).ok_or(identity)?;
-        let artifact = &pages[page].0[row];
-        let id = artifact["id"].as_u64();
-        let url = id.map(|id| {
-            format!("https://api.github.com/repos/{repository}/actions/artifacts/{id}/zip")
-        });
-        admit_artifact(
-            artifact["expired"].as_bool(),
-            artifact["workflow_run"]["id"].as_u64(),
-            run,
-            artifact["workflow_run"]["head_sha"].as_str(),
-            candidate,
-            id,
-            artifact["archive_download_url"].as_str(),
-            url.as_deref().unwrap_or(""),
-        )
+        let pages = pages.as_array().ok_or("artifact metadata pages missing")?;
+        let pages = crate::verified_literals::visit(
+            Vec::with_capacity(pages.len()),
+            pages.len(),
+            |mut rows, i| {
+                rows.push(ArtifactPage(
+                    pages[i]["artifacts"]
+                        .as_array()
+                        .ok_or("artifact metadata list missing")?,
+                ));
+                Ok::<_, &str>(rows)
+            },
+        )?;
+        selected_artifact(&pages, name, |page, row| {
+            let artifact = &pages[page].0[row];
+            let id = artifact["id"].as_u64();
+            let url = id.map(|id| {
+                format!("https://api.github.com/repos/{repository}/actions/artifacts/{id}/zip")
+            });
+            admit_artifact(
+                artifact["expired"].as_bool(),
+                artifact["workflow_run"]["id"].as_u64(),
+                run,
+                artifact["workflow_run"]["head_sha"].as_str(),
+                candidate,
+                id,
+                artifact["archive_download_url"].as_str(),
+                url.as_deref().unwrap_or(""),
+            )
+        })
         .map_err(|cause| {
             match cause {
-                ArtifactError::Identity => identity,
+                ArtifactError::Identity => {
+                    "artifact missing/ambiguous/expired or run/source binding differs"
+                }
                 ArtifactError::MissingId => "artifact ID missing",
                 ArtifactError::Endpoint => "artifact archive endpoint differs from selected ID",
             }
@@ -1989,7 +2034,7 @@ fn job_rows(pages: &Value) -> Result<Vec<&Value>, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8c54b420726ca3b0cff2557a2d6f3326328e35c92a50c206375ca9ee7e3334fc Decodes job observations for latest_attempt, execution_identity and native_job_state.
+// verus-boundary 61467639e9acc8246a91faf96295da22ae95a8be4eed5aa670f9648df275f12d Supply matching job attempts and the selected row's execution_identity and native_job_state to successful_job.
 fn checked_job<'a>(
     jobs: &[&'a Value],
     name: &str,
@@ -2000,34 +2045,30 @@ fn checked_job<'a>(
 ) -> Result<&'a Value, String> {
     let detector: Vec<_> = jobs.iter().filter(|j| j["name"] == name).collect();
     let attempts: Vec<_> = detector.iter().map(|j| j["run_attempt"].as_u64()).collect();
-    let latest = match latest_attempt(&attempts) {
-        LatestAttempt::Missing => return Err("registered job API execution missing".into()),
-        LatestAttempt::Ambiguous => {
-            return Err("latest registered job execution did not uniquely succeed".into());
-        }
-        LatestAttempt::Selected(index) => detector[index],
-    };
-    if !execution_identity(
-        latest["run_id"].as_u64(),
-        run,
-        latest["head_sha"].as_str(),
-        head,
-        latest["id"].as_u64(),
-        latest["run_attempt"].as_u64(),
-        earliest,
-        parent_attempt,
-    ) || !matches!(
-        crate::verified_literals::native_job_state(
-            latest["status"].as_str(),
-            latest["conclusion"].as_str(),
-            None,
-            None,
-        ),
-        crate::verified_literals::NativeJobState::Succeeded
-    ) {
-        return Err("latest registered job execution did not uniquely succeed".into());
-    }
-    Ok(latest)
+    let selected = successful_job(&attempts, |index| {
+        let latest = detector[index];
+        let identity = execution_identity(
+            latest["run_id"].as_u64(),
+            run,
+            latest["head_sha"].as_str(),
+            head,
+            latest["id"].as_u64(),
+            attempts[index],
+            earliest,
+            parent_attempt,
+        );
+        let success = matches!(
+            crate::verified_literals::native_job_state(
+                latest["status"].as_str(),
+                latest["conclusion"].as_str(),
+                None,
+                None,
+            ),
+            crate::verified_literals::NativeJobState::Succeeded
+        );
+        (identity, success)
+    })?;
+    Ok(detector[selected])
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary dbdce045d3f3fa77b629f499727cb09e20a5c6518c772d40724c0f97d143bab4 Feeds native run and requirement responses to obligations and native_parent, visiting each selected unit for producer_matches.

@@ -41,6 +41,8 @@ pub use crate::run_trace;
 #[path = "gather.rs"]
 mod gather;
 #[cfg(verus_keep_ghost)]
+pub(crate) use self::gather::successful_job;
+#[cfg(verus_keep_ghost)]
 pub use self::gather::{
     AcquisitionBudget, GatherOriginals, LatestAttempt, available_time, baseline_result,
     check_context, composition, download_accepted, execution_identity, latest_attempt,
@@ -149,6 +151,26 @@ pub fn unique_artifact<P: ArtifactPage>(pages: &[P], name: &str) -> (selected: O
 
 #[derive(PartialEq, Eq, Debug)]
 pub enum ArtifactError { Identity, MissingId, Endpoint }
+
+/// Only the unique matching row may supply the archive identity and endpoint.
+pub(crate) fn selected_artifact<P: ArtifactPage, F: FnOnce(usize,usize) -> Result<(),ArtifactError>>(
+    pages: &[P], name: &str, inspect: F,
+) -> (out: Result<(),ArtifactError>)
+    requires forall|p:usize,r:usize| unique(pages@,name@,p as int,r as int) ==> #[trigger] inspect.requires((p,r)),
+    ensures
+        (exists|p:usize,r:usize| unique(pages@,name@,p as int,r as int) && #[trigger] inspect.ensures((p,r),out))
+        || (out == Err::<(),ArtifactError>(ArtifactError::Identity)
+            && forall|p:int,r:int| !(#[trigger] unique(pages@,name@,p,r))),
+{
+    match unique_artifact(pages,name) {
+        None => Err(ArtifactError::Identity),
+        Some((page,row)) => {
+            let seen = inspect(page,row);
+            assert(inspect.ensures((page,row),seen));
+            seen
+        }
+    }
+}
 
 /// The adapter constructs the canonical GitHub URL using the observed numeric ID.
 pub fn admit_artifact(expired: Option<bool>, observed_run: Option<u64>, run: u64,

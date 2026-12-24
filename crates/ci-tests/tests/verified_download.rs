@@ -659,6 +659,48 @@ fn reappearing_on_a_different_page_is_ambiguous<P: policy::ArtifactPage>(
     assert(policy::present(pages@,name@,first as int,first_row as int));
     assert(policy::present(pages@,name@,later as int,later_row as int));
     assert(hit is None);
+    let result = policy::selected_artifact(pages,name,|_p:usize,_r:usize| -> (out:Result<(),policy::ArtifactError>)
+        ensures out is Ok
+        { Ok(()) });
+    assert(result == Err::<(),policy::ArtifactError>(policy::ArtifactError::Identity));
+}
+
+#[cfg(verus_keep_ghost)]
+fn unique_row_keeps_the_endpoint_error<P: policy::ArtifactPage>(
+    pages: &[P], name: &str, page: usize, row: usize,
+)
+    requires policy::unique(pages@,name@,page as int,row as int),
+{
+    let inspect = |p:usize,r:usize| -> (out: Result<(),policy::ArtifactError>)
+        ensures out == if p == page && r == row {
+            Err::<(),policy::ArtifactError>(policy::ArtifactError::Endpoint)
+        } else { Ok(()) }
+        { if p == page && r == row { Err(policy::ArtifactError::Endpoint) } else { Ok(()) } };
+    let result = policy::selected_artifact(pages,name,inspect);
+    assert(result == Err::<(),policy::ArtifactError>(policy::ArtifactError::Endpoint));
+}
+
+#[cfg(verus_keep_ghost)]
+fn checked_job_selection() {
+    let attempts = [Some(1u64),Some(3),Some(2)];
+    let valid = policy::successful_job(&attempts,|i:usize| -> (r:(bool,bool))
+        ensures r == (i == 1,true)
+        { (i == 1,true) });
+    let failed = policy::successful_job(&attempts,|i:usize| -> (r:(bool,bool))
+        ensures r == (true,i != 1)
+        { (true,i != 1) });
+    let foreign = policy::successful_job(&attempts,|_i:usize| -> (r:(bool,bool))
+        ensures r == (false,true)
+        { (false,true) });
+    let tied = policy::successful_job(&[Some(2u64),Some(2)],|_i:usize| -> (r:(bool,bool))
+        ensures r == (true,true)
+        { (true,true) });
+    let absent = policy::successful_job(&[None],|_i:usize| -> (r:(bool,bool))
+        ensures r == (true,true)
+        { (true,true) });
+    assert(valid == Ok::<usize,&str>(1));
+    assert(failed is Err && foreign is Err && tied is Err);
+    assert(absent is Err && absent->Err_0@ == "registered job API execution missing"@);
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
