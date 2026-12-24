@@ -850,11 +850,11 @@ fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
     use sha2::{Digest, Sha256};
     use std::{
         fs,
-        os::unix::fs::PermissionsExt,
+        os::unix::fs::symlink,
         process::{Command, Stdio},
     };
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+    let root = &tmp.path().canonicalize().unwrap();
     let program = std::env::var_os("CHRONO_TEST_CI").unwrap();
     let data = b"published archive";
     let sha = "a".repeat(40);
@@ -871,30 +871,17 @@ fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
         "branches":["dev"],"workflow":".github/workflows/build.yml","job":"publish","step":"Upload outputs",
         "timeout_ms":20000,"request_timeout_ms":5000,"metadata_bytes":2048,"archive_bytes":64,
         "total_bytes":64,"max_candidates":2});
-    let gh = root.join("gh");
-    fs::write(
-        &gh,
-        r#"#!/bin/sh
-case "$2" in
-  repos/example/project/actions/artifacts\?name=results\&per_page=100) cat list ;;
-  repos/example/project/branches/dev) cat branch ;;
-  repos/example/project/actions/runs/7) cat run ;;
-  repos/example/project/compare/*) cat history ;;
-  repos/example/project/actions/runs/7/attempts/2/jobs\?per_page=100) cat jobs ;;
-  repos/example/project/actions/artifacts/1[123]/zip) cat archive ;;
-  *) exit 2 ;;
-esac
-"#,
+    symlink(
+        env!("CARGO_BIN_EXE_mock-publisher-gh"),
+        root.join("chrono-harness"),
     )
     .unwrap();
-    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    // A fixed regular file suffices for gh identity. Only the runner is executed.
+    fs::write(root.join("gh"), b"fixture gh").unwrap();
     fs::write(root.join("archive"), data).unwrap();
     fs::write(root.join("run"), run.to_string()).unwrap();
     let out = root.join("stage");
     fs::create_dir(&out).unwrap();
-    let mut paths = vec![root.to_path_buf()];
-    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    let path = std::env::join_paths(paths).unwrap();
     let check_rows =
         |protected: bool, comparison: &str, job: Value, items: Vec<Value>, request: &Value| {
             fs::write(root.join("list"), json!({"artifacts":items}).to_string()).unwrap();
@@ -911,9 +898,11 @@ esac
             )
             .unwrap();
             fs::write(root.join("jobs"), json!({"jobs":[job]}).to_string()).unwrap();
+            fs::write(root.join("calls"), "").unwrap();
             let mut child = Command::new(&program)
                 .current_dir(root)
-                .env("PATH", &path)
+                .env_clear()
+                .env("PATH", root)
                 .arg("protected-artifacts")
                 .arg("--stage-parent")
                 .arg(&out)
@@ -930,9 +919,67 @@ esac
                 String::from_utf8_lossy(&result.stderr)
             );
             let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+            let calls = fs::read_to_string(root.join("calls")).unwrap();
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            let unavailable = items.iter().any(|item| item["workflow_run"]["id"] == 8);
+            assert!(calls.starts_with("list\nbranch\n"), "{stderr}");
+            if items.len() == 1 {
+                let expected = if !protected {
+                    "list branch"
+                } else if comparison == "diverged" {
+                    "list branch run history"
+                } else if job["run_attempt"] != 2 {
+                    "list branch run history jobs"
+                } else {
+                    "list branch run history jobs 12"
+                };
+                assert_eq!(
+                    calls.lines().collect::<Vec<_>>(),
+                    expected.split_whitespace().collect::<Vec<_>>(),
+                    "{stderr}"
+                );
+            } else {
+                // Downloads start only after the batch's provenance workers join.
+                let mut batch = calls
+                    .lines()
+                    .skip(2)
+                    .take_while(|name| {
+                        *name == "run"
+                            || *name == "unavailable"
+                            || *name == "history"
+                            || *name == "jobs"
+                    })
+                    .collect::<Vec<_>>();
+                batch.sort_unstable();
+                if unavailable {
+                    assert_eq!(batch, ["history", "jobs", "run", "unavailable"], "{stderr}");
+                    assert!(calls.ends_with("\n12\nrun\nhistory\njobs\n11\n"), "{calls}");
+                } else {
+                    assert_eq!(
+                        batch,
+                        ["history", "history", "jobs", "jobs", "run", "run"],
+                        "{stderr}"
+                    );
+                    assert!(calls.ends_with("\n13\n12\n"), "{calls}");
+                }
+                assert_eq!(calls.lines().count(), if unavailable { 11 } else { 10 });
+            }
+            if unavailable {
+                assert_eq!(
+                    stderr,
+                    "Skipped GitHub artifact 13: GitHub artifact read exited 2\n"
+                );
+            } else if items[0]["digest"] != artifact["digest"] {
+                assert_eq!(
+                    stderr,
+                    "Skipped GitHub artifact 12: GitHub artifact archive size or digest differs\n"
+                );
+            } else {
+                assert_eq!(stderr, "");
+            }
             let staged = std::path::Path::new(receipt["path"].as_str().unwrap());
             let archives = receipt["archives"].as_array().unwrap();
-            if let Some(entry) = archives.first() {
+            for entry in archives {
                 assert_eq!(
                     entry["producer"],
                     json!({"repository_id":4,"run_id":7,"attempt":2,"sha":sha,"branch":"dev"})
@@ -984,7 +1031,7 @@ esac
         check_rows(true, "ahead", job.clone(), items, &parallel),
         (vec![12, 11], 2 * archive_size)
     );
-    let mut bad = artifact;
+    let mut bad = artifact.clone();
     bad["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
     assert_eq!(check(true, "ahead", job, bad), (0, data.len() as u64));
 }

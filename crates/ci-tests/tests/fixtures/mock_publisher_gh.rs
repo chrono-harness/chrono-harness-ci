@@ -9,8 +9,15 @@ use std::{
 };
 
 fn main() -> ExitCode {
-    let endpoint = env::var("PUBLISHER_FIXTURE_ENDPOINT").unwrap();
     let args: Vec<_> = env::args().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|s| s == "exec-with-descriptors-v1")
+    {
+        observed(&args);
+        return ExitCode::SUCCESS;
+    }
+    let endpoint = env::var("PUBLISHER_FIXTURE_ENDPOINT").unwrap();
     assert_eq!(
         args,
         [
@@ -57,4 +64,91 @@ fn main() -> ExitCode {
     write!(stdout, "HTTP/2 200 OK\r\n\r\n").unwrap();
     stdout.write_all(&body).unwrap();
     ExitCode::SUCCESS
+}
+
+// Protected downloads send the gh command to the runner over stdin. The publisher
+// above calls gh directly. Neither fixture starts a second executable.
+fn observed(args: &[String]) {
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    let digest = |bytes: &[u8]| {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let root = env::current_dir().unwrap();
+    assert_eq!(
+        args,
+        [
+            "exec-with-descriptors-v1",
+            root.join("chrono-harness").to_str().unwrap(),
+            "observed-command-v1"
+        ]
+    );
+    let input = io::read_to_string(io::stdin()).unwrap();
+    let line = input.strip_suffix('\n').unwrap();
+    assert!(!line.contains('\n'));
+    let request: Value = serde_json::from_str(line).unwrap();
+    let command = &request["command"];
+    let endpoint = command["args"][1].as_str().unwrap();
+    let history = format!(
+        "compare/{}...{}?per_page=1&page=2",
+        "a".repeat(40),
+        "b".repeat(40)
+    );
+    let (name, exit) = match endpoint.strip_prefix("repos/example/project/").unwrap() {
+        "actions/artifacts?name=results&per_page=100" => ("list", 0),
+        "branches/dev" => ("branch", 0),
+        "actions/runs/7" => ("run", 0),
+        "actions/runs/8" => ("unavailable", 2),
+        path if path == history => ("history", 0),
+        "actions/runs/7/attempts/2/jobs?per_page=100" => ("jobs", 0),
+        "actions/artifacts/11/zip" | "actions/artifacts/12/zip" | "actions/artifacts/13/zip" => {
+            ("archive", 0)
+        }
+        other => panic!("unexpected endpoint {other}"),
+    };
+    assert_eq!(
+        request,
+        json!({
+            "command":{"program":root.join("gh"),"args":["api",endpoint],"env":{"PATH":root},
+            "timeout_seconds":6,"output_limit_bytes":if name=="archive"{17}else{2048}},
+            "expected_sha256":digest(b"fixture gh"),"timeout":{"secs":5,"nanos":0}
+        })
+    );
+    // One append per call. Parallel provenance workers can complete in either order.
+    let call = if name == "archive" {
+        endpoint.split('/').nth_back(1).unwrap()
+    } else {
+        name
+    };
+    OpenOptions::new()
+        .append(true)
+        .open("calls")
+        .unwrap()
+        .write_all(format!("{call}\n").as_bytes())
+        .unwrap();
+    let (stdout, stderr) = if exit == 0 {
+        (fs::read(name).unwrap(), &b""[..])
+    } else {
+        (Vec::new(), &b"run unavailable\n"[..])
+    };
+    let terminal=serde_json::to_vec(&json!({
+        "argv":command["args"],"cwd":root,"executable":command["program"],
+        "sha256":request["expected_sha256"],"environment_digest":chrono_ci::value_digest(&command["env"]).unwrap(),
+        "launcher_pid":std::process::id(),"child_pid":1,"exit_code":exit,"failure":null,
+        "stdout_complete":true,"stderr_complete":true,"stdout_size":stdout.len(),"stderr_size":stderr.len(),
+        "stdout_sha256":digest(&stdout),"stderr_sha256":digest(stderr)
+    })).unwrap();
+    let mut out = io::stdout().lock();
+    for (tag, bytes) in [
+        (b'O', stdout.as_slice()),
+        (b'E', stderr),
+        (b'T', terminal.as_slice()),
+    ] {
+        out.write_all(&[tag]).unwrap();
+        out.write_all(&(bytes.len() as u64).to_be_bytes()).unwrap();
+        out.write_all(bytes).unwrap();
+    }
 }

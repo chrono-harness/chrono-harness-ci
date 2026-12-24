@@ -3,14 +3,45 @@
 
 use std::{
     env, fs,
-    io::{self, Write},
-    path::PathBuf,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
 fn main() -> ExitCode {
-    assert_eq!(env::var("GIT_OPTIONAL_LOCKS").as_deref(), Ok("0"));
     let args: Vec<_> = env::args().skip(1).collect();
+    let argv: Vec<_> = args.iter().map(String::as_str).collect();
+    if Path::new(&env::args_os().next().unwrap()).ends_with("bash") {
+        return patterns(&argv);
+    }
+    assert_eq!(io::stdin().read(&mut [0]).unwrap(), 0);
+    if !matches!(argv.as_slice(), ["cat-file", "commit", _]) {
+        assert_eq!(env::var("GIT_OPTIONAL_LOCKS").as_deref(), Ok("0"));
+    }
+    if let Ok(case) = env::var("CI_GIT_CASE") {
+        return match case.as_str() {
+            "route" => route(&argv),
+            "checkout" => checkout(&argv),
+            "manifest" => manifest(&argv),
+            "tree" => {
+                assert_eq!(
+                    argv,
+                    [
+                        "ls-files",
+                        "-z",
+                        "--cached",
+                        "--others",
+                        "--exclude-standard"
+                    ]
+                );
+                io::stdout()
+                    .write_all(&fs::read(".git/listing").unwrap())
+                    .unwrap();
+                ExitCode::SUCCESS
+            }
+            _ => panic!("unexpected case {case}"),
+        };
+    }
     let root = PathBuf::from(env::var_os("MOCK_WORKTREE_ROOT").unwrap());
     if args == ["rev-parse", "--show-toplevel"] {
         println!("{}", root.display());
@@ -39,4 +70,196 @@ fn main() -> ExitCode {
             ExitCode::from(128)
         }
     }
+}
+
+fn route(args: &[&str]) -> ExitCode {
+    let head = env::var("OBSERVED_HEAD").unwrap();
+    if args == ["rev-parse", "--verify", "HEAD^{commit}"] {
+        println!("{head}");
+    } else {
+        assert_eq!(
+            args,
+            [
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                "--format=%(objectmode)",
+                &head,
+                "--",
+                "pin.toml"
+            ]
+        );
+        match env::var("ENTRY").unwrap().as_str() {
+            "error" => {
+                eprintln!("cannot read fixture mode");
+                return ExitCode::FAILURE;
+            }
+            "absent" => (),
+            mode => print!("{mode}\0"),
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn patterns(args: &[&str]) -> ExitCode {
+    use sha2::{Digest, Sha256};
+    assert_eq!(&args[..3], ["--noprofile", "--norc", "-c"]);
+    // Pin the scope script sent as one argument. Never evaluate it.
+    assert_eq!(
+        Sha256::digest(args[3].as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "6fc68316af5776de60a193919628369e4fe4aa99c27dfba4ab2674add90aaded"
+    );
+    assert_eq!(args[4], "scope");
+    assert!(env::var_os("BASH_ENV").is_none());
+    assert_eq!(io::read_to_string(io::stdin()).unwrap(), "a\nb\0");
+    match &args[5..] {
+        ["[ab]*"] => print!("10"),
+        ["*", "![ab]*"] => print!("11"),
+        other => panic!("unexpected patterns {other:?}"),
+    }
+    ExitCode::SUCCESS
+}
+
+fn checkout(args: &[&str]) -> ExitCode {
+    let base = "a".repeat(40);
+    let tip = "b".repeat(40);
+    let head = fs::read_to_string(".git/HEAD").unwrap();
+    let missing = "1".repeat(40);
+    let remote = Path::new(".git/remote");
+    let orphan = Path::new(".git/orphan");
+    match args {
+        ["rev-parse", "--verify", "HEAD"] => println!("{head}"),
+        ["show", "-s", "--format=%P", oid] if *oid == head => println!("{base} {tip}"),
+        ["cat-file", "commit", oid] if *oid == head => println!(
+            "tree {}\nparent {base}\nparent {tip}\n\nsubject",
+            "c".repeat(40)
+        ),
+        ["cat-file", "-e", commit] if *commit == format!("{missing}^{{commit}}") => {
+            return ExitCode::from(128);
+        }
+        ["cat-file", "-e", commit] => assert!(
+            [&base, &head]
+                .iter()
+                .any(|oid| *commit == format!("{oid}^{{commit}}"))
+        ),
+        ["fetch", "--quiet", "--no-tags", "--depth=1", "origin", oid] if *oid == missing => {
+            fs::write(".git/fetched", oid).unwrap();
+            return ExitCode::from(128);
+        }
+        [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            old,
+            new,
+            "--",
+        ] if *new == head => {
+            if *old == base {
+                print!("a\nb\0");
+            } else {
+                assert_eq!(*old, head);
+            }
+        }
+        [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-status",
+            "-z",
+            "--find-renames",
+            old,
+            new,
+            "--",
+        ] if *new == head => {
+            if *old == base {
+                print!("A\0a\nb\0");
+            } else {
+                assert_eq!(*old, head);
+            }
+        }
+        ["worktree", "list", "--porcelain", "-z"] => {
+            print!("worktree /checkout\0HEAD {head}\0detached\0\0");
+            if Path::new(".git/linked").exists() {
+                print!("worktree /other\0HEAD {base}\0detached\0\0");
+            }
+        }
+        ["remote"] => {
+            if remote.exists() {
+                println!("origin");
+            }
+        }
+        ["remote", "remove", "--", "origin"] => fs::remove_file(remote).unwrap(),
+        ["for-each-ref", "--format=%(refname)", "refs/remotes"] => {
+            if orphan.exists() {
+                println!("refs/remotes/orphan/old");
+            }
+        }
+        ["update-ref", "--no-deref", "-d", "refs/remotes/orphan/old"] => {
+            fs::remove_file(orphan).unwrap()
+        }
+        _ => panic!("unexpected checkout command {args:?}"),
+    }
+    ExitCode::SUCCESS
+}
+
+fn manifest(args: &[&str]) -> ExitCode {
+    let base = "a".repeat(40);
+    match args {
+        [
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            "missing-revision^{commit}",
+        ] => {
+            eprintln!("unknown fixture revision");
+            return ExitCode::from(128);
+        }
+        ["rev-parse", "--verify", "--end-of-options", oid]
+            if *oid == format!("{base}^{{commit}}") =>
+        {
+            println!("{base}")
+        }
+        [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-status",
+            "-z",
+            "--find-renames",
+            oid,
+            "--",
+        ] if *oid == base => {
+            print!("D\0gone\0D\0ignored\0D\0kept\0D\0link\0D\0mode\0R100\0renamed\0");
+            if !Path::new(".git/incomplete").exists() {
+                print!("name\nnew\0");
+            }
+        }
+        ["ls-files", "--cached", "-z"] => print!("gone\0name\nnew\0"),
+        ["ls-files", "--others", "--exclude-standard", "-z"] => {
+            print!("fresh\tentry\0kept\0link\0mode\0")
+        }
+        ["ls-tree", "-r", "-z", oid] if *oid == base => {
+            // Each original blob held its own filename, except the link to kept.
+            for (file, oid) in [
+                ("gone", "bc99ab0395bd95dcc9bd3ba97c0342049586208d"),
+                ("ignored", "5537770d04ec8aaf7bae2d9ff78866de86df415c"),
+                ("kept", "1cff52e8f9895f9fc09c3ba990196819913e9c83"),
+                ("link", "1cff52e8f9895f9fc09c3ba990196819913e9c83"),
+                ("mode", "95338077e6a8e654a5c8e11a38047998d09a95d9"),
+                ("renamed", "c00c7d37a1de022895b270e6fc3d9f10623a23ce"),
+            ] {
+                let mode = if file == "link" { "120000" } else { "100644" };
+                print!("{mode} blob {oid}\t{file}\0");
+            }
+        }
+        _ => panic!("unexpected manifest command {args:?}"),
+    }
+    ExitCode::SUCCESS
 }
