@@ -195,6 +195,37 @@ fn comparison_and_failed_producer() {
     assert(!missing && !partial && failed is Err);
 }
 
+fn changed_paths_check_later_components_and_preserve_records() {
+    use policy::path_units::{changed_path, validate_records, manifest_read};
+    proof {
+        reveal_strlit("a"); reveal_strlit("x"); reveal_strlit("a/x/..");
+        reveal_strlit("."); reveal_strlit("..");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("a") && vstd::string::is_ascii("x")
+            && vstd::string::is_ascii("a/x/..") && vstd::string::is_ascii(".")
+            && vstd::string::is_ascii(".."));
+        assert("a".spec_bytes() =~= seq![97u8]);
+        assert("x".spec_bytes() =~= seq![120u8]);
+        assert("a/x/..".spec_bytes() =~= seq![97u8,47,120,47,46,46]);
+        assert("..".spec_bytes() =~= seq![46u8,46]);
+        assert(".".spec_bytes() =~= seq![46u8]);
+        assert(policy::path_units::invalid_separator("a/x/..".spec_bytes(),3));
+        assert(!changed_path("a/x/..".spec_bytes()));
+        assert(changed_path("a".spec_bytes()) && changed_path("x".spec_bytes()));
+    }
+    let good = validate_records(vec!["x", "a", "x"]);
+    assert(good.is_ok() && good.unwrap()@ == seq!["x", "a", "x"]);
+    let bad = validate_records(vec!["a","a/x/.."]);
+    assert(!changed_path("a/x/..".spec_bytes()));
+    assert(bad.is_err());
+    let empty = manifest_read::<u8,u8>(Ok(0));
+    let absent = manifest_read::<u8,u8>(Err((true,4)));
+    let unreadable = manifest_read::<u8,u8>(Err((false,5)));
+    assert(empty == Ok::<Option<u8>,u8>(Some(0u8)));
+    assert(absent == Ok::<Option<u8>,u8>(None));
+    assert(unreadable == Err::<Option<u8>,u8>(5u8));
+}
+
 fn path_manifest_framing_and_judge_dependencies() {
     let empty = policy::path_units::manifest_shape(&[]);
     let cut = policy::path_units::manifest_shape(&[97u8]);
@@ -1748,6 +1779,8 @@ fn read_changed_paths_preserves_manifest_records() {
     assert_eq!(read(), json!([]));
     std::fs::write(&path, "文/件\0a\nb\0文/件\0").unwrap();
     assert_eq!(read(), json!(["文/件", "a\nb", "文/件"]));
+    std::fs::write(&path, b".hidden/a/..b\0x\\y\0...\0").unwrap();
+    assert_eq!(read(), json!([".hidden/a/..b", "x\\y", "..."]));
     for bytes in [
         b"x".as_slice(),
         b"x\0\0",
@@ -1757,6 +1790,9 @@ fn read_changed_paths_preserves_manifest_records() {
         b"/x\0",
         b"x/\0",
         b"x//y\0",
+        b"good\0a/b/..\0",
+        b"good\0a/b/./c\0",
+        b"good\0a/b//c\0",
         &[0xff, 0],
     ] {
         std::fs::write(&path, bytes).unwrap();
@@ -1822,6 +1858,7 @@ fn named_path_unit_uses_shared_includes_and_its_own_exclusions() {
     for changed in [
         b"bad".as_slice(),
         b"/absolute\0",
+        b"src/a.rs\0a/b/..\0",
         b"x/../y\0",
         b"x//y\0",
         &[0xff, 0],
@@ -2422,6 +2459,11 @@ fn select_all_path_units_preserves_registration_order_and_checks_every_scope() {
         assert!(output.stdout.is_empty());
     }
     assert!(!run(&rules, b"src/path").status.success());
+    // A match on the first path must not hide a later invalid record.
+    let bad = run(&rules, b"src/a\0a/b/..\0");
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid relative changed path"));
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -2809,6 +2851,8 @@ fn worktree_inventory_preserves_index_and_disk_facts() {
             "duplicate",
         ),
         ("? partially read".into(), "unterminated"),
+        ("? a/b/..\0".into(), "invalid Git worktree path"),
+        (staged("100644", 0, "a/b/."), "invalid Git worktree path"),
         (staged("100644", 0, "alias/file"), "symlink ancestor"),
         (staged("100644", 0, "sub"), "unsupported worktree entry"),
         ("? bad-link\0".into(), "non-UTF-8 symlink target"),
