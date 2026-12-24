@@ -139,6 +139,8 @@ mod native {
         }
         let (mut exit, mut stdout, mut stderr) =
             (0, b"process-output\n".as_slice(), b"".as_slice());
+        let mut failure = None;
+        let (mut out_done, mut err_done) = (true, true);
         let response;
         match args[0].as_str() {
             "requirements-v1" => {
@@ -166,6 +168,27 @@ mod native {
                 let endpoint = format!("repos/{REPOSITORY}/actions/runs/{RUN_ID}");
                 let fault = env.get("MOCK_GATHER").and_then(Value::as_str).unwrap_or("");
                 let result = if args == ["api", &endpoint] {
+                    // Keep the response decodable. Only the command receipt changes.
+                    match fault {
+                        "owner-error" => failure = Some("process timed out"),
+                        "read-error" => {
+                            out_done = false;
+                            failure = Some("stdout read: interrupted");
+                        }
+                        // Consumer-only combinations. The current runner attaches a failure
+                        // to a read error or a truncated stream.
+                        "short-out" => out_done = false,
+                        "short-err" => err_done = false,
+                        "nonzero" | "combined" => {
+                            exit = 1;
+                            stderr = b"gh: Resource not accessible by integration (HTTP 403)\n";
+                            if fault == "combined" {
+                                err_done = false;
+                                failure = Some("stderr read: interrupted");
+                            }
+                        }
+                        _ => {}
+                    }
                     let attempt = match fault {
                         "parent-attempt" | "newer-failure" => 2,
                         _ => 1,
@@ -322,10 +345,19 @@ mod native {
                         Path::new(get("--output")),
                         &serde_json::to_vec(&snapshot(commit)).unwrap(),
                     );
-                } else if script == "capture-failure" {
+                } else if matches!(
+                    script,
+                    "capture-failure" | "capture-overlap" | "capture-incomplete"
+                ) {
                     assert_eq!(commit, CANDIDATE);
                     (exit, stdout, stderr) =
                         (2, b"original output\n", b"missing registered input\n");
+                    if script != "capture-failure" {
+                        err_done = false;
+                        if script == "capture-overlap" {
+                            failure = Some("stderr read: interrupted");
+                        }
+                    }
                 } else {
                     publish(Path::new(get("--output")), commit.as_bytes());
                 }
@@ -508,8 +540,8 @@ mod native {
             &serde_json::to_vec(&json!({
                 "argv":args, "cwd":env::current_dir().unwrap(), "executable":command["program"],
                 "sha256":request["expected_sha256"],"environment_digest":chrono_ci::value_digest(&command["env"]).unwrap(),
-                "launcher_pid":std::process::id(),"child_pid":1,"exit_code":exit,"failure":null,
-                "stdout_complete":true,"stderr_complete":true,
+                "launcher_pid":std::process::id(),"child_pid":1,"exit_code":exit,"failure":failure,
+                "stdout_complete":out_done,"stderr_complete":err_done,
                 "stdout_size":stdout.len(),"stderr_size":stderr.len(),
                 "stdout_sha256":digest(stdout),"stderr_sha256":digest(stderr)
             }))
@@ -889,11 +921,22 @@ mod native {
             assert_eq!(fs::read(TOOL).unwrap(), NEW_TOOL);
             return;
         }
-        if matches!(case, "migration" | "ordinary" | "capture-failure") {
+        if matches!(
+            case,
+            "migration" | "ordinary" | "capture-failure" | "capture-overlap" | "capture-incomplete"
+        ) {
             let result = capture_unit(&root, &config, "ci", &context);
-            if case == "capture-failure" {
+            if case.starts_with("capture-") {
                 let error = result.unwrap_err();
-                assert!(error.contains("exited 2: missing registered input"));
+                let expected = match case {
+                    "capture-overlap" => "stderr read: interrupted",
+                    "capture-incomplete" => "incomplete observed command streams",
+                    _ => "exited 2: missing registered input",
+                };
+                assert!(
+                    error.contains(&format!("capture-candidate-inputs: {expected}; receipt ")),
+                    "{error}"
+                );
                 assert_eq!(
                     fs::read(root.join(UNIT_OUT).join("capture-candidate-inputs.stdout")).unwrap(),
                     b"original output\n"
@@ -1474,6 +1517,9 @@ mod native {
         }
     }
 
+    const TRANSPORT_ERROR: &str =
+        "GitHub transport failed; original bounded process evidence retained";
+
     #[derive(Clone, Copy)]
     enum PushCase {
         Unit,
@@ -1670,6 +1716,45 @@ mod native {
             let processes = original["processes"].as_array().unwrap();
             assert_eq!(processes.len(), requests, "{fault}");
             assert!(processes.iter().all(|p| p["argv"][0] == "api"), "{fault}");
+            if expected == TRANSPORT_ERROR {
+                let p = &processes[0];
+                assert_eq!(
+                    p["argv"],
+                    json!(["api", format!("repos/{REPOSITORY}/actions/runs/{RUN_ID}")])
+                );
+                let bytes: Vec<u8> = serde_json::from_value(p["stdout_bytes"].clone()).unwrap();
+                let run: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(run["id"], RUN_ID);
+                assert_eq!(run["head_sha"], CANDIDATE);
+                assert_eq!(p["stdout_sha256"], digest(&bytes));
+                assert_eq!(
+                    p["stdout_complete"],
+                    !matches!(fault, "short-out" | "read-error")
+                );
+                assert_eq!(
+                    p["stderr_complete"],
+                    !matches!(fault, "short-err" | "combined")
+                );
+                let cause = match fault {
+                    "owner-error" => json!("process timed out"),
+                    "read-error" => json!("stdout read: interrupted"),
+                    "combined" => json!("stderr read: interrupted"),
+                    _ => Value::Null,
+                };
+                assert_eq!(p.get("failure"), Some(&cause));
+                let nonzero = matches!(fault, "nonzero" | "combined");
+                assert_eq!(p["exit_code"], i32::from(nonzero));
+                let stderr: Vec<u8> = serde_json::from_value(p["stderr_bytes"].clone()).unwrap();
+                assert_eq!(p["stderr_sha256"], digest(&stderr));
+                if nonzero {
+                    assert_eq!(
+                        stderr,
+                        b"gh: Resource not accessible by integration (HTTP 403)\n"
+                    );
+                } else {
+                    assert!(stderr.is_empty());
+                }
+            }
             let diagnostic = String::from_utf8(output.stderr).unwrap();
             assert!(
                 diagnostic.contains(&format!("{expected}; original gather: {path}")),
@@ -1932,6 +2017,12 @@ mod native {
                 let job = "latest registered job execution did not uniquely succeed";
                 let parent = "parent run/repository/event/source/attempt mismatch";
                 for (case, requests, expected) in [
+                    ("read-error", 1, TRANSPORT_ERROR),
+                    ("owner-error", 1, TRANSPORT_ERROR),
+                    ("short-out", 1, TRANSPORT_ERROR),
+                    ("short-err", 1, TRANSPORT_ERROR),
+                    ("nonzero", 1, TRANSPORT_ERROR),
+                    ("combined", 1, TRANSPORT_ERROR),
                     ("expired", 3, identity),
                     ("artifact-run", 3, identity),
                     ("artifact-head", 3, identity),
@@ -1990,6 +2081,8 @@ mod native {
                     "migration",
                     "ordinary",
                     "capture-failure",
+                    "capture-overlap",
+                    "capture-incomplete",
                     "detector",
                     "detector-shared",
                     "detector-corrupt",

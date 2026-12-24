@@ -100,6 +100,26 @@ fn observed_failures() {
 }
 
 
+/// Even a permission-looking line cannot authorize classification of a partial response.
+#[cfg(verus_keep_ghost)]
+fn capture_precedes_transport<'a>(failure: Option<&'a str>, out_done: bool, err_done: bool,
+    exit: i32, stdout: &'a [u8], stderr: &'a [u8], line: Option<(&'a str,bool)>)
+{
+    let error = policy::capture_error(failure, out_done, err_done);
+    let reply = policy::query_reply(error, exit, stdout, stderr);
+    let (accepted, denied) = policy::transport_observation(&reply, line);
+    let message = policy::transport_error(accepted, denied, true);
+    if failure.is_some() || !out_done || !err_done {
+        assert(reply is Failed && !accepted && !denied);
+        assert(message is Some && message.unwrap()@ ==
+            "GitHub transport failed; original bounded process evidence retained"@);
+    } else if exit == 0 {
+        assert(reply == policy::Reply::Output(stdout) && message is None);
+    } else {
+        assert(reply == policy::Reply::Exited(exit, stderr) && message is Some);
+    }
+}
+
 #[cfg(verus_keep_ghost)]
 fn requirements_only_decode_complete_success<'a>(original: &'a str, exit: i32,
     stdout: &'a [u8], stderr: &'a [u8], out_done: bool, err_done: bool)
@@ -196,6 +216,18 @@ fn github_transport_reports_an_explicit_commit_pull_permission_denial() {
         transport_failure(
             &request,
             query_reply(capture_error(None, true, false), 1, b"", denied)
+        ),
+        Some(generic),
+    );
+    assert_eq!(
+        transport_failure(
+            &request,
+            query_reply(
+                capture_error(Some("stderr read: interrupted"), true, false),
+                1,
+                b"[]",
+                denied
+            )
         ),
         Some(generic),
     );
