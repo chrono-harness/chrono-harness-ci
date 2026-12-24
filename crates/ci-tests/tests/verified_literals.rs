@@ -1963,40 +1963,19 @@ fn shared_allowance_reserves_before_start_and_keeps_child_status() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn source_tool_route_uses_the_selected_checkout_and_declared_replay() {
-    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
-
+    use std::{fs, process::Command};
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("pin.toml");
     let head = "1".repeat(40);
     let older = "2".repeat(40);
-    let mock = root.path().join("git");
-    fs::write(
-        &mock,
-        r#"#!/bin/sh
-case "$*" in
-    "rev-parse --verify HEAD^{commit}") echo "$OBSERVED_HEAD" ;;
-    "--literal-pathspecs ls-tree -z --full-tree --format=%(objectmode) $OBSERVED_HEAD -- pin.toml")
-        case "$ENTRY" in
-            error) exit 1 ;;
-            absent) ;;
-            *) printf '%s\0' "$ENTRY" ;;
-        esac ;;
-    *) exit 70 ;;
-esac
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut search = vec![root.path().to_owned()];
-    search.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    let path = std::env::join_paths(search).unwrap();
+    let bin = git_fixture();
     let call = |mode: &str, value: &str, entry: &str, status: i32, expected: &str| {
         let result = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
             .current_dir(root.path())
             .args(["source-tool-route", "pin.toml", mode, value])
-            .env("PATH", &path)
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("CI_GIT_CASE", "route")
             .env("OBSERVED_HEAD", &head)
             .env("ENTRY", entry)
             .output()
@@ -2008,6 +1987,12 @@ esac
             String::from_utf8_lossy(&result.stderr)
         );
         assert_eq!(result.stdout, expected.as_bytes());
+        if entry == "error" {
+            assert_eq!(
+                result.stderr,
+                b"E_CI: git ls-tree: cannot read fixture mode\n"
+            );
+        }
     };
 
     call("--controller", &head, "absent", 2, "");
@@ -2030,52 +2015,51 @@ esac
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn git_fixture() -> tempfile::TempDir {
+    let bin = tempfile::tempdir().unwrap();
+    for name in ["git", "bash"] {
+        std::os::unix::fs::symlink(
+            env!("CARGO_BIN_EXE_mock-worktree-git"),
+            bin.path().join(name),
+        )
+        .unwrap();
+    }
+    bin
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
     use std::{fs, process::Command};
-
+    let bin = git_fixture();
     let root = tempfile::tempdir().unwrap();
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .current_dir(root.path())
-            .args([
-                "-c",
-                "user.name=CI",
-                "-c",
-                "user.email=ci@example.com",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    let base = "a".repeat(40);
+    let tip = "b".repeat(40);
+    let head = "c".repeat(40);
+    let meta = root.path().join(".git");
+    fs::create_dir(&meta).unwrap();
+    fs::write(meta.join("HEAD"), &head).unwrap();
+    fs::write(meta.join("remote"), "origin").unwrap();
+    fs::write(meta.join("orphan"), &base).unwrap();
+    let untouched = || {
+        assert_eq!(fs::read_to_string(meta.join("remote")).unwrap(), "origin");
+        assert_eq!(fs::read_to_string(meta.join("orphan")).unwrap(), base);
+    };
+    let checkout = || {
+        let mut cmd = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap());
+        cmd.current_dir(root.path())
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("BASH_ENV", "must-be-removed")
+            .env("CI_GIT_CASE", "checkout");
+        cmd
     };
     let isolate = |event: &str, candidate: &str, revision: &str| {
-        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
-            .current_dir(root.path())
+        checkout()
             .args(["isolate-selected-job", event, candidate, revision])
             .output()
             .unwrap()
     };
-    git(&["init", "-q", "-b", "base"]);
-    git(&["commit", "-q", "--allow-empty", "-m", "base"]);
-    let base = git(&["rev-parse", "HEAD"]);
-    git(&["switch", "-qc", "topic"]);
-    fs::write(root.path().join("a\nb"), "change").unwrap();
-    git(&["add", "."]);
-    git(&["commit", "-qm", "topic"]);
-    let tip = git(&["rev-parse", "HEAD"]);
-    git(&["switch", "-q", "base"]);
-    git(&["merge", "--no-ff", "-qm", "merge", "topic"]);
-    let head = git(&["rev-parse", "HEAD"]);
-    git(&["remote", "add", "origin", "."]);
-    git(&["update-ref", "refs/remotes/orphan/old", &base]);
     for (event, candidate, revision) in [
         ("pull_request", &head, &base),
         ("push", &base, &tip),
@@ -2084,11 +2068,10 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         let result = isolate(event, candidate, revision);
         assert_eq!(result.status.code(), Some(2));
         assert!(result.stdout.is_empty());
-        assert_eq!(git(&["remote"]), "origin");
+        untouched();
     }
     let probe = |before: &str, rules: &str| {
-        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
-            .current_dir(root.path())
+        checkout()
             .args(["isolate-optional-job", "push", &head, before, rules])
             .output()
             .unwrap()
@@ -2096,12 +2079,11 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
     let bad = probe(&base, "!*");
     assert_eq!(bad.status.code(), Some(2));
     assert!(bad.stdout.is_empty());
-    assert_eq!(git(&["remote"]), "origin");
+    untouched();
     let manifest_dir = tempfile::tempdir().unwrap();
     let manifest = manifest_dir.path().join("changed");
     let detected = |event: &str, revision: &str, expected: &str| {
-        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
-            .current_dir(root.path())
+        checkout()
             .args(["isolate-detected-job", event, &head, revision, expected])
             .arg(&manifest)
             .output()
@@ -2113,8 +2095,14 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         assert_eq!(rejected.status.code(), Some(2));
         assert!(rejected.stdout.is_empty());
         assert!(!manifest.exists());
-        assert_eq!(git(&["remote"]), "origin");
+        untouched();
     }
+    fs::write(meta.join("linked"), "").unwrap();
+    let linked = isolate("pull_request", &head, &tip);
+    assert_eq!(linked.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&linked.stderr).contains("without linked worktrees"));
+    untouched();
+    fs::remove_file(meta.join("linked")).unwrap();
     let result = isolate("pull_request", &head, &tip);
     assert!(
         result.status.success(),
@@ -2122,9 +2110,9 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(result.stdout, format!("hit=true\nbase={base}\n").as_bytes());
-    assert_eq!(git(&["remote"]), "");
-    assert_eq!(git(&["for-each-ref", "refs/remotes"]), "");
-    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    assert!(!meta.join("remote").exists());
+    assert!(!meta.join("orphan").exists());
+    assert_eq!(fs::read_to_string(meta.join("HEAD")).unwrap(), head);
     for (event, revision) in [
         ("pull_request", tip.as_str()),
         ("push", &"0".repeat(40)),
@@ -2141,8 +2129,7 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
     }
     let payload = manifest_dir.path().join("payload.json");
     let required = |revision: &str| {
-        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
-            .current_dir(root.path())
+        checkout()
             .args(["isolate-required-job", "push", &head, revision])
             .arg(&manifest)
             .env("GITHUB_EVENT_PATH", &payload)
@@ -2191,6 +2178,10 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
             format!("hit={hit}\nbase={expected_base}\n").as_bytes()
         );
     }
+    assert_eq!(
+        fs::read_to_string(meta.join("fetched")).unwrap(),
+        "1".repeat(40)
+    );
     for (event, revision) in [
         ("push", "0".repeat(40)),
         ("push", base),
@@ -2213,37 +2204,15 @@ fn local_manifest_uses_actual_worktree_bytes_and_keeps_the_index() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir(&repo).unwrap();
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args([
-                "-c",
-                "user.name=CI",
-                "-c",
-                "user.email=ci@example.com",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        out.stdout
-    };
-    git(&["init", "-q"]);
+    let bin = git_fixture();
+    let base = "a".repeat(40);
+    fs::create_dir_all(repo.join(".git/info")).unwrap();
+    fs::write(repo.join(".git/index"), b"original index").unwrap();
     for file in ["kept", "gone", "mode", "ignored", "renamed"] {
         fs::write(repo.join(file), file).unwrap();
     }
     symlink("kept", repo.join("link")).unwrap();
-    git(&["add", "."]);
-    git(&["commit", "-qm", "base"]);
-    let base = String::from_utf8(git(&["rev-parse", "HEAD"])).unwrap();
-    git(&["rm", "--cached", "-q", "kept", "ignored", "link", "mode"]);
-    git(&["mv", "renamed", "name\nnew"]);
+    fs::rename(repo.join("renamed"), repo.join("name\nnew")).unwrap();
     fs::write(repo.join(".git/info/exclude"), "ignored\n").unwrap();
     fs::remove_file(repo.join("gone")).unwrap();
     fs::set_permissions(repo.join("mode"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -2254,13 +2223,16 @@ fn local_manifest_uses_actual_worktree_bytes_and_keeps_the_index() {
     let out = tmp.path().join("manifest");
     let run = |rev: &str| {
         Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("CI_GIT_CASE", "manifest")
             .args(["worktree-paths", rev])
             .arg(&out)
             .current_dir(&repo)
             .output()
             .unwrap()
     };
-    let result = run(base.trim_end());
+    let result = run(&base);
     assert!(
         result.status.success(),
         "{}",
@@ -2272,8 +2244,21 @@ fn local_manifest_uses_actual_worktree_bytes_and_keeps_the_index() {
     );
     assert_eq!(fs::read(repo.join(".git/index")).unwrap(), before);
     fs::write(&out, "previous").unwrap();
-    assert_eq!(run("missing-revision").status.code(), Some(2));
+    let bad = run("missing-revision");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown fixture revision"));
     assert_eq!(fs::read(&out).unwrap(), b"previous");
+    fs::write(repo.join(".git/incomplete"), "").unwrap();
+    let incomplete = run(&base);
+    assert_eq!(incomplete.status.code(), Some(2));
+    assert!(incomplete.stdout.is_empty());
+    assert_eq!(
+        incomplete.stderr,
+        b"E_CI: incomplete Git name-status record\n"
+    );
+    assert_eq!(fs::read(&out).unwrap(), b"previous");
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), before);
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -2587,24 +2572,40 @@ fn local_tree_matches_git_without_staging_or_writing_candidate_objects() {
         os::unix::fs::{PermissionsExt, symlink},
         process::Command,
     };
-    for format in ["sha1", "sha256"] {
+    let bin = git_fixture();
+    // Fixed Git tree vectors. The order is .gitignore, a.file, a/, a0, regular.
+    // Only the final entry's execute bit differs between the two populated trees.
+    for (format, empty_id, executable, plain) in [
+        (
+            "sha1",
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            "c28485648188687968501b8f7c42132d2122ab72",
+            "9b9b10973f6c135471042b64ea7fbc37327ab02a",
+        ),
+        (
+            "sha256",
+            "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+            "dd7611e3ccbc4c3485029b03053b2d1dcd5a863c6e89bcfe48f7a93ff09cf5c8",
+            "c98296bd0a80dc3581c0c9e3dc08774842d86f016693055d98fc464ffde158b4",
+        ),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(args)
+        let meta = repo.join(".git");
+        fs::create_dir_all(meta.join("objects")).unwrap();
+        fs::create_dir(meta.join("refs")).unwrap();
+        fs::write(meta.join("index"), b"original index").unwrap();
+        fs::write(meta.join("listing"), b"").unwrap();
+        let query = |fmt: &str| {
+            Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
                 .current_dir(repo)
+                .env_clear()
+                .env("PATH", bin.path())
+                .env("CI_GIT_CASE", "tree")
+                .args(["worktree-tree", fmt])
                 .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            out.stdout
+                .unwrap()
         };
-        git(&["init", "-q", &format!("--object-format={format}")]);
-        let query = |fmt: &str| run_stdin_command(repo, &["worktree-tree", fmt], "");
         let empty = query(format);
         assert!(
             empty.status.success(),
@@ -2613,12 +2614,16 @@ fn local_tree_matches_git_without_staging_or_writing_candidate_objects() {
         );
         assert_eq!(
             String::from_utf8(empty.stdout).unwrap().trim_end(),
-            String::from_utf8(git(&["write-tree"])).unwrap().trim_end()
+            empty_id
         );
         fs::write(repo.join(".gitignore"), "ignored\n").unwrap();
         fs::write(repo.join("gone"), "old").unwrap();
         fs::write(repo.join("regular"), "base").unwrap();
-        git(&["add", "."]);
+        fs::write(
+            meta.join("listing"),
+            b"a0\0regular\0gone\0a/nested/new\0a.file\0.gitignore\0",
+        )
+        .unwrap();
         fs::remove_file(repo.join("gone")).unwrap();
         fs::write(repo.join("regular"), "dirty").unwrap();
         fs::set_permissions(repo.join("regular"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -2628,8 +2633,6 @@ fn local_tree_matches_git_without_staging_or_writing_candidate_objects() {
         fs::write(repo.join("a.file"), "sorts before directory a/").unwrap();
         symlink("a/nested/new", repo.join("a0")).unwrap();
         let index = fs::read(repo.join(".git/index")).unwrap();
-        let objects = git(&["count-objects", "-v"]);
-        let refs = git(&["for-each-ref"]);
         let actual = query(format);
         assert!(
             actual.status.success(),
@@ -2637,21 +2640,26 @@ fn local_tree_matches_git_without_staging_or_writing_candidate_objects() {
             String::from_utf8_lossy(&actual.stderr)
         );
         assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
-        assert_eq!(git(&["count-objects", "-v"]), objects);
-        assert_eq!(git(&["for-each-ref"]), refs);
-        git(&["add", "-A"]);
+        assert_eq!(fs::read_dir(meta.join("objects")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(meta.join("refs")).unwrap().count(), 0);
         assert_eq!(
-            String::from_utf8(actual.stdout).unwrap().trim_end(),
-            String::from_utf8(git(&["write-tree"])).unwrap().trim_end()
+            std::str::from_utf8(&actual.stdout).unwrap().trim_end(),
+            executable
         );
         // A group-only execute bit has the same local-gate mode as a user execute bit.
         fs::set_permissions(repo.join("regular"), fs::Permissions::from_mode(0o654)).unwrap();
         let group_exec = query(format);
         assert!(group_exec.status.success());
         fs::set_permissions(repo.join("regular"), fs::Permissions::from_mode(0o744)).unwrap();
-        assert_eq!(group_exec.stdout, query(format).stdout);
+        let user_exec = query(format);
+        assert!(user_exec.status.success());
+        assert_eq!(group_exec.stdout, user_exec.stdout);
+        assert_eq!(group_exec.stdout, actual.stdout);
         fs::set_permissions(repo.join("regular"), fs::Permissions::from_mode(0o644)).unwrap();
-        assert_ne!(group_exec.stdout, query(format).stdout);
+        let nonexec = query(format);
+        assert!(nonexec.status.success());
+        assert_ne!(group_exec.stdout, nonexec.stdout);
+        assert_eq!(String::from_utf8(nonexec.stdout).unwrap().trim_end(), plain);
         assert_eq!(query("unknown").status.code(), Some(2));
     }
 }
