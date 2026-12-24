@@ -144,7 +144,7 @@ mod native {
         }
     }
 
-    // verus-boundary 56bfa9c9a27f348d53ed9c78ffe9c0b56952ac8568d0a3bd2dfaaa847805ef3e Converts tagged Git records and filesystem observations to entry_type, file_mode and ordered JSON.
+    // verus-boundary c8c0791882fe8841f31da9d6d9a742ccdb96f665c4e9a9da1adbeb31188ff946 Decode tagged Git records for valid_changed_path and serialize ordered entry_type and file_mode observations.
     pub(crate) fn worktree_inventory(cwd: &Path) -> Result<String, String> {
         let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
         let root = Path::new(top.strip_suffix('\n').ok_or("invalid Git worktree root")?);
@@ -177,10 +177,7 @@ mod native {
                     (path, Some(mode))
                 }
             };
-            if path
-                .split('/')
-                .any(|part| !crate::path_units::valid_changed_component(part.as_bytes()))
-            {
+            if !crate::path_units::valid_changed_path(path.as_bytes()) {
                 return Err(format!("invalid Git worktree path {path:?}"));
             }
             if paths.insert(path, index_mode).is_some() {

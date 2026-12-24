@@ -1,9 +1,14 @@
 //! Select registered jobs from their whole-path include and exclude patterns.
 #![allow(unexpected_cfgs)]
+use super::cache_action::has_part;
+#[cfg(verus_keep_ghost)]
+use super::cache_action::path_part;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 pub fn section(name:&str,valid_parts:bool) -> (ok:bool)
@@ -42,14 +47,101 @@ pub fn request(op:&str,count:usize) -> (action:Dispatch)
     else { Dispatch::Invalid }
 }
 
-pub fn valid_changed_component(part: &[u8]) -> (valid: bool)
-    ensures valid == (part@.len() > 0
-        && !(part@.len() == 1 && part@[0] == 46)
-        && !(part@.len() == 2 && part@[0] == 46 && part@[1] == 46)),
+/// A literal followed by the end of the path or the next component boundary.
+pub open spec fn complete_component(path: Seq<u8>, start: int, literal: Seq<u8>) -> bool {
+    path_part(path, start, literal)
+        && (start + literal.len() == path.len() || path[start + literal.len()] == 47)
+}
+
+pub(crate) fn component_is(path: &[u8], start: usize, literal: &[u8]) -> (matches: bool)
+    ensures matches == complete_component(path@, start as int, literal@),
 {
-    !part.is_empty()
-        && !(part.len() == 1 && part[0] == 46)
-        && !(part.len() == 2 && part[0] == 46 && part[1] == 46)
+    if !has_part(path, start, literal) { return false; }
+    assert(start as int + literal.len() <= path.len()) by { reveal(path_part); }
+    let end = start + literal.len();
+    end == path.len() || path[end] == 47
+}
+
+pub open spec fn invalid_separator(path: Seq<u8>, i: int) -> bool {
+    path[i] == 47 && (i + 1 == path.len() || path[i + 1] == 47
+        || complete_component(path, i + 1, ".".spec_bytes())
+        || complete_component(path, i + 1, "..".spec_bytes()))
+}
+
+pub(crate) fn valid_separators(path: &[u8]) -> (valid: bool)
+    ensures valid == (forall|i: int| 0 <= i < path.len() ==> !#[trigger] invalid_separator(path@, i)),
+{
+    let mut i = 0;
+    while i < path.len()
+        invariant i <= path.len(),
+            forall|j: int| 0 <= j < i ==> !#[trigger] invalid_separator(path@, j),
+        decreases path.len() - i,
+    {
+        if path[i] == 47 {
+            let start = i + 1;
+            if start == path.len() || path[start] == 47
+                || component_is(path, start, ".".as_bytes())
+                || component_is(path, start, "..".as_bytes())
+            {
+                assert(invalid_separator(path@, i as int));
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+pub open spec fn changed_path(path: Seq<u8>) -> bool {
+    path.len() > 0 && path[0] != 47
+        && !complete_component(path, 0, ".".spec_bytes())
+        && !complete_component(path, 0, "..".spec_bytes())
+        && forall|i:int| 0 <= i < path.len() ==> !#[trigger] invalid_separator(path, i)
+}
+
+/// Git records permit newlines and backslashes. Only slash delimits components.
+pub(crate) fn valid_changed_path(path: &[u8]) -> (valid: bool)
+    ensures valid == changed_path(path@),
+{
+    !path.is_empty() && path[0] != 47
+        && !component_is(path, 0, ".".as_bytes())
+        && !component_is(path, 0, "..".as_bytes())
+        && valid_separators(path)
+}
+
+pub(crate) fn validate_records<'a>(paths: Vec<&'a str>) -> (out: Result<Vec<&'a str>, &'static str>)
+    ensures
+        out.is_ok() == (forall|i:int| 0 <= i < paths.len() ==> changed_path(paths@[i].spec_bytes())),
+        out.is_ok() ==> out.unwrap() == paths,
+        out.is_err() ==> out->Err_0@ == "invalid relative changed path"@,
+{
+    let mut i = 0;
+    while i < paths.len()
+        invariant i <= paths.len(),
+            forall|j:int| 0 <= j < i ==> changed_path(paths@[j].spec_bytes()),
+        decreases paths.len()-i,
+    {
+        if !valid_changed_path(paths[i].as_bytes()) {
+            assert(!changed_path(paths@[i as int].spec_bytes()));
+            return Err("invalid relative changed path");
+        }
+        i += 1;
+    }
+    Ok(paths)
+}
+
+/// The caller supplies the OS NotFound observation alongside the original error.
+pub(crate) fn manifest_read<T,E>(read: Result<T,(bool,E)>) -> (out: Result<Option<T>,E>)
+    ensures out == match read {
+        Ok(data) => Ok(Some(data)),
+        Err((true,_)) => Ok(None),
+        Err((false,e)) => Err(e),
+    },
+{
+    match read {
+        Ok(data) => Ok(Some(data)),
+        Err((missing,e)) => if missing { Ok(None) } else { Err(e) },
+    }
 }
 
 pub fn selects_path(matches: &[(bool, bool)]) -> (hit: bool)
@@ -218,28 +310,25 @@ mod native {
         PathScope::from_lines(&lines)
     }
 
-    // verus-boundary 6cd5e9675885d953b616fb18783435f00318d60799e3f3aed1eb71ed32f23e38 Decodes NUL-framed UTF-8 Git paths with manifest_shape and valid_changed_component.
+    // verus-boundary b67f02369fc2fe625ec5283d06980ac79b71e3cb13c9a450563f8d2e6d581799 Decode the NUL-framed UTF-8 input for manifest_shape and validate_records without reordering.
     fn changed_paths(bytes: &[u8]) -> Result<Vec<&str>, String> {
         if !super::manifest_shape(bytes)? {
             return Ok(Vec::new());
         }
         let list = std::str::from_utf8(&bytes[..bytes.len() - 1]).map_err(|e| e.to_string())?;
         let paths: Vec<_> = list.split('\0').collect();
-        if paths.iter().any(|path| {
-            !path
-                .split('/')
-                .all(|part| super::valid_changed_component(part.as_bytes()))
-        }) {
-            return Err("invalid relative changed path".into());
-        }
-        Ok(paths)
+        super::validate_records(paths).map_err(String::from)
     }
 
-    // verus-boundary 57b0a9cfa2ed57b609d85b97eadc2be440d9fa21bc36cd7310fc0a5ae8fcc855 Returns native file contents as JSON using null only for OS NotFound.
+    // verus-boundary 2f2aa46945b34497209dc70855ba84160e822a0fc00b19356d7e49545573ae63 Supply OS NotFound to manifest_read and serialize the validated records or absence.
     pub(super) fn read_manifest(manifest: &str) -> Result<String, String> {
-        match std::fs::read(manifest) {
-            Ok(bytes) => serde_json::to_string(&changed_paths(&bytes)?).map_err(|e| e.to_string()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("null".into()),
+        let read = std::fs::read(manifest)
+            .map_err(|error| (error.kind() == std::io::ErrorKind::NotFound, error));
+        match super::manifest_read(read) {
+            Ok(Some(bytes)) => {
+                serde_json::to_string(&changed_paths(&bytes)?).map_err(|e| e.to_string())
+            }
+            Ok(None) => Ok("null".into()),
             Err(error) => Err(format!("{manifest}: {error}")),
         }
     }
