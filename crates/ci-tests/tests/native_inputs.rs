@@ -164,9 +164,19 @@ mod native {
             "api" => {
                 assert!(command["program"].as_str().unwrap().ends_with("/gh"));
                 let endpoint = format!("repos/{REPOSITORY}/actions/runs/{RUN_ID}");
+                let fault = env.get("MOCK_GATHER").and_then(Value::as_str).unwrap_or("");
                 let result = if args == ["api", &endpoint] {
-                    json!({"id":RUN_ID,"run_attempt":1,"head_sha":CANDIDATE,"event":"push",
-                        "path":WORKFLOW,"repository":{"full_name":REPOSITORY}})
+                    let attempt = match fault {
+                        "parent-attempt" | "newer-failure" => 2,
+                        _ => 1,
+                    };
+                    let repository = if fault == "parent-repo" {
+                        "example/fork"
+                    } else {
+                        REPOSITORY
+                    };
+                    json!({"id":RUN_ID,"run_attempt":attempt,"head_sha":CANDIDATE,"event":"push",
+                        "status":"in_progress","path":WORKFLOW,"repository":{"full_name":repository}})
                 } else if args
                     == [
                         "api",
@@ -175,12 +185,29 @@ mod native {
                         "--slurp",
                     ]
                 {
-                    json!([
-                        {"total_count":2,"jobs":[{"id":90,"run_id":RUN_ID,"run_attempt":1,"head_sha":CANDIDATE,
-                            "name":"An unrelated job","status":"completed","conclusion":"success"}]},
-                        {"total_count":2,"jobs":[{"id":91,"run_id":RUN_ID,"run_attempt":1,"head_sha":CANDIDATE,
-                            "name":"Detect registered DELTA","status":"completed","conclusion":"success"}]}
-                    ])
+                    let detector = json!({"id":91,"run_id":RUN_ID,"run_attempt":1,"head_sha":CANDIDATE,
+                        "name":"Detect registered DELTA","status":"completed","conclusion":"success"});
+                    let mut other = detector.clone();
+                    other["id"] = json!(90);
+                    match fault {
+                        "jobs-shape" => json!([{"jobs":[detector]},{}]),
+                        "job-missing" => json!([{"jobs":[]}]),
+                        "job-head" => {
+                            other["head_sha"] = json!(BASE);
+                            json!([{"jobs":[other]}])
+                        }
+                        _ => {
+                            match fault {
+                                "job-tie" => {}
+                                "newer-failure" => {
+                                    other["run_attempt"] = json!(2);
+                                    other["conclusion"] = json!("failure");
+                                }
+                                _ => other["name"] = json!("An unrelated job"),
+                            }
+                            json!([{"total_count":2,"jobs":[other]},{"total_count":2,"jobs":[detector]}])
+                        }
+                    }
                 } else if args
                     == [
                         "api",
@@ -189,9 +216,30 @@ mod native {
                         "--slurp",
                     ]
                 {
-                    json!([{"artifacts":[{"id":92,"name":DETECTOR_ARTIFACT,"expired":false,
+                    let mut row = json!({"id":92,"name":DETECTOR_ARTIFACT,"expired":false,
                         "workflow_run":{"id":RUN_ID,"head_sha":CANDIDATE},
-                        "archive_download_url":format!("https://api.github.com/repos/{REPOSITORY}/actions/artifacts/92/zip")}]}])
+                        "archive_download_url":format!("https://api.github.com/repos/{REPOSITORY}/actions/artifacts/92/zip")});
+                    match fault {
+                        "duplicate" => json!([{"artifacts":[row]},{"artifacts":[row]}]),
+                        "artifact-shape" => json!([{"artifacts":[row]},{}]),
+                        _ => {
+                            if matches!(fault, "expired" | "zero-id" | "url") {
+                                row["archive_download_url"] = json!(format!(
+                                    "https://api.github.com/repos/{REPOSITORY}/actions/artifacts/93/zip"
+                                ));
+                            }
+                            if matches!(fault, "expired" | "zero-id") {
+                                row["id"] = json!(0);
+                            }
+                            match fault {
+                                "expired" => row["expired"] = json!(true),
+                                "artifact-run" => row["workflow_run"]["id"] = json!(42),
+                                "artifact-head" => row["workflow_run"]["head_sha"] = json!(BASE),
+                                _ => {}
+                            }
+                            json!([{"artifacts":[{"name":false},row]}])
+                        }
+                    }
                 } else {
                     panic!("unexpected GitHub API command: {args:?}");
                 };
@@ -1430,12 +1478,13 @@ mod native {
     enum PushCase {
         Unit,
         Collect,
+        Reject(&'static str, usize, &'static str),
         WrongBase,
         RewrittenContext,
     }
 
-    fn check_native_inputs(case: PushCase) -> Result<Value, String> {
-        let collect = matches!(case, PushCase::Collect);
+    fn check_native_inputs(scenario: PushCase) -> Result<Value, String> {
+        let collect = matches!(scenario, PushCase::Collect | PushCase::Reject(..));
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();
         let bin = root.join(".chrono-harness/bin");
@@ -1444,8 +1493,8 @@ mod native {
         for tool in ["git", "gh", "chrono-inputs", "chrono-judge-ci"] {
             fs::write(bin.join(tool), b"only observed by the mock runner").unwrap();
         }
-        let wrong_base = matches!(case, PushCase::WrongBase);
-        if matches!(case, PushCase::RewrittenContext) {
+        let wrong_base = matches!(scenario, PushCase::WrongBase);
+        if matches!(scenario, PushCase::RewrittenContext) {
             fs::write(root.join("rewrite-context"), b"").unwrap();
         }
         let case = if collect { "detector" } else { "ordinary" };
@@ -1454,6 +1503,9 @@ mod native {
         config["schema"] = json!("chrono-github-units/v2");
         config["requirements_program"] = json!(".chrono-harness/bin/chrono-judge-ci");
         config["gather"]["environment"]["MOCK_CASE"] = json!(case);
+        if let PushCase::Reject(fault, ..) = scenario {
+            config["gather"]["environment"]["MOCK_GATHER"] = json!(fault);
+        }
         config["job_gating"]["detector"]["evidence_directory"] = json!(DETECTOR);
         config["collection"]["include_hidden_files"] = json!(true);
         config["full_contexts"] = json!({
@@ -1571,6 +1623,14 @@ mod native {
         let needs = json!({"detect":{"result":"success","outputs":{"detection":detection.to_string(),
             "unit_ci":"false"}},"unit_ci":{"result":"skipped"}});
         let output = command(if collect { "aggregate" } else { "unit_ci" })
+            .env(
+                "GITHUB_RUN_ATTEMPT",
+                if matches!(scenario, PushCase::Reject("newer-failure", ..)) {
+                    "2"
+                } else {
+                    "1"
+                },
+            )
             .env("CHRONO_CI_DETECTION", detection.to_string())
             .env("CHRONO_CI_NEEDS", needs.to_string())
             .args([
@@ -1589,6 +1649,34 @@ mod native {
             .stdin(Stdio::from(stdin))
             .output()
             .unwrap();
+        if let PushCase::Reject(fault, requests, expected) = scenario {
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{fault}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.stdout.is_empty());
+            let report: Value = serde_json::from_slice(
+                &fs::read(root.join(".chrono-harness/state/collection/gather.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(report["error"], expected, "{fault}");
+            let path = report["retained_report"].as_str().unwrap();
+            let original: Value =
+                serde_json::from_slice(&fs::read(root.join(path)).unwrap()).unwrap();
+            assert_eq!(original["error"], expected);
+            assert!(original["result"].is_null());
+            let processes = original["processes"].as_array().unwrap();
+            assert_eq!(processes.len(), requests, "{fault}");
+            assert!(processes.iter().all(|p| p["argv"][0] == "api"), "{fault}");
+            let diagnostic = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                diagnostic.contains(&format!("{expected}; original gather: {path}")),
+                "{fault}: {diagnostic}"
+            );
+            return Err(diagnostic);
+        }
         if !output.status.success() {
             assert_eq!(output.status.code(), Some(1));
             assert!(output.stdout.is_empty());
@@ -1840,6 +1928,31 @@ mod native {
             None => {
                 let unit = check_native_inputs(PushCase::Unit).unwrap();
                 assert_eq!(check_native_inputs(PushCase::Collect).unwrap(), unit);
+                let identity = "artifact missing/ambiguous/expired or run/source binding differs";
+                let job = "latest registered job execution did not uniquely succeed";
+                let parent = "parent run/repository/event/source/attempt mismatch";
+                for (case, requests, expected) in [
+                    ("expired", 3, identity),
+                    ("artifact-run", 3, identity),
+                    ("artifact-head", 3, identity),
+                    ("zero-id", 3, "artifact ID missing"),
+                    (
+                        "url",
+                        3,
+                        "artifact archive endpoint differs from selected ID",
+                    ),
+                    ("parent-attempt", 1, parent),
+                    ("parent-repo", 1, parent),
+                    ("job-missing", 2, "registered job API execution missing"),
+                    ("jobs-shape", 2, "job list missing"),
+                    ("job-tie", 2, job),
+                    ("job-head", 2, job),
+                    ("newer-failure", 2, job),
+                    ("duplicate", 3, identity),
+                    ("artifact-shape", 3, "artifact metadata list missing"),
+                ] {
+                    check_native_inputs(PushCase::Reject(case, requests, expected)).unwrap_err();
+                }
                 let error = check_native_inputs(PushCase::WrongBase).unwrap_err();
                 assert!(
                     error.contains("automatic push context disagrees"),
