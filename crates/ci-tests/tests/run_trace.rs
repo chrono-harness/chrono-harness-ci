@@ -11,6 +11,59 @@ fn attempts(producer:u64, latest:u64, collection:u64) {
     if producer == 0 || producer > latest || latest > collection { assert(!ok); }
     else { assert(ok); }
 }
+
+#[cfg(verus_keep_ghost)]
+fn observed_fields_and_download() {
+    use super::policy::run_trace::{from_gather, download_args};
+    let a = from_gather("artifact_id");
+    let b = from_gather("original_report_sha256");
+    let c = from_gather("report_bytes_equal");
+    let d = from_gather("original_gap");
+    let keep = from_gather("report_sha256");
+    assert(!a && !b && !c && !d && keep);
+    let args = download_args("org/host","92","chrono-unit-ui-92-1","dir");
+    assert(args[0]@ == "run"@ && args[1]@ == "download"@ && args[2]@ == "92"@ &&
+        args[3]@ == "--repo"@ && args[4]@ == "org/host"@ && args[5]@ == "--name"@ &&
+        args[6]@ == "chrono-unit-ui-92-1"@ && args[7]@ == "--dir"@ && args[8]@ == "dir"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn report_file_outcomes() {
+    use super::policy::run_trace::report_identity;
+    let absent = report_identity(false, || -> (r:Result<(String,u64),String>)
+        requires false, { Err("unused".to_string()) });
+    assert(absent is Err && (absent->Err_0).0@ == "missing"@);
+    let broken = report_identity(true, || -> (r:Result<(String,u64),String>)
+        ensures r is Err && (r->Err_0)@ == "disk"@, { Err("disk".to_string()) });
+    assert(broken is Err && (broken->Err_0).0@ == "transport"@ && (broken->Err_0).1@ == "disk"@);
+    let file = report_identity(true, || -> (r:Result<(String,u64),String>)
+        ensures r is Ok && (r->Ok_0).0@ == "sha"@ && (r->Ok_0).1 == 17,
+        { Ok(("sha".to_string(),17)) });
+    assert(file is Ok && (file->Ok_0).0@ == "sha"@ && (file->Ok_0).1 == 17);
+}
+
+#[cfg(verus_keep_ghost)]
+fn original_read_outcomes() {
+    use super::policy::run_trace::{observe_original, Gap};
+    let absent = observe_original(Err::<u64,u8>(3),true,"x",
+        || -> (r:Result<String,u8>) requires false, { Err(9) });
+    assert(absent.archive is None && absent.comparison is None && absent.gap == Some(Gap::Unavailable(3u8)));
+    let off = observe_original(Ok(12u64),false,"x",
+        || -> (r:Result<String,u8>) requires false, { Err(9) });
+    assert(off.archive == Some(12u64) && off.comparison is None && off.gap is None);
+    let failed = observe_original(Ok(12u64),true,"x",
+        || -> (r:Result<String,u8>) ensures r == Err::<String,u8>(7), { Err(7) });
+    assert(failed.archive == Some(12u64) && failed.comparison is None && failed.gap == Some(Gap::Unavailable(7u8)));
+    let same = observe_original(Ok(12u64),true,"abc",
+        || -> (r:Result<String,u8>) ensures r is Ok && (r->Ok_0)@ == "abc"@,
+        { Ok("abc".to_string()) });
+    assert(same.comparison is Some && same.comparison.unwrap().1 && same.gap is None);
+    let different = observe_original(Ok(12u64),true,"abc",
+        || -> (r:Result<String,u8>) ensures r is Ok && (r->Ok_0)@ == "abd"@,
+        { Ok("abd".to_string()) });
+    assert(different.comparison is Some && different.comparison.unwrap().0@ == "abd"@ &&
+        !different.comparison.unwrap().1 && different.gap == Some(Gap::Mismatch));
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -24,6 +77,10 @@ mod native {
     fn write(root: &Path, path: &str, v: Value) -> String {
         let bytes = serde_json::to_vec(&v).unwrap();
         fs::write(root.join(path), &bytes).unwrap();
+        hash(&bytes)
+    }
+
+    fn hash(bytes: &[u8]) -> String {
         Sha256::digest(bytes)
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -167,6 +224,130 @@ mod native {
     }
 
     #[test]
+    fn producer_observations_never_come_from_gather_fields() {
+        let name = "chrono-unit-ui-92-1";
+        let doc =
+            json!({"candidate":"c","status":"pass","execution_scope":{"kind":"unit","unit":"ui"}});
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let digest = hash(&bytes);
+        let mut newline = bytes.clone();
+        newline.push(b'\n');
+        let different = hash(&newline);
+        for (case, status, downloads, id, actual) in [
+            ("off", "resolved", 0, Some(12), None),
+            ("same", "resolved", 1, Some(12), Some((&digest, true))),
+            (
+                "newline",
+                "conflict",
+                1,
+                Some(12),
+                Some((&different, false)),
+            ),
+            ("offline", "transport", 1, Some(12), None),
+            ("no-file", "missing", 1, Some(12), None),
+            ("expired", "missing", 0, None, None),
+            ("missing", "missing", 0, None, None),
+            ("duplicate", "conflict", 0, None, None),
+            ("wrong-run", "conflict", 0, None, None),
+            ("zero", "conflict", 0, None, None),
+        ] {
+            let mut req = request();
+            req["verify_originals"] = json!(case != "off");
+            let mut calls = 0;
+            let result = query(
+                &req.to_string(),
+                |args| {
+                    if args[0] == "api" {
+                        assert_eq!(
+                            args,
+                            [
+                                "api",
+                                "repos/org/host/actions/runs/92/artifacts?per_page=100",
+                                "--paginate",
+                                "--slurp",
+                            ]
+                        );
+                        let mut rows = vec![json!({"name":"chrono-collection-92-3","id":11,
+                            "expired":false,"workflow_run":{"id":92}})];
+                        let row = json!({"name":name,"id":if case=="zero" {0} else {12},
+                            "expired":case=="expired","workflow_run":{"id":if case=="wrong-run" {99} else {92}}});
+                        if case != "missing" {
+                            rows.push(row.clone());
+                        }
+                        if case == "duplicate" {
+                            rows.push(row);
+                        }
+                        return Ok(serde_json::to_vec(&json!([{"artifacts":rows}])).unwrap());
+                    }
+                    let archive = if calls == 0 { "chrono-collection-92-3" } else { name };
+                    assert_eq!(args.len(), 9);
+                    assert_eq!(
+                        args[..8],
+                        ["run", "download", "92", "--repo", "org/host", "--name", archive, "--dir"]
+                    );
+                    let root = Path::new(&args[8]);
+                    assert!(root.is_dir());
+                    calls += 1;
+                    if calls == 1 {
+                        let hash = write(root, "ui.json", doc.clone());
+                        let manifest = write(root, "manifest.json", json!({"reports":[
+                            {"unit":"ui","path":"state/ui.json","sha256":hash}]}));
+                        write(root,"gather.json",json!({"schema":"chrono-ci-gather/v1",
+                            "repository":"org/host","result":{"candidate":"c","manifest_path":"state/manifest.json",
+                            "manifest_sha256":manifest,"units":[{"unit":"ui","run":92,"attempt":1,
+                            "latest_job_attempt":2,"job_id":231,"conclusion":"success","artifact_id":999,
+                            "workflow_source_revision":"fixed","workflow_sha256":"observed",
+                            "report_bytes_equal":true,"original_report_sha256":"unobserved",
+                            "original_gap":{"kind":"stale"}}]}}));
+                        write(root,"check.json",json!({"candidate":"c","status":"fail",
+                            "execution_scope":{"kind":"collect","manifest":"state/manifest.json"}}));
+                    } else {
+                        match case {
+                            "offline" => return Err("connection closed".into()),
+                            "no-file" => (),
+                            "same" => fs::write(root.join("check.json"), &bytes).unwrap(),
+                            "newline" => fs::write(root.join("check.json"), &newline).unwrap(),
+                            _ => panic!("unexpected download for {case}"),
+                        }
+                    }
+                    Ok(vec![])
+                },
+                |_| panic!("no process in the unit report"),
+            )
+            .unwrap();
+            let item = &result["units"][0];
+            assert_eq!(calls, downloads + 1, "{case}");
+            assert_eq!(result["status"], status, "{case}: {result}");
+            assert_eq!(result["judgment"]["status"], "fail");
+            assert_eq!(item["report_sha256"], digest);
+            assert_eq!(item["workflow_source_revision"], "fixed");
+            assert_eq!(item["workflow_sha256"], "observed");
+            assert_eq!(item["attempt"], 1);
+            assert_eq!(item["latest_job_attempt"], 2);
+            assert_eq!(
+                item.get("artifact_id").cloned(),
+                id.map(Value::from),
+                "{case}"
+            );
+            if let Some((sha, equal)) = actual {
+                assert_eq!(item["original_report_sha256"], *sha, "{case}");
+                assert_eq!(item["report_bytes_equal"], equal, "{case}");
+            } else {
+                assert!(item.get("report_bytes_equal").is_none(), "{case}: {item}");
+                assert!(item.get("original_report_sha256").is_none(), "{case}");
+            }
+            if status == "resolved" {
+                assert!(item.get("original_gap").is_none());
+                assert_eq!(result["diagnostics"], json!([]));
+            } else {
+                assert_eq!(item["original_gap"]["kind"], status, "{case}");
+                assert_eq!(item["original_gap"]["artifact"], name);
+                assert_eq!(result["diagnostics"], json!([item["original_gap"]]));
+            }
+        }
+    }
+
+    #[test]
     fn preserves_which_original_failed() {
         for issue in ["missing", "transport", "conflict"] {
             let result = answer(json!({}), issue);
@@ -187,6 +368,8 @@ mod native {
             .is_err()
         );
         let mismatch = answer(json!({"verify_originals":true}), "unavailable");
+        assert_eq!(mismatch["status"], "conflict");
+        assert_eq!(mismatch["diagnostics"].as_array().unwrap().len(), 2);
         assert_eq!(mismatch["units"][0]["original_gap"]["kind"], "transport");
         assert_eq!(mismatch["units"][1]["report_bytes_equal"], false);
         assert_eq!(mismatch["units"][0]["latest_job_attempt"], 2);
