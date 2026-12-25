@@ -104,6 +104,7 @@ fn observed(args: &[String]) {
         "actions/runs/8" => ("unavailable", 2),
         path if path == history => ("history", 0),
         "actions/runs/7/attempts/2/jobs?per_page=100" => ("jobs", 0),
+        "actions/runs/7/attempts/3/jobs?per_page=100" => ("missing-jobs", 2),
         "actions/artifacts/11/zip" | "actions/artifacts/12/zip" | "actions/artifacts/13/zip" => {
             ("archive", 0)
         }
