@@ -488,7 +488,7 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-struct ArtifactPage<'a>(&'a [Value]);
+pub(crate) struct ArtifactPage<'a>(pub(crate) &'a [Value]);
 
 #[cfg(not(verus_keep_ghost))]
 impl crate::verified_download::ArtifactPage for ArtifactPage<'_> {

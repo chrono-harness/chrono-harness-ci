@@ -13,6 +13,79 @@ fn attempts(producer:u64, latest:u64, collection:u64) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn page_order_and_pagination() {
+    use super::policy::run_trace::{api_args,required_pages};
+    let list = api_args("org/host","jobs",true);
+    assert(list@.len()==4 && list@[1]@=="repos/"@ + "org/host"@ + "/actions/"@ + "jobs"@ &&
+        list@[2]@=="--paginate"@ && list@[3]@=="--slurp"@);
+    let job = api_args("org/host","jobs/231",false);
+    assert(job@.len()==2 && job@[0]@=="api"@ && job@[1]@=="repos/"@ + "org/host"@ + "/actions/"@ + "jobs/231"@);
+    let fetch = |i:usize| -> (p:Option<usize>)
+        ensures p == if i == 1 || i == 3 { None } else { Some(i) },
+        { if i == 1 || i == 3 { None } else { Some(i) } };
+    let broken = required_pages(4,fetch);
+    proof {
+        if broken is Ok {
+            assert(fetch.ensures((1usize,),Some(broken.unwrap()@[1])));
+        }
+        if broken.unwrap_err() > 1 {
+            let prefix = choose|rows:Seq<usize>| rows.len()==broken.unwrap_err()
+                && #[trigger] super::policy::run_trace::page_prefix(fetch,rows);
+            assert(fetch.ensures((1usize,),Some(prefix[1])));
+        }
+    }
+    assert(broken is Err && broken.unwrap_err()==1);
+    let pages = required_pages(2,|i:usize| -> (p:Option<usize>)
+        ensures p == Some(i), { Some(i) });
+    assert(pages is Ok);
+    assert(pages.unwrap()@[0]==0 && pages.unwrap()@[1]==1);
+}
+
+#[cfg(verus_keep_ghost)]
+fn selection_and_archive_identity() {
+    use super::policy::{ArtifactMatch,trace_artifact};
+    let missing = trace_artifact(ArtifactMatch::Absent,
+        |p:usize,r:usize| -> (v:(u8,bool,Option<u64>,bool)) requires false, { (0,false,None,false) });
+    assert(missing == Ok::<Option<u8>,&str>(None));
+    let dup = trace_artifact(ArtifactMatch::Ambiguous,
+        |p:usize,r:usize| -> (v:(u8,bool,Option<u64>,bool)) requires false, { (0,false,None,false) });
+    assert(dup is Err && dup.unwrap_err()@=="conflict"@);
+    let good = trace_artifact(ArtifactMatch::One{page:5,row:2},
+        |p:usize,r:usize| -> (v:(usize,bool,Option<u64>,bool))
+            ensures v==(r,p==5,Some(7u64),true), { (r,p==5,Some(7),true) });
+    assert(good == Ok::<Option<usize>,&str>(Some(2)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn read_and_decode() {
+    use super::policy::run_trace::{decoded,retained_json};
+    let file = retained_json(true,"gather.json",
+        || -> (r:Result<u8,String>) ensures r==Ok::<u8,String>(7), { Ok(7) },
+        |x:&u8| -> (r:Result<u8,String>) ensures r==Ok::<u8,String>(*x), { Ok(*x) },
+        |x:&u8| -> (hash:String) ensures hash@==if *x==7 { "raw"@ } else { "bad"@ },
+            { if *x==7 { "raw".to_string() } else { "bad".to_string() } });
+    assert(file is Ok && file.unwrap().0==7 && file.unwrap().1@=="raw"@);
+    let broken = decoded(Err::<u8,String>("offline".to_string()),
+        |x:&u8| -> (r:Result<u8,String>) requires false, { Ok(*x) });
+    assert(broken is Err && broken.unwrap_err().0@=="transport"@ && broken.unwrap_err().1@=="offline"@);
+    let malformed = decoded(Ok(7u8),|x:&u8| -> (r:Result<u8,String>)
+        ensures r is Err && r.unwrap_err()@=="json"@, { Err("json".to_string()) });
+    assert(malformed is Err && malformed.unwrap_err().0@=="conflict"@ && malformed.unwrap_err().1@=="json"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn invalid_queries_do_not_read() {
+    use super::policy::run_trace::{segment,lookup};
+    let dot = segment("..",true);
+    assert(!dot);
+    let invalid = lookup(true,1,1,Some(0),true,None,|| -> (r:u8) requires false, { 1 });
+    assert(invalid is Err && invalid.unwrap_err()@=="invalid run identity"@);
+    proof { reveal_strlit("error"); }
+    let valid = lookup(true,1,1,None,true,Some("error"),|| -> (r:u8) ensures r==5, { 5 });
+    assert(valid == Ok::<u8,&str>(5));
+}
+
+#[cfg(verus_keep_ghost)]
 fn observed_fields_and_download() {
     use super::policy::run_trace::{from_gather, download_args};
     let a = from_gather("artifact_id");
@@ -174,33 +247,57 @@ mod native {
 
     #[test]
     fn standalone_requires_the_actual_workflow_and_attempt() {
-        for attempt in [2, 3] {
+        for (attempt, tail, expected) in [
+            (2, "empty", "missing"),
+            (3, "empty", "resolved"),
+            (3, "duplicate", "conflict"),
+            (3, "missing", "conflict"),
+            (3, "malformed", "conflict"),
+        ] {
             let sha = "b".repeat(40);
+            let mut downloads = 0;
             let response=query(&request().to_string(),|args|{
             let endpoint=&args[1];
             let v=if endpoint.contains("/artifacts?"){
+                assert_eq!(args, ["api","repos/org/host/actions/runs/92/artifacts?per_page=100","--paginate","--slurp"]);
                 json!([{"artifacts":[{"name":"report","id":1,"expired":false,"created_at":"04","workflow_run":{"id":92,"head_sha":sha}}]}])
             }else if endpoint.contains("/contents/"){
                 assert!(endpoint.contains(&sha));
                 json!({"jobs":{"check":{"steps":[{"uses":"actions/upload-artifact@abc","with":{"name":"report","path":".chrono-harness/state/check.json"}}]}}})
             }else if endpoint.contains("/jobs?"){
-                json!([{"jobs":[{"id":77,"run_id":92,"run_attempt":attempt,"name":"check","head_sha":sha,"completed_at":"05","steps":[{"name":"Run actions/upload-artifact@abc","conclusion":"success","started_at":"02","completed_at":"03"}]}]}])
+                assert_eq!(args, ["api","repos/org/host/actions/runs/92/attempts/3/jobs?per_page=100","--paginate","--slurp"]);
+                let row = json!({"id":77,"run_id":92,"run_attempt":attempt,"name":"check","head_sha":sha,"completed_at":"05","steps":[{"name":"Run actions/upload-artifact@abc","conclusion":"success","started_at":"02","completed_at":"03"}]});
+                let end = match tail {
+                    "duplicate" => json!({"jobs":[row]}),
+                    "missing" => json!({}),
+                    "malformed" => json!({"jobs":{}}),
+                    _ => json!({"jobs":[]}),
+                };
+                json!([{"jobs":[row]}, end])
             }else if endpoint=="download"{
+                downloads+=1;
                 write(Path::new(args.last().unwrap()),"check.json",json!({"schema":"chrono-check-report/v1","request":{"request_id":"r","candidate":sha},"response":{"request_id":"r","status":"failed","results":[{"id":"x","status":"failed","exit_code":2}],"evidence":{"candidate":sha,"executed":[{"operation":"x","receipt":{"operation":"x","process":{"exit_code":2}}}]}}}));
                 return Ok(vec![])
             }else{
+                assert_eq!(args, ["api","repos/org/host/actions/runs/92/attempts/3"]);
                 json!({"id":92,"run_attempt":3,"repository":{"full_name":"org/host"},"head_sha":sha,"path":".github/workflows/check.yml"})
             };
             Ok(v.to_string().into_bytes())
         },|proc|Ok(proc.clone())).unwrap();
-            if attempt == 3 {
+            assert_eq!(
+                response["status"], expected,
+                "{tail} {downloads}: {response}"
+            );
+            assert_eq!(downloads, usize::from(expected == "resolved"));
+            if expected == "resolved" {
                 assert_eq!(
                     response["operations"][0]["process"]["exit_code"], 2,
                     "{response}"
                 );
                 assert!(response["collection"].is_null());
             } else {
-                assert_eq!(response["status"], "missing");
+                assert!(response["judgment"].is_null());
+                assert_eq!(response["diagnostics"][0]["kind"], expected);
             }
         }
     }
@@ -221,6 +318,98 @@ mod native {
             "compile"
         );
         assert_eq!(filtered["units"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reject_invalid_trace_identity_before_reading() {
+        for (key, invalid) in [
+            ("repository", json!("owner")),
+            ("repository", json!("owner/repo/more")),
+            ("repository", json!("./repo")),
+            ("repository", json!("owner/..")),
+            ("repository", json!("owner/")),
+            ("run_id", json!(0)),
+            ("attempt", json!(0)),
+            ("job_id", json!(0)),
+            ("unit", json!("..")),
+            ("unit", json!("pkg/app")),
+            ("failure_id", json!("")),
+        ] {
+            let mut req = request();
+            req[key] = invalid;
+            let err = query(
+                &req.to_string(),
+                |_| panic!("unexpected read for {req}"),
+                |_| panic!("no report"),
+            )
+            .unwrap_err();
+            assert_eq!(err, "invalid run identity", "{req}");
+        }
+    }
+
+    #[test]
+    fn trace_preserves_the_first_invalid_page_or_document() {
+        let name = "chrono-collection-92-3";
+        let item = json!({"name":name,"workflow_run":{"id":92},"expired":false,"id":11});
+        let endpoint = "runs/92/artifacts?per_page=100";
+        for (case, kind, downloads, detail) in [
+            ("transport", "transport", 0, "socket"),
+            ("bad-api", "conflict", 0, "line"),
+            ("bad-page", "conflict", 0, "artifact list"),
+            ("collision", "conflict", 0, name),
+            ("expired", "missing", 0, name),
+            ("no-id", "conflict", 0, name),
+            ("text-id", "conflict", 0, name),
+            ("missing", "missing", 1, "gather.json"),
+            ("bad-document", "conflict", 1, "gather.json"),
+            ("raw", "missing", 1, "manifest"),
+        ] {
+            let mut count = 0;
+            let raw =
+                b"{\"schema\":\"chrono-ci-gather/v1\",\"repository\":\"org/host\",\"result\":{}}\n";
+            let reply = query(&request().to_string(), |args| {
+                if args[0] == "api" {
+                    assert_eq!(args, ["api","repos/org/host/actions/runs/92/artifacts?per_page=100","--paginate","--slurp"]);
+                    let mut earlier = json!({"name":"unrelated"});
+                    let mut last = item.clone();
+                    match case {
+                        "transport" => return Err("socket".into()),
+                        "bad-api" => return Ok(b"{".to_vec()),
+                        "bad-page" => return Ok(json!([{"artifacts":[item]},{}]).to_string().into_bytes()),
+                        "collision" => { earlier = item.clone(); earlier["expired"] = json!(true); }
+                        "expired" => last["expired"] = json!(true),
+                        "no-id" => { last.as_object_mut().unwrap().remove("id"); }
+                        "text-id" => last["id"] = json!("11"),
+                        _ => (),
+                    }
+                    return Ok(json!([{"artifacts":[earlier]},{"artifacts":[]},{"artifacts":[{},last]}]).to_string().into_bytes());
+                }
+                assert_eq!(args.len(),9);
+                assert_eq!(args[..8], ["run","download","92","--repo","org/host","--name",name,"--dir"]);
+                count+=1;
+                let path = Path::new(&args[8]).join("gather.json");
+                match case {
+                    "missing" => (),
+                    "bad-document" => fs::write(path, b"{").unwrap(),
+                    "raw" => fs::write(path,raw).unwrap(),
+                    _ => panic!("unexpected download for {case}"),
+                }
+                Ok(Vec::new())
+            }, |_| panic!("no process")).unwrap();
+            assert_eq!(count, downloads, "{case}");
+            assert_eq!(reply["status"], kind, "{case}: {reply}");
+            let diag = &reply["diagnostics"][0];
+            assert_eq!(diag["kind"], kind);
+            let message = diag["detail"].as_str().unwrap();
+            assert!(message.contains(detail), "{case}: {reply}");
+            if matches!(case, "transport" | "bad-api") {
+                assert!(message.starts_with(endpoint));
+            }
+            if case == "raw" {
+                assert_eq!(reply["collection"]["gather_sha256"], hash(raw));
+                assert_eq!(reply["collection"]["id"], 11);
+            }
+        }
     }
 
     #[test]
@@ -373,6 +562,19 @@ mod native {
         assert_eq!(mismatch["units"][0]["original_gap"]["kind"], "transport");
         assert_eq!(mismatch["units"][1]["report_bytes_equal"], false);
         assert_eq!(mismatch["units"][0]["latest_job_attempt"], 2);
+        let miss = answer(
+            json!({"verify_originals":true, "failure_id":"absent"}),
+            "unavailable",
+        );
+        assert_eq!(miss["status"], "missing");
+        assert_eq!(miss["judgment"]["status"], "fail");
+        assert_eq!(miss["units"][1]["report_bytes_equal"], false);
+        assert_eq!(miss["diagnostics"][0]["kind"], "transport");
+        assert_eq!(miss["diagnostics"][1]["kind"], "conflict");
+        assert_eq!(
+            miss["diagnostics"][2],
+            json!({"kind":"missing","detail":"failure_id"})
+        );
         let missing = answer(json!({"verify_originals":true}), "absent");
         assert_eq!(missing["status"], "missing");
         assert!(missing["units"][0].get("report_bytes_equal").is_none());
