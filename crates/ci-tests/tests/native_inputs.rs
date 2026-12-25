@@ -635,13 +635,16 @@ mod native {
             "execution_units":{"units":{"ci":{"report_path":".chrono-harness/state/ci/check.json"}}}})
     }
 
+    fn baseline_source(commit: &str) -> Value {
+        json!({"commit":commit,"branch":"dev","run":4,"attempt":1,"artifact_id":9,
+            "archive_sha256":digest(b"archive"),"download_action":format!("actions/download-artifact@{BASE}")})
+    }
+
     fn archived_case(root: &Path, case: &str, config: &mut Value) {
         let directory = root.join("chrono-baseline-9");
         let repository = "example/project";
-        config["full_contexts"]["worktree_origin"]["baseline_unit_originals"] = json!({
-            "ci":{"commit":BASE,"branch":"dev","run":4,"attempt":1,"artifact_id":9,
-            "archive_sha256":digest(b"archive"),"download_action":format!("actions/download-artifact@{BASE}")}
-        });
+        config["full_contexts"]["worktree_origin"]["baseline_unit_originals"] =
+            json!({"ci":baseline_source(BASE)});
         let blob = digest(BLOB);
         let mut original = snapshot(BASE);
         original["selection"] =
@@ -846,6 +849,15 @@ mod native {
         if case.starts_with("archive-") {
             archived_case(&root, case, &mut config);
         }
+        if matches!(case, "stale-base" | "other-unit") {
+            let (unit, commit) = if case == "stale-base" {
+                ("ci", CANDIDATE)
+            } else {
+                ("other", BASE)
+            };
+            config["full_contexts"]["worktree_origin"]["baseline_unit_originals"] =
+                json!({(unit):baseline_source(commit)});
+        }
         let config = serde_json::from_value(config).unwrap();
         let context = json!({"base": BASE, "candidate": CANDIDATE, "native_run": {"repository":"example/project","job":"aggregate"}});
         let path = root.join(PAIR);
@@ -1014,7 +1026,13 @@ mod native {
         }
         if matches!(
             case,
-            "migration" | "ordinary" | "capture-failure" | "capture-overlap" | "capture-incomplete"
+            "migration"
+                | "ordinary"
+                | "stale-base"
+                | "other-unit"
+                | "capture-failure"
+                | "capture-overlap"
+                | "capture-incomplete"
         ) {
             let result = capture_unit(&root, &config, "ci", &context);
             if case.starts_with("capture-") {
@@ -1036,6 +1054,17 @@ mod native {
             } else {
                 result.unwrap();
                 assert_eq!(fs::read(&path).unwrap(), b"unit pair");
+                if matches!(case, "ordinary" | "stale-base" | "other-unit") {
+                    let receipt: Value = serde_json::from_slice(
+                        &fs::read(root.join(UNIT_OUT).join("capture-base-inputs.json")).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(receipt["exit_code"], 0);
+                    let args: Vec<String> =
+                        serde_json::from_value(receipt["argv"].clone()).unwrap();
+                    assert!(args.windows(2).any(|pair| pair == ["--commit", BASE]));
+                    assert!(args.windows(2).any(|pair| pair == ["--unit", "ci"]));
+                }
             }
             return;
         }
@@ -2230,6 +2259,8 @@ mod native {
                     "tool-unchanged",
                     "migration",
                     "ordinary",
+                    "stale-base",
+                    "other-unit",
                     "capture-failure",
                     "capture-overlap",
                     "capture-incomplete",
@@ -2261,7 +2292,14 @@ mod native {
                         .current_dir(&root)
                         .env_clear()
                         .env("PATH", &path)
-                        .env("MOCK_CASE", case)
+                        .env(
+                            "MOCK_CASE",
+                            if matches!(case, "stale-base" | "other-unit") {
+                                "ordinary"
+                            } else {
+                                case
+                            },
+                        )
                         .env("GH_TOKEN", "do-not-capture")
                         .env("GITHUB_TOKEN", "do-not-capture")
                         .env("OTHER_SECRET", "do-not-capture")
