@@ -1,4 +1,8 @@
 //! Resolve retained collection evidence without dispatching or replaying work.
+#[cfg(verus_keep_ghost)]
+use super::gather::original_field;
+#[cfg(not(verus_keep_ghost))]
+use crate::gather::original_field;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -25,6 +29,89 @@ pub fn bound_report(format_or_digest:bool, request_or_digest:bool, identity:bool
 pub fn replace_status(resolved:bool, conflict:bool) -> (replace:bool)
     ensures replace == (resolved || conflict),
 { resolved || conflict }
+
+/// Only the current artifact listing and independent read can supply these fields.
+pub(crate) fn from_gather(key:&str) -> (keep:bool)
+    ensures keep == (key@ != "artifact_id"@ && key@ != "original_report_sha256"@ &&
+        key@ != "report_bytes_equal"@ && key@ != "original_gap"@),
+{
+    key != "artifact_id" && key != "original_report_sha256" &&
+        key != "report_bytes_equal" && key != "original_gap"
+}
+
+/// All downloads, including the original producer's, are bound to this exact request.
+pub(crate) fn download_args(repo:&str, run:&str, name:&str, directory:&str) -> (args:[String;9])
+    ensures args[0]@ == "run"@ && args[1]@ == "download"@ && args[2]@ == run@ &&
+        args[3]@ == "--repo"@ && args[4]@ == repo@ && args[5]@ == "--name"@ &&
+        args[6]@ == name@ && args[7]@ == "--dir"@ && args[8]@ == directory@,
+{
+    ["run".to_string(), "download".to_string(), run.to_string(), "--repo".to_string(),
+        repo.to_string(), "--name".to_string(), name.to_string(), "--dir".to_string(), directory.to_string()]
+}
+
+/// An absent report has no digest. A failed read preserves the transport diagnostic.
+pub(crate) fn report_identity<F:FnOnce()->Result<(String,u64),String>>(file:bool, read:F)
+    -> (out:Result<(String,u64),(&'static str,String)>)
+    requires file ==> read.requires(()),
+    ensures
+        !file ==> out is Err && (out->Err_0).0@ == "missing"@ && (out->Err_0).1@ == "producer check.json"@,
+        file && out is Err ==> (out->Err_0).0@ == "transport"@ && read.ensures((),Err((out->Err_0).1)),
+        out is Ok ==> file && read.ensures((),Ok(out->Ok_0)),
+{
+    if !file { return Err(("missing","producer check.json".to_string())); }
+    let identity = read();
+    assert(read.ensures((),identity));
+    match identity {
+        Ok(pair) => Ok(pair),
+        Err(e) => Err(("transport",e)),
+    }
+}
+
+pub(crate) enum Gap<E> { Unavailable(E), Mismatch }
+
+pub(crate) struct Original<A,E> {
+    pub archive: Option<A>,
+    pub comparison: Option<(String,bool)>,
+    pub gap: Option<Gap<E>>,
+}
+
+/// Locate the archive even for a metadata-only request. Compare only a fresh digest.
+pub(crate) fn observe_original<A,E,F:FnOnce()->Result<String,E>>(
+    archive:Result<A,E>, verify:bool, collected:&str, read:F,
+) -> (out:Original<A,E>)
+    requires archive is Ok && verify ==> read.requires(()),
+    ensures match archive {
+        Err(e) => out.archive is None && out.comparison is None && out.gap == Some(Gap::Unavailable(e)),
+        Ok(row) => out.archive == Some(row) && if !verify {
+            out.comparison is None && out.gap is None
+        } else {
+            match out.comparison {
+                None => exists|e:E| #[trigger] read.ensures((),Err(e)) && out.gap == Some(Gap::Unavailable(e)),
+                Some((digest,same)) => read.ensures((),Ok(digest)) && same == (digest@ == collected@) &&
+                    out.gap == if same { None } else { Some(Gap::Mismatch) },
+            }
+        },
+    },
+{
+    let row = match archive {
+        Err(e) => return Original { archive:None, comparison:None, gap:Some(Gap::Unavailable(e)) },
+        Ok(row) => row,
+    };
+    if !verify { return Original { archive:Some(row), comparison:None, gap:None }; }
+    let result = read();
+    assert(read.ensures((),result));
+    match result {
+        Err(e) => {
+            assert(read.ensures((),Err(e)));
+            Original { archive:Some(row), comparison:None, gap:Some(Gap::Unavailable(e)) }
+        },
+        Ok(digest) => {
+            let same = original_field(Some(digest.as_str()),collected);
+            Original { archive:Some(row), comparison:Some((digest,same)),
+                gap:if same { None } else { Some(Gap::Mismatch) } }
+        },
+    }
+}
 
 pub fn requested(unit_matches:bool, expected:Option<u64>, job:u64) -> (take:bool)
     ensures take == (unit_matches && (expected.is_none() || expected == Some(job))),
@@ -118,19 +205,14 @@ mod native {
 
     type Process<'a> = dyn FnMut(&Value) -> std::result::Result<Value, String> + 'a;
 
-    // verus-boundary d9b6708edd9be4285a226a9aedbe418b613a64441eb6a37d0d20a0451cd911ad Reads check.json from a temporary extraction and obtains its actual file identity.
+    // verus-boundary f2d304c17d39ed5b62f150caf8007b33203a589fa4a30e487c7f8ef355b20cea Projects the file type and file_identity into report_identity and returns its digest.
     fn producer_digest(read: &mut ReadGh<'_>, repo: &str, run: u64, name: &str) -> Result<String> {
         let dir = download(read, repo, run, name)?;
         let path = files::no_symlink_parents(dir.path(), "check.json").map_err(|e| conflict(&e))?;
-        if !path.is_file() {
-            return Err(missing("producer check.json"));
-        }
-        files::file_identity(&path)
-            .map(|(sha, _)| sha)
-            .map_err(|e| ("transport", e))
+        super::report_identity(path.is_file(), || files::file_identity(&path)).map(|(sha, _)| sha)
     }
 
-    // verus-boundary 4d9e202b2fb99d411edf6f08c58ab534147211eb7a5ab06860040f5912ee2ceb Invokes the injected gh reader with a fresh extraction directory bound to repository, run and artifact.
+    // verus-boundary c191bbae3bcc7652d7d24126802ca12e15c91e35d113a9d48fd3bd6de9653b86 Provides a fresh native directory and decimal run number to download_args and invokes the injected gh reader.
     fn download(
         read: &mut ReadGh<'_>,
         repo: &str,
@@ -138,21 +220,12 @@ mod native {
         name: &str,
     ) -> Result<tempfile::TempDir> {
         let temp = tempfile::tempdir().map_err(|e| ("transport", e.to_string()))?;
-        read(&[
-            "run".into(),
-            "download".into(),
-            run.to_string(),
-            "--repo".into(),
-            repo.into(),
-            "--name".into(),
-            name.into(),
-            "--dir".into(),
-            temp.path()
-                .to_str()
-                .ok_or_else(|| conflict("non-UTF8 temporary directory"))?
-                .into(),
-        ])
-        .map_err(|e| ("transport", e))?;
+        let dir = temp
+            .path()
+            .to_str()
+            .ok_or_else(|| conflict("non-UTF8 temporary directory"))?;
+        let args = super::download_args(repo, &run.to_string(), name, dir);
+        read(&args).map_err(|e| ("transport", e))?;
         Ok(temp)
     }
 
@@ -336,7 +409,7 @@ mod native {
         Ok(())
     }
 
-    // verus-boundary f32dec66c737d6dda36a365f3e71c53f8e9995af179c24fa158a0b3b1bc48a41 Reads gathered manifests and original archives, applying ordered, requested, bound_report and replace_status to retained observations.
+    // verus-boundary 2053a7914117d2ea96e9693c0b93240fac78c699f41ea98dee4bb3f40cec5f8e Projects the gathered JSON and archive observations through from_gather and observe_original, keeping the aggregate verdict separate.
     fn locate(
         request: &Request,
         read: &mut ReadGh<'_>,
@@ -368,22 +441,8 @@ mod native {
         }
         let source = artifact(&artifacts, &name, run)?;
         output["collection"] = json!({"artifact":name,"id":source["id"],"digest":source["digest"],"gather":"gather.json","check":"check.json"});
-        let temp = tempfile::tempdir().map_err(|e| ("transport", e.to_string()))?;
+        let temp = download(read, repo, run, &name)?;
         let root = temp.path();
-        read(&[
-            "run".into(),
-            "download".into(),
-            run.to_string(),
-            "--repo".into(),
-            repo.clone(),
-            "--name".into(),
-            name,
-            "--dir".into(),
-            root.to_str()
-                .ok_or_else(|| conflict("non-UTF8 temporary directory"))?
-                .into(),
-        ])
-        .map_err(|e| ("transport", e))?;
 
         let (gather, gather_sha) = document(root, "gather.json")?;
         let result = &gather["result"];
@@ -603,30 +662,29 @@ mod native {
                     admission = json!({"status":admitted["status"],"source":format!("check.json#/judges/{completion_index}/response/outputs/collected_completion/reports/{i}")});
                 }
             }
+            let observed =
+                super::observe_original(artifact, request.verify_originals, &hash, || {
+                    producer_digest(read, repo, run, &original)
+                });
             let mut item = identity.clone();
+            item.as_object_mut()
+                .ok_or_else(|| conflict("unit identity"))?
+                .retain(|key, _| super::from_gather(key));
             item["attempt"] = json!(producer);
             item["latest_job_attempt"] = json!(latest);
             item["artifact"] = json!(original);
-            if let Ok(artifact) = &artifact {
+            if let Some(artifact) = observed.archive {
                 item["artifact_id"] = artifact["id"].clone();
             }
-            let original_result = artifact.and_then(|_| {
-                if request.verify_originals {
-                    producer_digest(read, repo, run, &original).map(Some)
-                } else {
-                    Ok(None)
-                }
-            });
-            let issue = match original_result {
-                Ok(Some(actual)) => {
-                    item["original_report_sha256"] = json!(actual);
-                    item["report_bytes_equal"] = json!(actual == hash);
-                    (actual != hash).then(|| conflict("producer check.json digest"))
-                }
-                Ok(None) => None,
-                Err(reason) => Some(reason),
-            };
-            if let Some((status, detail)) = issue {
+            if let Some((actual, same)) = observed.comparison {
+                item["original_report_sha256"] = Value::String(actual);
+                item["report_bytes_equal"] = Value::Bool(same);
+            }
+            if let Some(gap) = observed.gap {
+                let (status, detail) = match gap {
+                    super::Gap::Unavailable(reason) => reason,
+                    super::Gap::Mismatch => conflict("producer check.json digest"),
+                };
                 let diagnostic =
                     json!({"kind":status,"detail":detail,"unit":unit,"artifact":original});
                 item["original_gap"] = diagnostic.clone();
