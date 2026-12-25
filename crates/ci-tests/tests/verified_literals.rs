@@ -559,6 +559,27 @@ fn skipped_selected_job_rejects_the_aggregate(rows: &[(Option<bool>, u8, bool)],
 {
     let ok = policy::selected_jobs::selected_jobs_pass(rows);
     assert(!ok);
+    let code = policy::selected_jobs::selected_jobs_exit(rows);
+    assert(code == 1);
+}
+
+#[cfg(verus_keep_ghost)]
+fn declared_output_requires_the_whole_string(actual:&str, expected:&str)
+    requires actual@ != expected@,
+{
+    use policy::selected_jobs::prerequisite_matches;
+    let rejected = prerequisite_matches(true, (), 1,
+        |_:()| -> (row:Option<((),Option<&str>,&str)>)
+            ensures row == Some(((),Some(actual),expected)),
+        { Some(((),Some(actual),expected)) });
+    assert(!rejected);
+}
+
+#[cfg(verus_keep_ghost)]
+fn empty_declaration_still_requires_a_job(present:bool) {
+    let ok = policy::selected_jobs::prerequisite_matches(present, (), 0,
+        |_:()| -> (row:Option<((),Option<&str>,&str)>) { None });
+    assert(ok == present);
 }
 
 #[cfg(verus_keep_ghost)]
@@ -2388,6 +2409,9 @@ fn selected_job_results_require_matching_outputs_and_exhaustive_selection() {
     check(&needs.to_string(), selected, 0);
     for (field, value) in [
         ("/build/outputs/task", json!("wrong")),
+        ("/build/outputs/task", json!("build-old")),
+        ("/prepare/outputs/ready", json!("yes-extra")),
+        ("/prepare/outputs/next", json!("true ")),
         ("/prepare/outputs/ready", json!(true)),
         ("/prepare/outputs/next", json!(false)),
         ("/build/result", json!("skipped")),
@@ -2397,6 +2421,9 @@ fn selected_job_results_require_matching_outputs_and_exhaustive_selection() {
         *wrong.pointer_mut(field).unwrap() = value;
         check(&wrong.to_string(), selected, 1);
     }
+    let mut extra = needs.clone();
+    extra["other"] = json!({"result":"success","outputs":{"task":"other"}});
+    check(&extra.to_string(), selected, 1);
     check(&needs.to_string(), r#"{"build":false}"#, 1);
     let mut missed = needs.clone();
     missed["build"] = json!({"result":"skipped"});
@@ -2412,6 +2439,76 @@ fn selected_job_results_require_matching_outputs_and_exhaustive_selection() {
     check(&red.to_string(), "invalid after failed detection", 1);
     red["build"]["result"] = json!("invalid");
     check(&red.to_string(), selected, 2);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn prerequisite_reader_stops_at_the_first_failed_field() {
+    use chrono_ci::selected_jobs::prerequisite_matches;
+    use std::cell::Cell;
+
+    let calls = Cell::new(0);
+    let read = |index| {
+        assert_eq!(calls.get(), index);
+        calls.set(index + 1);
+        match index {
+            0 => Some((1, Some("yes"), "yes")),
+            1 => Some((2, Some("true "), "true")),
+            _ => panic!("read past the first mismatch"),
+        }
+    };
+    assert!(!prerequisite_matches(false, 0, 3, read));
+    assert!(prerequisite_matches(true, 0, 0, read));
+    assert_eq!(calls.get(), 0);
+    assert!(!prerequisite_matches(true, 0, 3, read));
+    assert_eq!(calls.get(), 2);
+    assert!(!prerequisite_matches(true, (), 1, |()| None));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn prerequisite_rows_distinguish_empty_declarations_missing_values_and_absent_jobs() {
+    use serde_json::{Value, json};
+
+    let run = |declared: Value, prepare: Option<Value>, hit: bool| {
+        let policy = json!({"detector":"route","identity_output":"task",
+            "prerequisites":{"prepare":{"unit":"build","outputs":declared}}});
+        let mut needs = json!({"route":{"result":"success"},
+            "build":{"result":if hit { "success" } else { "skipped" },"outputs":{"task":"build"}}});
+        if let Some(job) = prepare {
+            needs["prepare"] = job;
+        }
+        chrono_ci::selected_jobs::evaluate(
+            &policy.to_string(),
+            &needs.to_string(),
+            Some(&json!({"build": hit}).to_string()),
+        )
+        .unwrap()
+    };
+    let success = json!({"result":"success"});
+    let (code, rows) = run(json!({}), Some(success.clone()), true);
+    assert_eq!(code, 0);
+    assert!(
+        rows.starts_with("CI_REQUIRED unit=prepare hit=true result=success outputs_match=true\n")
+    );
+    let (code, rows) = run(json!({}), None, true);
+    assert_eq!(code, 1);
+    assert!(
+        rows.starts_with(
+            "CI_REQUIRED_RED unit=prepare hit=true result=missing outputs_match=false\n"
+        )
+    );
+    let (code, rows) = run(json!({"ready":""}), Some(success), true);
+    assert_eq!(code, 1);
+    assert!(rows.ends_with("CI_REQUIRED unit=build hit=true result=success outputs_match=true\n"));
+    let empty = json!({"result":"success","outputs":{"ready":"","extra":"ok"}});
+    assert_eq!(run(json!({"ready":""}), Some(empty), true).0, 0);
+    let skipped = json!({"result":"skipped"});
+    let (code, rows) = run(json!({"ready":"yes"}), Some(skipped), false);
+    assert_eq!(code, 0);
+    assert!(
+        rows.starts_with("CI_REQUIRED unit=prepare hit=false result=skipped outputs_match=false\n")
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
