@@ -80,12 +80,20 @@ pub open spec fn unique<P: ArtifactPage>(pages: Seq<P>, name: Seq<char>, p: int,
     present(pages,name,p,r) && forall|a:int,b:int| #[trigger] present(pages,name,a,b) ==> a == p && b == r
 }
 
-/// Search in provider order without copying a row or allocating one entry per artifact.
-pub fn unique_artifact<P: ArtifactPage>(pages: &[P], name: &str) -> (selected: Option<(usize,usize)>)
+mod selection {
+    pub enum ArtifactMatch { Absent, One { page:usize, row:usize }, Ambiguous }
+}
+pub(crate) use selection::ArtifactMatch;
+
+/// A trace can try a standalone upload only when there is no matching collection.
+pub(crate) fn artifact_match<P: ArtifactPage>(pages: &[P], name: &str) -> (selected: ArtifactMatch)
     ensures
         match selected {
-            Some((p,r)) => unique(pages@,name@,p as int,r as int),
-            None => forall|p:int,r:int| !(#[trigger] unique(pages@,name@,p,r)),
+            ArtifactMatch::One { page, row } => unique(pages@,name@,page as int,row as int),
+            ArtifactMatch::Absent => forall|p:int,r:int| !(#[trigger] present(pages@,name@,p,r)),
+            ArtifactMatch::Ambiguous =>
+                (exists|p:int,r:int| #[trigger] present(pages@,name@,p,r)) &&
+                (forall|p:int,r:int| !(#[trigger] unique(pages@,name@,p,r))),
         },
 {
     let mut found: Option<(usize,usize)> = None;
@@ -125,7 +133,7 @@ pub fn unique_artifact<P: ArtifactPage>(pages: &[P], name: &str) -> (selected: O
                                 }
                             }
                         }
-                        return None;
+                        return ArtifactMatch::Ambiguous;
                     }
                     found = Some((p,r));
                 }
@@ -141,12 +149,67 @@ pub fn unique_artifact<P: ArtifactPage>(pages: &[P], name: &str) -> (selected: O
                     implies a == page && b == row by { }
                 assert(unique(pages@,name@,page as int,row as int));
             }
-            None => { assert forall|a:int,b:int| !(#[trigger] unique(pages@,name@,a,b)) by {
-                if unique(pages@,name@,a,b) { assert(present(pages@,name@,a,b)); }
-            } }
+            None => {}
         }
     }
-    found
+    match found {
+        Some((page,row)) => ArtifactMatch::One { page, row },
+        None => ArtifactMatch::Absent,
+    }
+}
+
+/// Gather admits only a unique match and rejects both other outcomes.
+pub fn unique_artifact<P: ArtifactPage>(pages: &[P], name: &str) -> (selected: Option<(usize,usize)>)
+    ensures
+        match selected {
+            Some((p,r)) => unique(pages@,name@,p as int,r as int),
+            None => forall|p:int,r:int| !(#[trigger] unique(pages@,name@,p,r)),
+        },
+{
+    match artifact_match(pages,name) {
+        ArtifactMatch::One { page, row } => Some((page,row)),
+        ArtifactMatch::Absent => {
+            assert forall|p:int,r:int| !(#[trigger] unique(pages@,name@,p,r)) by {
+                if unique(pages@,name@,p,r) { assert(present(pages@,name@,p,r)); }
+            }
+            None
+        },
+        ArtifactMatch::Ambiguous => None,
+    }
+}
+
+/// Trace distinguishes an absent name (standalone discovery is allowed) from
+/// an expired or ambiguous archive (the requested archive cannot be used).
+pub(crate) fn trace_artifact<T,F:FnOnce(usize,usize)->(T,bool,Option<u64>,bool)>(
+    hit:ArtifactMatch, inspect:F,
+) -> (out:Result<Option<T>,&'static str>)
+    requires match hit {
+        ArtifactMatch::One { page, row } => inspect.requires((page,row)),
+        _ => true,
+    },
+    ensures match hit {
+        ArtifactMatch::Absent => out == Ok::<Option<T>,&str>(None),
+        ArtifactMatch::Ambiguous => out is Err && (out->Err_0)@ == "conflict"@,
+        ArtifactMatch::One { page, row } => exists|v:T,run:bool,id:Option<u64>,current:bool|
+            #[trigger] inspect.ensures((page,row),(v,run,id,current)) &&
+            if !run || id is None || id == Some(0u64) { out is Err && (out->Err_0)@ == "conflict"@ }
+            else if !current { out is Err && (out->Err_0)@ == "missing"@ }
+            else { out == Ok::<Option<T>,&str>(Some(v)) },
+    },
+{
+    match hit {
+        ArtifactMatch::Absent => Ok(None),
+        ArtifactMatch::Ambiguous => Err("conflict"),
+        ArtifactMatch::One { page, row } => {
+            let (v,run,id,current) = inspect(page,row);
+            assert(inspect.ensures((page,row),(v,run,id,current)));
+            match run_trace::archive(false,run,id,current) {
+                Ok(()) => Ok(Some(v)),
+                Err(true) => Err("conflict"),
+                Err(false) => Err("missing"),
+            }
+        },
+    }
 }
 
 #[derive(PartialEq, Eq, Debug)]

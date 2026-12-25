@@ -30,6 +30,142 @@ pub fn replace_status(resolved:bool, conflict:bool) -> (replace:bool)
     ensures replace == (resolved || conflict),
 { resolved || conflict }
 
+#[verifier::prophetic]
+pub(crate) open spec fn page_prefix<P,F:Fn(usize)->Option<P>>(get:F,rows:Seq<P>) -> bool {
+    forall|j:int| 0 <= j < rows.len() ==> get.ensures((j as usize,),Some(#[trigger] rows[j]))
+}
+
+/// A missing list on any page invalidates the search, even after an earlier hit.
+pub(crate) fn required_pages<P,F:Fn(usize)->Option<P>>(count:usize, get:F)
+    -> (out:Result<Vec<P>,usize>)
+    requires forall|i:usize| i < count ==> #[trigger] get.requires((i,)),
+    ensures match out {
+        Ok(rows) => rows@.len() == count && page_prefix(get,rows@),
+        Err(i) => i < count && get.ensures((i,),None) &&
+            exists|rows:Seq<P>| rows.len()==i && #[trigger] page_prefix(get,rows),
+    },
+{
+    let mut rows = Vec::with_capacity(count);
+    let mut i = 0;
+    while i < count
+        invariant i <= count, rows@.len() == i,
+            forall|j:usize| j < count ==> #[trigger] get.requires((j,)),
+            page_prefix(get,rows@),
+        decreases count-i,
+    {
+        let next = get(i);
+        assert(get.ensures((i,),next));
+        let page = match next {
+            Some(p) => p,
+            None => {
+                assert(page_prefix(get,rows@));
+                return Err(i);
+            },
+        };
+        rows.push(page);
+        i += 1;
+    }
+    Ok(rows)
+}
+
+pub(crate) fn api_args(repo:&str,path:&str,paginate:bool) -> (args:Vec<String>)
+    ensures args@.len() == if paginate { 4int } else { 2int },
+        args@[0]@ == "api"@,
+        args@[1]@ == "repos/"@ + repo@ + "/actions/"@ + path@,
+        paginate ==> args@[2]@ == "--paginate"@ && args@[3]@ == "--slurp"@,
+{
+    let mut url = "repos/".to_string();
+    url.push_str(repo);
+    url.push_str("/actions/");
+    url.push_str(path);
+    let mut args = Vec::new();
+    args.push("api".to_string());
+    args.push(url);
+    if paginate {
+        args.push("--paginate".to_string());
+        args.push("--slurp".to_string());
+    }
+    args
+}
+
+/// Parse only the bytes actually returned. Preserve their identity for file digests.
+pub(crate) fn decoded<B,V,F:FnOnce(&B)->Result<V,String>>(
+    bytes:Result<B,String>, parse:F,
+) -> (out:Result<(V,B),(&'static str,String)>)
+    requires bytes is Ok ==> parse.requires((&(bytes->Ok_0),)),
+    ensures match bytes {
+        Err(e) => out is Err && (out->Err_0).0@ == "transport"@ && (out->Err_0).1 == e,
+        Ok(raw) => match out {
+            Err((kind,e)) => kind@ == "conflict"@ && parse.ensures((&raw,),Err(e)),
+            Ok((value,original)) => original == raw && parse.ensures((&raw,),Ok(value)),
+        }
+    },
+{
+    let raw = match bytes { Err(e) => return Err(("transport",e)), Ok(v) => v };
+    let reply = parse(&raw);
+    assert(parse.ensures((&raw,),reply));
+    match reply {
+        Err(e) => Err(("conflict",e)),
+        Ok(v) => Ok((v,raw)),
+    }
+}
+
+/// Read once. Only a valid document gets a digest, computed over the exact parser input.
+pub(crate) fn retained_json<B,V,R,P,H>(file:bool, name:&str, read:R, parse:P, digest:H)
+    -> (out:Result<(V,String),(&'static str,String)>)
+    where R:FnOnce()->Result<B,String>, P:FnOnce(&B)->Result<V,String>, H:FnOnce(&B)->String,
+    requires file ==> read.requires(()),
+        forall|raw:B| parse.requires((&raw,)) && digest.requires((&raw,)),
+    ensures if !file {
+        out is Err && (out->Err_0).0@ == "missing"@ && (out->Err_0).1@ == name@
+    } else {
+        match out {
+            Ok((value,sha)) => exists|raw:B| #[trigger] read.ensures((),Ok(raw)) &&
+                parse.ensures((&raw,),Ok(value)) && digest.ensures((&raw,),sha),
+            Err((kind,e)) => (kind@ == "transport"@ && read.ensures((),Err(e))) ||
+                (kind@ == "conflict"@ && exists|raw:B| #[trigger] read.ensures((),Ok(raw)) &&
+                    parse.ensures((&raw,),Err(e))),
+        }
+    },
+{
+    if !file { return Err(("missing",name.to_string())); }
+    let bytes = read();
+    assert(read.ensures((),bytes));
+    match decoded(bytes,parse) {
+        Err(reason) => Err(reason),
+        Ok((value,raw)) => {
+            let sha = digest(&raw);
+            assert(digest.ensures((&raw,),sha));
+            Ok((value,sha))
+        }
+    }
+}
+
+/// The segment character set is checked by units::valid_id.
+pub(crate) fn segment(text:&str, valid:bool) -> (ok:bool)
+    ensures ok == (valid && text@ != "."@ && text@ != ".."@),
+{ valid && text != "." && text != ".." }
+
+/// Reject malformed identifiers before starting a lookup, including optional filters.
+pub(crate) fn lookup<T,F:FnOnce()->T>(repository:bool,run:u64,attempt:u64,job:Option<u64>,
+    unit:bool,failure:Option<&str>,read:F) -> (out:Result<T,&'static str>)
+    requires repository && run > 0 && attempt > 0 && job != Some(0u64) && unit &&
+        (failure is None || failure.unwrap()@.len() > 0) ==> read.requires(()),
+    ensures
+        out.is_ok() == (repository && run > 0 && attempt > 0 && job != Some(0u64) && unit &&
+            (failure is None || failure.unwrap()@.len() > 0)),
+        out is Ok ==> read.ensures((),out->Ok_0),
+        out is Err ==> (out->Err_0)@ == "invalid run identity"@,
+{
+    if !repository || run == 0 || attempt == 0 || job == Some(0) || !unit ||
+        matches!(failure,Some(id) if id.is_empty()) {
+        return Err("invalid run identity");
+    }
+    let value = read();
+    assert(read.ensures((),value));
+    Ok(value)
+}
+
 /// Only the current artifact listing and independent read can supply these fields.
 pub(crate) fn from_gather(key:&str) -> (keep:bool)
     ensures keep == (key@ != "artifact_id"@ && key@ != "original_report_sha256"@ &&
@@ -132,6 +268,8 @@ pub use native::query;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::ordered;
+    use crate::gather::ArtifactPage;
+    use crate::verified_download::{artifact_match, trace_artifact};
     use crate::{files, observed, units};
     use serde::Deserialize;
     use serde_json::{Value, json};
@@ -162,45 +300,38 @@ mod native {
         ("conflict", what.into())
     }
 
-    // verus-boundary 7292366f9731bf98f880517a80febd1db3ae7050965c132f159090cbec191a0b Loads a retained JSON file and computes its raw digest, preserving missing, transport and decoding faults.
+    // verus-boundary 3f70947b1e469450e34de12d15f94e3062af7a8869561dfa84eb6a2b1027ed53 Projects safe file type, read, JSON parsing and raw digest operations into retained_json.
     fn document(root: &Path, name: &str) -> Result<(Value, String)> {
         let path = files::no_symlink_parents(root, name).map_err(|e| conflict(&e))?;
-        if !path.is_file() {
-            return Err(missing(name));
-        }
-        let bytes = fs::read(path).map_err(|e| ("transport", format!("{name}: {e}")))?;
-        let value = crate::codec::json(&bytes).map_err(|e| conflict(&format!("{name}: {e}")))?;
-        Ok((value, files::sha256(&bytes)))
-    }
-
-    // verus-boundary c6abbbd95f9c7f8ba9f541149435d1577cdc9854e7e43eaf8165a4639fbe41b5 Selects the matching JSON row and converts archive conflicts and expiry into trace diagnostics.
-    fn artifact<'a>(artifacts: &[&'a Value], name: &str, run: u64) -> Result<&'a Value> {
-        let mut matching = artifacts.iter().copied().filter(|r| r["name"] == name);
-        let row = matching.next().ok_or_else(|| missing(name))?;
-        super::archive(
-            matching.next().is_some(),
-            row["workflow_run"]["id"] == run,
-            row["id"].as_u64(),
-            row["expired"] == false,
+        super::retained_json(
+            path.is_file(),
+            name,
+            || fs::read(path).map_err(|e| format!("{name}: {e}")),
+            |raw| crate::codec::json(raw).map_err(|e| format!("{name}: {e}")),
+            |raw| files::sha256(raw),
         )
-        .map_err(|collision| {
-            if collision {
-                conflict(name)
-            } else {
-                missing(name)
-            }
-        })?;
-        Ok(row)
     }
 
-    // verus-boundary e46c21a5d43bc42d3e14c52e7e58599234b250cb667ea7e0ba86749729b4206b Formats optional pagination arguments and separates transport failures from malformed JSON.
+    // verus-boundary 8dcc48a0a4702f662f6597ba668fbf7687d36fc42988b74bd6bab933a74adc53 Supplies JSON identity fields at the coordinates chosen by artifact_match to trace_artifact.
+    fn artifact<'a>(pages: &[ArtifactPage<'a>], name: &str, run: u64) -> Result<Option<&'a Value>> {
+        trace_artifact(artifact_match(pages, name), |page, row| {
+            let entry = &pages[page].0[row];
+            (
+                entry,
+                entry["workflow_run"]["id"] == run,
+                entry["id"].as_u64(),
+                entry["expired"] == false,
+            )
+        })
+        .map_err(|kind| (kind, name.to_owned()))
+    }
+
+    // verus-boundary 75c9195852b098dbb43ce2bbf5d7223fdf7cd78353e158979572cd8a8d8c3631 Invokes the injected reader with api_args and maps decoded errors to endpoint diagnostics.
     fn api(read: &mut ReadGh<'_>, repo: &str, path: &str, paginate: bool) -> Result<Value> {
-        let mut args = vec!["api".into(), format!("repos/{repo}/actions/{path}")];
-        if paginate {
-            args.extend(["--paginate".into(), "--slurp".into()]);
-        }
-        let bytes = read(&args).map_err(|e| ("transport", format!("{path}: {e}")))?;
-        crate::codec::json(&bytes).map_err(|e| conflict(&format!("{path}: {e}")))
+        let args = super::api_args(repo, path, paginate);
+        super::decoded(read(&args), |raw| crate::codec::json(raw))
+            .map(|(value, _)| value)
+            .map_err(|(kind, e)| (kind, format!("{path}: {e}")))
     }
 
     type Process<'a> = dyn FnMut(&Value) -> std::result::Result<Value, String> + 'a;
@@ -229,12 +360,12 @@ mod native {
         Ok(temp)
     }
 
-    // verus-boundary bc06df0a7dab04a7928c65797eef620ca7578853c8b67e61980c63106c602c75 Reads workflow YAML, job timings and standalone report originals for bound_report and operation trace projection.
+    // verus-boundary 1314be0cff21671cd144dc285a34df15cbf836522c516773c1130e4670317d4c Projects workflow YAML and job times after required_pages validates every job list.
     fn single(
         request: &Request,
         read: &mut ReadGh<'_>,
         project: &mut Process<'_>,
-        artifacts: &[&Value],
+        artifacts: &[ArtifactPage<'_>],
         out: &mut Value,
     ) -> Result<()> {
         let (repo, run, attempt) = (&request.repository, request.run_id, request.attempt);
@@ -309,7 +440,7 @@ mod native {
         }
         let (name, job_name, step) =
             declared.ok_or_else(|| missing("registered standalone report"))?;
-        let source = artifact(artifacts, &name, run)?;
+        let source = artifact(artifacts, &name, run)?.ok_or_else(|| missing(&name))?;
         let created = source["created_at"]
             .as_str()
             .ok_or_else(|| missing("archive creation time"))?;
@@ -317,23 +448,21 @@ mod native {
             return Err(conflict("archive revision"));
         }
         let jobs = api(read, repo, &format!("{endpoint}/jobs?per_page=100"), true)?;
-        let mut found = jobs
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|p| p["jobs"].as_array().into_iter().flatten())
-            .filter(|j| {
-                j["name"] == job_name
-                    && j["run_id"] == run
-                    && j["run_attempt"] == attempt
-                    && j["head_sha"] == head
-                    && j["steps"].as_array().into_iter().flatten().any(|s| {
-                        s["name"] == step
-                            && s["conclusion"] == "success"
-                            && s["started_at"].as_str().is_some_and(|t| t <= created)
-                            && j["completed_at"].as_str().is_some_and(|t| created <= t)
-                    })
-            });
+        let pages = jobs.as_array().ok_or_else(|| conflict("job pages"))?;
+        let rows = super::required_pages(pages.len(), |i| pages[i]["jobs"].as_array())
+            .map_err(|_| conflict("job list"))?;
+        let mut found = rows.into_iter().flatten().filter(|j| {
+            j["name"] == job_name
+                && j["run_id"] == run
+                && j["run_attempt"] == attempt
+                && j["head_sha"] == head
+                && j["steps"].as_array().into_iter().flatten().any(|s| {
+                    s["name"] == step
+                        && s["conclusion"] == "success"
+                        && s["started_at"].as_str().is_some_and(|t| t <= created)
+                        && j["completed_at"].as_str().is_some_and(|t| created <= t)
+                })
+        });
         let job = found
             .next()
             .ok_or_else(|| missing("matching upload job for this attempt"))?;
@@ -409,7 +538,7 @@ mod native {
         Ok(())
     }
 
-    // verus-boundary 2053a7914117d2ea96e9693c0b93240fac78c699f41ea98dee4bb3f40cec5f8e Projects the gathered JSON and archive observations through from_gather and observe_original, keeping the aggregate verdict separate.
+    // verus-boundary 25f1bdaa57bd69b5f572bf548449155e98ee1ac487b8cec4cf81e32c37dda3ee Projects gathered JSON into required_pages, artifact_match, from_gather and observe_original, keeping the verdict separate.
     fn locate(
         request: &Request,
         read: &mut ReadGh<'_>,
@@ -424,22 +553,16 @@ mod native {
             &format!("runs/{run}/artifacts?per_page=100"),
             true,
         )?;
-        let mut artifacts = vec![];
-        for page in listing
+        let pages = listing
             .as_array()
-            .ok_or_else(|| conflict("artifact pages"))?
-        {
-            artifacts.extend(
-                page["artifacts"]
-                    .as_array()
-                    .ok_or_else(|| conflict("artifact list"))?
-                    .iter(),
-            );
-        }
-        if !artifacts.iter().any(|a| a["name"] == name) {
+            .ok_or_else(|| conflict("artifact pages"))?;
+        let artifacts = super::required_pages(pages.len(), |i| {
+            pages[i]["artifacts"].as_array().map(|a| ArtifactPage(a))
+        })
+        .map_err(|_| conflict("artifact list"))?;
+        let Some(source) = artifact(&artifacts, &name, run)? else {
             return single(request, read, project, &artifacts, output);
-        }
-        let source = artifact(&artifacts, &name, run)?;
+        };
         output["collection"] = json!({"artifact":name,"id":source["id"],"digest":source["digest"],"gather":"gather.json","check":"check.json"});
         let temp = download(read, repo, run, &name)?;
         let root = temp.path();
@@ -464,7 +587,7 @@ mod native {
                 .filter(|u| units::valid_id(u) && request.unit.as_ref().is_none_or(|v| v == u))
             {
                 let name = format!("chrono-unit-{unit}-{run}-{attempt}");
-                let original = artifact(&artifacts, &name, run)?;
+                let original = artifact(&artifacts, &name, run)?.ok_or_else(|| missing(&name))?;
                 let dir = download(read, repo, run, &name)?;
                 let mut ops = vec![];
                 let prep = files::no_symlink_parents(dir.path(), "preparation")
@@ -600,7 +723,8 @@ mod native {
             if identity.get("artifact").is_some_and(|s| *s != original) {
                 return Err(conflict("unit artifact"));
             }
-            let artifact = artifact(&artifacts, &original, run);
+            let artifact = artifact(&artifacts, &original, run)
+                .and_then(|row| row.ok_or_else(|| missing(&original)));
             let mut rows = reports
                 .iter()
                 .enumerate()
@@ -717,35 +841,45 @@ mod native {
         Ok(())
     }
 
-    // verus-boundary 59f012bd189142c5c3f8279d54a95c471bd93a5436d928d3db58f0ef0243469c Decodes trace request identifiers and serializes evidence and diagnostics from locate.
+    // verus-boundary 5f23132e99c0a0ddb0758f58621059d2eac454476cdb6935d63affb2307110bf Deserializes JSON, checks identifiers through valid_id and lookup, and serializes locate diagnostics.
     pub fn query(
         input: &str,
         mut read: impl FnMut(&[String]) -> std::result::Result<Vec<u8>, String>,
         mut project: impl FnMut(&Value) -> std::result::Result<Value, String>,
     ) -> std::result::Result<Value, String> {
         let req: Request = serde_json::from_str(input).map_err(|e| e.to_string())?;
-        let segment = |s: &str| units::valid_id(s) && !matches!(s, "." | "..");
-        if !req
+        let segment = |s: &str| super::segment(s, units::valid_id(s));
+        let repository = req
             .repository
             .split_once('/')
-            .is_some_and(|(a, b)| segment(a) && segment(b))
-            || req.run_id == 0
-            || req.attempt == 0
-            || req.job_id == Some(0)
-            || req.unit.as_deref().is_some_and(|u| !segment(u))
-            || req.failure_id.as_deref() == Some("")
-        {
-            return Err("invalid run identity".into());
-        }
-        let mut out = json!({"schema":"chrono-ci-trace/v1","repository":req.repository,"run_id":req.run_id,"attempt":req.attempt,"status":"resolved","collection":null,"manifest":null,"units":[],"judgment":null,"diagnostics":[]});
-        if let Err((status, detail)) = locate(&req, &mut read, &mut project, &mut out) {
-            out["status"] = json!(status);
-            out["diagnostics"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"kind":status,"detail":detail}));
-        }
-        Ok(out)
+            .is_some_and(|(a, b)| segment(a) && segment(b));
+        super::lookup(
+            repository,
+            req.run_id,
+            req.attempt,
+            req.job_id,
+            req.unit.as_deref().is_none_or(segment),
+            req.failure_id.as_deref(),
+            || {
+                let mut out = json!({
+                    "schema":"chrono-ci-trace/v1",
+                    "repository":req.repository,
+                    "run_id":req.run_id,
+                    "attempt":req.attempt,
+                    "status":"resolved",
+                    "collection":null,"manifest":null,"units":[],"judgment":null,"diagnostics":[]
+                });
+                if let Err((status, detail)) = locate(&req, &mut read, &mut project, &mut out) {
+                    out["status"] = json!(status);
+                    out["diagnostics"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"kind":status,"detail":detail}));
+                }
+                out
+            },
+        )
+        .map_err(str::to_owned)
     }
 
     // verus-boundary facc9cc7d5b055be7c7f46051946b735e3c4857aeb1ca443255913c04a35d53a Requests process evidence from the installed runner and propagates capture or exit failures.
