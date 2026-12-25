@@ -917,25 +917,28 @@ fn every_missing_retry_obligation_stops_another_download() {
 
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[test]
-fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
-    use serde_json::{Value, json};
+#[cfg(all(test, not(verus_keep_ghost)))]
+fn archive_digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    use std::{
-        fs,
-        os::unix::fs::symlink,
-        process::{Command, Stdio},
-    };
+    let hex: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("sha256:{hex}")
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+fn protected_fixture() -> (tempfile::TempDir, serde_json::Value, serde_json::Value) {
+    use serde_json::json;
+    use std::{fs, os::unix::fs::symlink};
     let tmp = tempfile::tempdir().unwrap();
     let root = &tmp.path().canonicalize().unwrap();
-    let program = std::env::var_os("CHRONO_TEST_CI").unwrap();
     let data = b"published archive";
     let sha = "a".repeat(40);
     let source =
         json!({"id":7,"repository_id":4,"head_repository_id":4,"head_branch":"dev","head_sha":sha});
     let artifact = json!({"id":12,"name":"results","expired":false,"workflow_run":source,
-        "digest":format!("sha256:{}", Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect::<String>()), "size_in_bytes":data.len()});
+        "digest":archive_digest(data), "size_in_bytes":data.len()});
     let run = json!({"id":7,"repository":{"id":4},"head_repository":{"id":4},"head_branch":"dev",
         "head_sha":sha,"event":"push","path":".github/workflows/build.yml","status":"completed",
         "conclusion":"success","run_attempt":2});
@@ -963,37 +966,65 @@ fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
     fs::write(root.join("archive"), data).unwrap();
     let out = root.join("stage");
     fs::create_dir(&out).unwrap();
+    (tmp, valid, req)
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+fn protected_download(
+    root: &std::path::Path,
+    rows: &serde_json::Value,
+    request: &serde_json::Value,
+) -> (serde_json::Value, String, String) {
+    use serde_json::json;
+    use std::{
+        fs,
+        process::{Command, Stdio},
+    };
+    let root = root.canonicalize().unwrap();
+    fs::write(
+        root.join("list"),
+        json!({"artifacts":rows["artifacts"]}).to_string(),
+    )
+    .unwrap();
+    for name in ["branch", "history", "run"] {
+        fs::write(root.join(name), rows[name].to_string()).unwrap();
+    }
+    fs::write(root.join("jobs"), json!({"jobs":[rows["job"]]}).to_string()).unwrap();
+    fs::write(root.join("calls"), "").unwrap();
+    let mut child = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", &root)
+        .arg("protected-artifacts")
+        .arg("--stage-parent")
+        .arg(root.join("stage"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), request).unwrap();
+    let result = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(result.status.success(), "{stderr}");
+    let receipt = serde_json::from_slice(&result.stdout).unwrap();
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    (receipt, calls, stderr)
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
+    use serde_json::{Value, json};
+    use std::fs;
+    let (tmp, valid, req) = protected_fixture();
+    let data = b"published archive";
+    let sha = "a".repeat(40);
+    let artifact = &valid["artifacts"][0];
     let check_rows =
         |rows: &Value, request: &Value, single_expectation: Option<(&str, &str, &str)>| {
             let items = rows["artifacts"].as_array().unwrap();
-            fs::write(root.join("list"), json!({"artifacts":items}).to_string()).unwrap();
-            for name in ["branch", "history", "run"] {
-                fs::write(root.join(name), rows[name].to_string()).unwrap();
-            }
-            fs::write(root.join("jobs"), json!({"jobs":[rows["job"]]}).to_string()).unwrap();
-            fs::write(root.join("calls"), "").unwrap();
-            let mut child = Command::new(&program)
-                .current_dir(root)
-                .env_clear()
-                .env("PATH", root)
-                .arg("protected-artifacts")
-                .arg("--stage-parent")
-                .arg(&out)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            serde_json::to_writer(child.stdin.take().unwrap(), request).unwrap();
-            let result = child.wait_with_output().unwrap();
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
-            let calls = fs::read_to_string(root.join("calls")).unwrap();
-            let stderr = String::from_utf8(result.stderr).unwrap();
+            let (receipt, calls, stderr) = protected_download(tmp.path(), rows, request);
             if let Some((case, expected, diagnostic)) = single_expectation {
                 assert_eq!(
                     calls.lines().collect::<Vec<_>>(),
@@ -1148,6 +1179,177 @@ fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
         ),
         (vec![], data.len() as u64)
     );
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+fn historical_artifacts(
+    branch: &str,
+    bytes: &[u8; 17],
+) -> (tempfile::TempDir, serde_json::Value, serde_json::Value) {
+    use serde_json::json;
+    use std::fs;
+    let (tmp, mut rows, mut request) = protected_fixture();
+    let root = tmp.path();
+    let sha = "c".repeat(40);
+    let mut run = rows["run"].clone();
+    run["id"] = json!(9);
+    run["head_branch"] = json!(branch);
+    run["head_sha"] = json!(sha);
+    run["run_attempt"] = json!(3);
+    let mut job = rows["job"].clone();
+    job["run_id"] = json!(9);
+    job["run_attempt"] = json!(3);
+    job["head_sha"] = json!(sha);
+    fs::write(root.join("run9"), run.to_string()).unwrap();
+    fs::write(root.join("jobs9"), json!({"jobs":[job]}).to_string()).unwrap();
+    fs::write(root.join("archive14"), bytes).unwrap();
+    for name in ["dev-history", "integration-history"] {
+        fs::write(root.join(name), rows["history"].to_string()).unwrap();
+    }
+    let tip = json!({"name":"integration-one","protected":true,"commit":{"sha":"d".repeat(40)}});
+    fs::write(root.join("integration"), tip.to_string()).unwrap();
+    let mut newer = rows["artifacts"][0].clone();
+    newer["id"] = json!(14);
+    newer["workflow_run"]["id"] = json!(9);
+    newer["workflow_run"]["head_branch"] = json!(branch);
+    newer["workflow_run"]["head_sha"] = json!(sha);
+    newer["digest"] = json!(archive_digest(bytes));
+    rows["artifacts"].as_array_mut().unwrap().push(newer);
+    request["total_bytes"] = json!(34);
+    request["provenance_workers"] = json!(4);
+    (tmp, rows, request)
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+fn check_history_calls(calls: &str, branch: &str) {
+    let (prefix, history) = match branch {
+        "dev" => ("list\nbranch\n", "dev-history"),
+        "integration-one" => ("list\nintegration\nbranch\n", "integration-history"),
+        _ => panic!("unexpected branch {branch}"),
+    };
+    // Per-run checks may interleave, but both must finish before ZIPs arrive in ID order.
+    let checks = calls
+        .strip_prefix(prefix)
+        .and_then(|s| s.strip_suffix("14\n12\n"))
+        .unwrap_or_else(|| panic!("unexpected calls: {calls}"));
+    let (newer, older): (Vec<_>, Vec<_>) = checks
+        .lines()
+        .partition(|&name| name == "run9" || name == history || name == "jobs9");
+    assert_eq!(newer, ["run9", history, "jobs9"]);
+    assert_eq!(older, ["run", "history", "jobs"]);
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+fn check_staged_archives(receipt: &serde_json::Value, branch: &str, expected: &[(u64, &[u8])]) {
+    use serde_json::json;
+    use std::{fs, path::Path};
+    let staged = Path::new(receipt["path"].as_str().unwrap());
+    let archives = receipt["archives"].as_array().unwrap();
+    assert_eq!(archives.len(), expected.len());
+    assert_eq!(fs::read_dir(staged).unwrap().count(), expected.len());
+    for (entry, &(id, bytes)) in archives.iter().zip(expected) {
+        let producer = match id {
+            12 => {
+                json!({"repository_id":4,"run_id":7,"attempt":2,"sha":"a".repeat(40),"branch":"dev"})
+            }
+            14 => {
+                json!({"repository_id":4,"run_id":9,"attempt":3,"sha":"c".repeat(40),"branch":branch})
+            }
+            _ => panic!("unexpected artifact {id}"),
+        };
+        assert_eq!(entry["id"], id);
+        assert_eq!(entry["producer"], producer);
+        let path = staged.join(entry["name"].as_str().unwrap());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn protected_artifacts_keep_independent_runs_from_one_listing() {
+    use serde_json::json;
+    let dev = b"published archive";
+    let integration = b"another publisher";
+    for (branch, bytes, allowed, both) in [
+        (
+            "integration-one",
+            integration,
+            json!(["dev", "integration-one"]),
+            true,
+        ),
+        ("integration-one", integration, json!(["dev"]), false),
+        // Equal payloads from separate dev runs still have distinct provenance.
+        ("dev", dev, json!(["dev"]), true),
+    ] {
+        let (tmp, mut rows, mut request) = historical_artifacts(branch, bytes);
+        request["branches"] = allowed;
+        let mut unrelated = rows["artifacts"][1].clone();
+        unrelated["id"] = json!(15);
+        unrelated["workflow_run"]["id"] = json!(10);
+        unrelated["workflow_run"]["head_branch"] = json!("integration-other");
+        rows["artifacts"].as_array_mut().unwrap().push(unrelated);
+        let (receipt, calls, stderr) = protected_download(tmp.path(), &rows, &request);
+        assert_eq!(stderr, "");
+        if both {
+            check_history_calls(&calls, branch);
+            assert_eq!(receipt["transferred"], 34);
+            check_staged_archives(&receipt, branch, &[(14, bytes), (12, dev)]);
+        } else {
+            assert_eq!(calls, "list\nbranch\nrun\nhistory\njobs\n12\n");
+            assert_eq!(receipt["transferred"], 17);
+            check_staged_archives(&receipt, branch, &[(12, dev)]);
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn protected_artifacts_charge_failed_transfers_and_keep_the_good_archive_in_either_order() {
+    use serde_json::json;
+    use std::fs;
+    let mismatch = "GitHub artifact archive size or digest differs";
+    for (bad, good, bytes) in [
+        (14, 12, b"published archive"),
+        (12, 14, b"another publisher"),
+    ] {
+        for (case, reason) in [
+            ("short", mismatch),
+            ("exit", "GitHub artifact read exited 1"),
+            ("digest", mismatch),
+        ] {
+            let (tmp, mut rows, mut request) = historical_artifacts("dev", b"another publisher");
+            let root = tmp.path();
+            let item = &mut rows["artifacts"][usize::from(bad == 14)];
+            match case {
+                "short" => {
+                    // The digest matches the short response. Only the length is wrong.
+                    let short = b"short";
+                    fs::write(
+                        root.join(if bad == 14 { "archive14" } else { "archive" }),
+                        short,
+                    )
+                    .unwrap();
+                    item["digest"] = json!(archive_digest(short));
+                }
+                "exit" => fs::write(root.join("failed-zip"), bad.to_string()).unwrap(),
+                _ => item["digest"] = json!(format!("sha256:{}", "0".repeat(64))),
+            }
+            // There is a third candidate, but the two attempted transfers spend the budget.
+            request["max_candidates"] = json!(3);
+            let mut older = rows["artifacts"][0].clone();
+            older["id"] = json!(11);
+            rows["artifacts"].as_array_mut().unwrap().push(older);
+            let (receipt, calls, stderr) = protected_download(root, &rows, &request);
+            assert_eq!(
+                stderr,
+                format!("Skipped GitHub artifact {bad}: {reason}\n"),
+                "{case}"
+            );
+            check_history_calls(&calls, "dev");
+            assert_eq!(receipt["transferred"], 34, "{case} {bad}");
+            check_staged_archives(&receipt, "dev", &[(good, bytes)]);
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]

@@ -92,34 +92,43 @@ fn observed(args: &[String]) {
     let request: Value = serde_json::from_str(line).unwrap();
     let command = &request["command"];
     let endpoint = command["args"][1].as_str().unwrap();
-    let history = format!(
-        "compare/{}...{}?per_page=1&page=2",
-        "a".repeat(40),
-        "b".repeat(40)
-    );
+    let history = |head: &str, tip: &str| {
+        format!(
+            "compare/{}...{}?per_page=1&page=2",
+            head.repeat(40),
+            tip.repeat(40)
+        )
+    };
     let (name, exit) = match endpoint.strip_prefix("repos/example/project/").unwrap() {
         "actions/artifacts?name=results&per_page=100" => ("list", 0),
         "branches/dev" => ("branch", 0),
+        "branches/integration-one" => ("integration", 0),
         "actions/runs/7" => ("run", 0),
         "actions/runs/8" => ("unavailable", 2),
-        path if path == history => ("history", 0),
+        "actions/runs/9" => ("run9", 0),
+        path if path == history("a", "b") => ("history", 0),
+        path if path == history("c", "b") => ("dev-history", 0),
+        path if path == history("c", "d") => ("integration-history", 0),
         "actions/runs/7/attempts/2/jobs?per_page=100" => ("jobs", 0),
         "actions/runs/7/attempts/3/jobs?per_page=100" => ("missing-jobs", 2),
+        "actions/runs/9/attempts/3/jobs?per_page=100" => ("jobs9", 0),
+        "actions/artifacts/14/zip" => ("archive14", 0),
         "actions/artifacts/11/zip" | "actions/artifacts/12/zip" | "actions/artifacts/13/zip" => {
             ("archive", 0)
         }
         other => panic!("unexpected endpoint {other}"),
     };
+    let archive = matches!(name, "archive" | "archive14");
     assert_eq!(
         request,
         json!({
             "command":{"program":root.join("gh"),"args":["api",endpoint],"env":{"PATH":root},
-            "timeout_seconds":6,"output_limit_bytes":if name=="archive"{17}else{2048}},
+            "timeout_seconds":6,"output_limit_bytes":if archive{17}else{2048}},
             "expected_sha256":digest(b"fixture gh"),"timeout":{"secs":5,"nanos":0}
         })
     );
     // One append per call. Parallel provenance workers can complete in either order.
-    let call = if name == "archive" {
+    let call = if archive {
         endpoint.split('/').nth_back(1).unwrap()
     } else {
         name
@@ -134,6 +143,12 @@ fn observed(args: &[String]) {
         (fs::read(name).unwrap(), &b""[..])
     } else {
         (Vec::new(), &b"run unavailable\n"[..])
+    };
+    // A nonzero ZIP command can still have returned the entire payload.
+    let exit = if archive && fs::read_to_string("failed-zip").ok().as_deref() == Some(call) {
+        1
+    } else {
+        exit
     };
     let terminal=serde_json::to_vec(&json!({
         "argv":command["args"],"cwd":root,"executable":command["program"],
