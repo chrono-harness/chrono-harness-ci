@@ -1,6 +1,6 @@
 # chrono-harness/chrono-harness-ci 工作说明
 
-[English](CLAUDE.md) · [中文规则原文](https://github.com/chrono-harness/chrono-harness-instructions/blob/8ca5c8c09a47aeececce1a963678d4263520e0eb/rules.json)
+[English](CLAUDE.md) · [中文规则原文](https://github.com/chrono-harness/chrono-harness-instructions/blob/8dcd13aca90e4ec070799c7b94e22cfcf90b0835/rules.json)
 
 组件的用途、开发仓库和示例见 [Chrono Harness 用户与开发者入口](https://github.com/chrono-harness/chrono-harness-main)。
 
