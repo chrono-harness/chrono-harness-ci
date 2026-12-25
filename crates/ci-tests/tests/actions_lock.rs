@@ -14,6 +14,17 @@ fn required_unit_lock_source(path: Option<&str>, checkout: &str, upload: &str) {
     }
 }
 #[cfg(verus_keep_ghost)]
+fn required_detection_output(template: bool, initial: bool, promotions: bool) {
+    let key = super::policy::units::detector_output(template, initial, promotions);
+    if initial || template {
+        assert(key is Some && key.unwrap()@ == "standalone"@);
+    } else if promotions {
+        assert(key is Some && key.unwrap()@ == "promotion"@);
+    } else {
+        assert(key is None);
+    }
+}
+#[cfg(verus_keep_ghost)]
 fn required_migration_preserves_local_work(actual: &[u8], expected: &[u8]) {
     let matched = super::policy::migrate::previous_bytes_match(actual, expected);
     assert(matched == (actual@ == expected@));
@@ -430,6 +441,16 @@ mod projection {
         });
         let rendered = render(&config, SOURCE).unwrap();
         let (header, standalone) = rendered[WORKFLOW].split_once("  standalone:\n").unwrap();
+        let assert_collect = |gated: &str| {
+            assert!(!gated.contains("steps.detect.outputs.promotion"));
+            assert!(!gated.contains("steps.detect.outputs.standalone"));
+            let aggregate = gated.split_once("  aggregate:\n").unwrap().1;
+            assert!(aggregate.contains("'check' '--collect'"));
+            assert!(
+                aggregate.contains("CHRONO_CI_DETECTION: ${{ needs.detect.outputs.detection }}")
+            );
+        };
+        assert_collect(header);
         assert!(standalone.contains("Install registered Chrono components"));
         let mut direct = config.clone();
         direct.job_gating.component_actions.remove("aggregate");
@@ -476,6 +497,7 @@ mod projection {
         }];
         let generated = render(&config, SOURCE).unwrap();
         let (header, standalone) = generated[WORKFLOW].split_once("  standalone:\n").unwrap();
+        assert_collect(header);
         let branch = " || (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/integration/')))";
         assert!(header.contains(&format!("&& !({event}{branch})")));
         assert!(standalone.contains(&format!("&& ({event}{branch})")));
@@ -500,6 +522,29 @@ mod projection {
             correction_path: Some("problem.json".into()),
         });
         assert_eq!(root_workflow, render(&generated, SOURCE).unwrap());
+        let assert_standalone = |workflow: &str| {
+            let gated = workflow.split_once("  standalone:\n").unwrap().0;
+            assert!(gated.contains("standalone: ${{ steps.detect.outputs.standalone }}"));
+            assert!(!gated.contains("steps.detect.outputs.promotion"));
+            let aggregate = gated.split_once("  aggregate:\n").unwrap().1;
+            assert!(aggregate.contains(
+                "'check' ${{ needs.detect.outputs.standalone == '' && '--collect' || '' }}"
+            ));
+            assert!(aggregate.contains("CHRONO_CI_DETECTION: ${{ needs.detect.outputs.standalone || needs.detect.outputs.detection }}"));
+        };
+        assert_standalone(&root_workflow[WORKFLOW]);
+        generated.generated_template_baseline = false;
+        assert_standalone(&render(&generated, SOURCE).unwrap()[WORKFLOW]);
+        generated
+            .full_contexts
+            .as_mut()
+            .unwrap()
+            .worktree_origin
+            .as_mut()
+            .unwrap()
+            .promotions
+            .insert("main".into(), "dev".into());
+        assert_standalone(&render(&generated, SOURCE).unwrap()[WORKFLOW]);
         let promotions = &mut config
             .full_contexts
             .as_mut()
