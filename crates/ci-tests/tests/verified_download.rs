@@ -941,10 +941,18 @@ fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
         "conclusion":"success","run_attempt":2});
     let job = json!({"run_id":7,"run_attempt":2,"head_sha":sha,"name":"publish","status":"completed",
         "conclusion":"success","steps":[{"name":"Upload outputs","conclusion":"success"}]});
+    // A 65-byte artifact exceeds only the per-archive limit.
     let req = json!({"repository":"example/project","repository_id":4,"artifact":"results",
         "branches":["dev"],"workflow":".github/workflows/build.yml","job":"publish","step":"Upload outputs",
         "timeout_ms":20000,"request_timeout_ms":5000,"metadata_bytes":2048,"archive_bytes":64,
-        "total_bytes":64,"max_candidates":2});
+        "total_bytes":128,"max_candidates":2});
+    let valid = json!({
+        "artifacts": [artifact],
+        "branch": {"name":"dev","protected":true,"commit":{"sha":"b".repeat(40)}},
+        "run": run,
+        "history": {"status":"ahead"},
+        "job": job,
+    });
     symlink(
         env!("CARGO_BIN_EXE_mock-publisher-gh"),
         root.join("chrono-harness"),
@@ -953,25 +961,16 @@ fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
     // A fixed regular file suffices for gh identity. Only the runner is executed.
     fs::write(root.join("gh"), b"fixture gh").unwrap();
     fs::write(root.join("archive"), data).unwrap();
-    fs::write(root.join("run"), run.to_string()).unwrap();
     let out = root.join("stage");
     fs::create_dir(&out).unwrap();
     let check_rows =
-        |protected: bool, comparison: &str, job: Value, items: Vec<Value>, request: &Value| {
+        |rows: &Value, request: &Value, single_expectation: Option<(&str, &str, &str)>| {
+            let items = rows["artifacts"].as_array().unwrap();
             fs::write(root.join("list"), json!({"artifacts":items}).to_string()).unwrap();
-            fs::write(
-                root.join("branch"),
-                json!({"name":"dev","protected":protected,
-            "commit":{"sha":"b".repeat(40)}})
-                .to_string(),
-            )
-            .unwrap();
-            fs::write(
-                root.join("history"),
-                json!({"status":comparison}).to_string(),
-            )
-            .unwrap();
-            fs::write(root.join("jobs"), json!({"jobs":[job]}).to_string()).unwrap();
+            for name in ["branch", "history", "run"] {
+                fs::write(root.join(name), rows[name].to_string()).unwrap();
+            }
+            fs::write(root.join("jobs"), json!({"jobs":[rows["job"]]}).to_string()).unwrap();
             fs::write(root.join("calls"), "").unwrap();
             let mut child = Command::new(&program)
                 .current_dir(root)
@@ -995,24 +994,16 @@ fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
             let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
             let calls = fs::read_to_string(root.join("calls")).unwrap();
             let stderr = String::from_utf8(result.stderr).unwrap();
-            let unavailable = items.iter().any(|item| item["workflow_run"]["id"] == 8);
-            assert!(calls.starts_with("list\nbranch\n"), "{stderr}");
-            if items.len() == 1 {
-                let expected = if !protected {
-                    "list branch"
-                } else if comparison == "diverged" {
-                    "list branch run history"
-                } else if job["run_attempt"] != 2 {
-                    "list branch run history jobs"
-                } else {
-                    "list branch run history jobs 12"
-                };
+            if let Some((case, expected, diagnostic)) = single_expectation {
                 assert_eq!(
                     calls.lines().collect::<Vec<_>>(),
                     expected.split_whitespace().collect::<Vec<_>>(),
-                    "{stderr}"
+                    "{case}: {stderr}"
                 );
+                assert_eq!(stderr, diagnostic, "{case}");
             } else {
+                let unavailable = items.iter().any(|item| item["workflow_run"]["id"] == 8);
+                assert!(calls.starts_with("list\nbranch\n"), "{stderr}");
                 // Downloads start only after the batch's provenance workers join.
                 let mut batch = calls
                     .lines()
@@ -1028,6 +1019,10 @@ fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
                 if unavailable {
                     assert_eq!(batch, ["history", "jobs", "run", "unavailable"], "{stderr}");
                     assert!(calls.ends_with("\n12\nrun\nhistory\njobs\n11\n"), "{calls}");
+                    assert_eq!(
+                        stderr,
+                        "Skipped GitHub artifact 13: GitHub artifact read exited 2\n"
+                    );
                 } else {
                     assert_eq!(
                         batch,
@@ -1035,21 +1030,9 @@ fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
                         "{stderr}"
                     );
                     assert!(calls.ends_with("\n13\n12\n"), "{calls}");
+                    assert_eq!(stderr, "");
                 }
                 assert_eq!(calls.lines().count(), if unavailable { 11 } else { 10 });
-            }
-            if unavailable {
-                assert_eq!(
-                    stderr,
-                    "Skipped GitHub artifact 13: GitHub artifact read exited 2\n"
-                );
-            } else if items[0]["digest"] != artifact["digest"] {
-                assert_eq!(
-                    stderr,
-                    "Skipped GitHub artifact 12: GitHub artifact archive size or digest differs\n"
-                );
-            } else {
-                assert_eq!(stderr, "");
             }
             let staged = std::path::Path::new(receipt["path"].as_str().unwrap());
             let archives = receipt["archives"].as_array().unwrap();
@@ -1067,22 +1050,71 @@ fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
             let ids: Vec<u64> = archives.iter().map(|a| a["id"].as_u64().unwrap()).collect();
             (ids, receipt["transferred"].as_u64().unwrap())
         };
-    let check = |protected, comparison, job, item| {
-        let (ids, bytes) = check_rows(protected, comparison, job, vec![item], &req);
-        (ids.len(), bytes)
+    let check = |rows: &Value, case: &str, calls: &str, diagnostic: &str| {
+        check_rows(rows, &req, Some((case, calls, diagnostic)))
     };
+    let download = "list branch run history jobs 12";
     assert_eq!(
-        check(true, "ahead", job.clone(), artifact.clone()),
-        (1, data.len() as u64)
+        check(&valid, "valid", download, ""),
+        (vec![12], data.len() as u64)
     );
-    assert_eq!(check(false, "ahead", job.clone(), artifact.clone()), (0, 0));
+    // Each change must stop at the indicated metadata request, before any ZIP read.
+    let run_lookup = "list branch run";
+    let jobs = "list branch run history jobs";
+    for (field, value, calls) in [
+        ("/artifacts/0/name", json!("other"), "list"),
+        ("/artifacts/0/expired", json!(true), "list"),
+        ("/artifacts/0/digest", json!(""), "list"),
+        ("/artifacts/0/size_in_bytes", json!(65), "list"),
+        ("/artifacts/0/workflow_run/repository_id", json!(7), "list"),
+        (
+            "/artifacts/0/workflow_run/head_repository_id",
+            json!(7),
+            "list",
+        ),
+        ("/branch/protected", json!(false), "list branch"),
+        ("/run/id", json!(8), run_lookup),
+        ("/run/repository/id", json!(7), run_lookup),
+        ("/run/head_repository/id", json!(7), run_lookup),
+        ("/run/event", json!("pull_request"), run_lookup),
+        ("/run/status", json!("in_progress"), run_lookup),
+        ("/run/conclusion", json!("failure"), run_lookup),
+        (
+            "/run/path",
+            json!(".github/workflows/other.yml"),
+            run_lookup,
+        ),
+        ("/run/head_sha", json!("0".repeat(40)), run_lookup),
+        ("/run/head_branch", json!("other"), run_lookup),
+        (
+            "/history/status",
+            json!("diverged"),
+            "list branch run history",
+        ),
+        ("/job/name", json!("other"), jobs),
+        ("/job/run_id", json!(3), jobs),
+        ("/job/run_attempt", json!(1), jobs),
+        ("/job/head_sha", json!("0".repeat(40)), jobs),
+        ("/job/conclusion", json!("skipped"), jobs),
+        ("/job/steps", json!([]), jobs),
+        ("/job/steps/0/conclusion", json!("failure"), jobs),
+    ] {
+        let mut changed = valid.clone();
+        *changed.pointer_mut(field).unwrap() = value;
+        assert_eq!(check(&changed, field, calls, ""), (vec![], 0), "{field}");
+    }
+    // The run selects the jobs endpoint. Only attempt 2 has a jobs response.
+    let mut rerun = valid.clone();
+    rerun["run"]["run_attempt"] = json!(3);
     assert_eq!(
-        check(true, "diverged", job.clone(), artifact.clone()),
-        (0, 0)
+        check(
+            &rerun,
+            "/run/run_attempt",
+            "list branch run history missing-jobs",
+            "Skipped GitHub artifact 12: GitHub artifact read exited 2\n"
+        ),
+        (vec![], 0)
     );
-    let mut stale = job.clone();
-    stale["run_attempt"] = json!(1);
-    assert_eq!(check(true, "ahead", stale, artifact.clone()), (0, 0));
     let mut earlier = artifact.clone();
     earlier["id"] = json!(11);
     let mut newest = artifact.clone();
@@ -1092,22 +1124,30 @@ fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
     parallel["max_candidates"] = json!(3);
     let archive_size = data.len() as u64;
     parallel["total_bytes"] = json!(2 * archive_size);
-    let items = vec![earlier.clone(), artifact.clone(), newest.clone()];
+    let mut batch = valid.clone();
+    batch["artifacts"] = json!([earlier, artifact, newest]);
     assert_eq!(
-        check_rows(true, "ahead", job.clone(), items, &parallel),
+        check_rows(&batch, &parallel, None),
         (vec![13, 12], 2 * archive_size)
     );
 
     // A rejected producer releases the batch reservation for the next archive.
-    newest["workflow_run"]["id"] = json!(8);
-    let items = vec![earlier, artifact.clone(), newest];
+    batch["artifacts"][2]["workflow_run"]["id"] = json!(8);
     assert_eq!(
-        check_rows(true, "ahead", job.clone(), items, &parallel),
+        check_rows(&batch, &parallel, None),
         (vec![12, 11], 2 * archive_size)
     );
-    let mut bad = artifact.clone();
-    bad["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
-    assert_eq!(check(true, "ahead", job, bad), (0, data.len() as u64));
+    let mut bad = valid;
+    bad["artifacts"][0]["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+    assert_eq!(
+        check(
+            &bad,
+            "digest mismatch",
+            download,
+            "Skipped GitHub artifact 12: GitHub artifact archive size or digest differs\n"
+        ),
+        (vec![], data.len() as u64)
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
