@@ -1,4 +1,8 @@
 //! Verify a host's selected jobs and their declared prerequisite outputs.
+#[cfg(verus_keep_ghost)]
+use super::{optional_text_is, text_is, visit, visited};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_literals::{text_is, visit};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -66,13 +70,67 @@ pub fn selected_job_passes(hit: Option<bool>, result: u8, outputs_match: bool) -
     }
 }
 
-/// The adapter supplies one row per prerequisite and per key in the union of jobs and selections.
-pub fn selected_jobs_pass(rows: &[(Option<bool>, u8, bool)]) -> (ok: bool)
-    ensures ok == (forall|i: int| 0 <= i < rows.len() ==> match (#[trigger] rows@[i]).0 {
+/// A map cursor supplies the next cursor, observed string and declared string.
+#[verifier::prophetic]
+pub open spec fn output_step<'a,S,F: Copy + Fn(S) -> Option<(S,Option<&'a str>,&'a str)>>(
+    read: F, state: S, result: Result<S,()>,
+) -> bool {
+    exists|item: Option<(S,Option<&'a str>,&'a str)>| #[trigger] read.ensures((state,),item)
+        && result == match item {
+            Some((next,actual,expected)) if optional_text_is(actual,expected) => Ok(next),
+            _ => Err(()),
+        }
+}
+
+/// An absent job fails even for an empty declaration. Stop at the first missing or unequal output.
+pub fn prerequisite_matches<'a,S,F: Copy + Fn(S) -> Option<(S,Option<&'a str>,&'a str)>>(
+    present: bool, start: S, count: usize, read: F,
+) -> (ok: bool)
+    requires forall|s:S| read.requires((s,)),
+    ensures if !present { !ok } else {
+        exists|states: Seq<S>| states.len() > 0 && #[trigger] states[0] == start
+            && (forall|i: int| 0 <= i < states.len()-1 ==>
+                output_step(read, #[trigger] states[i], Ok(states[i+1])))
+            && if ok { states.len() == count+1 }
+               else { states.len() <= count && output_step(read,states.last(),Err(())) }
+    },
+{
+    if !present { return false; }
+    let step = |state:S, _i:usize| -> (out:Result<S,()>)
+        ensures output_step(read,state,out),
+    {
+        let item = read(state);
+        assert(read.ensures((state,),item));
+        match item {
+            Some((next,actual,expected)) => if text_is(actual,expected) { Ok(next) } else { Err(()) },
+            None => Err(()),
+        }
+    };
+    let result = visit(start,count,step);
+    proof {
+        let states = choose|states: Seq<S>| #[trigger] visited(step,start,states) && match result {
+            Ok(last) => states.len() == count+1 && last == states.last(),
+            Err(e) => states.len() <= count && step.ensures((states.last(),(states.len()-1) as usize),Err(e)),
+        };
+        assert forall|i:int| 0 <= i < states.len()-1 implies
+            output_step(read, #[trigger] states[i], Ok(states[i+1])) by {
+            assert(step.ensures((states[i],i as usize),Ok(states[i+1])));
+        }
+    }
+    result.is_ok()
+}
+
+pub open spec fn all_jobs_pass(rows: &[(Option<bool>, u8, bool)]) -> bool {
+    forall|i: int| 0 <= i < rows.len() ==> match (#[trigger] rows@[i]).0 {
         None => rows@[i].1 == 0,
         Some(false) => rows@[i].1 == 2,
         Some(true) => rows@[i].1 == 1 && rows@[i].2,
-    }),
+    }
+}
+
+/// The adapter supplies one row per prerequisite and per key in the union of jobs and selections.
+pub fn selected_jobs_pass(rows: &[(Option<bool>, u8, bool)]) -> (ok: bool)
+    ensures ok == all_jobs_pass(rows),
 {
     let mut i = 0;
     while i < rows.len()
@@ -90,6 +148,12 @@ pub fn selected_jobs_pass(rows: &[(Option<bool>, u8, bool)]) -> (ok: bool)
     }
     true
 }
+
+pub fn selected_jobs_exit(rows: &[(Option<bool>, u8, bool)]) -> (code: u8)
+    ensures code == if all_jobs_pass(rows) { 0u8 } else { 1u8 },
+{
+    if selected_jobs_pass(rows) { 0 } else { 1 }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -99,7 +163,7 @@ pub use native::{check, evaluate};
 mod native {
     use super::{
         admitted_dependency, admitted_job, after_detection, job_label, observed_result,
-        selected_job_passes, selected_jobs_pass,
+        prerequisite_matches, selected_job_passes, selected_jobs_exit, text_is,
     };
     use crate::codec;
     use crate::verified_literals::{require_all, visit};
@@ -160,7 +224,7 @@ mod native {
         )
     }
 
-    // verus-boundary 2de078cd322d9895746d72c83a8d7342050cbdbd43ebd19eeffab1a4dd311dfb Decode policy and NEEDS maps for admitted_job, admitted_dependency, after_detection and visit, then format selected_jobs_pass results.
+    // verus-boundary 781866b64af0b8e36ea11dab092050c98a8b0225734ac2d58cd958b55399e8d7 Decode policy and NEEDS maps, project declaration cursors and the union of job and selection keys, and format rows for the verified output and exit decisions.
     pub fn evaluate(
         policy: &str,
         needs: &str,
@@ -268,11 +332,16 @@ mod native {
                     |(jobs, record), i| {
                         let (name, prerequisite) = prerequisites[i];
                         let job = jobs.remove(name);
-                        let matched = job.as_ref().is_some_and(|job| {
-                            prerequisite.outputs.iter().all(|(key, value)| {
-                                job.outputs.get(key).and_then(Value::as_str) == Some(value.as_str())
-                            })
-                        });
+                        let matched = prerequisite_matches(
+                            job.is_some(),
+                            prerequisite.outputs.iter(),
+                            prerequisite.outputs.len(),
+                            |mut fields| {
+                                let (key, expected) = fields.next()?;
+                                let actual = job.as_ref()?.outputs.get(key).and_then(Value::as_str);
+                                Some((fields, actual, expected.as_str()))
+                            },
+                        );
                         record(
                             name,
                             hits.get(&prerequisite.unit).copied(),
@@ -291,14 +360,13 @@ mod native {
                 visit(&mut record, names.len(), |record, i| {
                     let name = names[i];
                     let job = jobs.get(name);
-                    let matched = job
+                    let identity = job
                         .and_then(|j| j.outputs.get(&policy.identity_output))
-                        .and_then(Value::as_str)
-                        == Some(name.as_str());
-                    record(name, hits.get(name).copied(), job, matched);
+                        .and_then(Value::as_str);
+                    record(name, hits.get(name).copied(), job, text_is(identity, name));
                     Ok::<_, String>(record)
                 })?;
-                Ok((u8::from(!selected_jobs_pass(&rows)), output))
+                Ok((selected_jobs_exit(&rows), output))
             },
             || {
                 Ok((
