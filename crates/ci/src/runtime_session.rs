@@ -40,7 +40,7 @@ impl Session {
             name,
         })
     }
-    // verus-boundary fc920d6622aeb02c30bf5a2b47ae6d5b4486b526d734864bacd0f62450451b5c A single JSON exchange borrows the spawned runner and returns only after close.
+    // verus-boundary ee70c223873e47b18f37c934418c266db6462365ccfd382a6878a86b73051174 Supplies the resolved executable and native session operations to query_once.
     pub(crate) fn query<T: DeserializeOwned>(
         root: &Path,
         runner: &str,
@@ -48,10 +48,15 @@ impl Session {
         input: Value,
     ) -> Result<T, String> {
         let runner = crate::units::installed_runner_path(root, runner)?;
-        let mut session = Self::open(root, &runner, capability)?;
-        let response = session.call(input)?;
-        session.close()?;
-        Ok(response)
+        query_once(
+            Self::open(root, &runner, capability),
+            input,
+            |mut session, request| {
+                let result = session.call(request);
+                (session, result)
+            },
+            Self::close,
+        )
     }
 
     // verus-boundary 4852af2fd8430903c4da3e08556db289645ebbbe6947b54c952122d7b4b886ef Delegates installed path lookup and wire exchange on the requested host.
@@ -85,34 +90,41 @@ impl Session {
         crate::decode(&output.stdout)
     }
 
-    // verus-boundary bc0ebbc6599e6f191a5ecc418ff8c8237e51108da6ff9eb3239573d6bca305b9 Frames socket writes and serde reads using complete_line for protocol admission.
+    // verus-boundary 07e3b0d1fa584bb825ed28c00252b7f0ced16539e50f5e5f990911fa4fb811e0 Supplies the socket write and flush result, buffered reader and JSON decoder to read_reply.
     pub fn call<T: DeserializeOwned>(&mut self, command: Value) -> Result<T, String> {
         let stdin = self.socket.as_mut().unwrap();
-        serde_json::to_writer(&mut *stdin, &command).map_err(|e| e.to_string())?;
-        stdin
-            .write_all(b"\n")
-            .and_then(|_| stdin.flush())
-            .map_err(|e| e.to_string())?;
-        let mut line = Vec::new();
-        self.output
-            .read_until(b'\n', &mut line)
-            .map_err(|e| e.to_string())?;
-        crate::verified_literals::require_all(
-            &[complete_line(&line)],
-            "E_PROTOCOL: incomplete runner response",
-        )?;
-        serde_json::from_slice::<Result<T, String>>(&line)
-            .map_err(|e| format!("E_PROTOCOL: {e}"))?
+        let sent = serde_json::to_writer(&mut *stdin, &command)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                stdin
+                    .write_all(b"\n")
+                    .and_then(|_| stdin.flush())
+                    .map_err(|e| e.to_string())
+            });
+        read_reply(
+            sent,
+            |delimiter| {
+                let mut line = Vec::new();
+                self.output
+                    .read_until(delimiter, &mut line)
+                    .map_err(|e| e.to_string())?;
+                Ok(line)
+            },
+            |line| serde_json::from_slice::<Result<T, String>>(&line).map_err(|e| e.to_string()),
+        )
     }
-    // verus-boundary 57060e9d22f0b37d7df70344a24f432fd6f210da950b5d2466ffccbbb06defb6 Shuts down the OS socket and supplies the waited exit status to submitted.
+    // verus-boundary b2d213f09bc33f8dc7411327778183d0acea94409b7406f41f0488db15021c34 Shuts down the socket and supplies the native wait result and exit diagnostic to close_result.
     pub fn close(mut self) -> Result<(), String> {
         if let Some(socket) = self.socket.take() {
             let _ = socket.shutdown(std::net::Shutdown::Write);
         }
-        let status = self.child.wait().map_err(|e| e.to_string())?;
-        submitted(status.success(), Ok(()), || {
-            format!("{} exited {status}", self.name)
-        })
+        let name = self.name;
+        close_result(
+            self.child
+                .wait()
+                .map(|status| (status.success(), move || format!("{name} exited {status}")))
+                .map_err(|e| e.to_string()),
+        )
     }
 }
 #[cfg(not(verus_keep_ghost))]
@@ -140,6 +152,95 @@ pub fn submitted<E,F:FnOnce()->E>(success:bool, sent:Result<(),E>, failure:F) ->
     if success { sent } else { Err(failure()) }
 }
 
+/// A reply can leave a one-shot session only after that same session closes.
+pub(crate) fn query_once<S,I,T,Call,Close>(
+    opened:Result<S,String>, input:I, call:Call, close:Close,
+) -> (out:Result<T,String>)
+    where Call:FnOnce(S,I)->(S,Result<T,String>), Close:FnOnce(S)->Result<(),String>,
+    requires
+        forall|s:S| opened == Ok::<S,String>(s) ==> #[trigger] call.requires((s,input)),
+        forall|s:S,next:S,r:Result<T,String>| opened == Ok::<S,String>(s) && r is Ok
+            && #[trigger] call.ensures((s,input),(next,r)) ==> close.requires((next,)),
+    ensures match opened {
+        Err(e) => out == Err::<T,String>(e),
+        Ok(s) => exists|next:S,r:Result<T,String>|
+            #[trigger] call.ensures((s,input),(next,r)) && match r {
+                Err(_) => out == r,
+                Ok(_) => exists|end:Result<(),String>| #[trigger] close.ensures((next,),end)
+                    && match end { Err(e) => out == Err::<T,String>(e), Ok(()) => out == r },
+            },
+    },
+{
+    let s = opened?;
+    let (next,r) = call(s,input);
+    assert(call.ensures((s,input),(next,r)));
+    let reply = r?;
+    let end = close(next);
+    assert(close.ensures((next,),end));
+    end?;
+    Ok(reply)
+}
+
+/// Read only after a successful send. Even valid JSON needs the final newline.
+pub(crate) fn read_reply<T,Read,Decode>(
+    sent:Result<(),String>, read:Read, decode:Decode,
+) -> (out:Result<T,String>)
+    where Read:FnOnce(u8)->Result<Vec<u8>,String>,
+        Decode:FnOnce(Vec<u8>)->Result<Result<T,String>,String>,
+    requires
+        sent is Ok ==> read.requires((10u8,)),
+        forall|line:Vec<u8>| sent is Ok && #[trigger] read.ensures((10u8,),Ok::<Vec<u8>,String>(line))
+            && line@.len() > 0 && line@.last() == 10u8 ==> decode.requires((line,)),
+    ensures match sent {
+        Err(e) => out == Err::<T,String>(e),
+        Ok(()) => exists|received:Result<Vec<u8>,String>|
+            #[trigger] read.ensures((10u8,),received) && match received {
+                Err(e) => out == Err::<T,String>(e),
+                Ok(line) => if line@.len() == 0 || line@.last() != 10u8 {
+                    out matches Err(e) && e@ == "E_PROTOCOL: incomplete runner response"@
+                } else {
+                    exists|parsed:Result<Result<T,String>,String>|
+                        #[trigger] decode.ensures((line,),parsed)
+                        && match parsed {
+                            Err(e) => out matches Err(msg) && msg@ == "E_PROTOCOL: "@ + e@,
+                            Ok(r) => out == r,
+                        }
+                },
+            },
+    },
+{
+    sent?;
+    let received = read(b'\n');
+    assert(read.ensures((10u8,),received));
+    let line = received?;
+    if !complete_line(&line) {
+        return Err("E_PROTOCOL: incomplete runner response".to_owned());
+    }
+    let parsed = decode(line);
+    assert(decode.ensures((line,),parsed));
+    match parsed {
+        Ok(r) => r,
+        Err(e) => {
+            let mut message = "E_PROTOCOL: ".to_owned();
+            message.push_str(&e);
+            Err(message)
+        },
+    }
+}
+
+pub(crate) fn close_result<F:FnOnce()->String>(
+    waited:Result<(bool,F),String>,
+) -> (out:Result<(),String>)
+    requires forall|f:F| waited == Ok::<(bool,F),String>((false,f)) ==> #[trigger] f.requires(()),
+    ensures match waited {
+        Err(e) => out == Err::<(),String>(e),
+        Ok((success,f)) => if success { out == Ok::<(),String>(()) }
+            else { out is Err && f.ensures((),out.unwrap_err()) },
+    },
+{
+    let (success,failure) = waited?;
+    submitted(success,Ok(()),failure)
+}
 
 pub fn complete_line(bytes: &[u8]) -> (valid: bool)
     ensures valid == (bytes.len() > 0 && bytes@[bytes.len()-1] == 10u8),
