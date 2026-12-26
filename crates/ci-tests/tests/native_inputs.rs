@@ -741,20 +741,56 @@ mod native {
             }
             other => panic!("unexpected mock command {other}"),
         }
-        frame(b'O', stdout);
-        frame(b'E', stderr);
-        frame(
-            b'T',
-            &serde_json::to_vec(&json!({
-                "argv":args, "cwd":env::current_dir().unwrap(), "executable":command["program"],
-                "sha256":request["expected_sha256"],"environment_digest":chrono_ci::value_digest(&command["env"]).unwrap(),
-                "launcher_pid":std::process::id(),"child_pid":1,"exit_code":exit,"failure":failure,
-                "stdout_complete":out_done,"stderr_complete":err_done,
-                "stdout_size":stdout.len(),"stderr_size":stderr.len(),
-                "stdout_sha256":digest(stdout),"stderr_sha256":digest(stderr)
-            }))
-            .unwrap(),
-        );
+        let wire =
+            args[0] == "capture" && get("--commit") == CANDIDATE && script.starts_with("wire-");
+        if wire {
+            stdout = b"a\xffb";
+            stderr = b"\0xyz";
+            frame(b'O', &stdout[..1]);
+            frame(b'E', &stderr[..2]);
+            frame(b'O', &[]);
+            frame(b'E', &stderr[2..]);
+            frame(b'O', &stdout[1..]);
+        } else {
+            frame(b'O', stdout);
+            frame(b'E', stderr);
+        }
+        let mut terminal = json!({
+            "argv":args, "cwd":env::current_dir().unwrap(), "executable":command["program"],
+            "sha256":request["expected_sha256"],"environment_digest":chrono_ci::value_digest(&command["env"]).unwrap(),
+            "launcher_pid":std::process::id(),"child_pid":1,"exit_code":exit,"failure":failure,
+            "stdout_complete":out_done,"stderr_complete":err_done,
+            "stdout_size":stdout.len(),"stderr_size":stderr.len(),
+            "stdout_sha256":digest(stdout),"stderr_sha256":digest(stderr)
+        });
+        if wire {
+            match script {
+                "wire-launcher" | "wire-both" => terminal["launcher_pid"] = json!(0),
+                "wire-child" => terminal["child_pid"] = json!(0),
+                "wire-digest" => terminal["sha256"] = json!(digest(b"other")),
+                "wire-out-hash" => terminal["stdout_sha256"] = json!(digest(stderr)),
+                "wire-err-hash" => terminal["stderr_sha256"] = json!(digest(stdout)),
+                "wire-out-len" => terminal["stdout_size"] = json!(0),
+                "wire-err-len" => terminal["stderr_size"] = json!(0),
+                _ => {}
+            }
+        }
+        let bytes = serde_json::to_vec(&terminal).unwrap();
+        if wire && matches!(script, "wire-tail" | "wire-both" | "wire-exit") {
+            let mut packet = vec![b'T'];
+            packet.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            packet.extend_from_slice(&bytes);
+            packet.push(b'!');
+            let mut out = std::io::stdout().lock();
+            out.write_all(&packet).unwrap();
+            out.flush().unwrap();
+            if script == "wire-exit" {
+                eprintln!("launcher failed  ");
+                std::process::exit(37);
+            }
+        } else {
+            frame(b'T', &bytes);
+        }
     }
 
     fn archived_profile() -> Value {
@@ -1091,6 +1127,63 @@ mod native {
         let config = serde_json::from_value(config).unwrap();
         let context = json!({"base": BASE, "candidate": CANDIDATE, "native_run": {"repository":"example/project","job":"aggregate"}});
         let path = root.join(PAIR);
+        if case.starts_with("wire-") {
+            let result = capture_unit(&root, &config, "ci", &context);
+            let report = format!("{UNIT_OUT}/capture-candidate-inputs");
+            let receipt: Value =
+                serde_json::from_slice(&fs::read(format!("{report}.json")).unwrap()).unwrap();
+            let argv = json!([
+                "capture",
+                "--host-root",
+                ".",
+                "--config",
+                PROFILE,
+                "--commit",
+                CANDIDATE,
+                "--output",
+                format!("{UNIT_OUT}/native-candidate-inputs.json"),
+                "--unit",
+                "ci"
+            ]);
+            assert_eq!(receipt["argv"], argv);
+            if case == "wire-good" {
+                result.unwrap();
+                assert_eq!(fs::read(path).unwrap(), b"unit pair");
+                for (key, original) in [("stdout", b"a\xffb".as_slice()), ("stderr", b"\0xyz")] {
+                    let file = format!("{report}.{key}");
+                    assert_eq!(fs::read(&file).unwrap(), original);
+                    assert_eq!(
+                        receipt[key],
+                        json!({"path":file, "complete":true,"sha256":digest(original)})
+                    );
+                }
+            } else {
+                let error = match case {
+                    "wire-exit" => "launcher failed",
+                    "wire-launcher" | "wire-child" | "wire-digest" => {
+                        "observed process identity differs"
+                    }
+                    _ => "observed command stream identity differs",
+                };
+                assert_eq!(
+                    result.unwrap_err(),
+                    format!(
+                        "E_NATIVE_INPUTS: capture-candidate-inputs: {error}; receipt {report}.json"
+                    )
+                );
+                assert_eq!(receipt, json!({"argv":argv, "observation_error":error}));
+                assert!(!Path::new(&format!("{report}.stdout")).exists());
+                assert!(!Path::new(&format!("{report}.stderr")).exists());
+                assert!(
+                    !root
+                        .join(UNIT_OUT)
+                        .join("checkout-base-inputs.json")
+                        .exists()
+                );
+                assert!(!path.exists());
+            }
+            return;
+        }
         if case.starts_with("collection") {
             let result = capture_collection(&root, &config, &context);
             let pair = fs::read(path).unwrap();
@@ -2764,6 +2857,17 @@ mod native {
                     "capture-failure",
                     "capture-overlap",
                     "capture-incomplete",
+                    "wire-good",
+                    "wire-tail",
+                    "wire-launcher",
+                    "wire-child",
+                    "wire-digest",
+                    "wire-out-hash",
+                    "wire-err-hash",
+                    "wire-out-len",
+                    "wire-err-len",
+                    "wire-both",
+                    "wire-exit",
                     "detector",
                     "detector-shared",
                     "detector-corrupt",

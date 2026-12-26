@@ -149,12 +149,12 @@ impl CommandSpec {
         )
     }
 }
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-pub(crate) struct Observation {
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+pub(crate) struct CommandObservation<P> {
     pub argv: Vec<String>,
-    pub cwd: PathBuf,
-    pub executable: PathBuf,
+    pub cwd: P,
+    pub executable: P,
     pub sha256: String,
     pub environment_digest: String,
     pub exit_code: i32,
@@ -162,17 +162,81 @@ pub(crate) struct Observation {
     pub failure: Option<String>,
     pub stdout_complete: bool,
     pub stderr_complete: bool,
-    launcher_pid: Option<u32>,
-    child_pid: Option<u32>,
-    stdout_size: usize,
-    stderr_size: usize,
+    pub(crate) launcher_pid: Option<u32>,
+    pub(crate) child_pid: Option<u32>,
+    pub(crate) stdout_size: usize,
+    pub(crate) stderr_size: usize,
     pub stdout_sha256: String,
     pub stderr_sha256: String,
-    #[serde(skip)]
+    #[cfg_attr(not(verus_keep_ghost), serde(skip))]
     pub stdout_bytes: Vec<u8>,
-    #[serde(skip)]
+    #[cfg_attr(not(verus_keep_ghost), serde(skip))]
     pub stderr_bytes: Vec<u8>,
 }
+
+/// Compare the terminal record with both original streams before attaching either.
+pub(crate) fn admit_streams<P,H:Fn(&Vec<u8>)->String>(
+    p:CommandObservation<P>, stdout:Vec<u8>, stderr:Vec<u8>, tail:Result<usize,String>, hash:H,
+) -> (out:Result<CommandObservation<P>,String>)
+    requires hash.requires((&stdout,)), hash.requires((&stderr,)),
+    ensures match tail {
+        Err(error) => out == Err::<CommandObservation<P>,String>(error),
+        Ok(n) => exists|a:String,b:String|
+            #[trigger] hash.ensures((&stdout,),a) && #[trigger] hash.ensures((&stderr,),b) &&
+            (if n == 0 && p.stdout_size == stdout@.len() && p.stderr_size == stderr@.len()
+                && p.stdout_sha256@ == a@ && p.stderr_sha256@ == b@ {
+                out is Ok && out.unwrap() == (CommandObservation {
+                    stdout_bytes:stdout, stderr_bytes:stderr, ..p
+                })
+            } else {
+                out is Err && out->Err_0@ == "observed command stream identity differs"@
+            }),
+    },
+{
+    let n = match tail { Err(e) => return Err(e), Ok(count) => count };
+    let a = hash(&stdout);
+    let b = hash(&stderr);
+    assert(hash.ensures((&stdout,),a) && hash.ensures((&stderr,),b));
+    if !streams_match(n, (p.stdout_size,p.stderr_size), (stdout.len(),stderr.len()),
+        p.stdout_sha256 == a, p.stderr_sha256 == b) {
+        return Err("observed command stream identity differs".to_string());
+    }
+    Ok(CommandObservation { stdout_bytes:stdout, stderr_bytes:stderr, ..p })
+}
+
+/// Wait and reader errors take priority. Only the launcher status controls transport success.
+pub(crate) fn finish<P,F:FnOnce()->String>(
+    launcher:u32, digest:&str, waited:Result<bool,String>, diagnostics:Result<F,String>,
+    sent:Result<(),String>, received:Result<CommandObservation<P>,String>,
+) -> (out:Result<CommandObservation<P>,String>)
+    requires waited == Ok::<bool,String>(false) && diagnostics is Ok ==> diagnostics.unwrap().requires(()),
+    ensures match (waited,diagnostics,sent,received) {
+        (Err(e),_,_,_) | (_,Err(e),_,_) => out is Err && out->Err_0 == e,
+        (Ok(false),Ok(format),_,_) => out is Err && format.ensures((),out->Err_0),
+        (_,_,Err(e),_) | (_,_,_,Err(e)) => out is Err && out->Err_0 == e,
+        (_,_,_,Ok(p)) => if p.launcher_pid == Some(launcher) && p.child_pid is Some
+            && p.child_pid.unwrap() > 0 && p.sha256@ == digest@ {
+            out is Ok && out.unwrap() == p
+        } else {
+            out is Err && out->Err_0@ == "observed process identity differs"@
+        },
+    },
+{
+    let success = match waited { Err(e) => return Err(e), Ok(ok) => ok };
+    let format = match diagnostics { Err(e) => return Err(e), Ok(f) => f };
+    let p = match completed(success,format,sent,received) {
+        Err(e) => return Err(e), Ok(p) => p,
+    };
+    if process_matches(launcher,p.launcher_pid,p.child_pid,digest,&p.sha256) {
+        Ok(p)
+    } else {
+        Err("observed process identity differs".to_string())
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) type Observation = CommandObservation<PathBuf>;
 
 #[cfg(not(verus_keep_ghost))]
 impl Observation {
@@ -187,7 +251,7 @@ impl Observation {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 892f9576e59ba20ae5f71a359f65cb54c3b7a0619252137d6c418904010fba93 Reads finite frames from an OS stream using frame for allocation bounds and streams_match for terminal admission.
+// verus-boundary 9cd5ed37675dab1ad0fb3c9baa8bf427c4f51973d360a86e12e0b1ac7612d0a9 Reads bounded frames into the selected buffers, decodes the terminal and passes both streams, tail read and SHA-256 to admit_streams.
 fn receive(mut input: impl Read, limit: usize) -> Result<Observation, String> {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -204,19 +268,9 @@ fn receive(mut input: impl Read, limit: usize) -> Result<Observation, String> {
             Frame::Terminal => {
                 let mut bytes = vec![0u8; size];
                 input.read_exact(&mut bytes).map_err(|e| e.to_string())?;
-                let mut p: Observation = crate::decode(&bytes)?;
-                if !streams_match(
-                    input.read(&mut [0]).map_err(|e| e.to_string())?,
-                    (p.stdout_size, p.stderr_size),
-                    (stdout.len(), stderr.len()),
-                    p.stdout_sha256 == sha256(&stdout),
-                    p.stderr_sha256 == sha256(&stderr),
-                ) {
-                    return Err("observed command stream identity differs".into());
-                }
-                p.stdout_bytes = stdout;
-                p.stderr_bytes = stderr;
-                return Ok(p);
+                let p: Observation = crate::decode(&bytes)?;
+                let tail = input.read(&mut [0]).map_err(|e| e.to_string());
+                return admit_streams(p, stdout, stderr, tail, |bytes| sha256(bytes));
             }
         };
         let offset = stream.len();
@@ -229,7 +283,7 @@ fn receive(mut input: impl Read, limit: usize) -> Result<Observation, String> {
 
 /// Use the registered program with the source process's input, deadline and ownership descriptors.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3178f75d15203e62a287800e04033f61b89a0404bd6830c35b09141a30b8aa08 Spawns and joins native IO workers and binds their results to completed and process_matches.
+// verus-boundary d4caa17ebd1746f158341cc937ec4976c82010126124f4656c43409283bb4707 Spawns and joins native IO workers, passing wait, diagnostics, writer and receipt results with the real launcher ID and expected digest to finish.
 pub(crate) fn run(
     root: &Path,
     runner: &Path,
@@ -269,19 +323,19 @@ pub(crate) fn run(
         let received = receive(output, spec.output_limit_bytes);
         (received, writer.join(), diagnostic.join())
     });
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let waited = child.wait().map(|s| s.success()).map_err(|e| e.to_string());
     let diagnostics = diagnostics
-        .map_err(|_| "observed diagnostic reader panicked")?
-        .map_err(|e| e.to_string())?;
-    let p = completed(
-        status.success(),
-        || String::from_utf8_lossy(&diagnostics).trim_end().into(),
+        .map_err(|_| "observed diagnostic reader panicked".to_string())
+        .and_then(|read| read.map_err(|e| e.to_string()))
+        .map(|data| move || String::from_utf8_lossy(&data).trim_end().into());
+    finish(
+        launcher,
+        digest,
+        waited,
+        diagnostics,
         sent.unwrap_or_else(|_| Err("observed input writer panicked".into())),
         received,
-    )?;
-    process_matches(launcher, p.launcher_pid, p.child_pid, digest, &p.sha256)
-        .then_some(p)
-        .ok_or_else(|| "observed process identity differs".into())
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

@@ -109,6 +109,58 @@ fn command_admission_edges() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn exact_streams_preserve_the_business_exit(
+    p:policy::observed::CommandObservation<()>, stdout:Vec<u8>, stderr:Vec<u8>,
+) requires
+    stdout@.len() == 1 && stderr@.len() == 2,
+    p.stdout_size == 1 && p.stderr_size == 2,
+    p.stdout_sha256@ == "one"@ && p.stderr_sha256@ == "two"@,
+    p.launcher_pid == Some(7u32) && p.child_pid == Some(42u32) && p.sha256@ == "exe"@,
+    p.exit_code == 37,
+{
+    use policy::observed::{admit_streams,finish};
+    let hash = |data:&Vec<u8>| -> (s:String)
+        ensures s@ == (if data@.len() == 1 { "one"@ } else { "two"@ })
+    { if data.len() == 1 { "one".to_string() } else { "two".to_string() } };
+    let delivered = admit_streams(p,stdout,stderr,Ok(0),hash);
+    let receipt = finish(7,"exe",Ok(true),Ok(|| String::new()),Ok(()),delivered);
+    assert(receipt is Ok);
+    assert(receipt.unwrap().stdout_bytes == stdout && receipt.unwrap().stderr_bytes == stderr);
+    assert(receipt.unwrap().exit_code == 37 && receipt.unwrap().argv == p.argv);
+}
+
+#[cfg(verus_keep_ghost)]
+fn invalid_terminal_and_child(
+    unread:policy::observed::CommandObservation<()>, suffix:policy::observed::CommandObservation<()>,
+    invalid:policy::observed::CommandObservation<()>, reason:String,
+) requires invalid.child_pid == Some(0u32),
+{
+    use policy::observed::{admit_streams,finish};
+    let read = admit_streams(unread,Vec::new(),Vec::new(),Err(reason),|_:&Vec<u8>| String::new());
+    let extra = admit_streams(suffix,Vec::new(),Vec::new(),Ok(1),|_:&Vec<u8>| String::new());
+    let child = finish(7,"exe",Ok(true),Ok(|| String::new()),Ok(()),Ok(invalid));
+    assert(read is Err && read->Err_0 == reason);
+    assert(extra is Err && extra->Err_0@ == "observed command stream identity differs"@);
+    assert(child is Err && child->Err_0@ == "observed process identity differs"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn original_transport_error<F:FnOnce()->String>(wait:String, reader:String, write:String, receive:String) {
+    use policy::observed::finish;
+    let diagnostic = || -> (s:String) ensures s@ == "launcher"@ { "launcher".to_string() };
+    let first = finish::<(),_>(1,"",Err(wait),Err::<F,String>(reader.clone()),Err(write.clone()),Err(receive.clone()));
+    let second = finish::<(),_>(1,"",Ok(false),Err::<F,String>(reader.clone()),Err(write.clone()),Err(receive.clone()));
+    let third = finish::<(),_>(1,"",Ok(false),Ok(diagnostic),Err(write.clone()),Err(receive.clone()));
+    let fourth = finish::<(),_>(1,"",Ok(true),Ok(diagnostic),Err(write.clone()),Err(receive.clone()));
+    let fifth = finish::<(),_>(1,"",Ok(true),Ok(diagnostic),Ok(()),Err(receive.clone()));
+    assert(first is Err && first->Err_0 == wait);
+    assert(second is Err && second->Err_0 == reader);
+    assert(third is Err && third->Err_0@ == "launcher"@);
+    assert(fourth is Err && fourth->Err_0 == write);
+    assert(fifth is Err && fifth->Err_0 == receive);
+}
+
+#[cfg(verus_keep_ghost)]
 fn observed_failures() {
     use policy::observed::{frame,process_matches,streams_match,completed,Frame};
     let end = frame(79,2,3,0,5);
