@@ -73,6 +73,63 @@ fn earlier_link_error_wins_over_a_malformed_tail(
 }
 
 
+fn collection_reads_only_the_registered_pair(path:&str, message:&str) {
+    use super::policy::native_inputs::captured_pair;
+    let capture = |p:&str| -> (r:Result<(),String>)
+        ensures r.is_ok() == (p@ == path@),
+            r.is_err() ==> r.unwrap_err()@ == message@,
+        { if str::eq(p,path) { Ok(()) } else { Err(message.to_owned()) } };
+    let read = |p:&str| -> (r:Result<Vec<u8>,String>)
+        requires p@ == path@,
+        ensures r matches Err(e) && e@ == "read"@,
+        { Err("read".to_owned()) };
+    let actual = captured_pair(Some(path),capture,read);
+    assert(actual matches Err(e) && e@ == "read"@);
+}
+
+fn missing_or_failed_pair_reports_the_first_error(path:&str, message:&str) {
+    use super::policy::native_inputs::captured_pair;
+    let missing = captured_pair(None,
+        |_:&str| -> Result<(),String> { Ok(()) },
+        |_:&str| -> Result<Vec<u8>,String> { Ok(Vec::new()) });
+    assert(missing matches Err(e) && e@ == "native inputs not registered"@);
+    let failed = captured_pair(Some(path),
+        |_:&str| -> (r:Result<(),String>) ensures r matches Err(e) && e@ == message@,
+            { Err(message.to_owned()) },
+        |_:&str| -> Result<Vec<u8>,String> { Ok(Vec::new()) });
+    assert(failed matches Err(e) && e@ == message@);
+}
+
+fn collection_keeps_first_failure(pair:&[u8], refused:bool, closed:bool) {
+    use super::policy::native_inputs::retain_collection;
+    let save = |s:u8, _dir:String, _key:&str, bytes:&[u8]| -> (r:(u8,Result<usize,String>))
+        ensures r.0 == s && (r.1.is_err() == refused),
+            refused ==> (r.1 matches Err(e) && e@ == "refused"@),
+            !refused ==> r.1 == Ok::<usize,String>(bytes.len()),
+        { (s, if refused { Err("refused".to_owned()) } else { Ok(bytes.len()) }) };
+    let close = |s:u8| -> (r:Result<(),String>)
+        ensures r.is_ok() == (closed && s == 9),
+            r.is_err() ==> r.unwrap_err()@ == "close"@,
+        { if closed && s == 9 { Ok(()) } else { Err("close".to_owned()) } };
+    let result = retain_collection(Ok(9u8),"out/",pair,save,close);
+    assert(refused ==> (result matches Err(e) && e@ == "refused"@));
+    assert(!refused && !closed ==> (result matches Err(e) && e@ == "close"@));
+    assert(!refused && closed ==> result == Ok::<usize,String>(pair.len()));
+}
+
+fn original_requires_valid_text(dir:&str, prefix:&str, text:&str, message:&str) {
+    use super::policy::profile_selection::retain_text;
+    let invalid = retain_text(dir,prefix,Err(message.to_owned()),
+        |_:&str,_:&str,_:&str| -> Result<(),String> { Ok(()) });
+    assert(invalid matches Err(e) && e@ == message@);
+    let valid = retain_text(dir,prefix,Ok(text),
+        |d:&str,p:&str,t:&str| -> (r:Result<(),String>)
+            requires d@ == dir@, p@ == prefix@, t@ == text@,
+            ensures r matches Err(e) && e@ == "storage"@,
+            { Err("storage".to_owned()) });
+    assert(valid matches Err(e) && e@ == "storage"@);
+}
+
 fn composition_source_identity() {
     use super::policy::native_inputs::{needs_source_jobs, collection_job};
     let empty = needs_source_jobs(0);
@@ -469,8 +526,8 @@ mod native {
                 }
             }
             "capture-delta" => {
-                assert!(script.starts_with("detector") || script == "collection");
-                if script == "collection" {
+                assert!(script.starts_with("detector") || script.starts_with("collection"));
+                if script.starts_with("collection") {
                     assert_eq!(get("--scope"), "collection");
                 }
                 assert!(env.get("BASE_SECRET").is_none());
@@ -515,7 +572,7 @@ mod native {
             "--disable" => panic!("fresh baseline capture must not download historical installers"),
             "pair" => {
                 let base = Path::new(get("--base-root")).join(get("--base-snapshot"));
-                if script.starts_with("detector") || script == "collection" {
+                if script.starts_with("detector") || script.starts_with("collection") {
                     for (path, commit) in [
                         (base, BASE),
                         (Path::new(get("--candidate-snapshot")).into(), CANDIDATE),
@@ -537,13 +594,15 @@ mod native {
                             BLOB
                         },
                     );
-                    publish(
-                        Path::new(get("--output")),
-                        &serde_json::to_vec(
+                    let bytes = if script == "collection-utf8" {
+                        b"a\xffb".to_vec()
+                    } else {
+                        serde_json::to_vec(
                             &json!({"base":snapshot(BASE),"candidate":snapshot(CANDIDATE)}),
                         )
-                        .unwrap(),
-                    );
+                        .unwrap()
+                    };
+                    publish(Path::new(get("--output")), &bytes);
                 } else {
                     if script.starts_with("archive-") {
                         let snapshot: Value =
@@ -1032,9 +1091,48 @@ mod native {
         let config = serde_json::from_value(config).unwrap();
         let context = json!({"base": BASE, "candidate": CANDIDATE, "native_run": {"repository":"example/project","job":"aggregate"}});
         let path = root.join(PAIR);
-        if case == "collection" {
-            let original = capture_collection(&root, &config, &context).unwrap();
+        if case.starts_with("collection") {
+            let result = capture_collection(&root, &config, &context);
             let pair = fs::read(path).unwrap();
+            let receipt: Value = serde_json::from_slice(
+                &fs::read(root.join(AGGREGATE_OUT).join("pair-native-inputs.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(receipt["exit_code"], 0);
+            let history = fs::read_to_string("retention.log").unwrap();
+            if case == "collection-utf8" {
+                assert_eq!(pair, b"a\xffb");
+                assert_eq!(history, "eof\n");
+                assert_eq!(
+                    result.unwrap_err(),
+                    "invalid utf-8 sequence of 1 bytes from index 1"
+                );
+                return;
+            }
+            let expected =
+                serde_json::to_vec(&json!({"base":snapshot(BASE),"candidate":snapshot(CANDIDATE)}))
+                    .unwrap();
+            assert_eq!(pair, expected);
+            assert_eq!(history, "retain-original-text\neof\n");
+            let stored = format!(
+                "{AGGREGATE_OUT}/native-collection-inputs-{}.json",
+                digest(&pair)
+            );
+            if case == "collection-refuse" {
+                assert_eq!(result.unwrap_err(), "storage rejected collection");
+                assert!(!Path::new(&stored).exists());
+                return;
+            }
+            if case == "collection-close" {
+                assert_eq!(fs::read(&stored).unwrap(), pair);
+                assert_eq!(
+                    result.unwrap_err(),
+                    "retained-artifacts-v1 exited exit status: 37"
+                );
+                return;
+            }
+            let original = result.unwrap();
+            assert_eq!(original.path, stored);
             assert_eq!(original.sha256, digest(&pair));
             assert!(
                 root.join(&original.path)
@@ -2425,6 +2523,14 @@ mod native {
                 }
                 "retained-artifacts-v1" => {
                     let fault = fs::read_to_string("storage-fault").unwrap_or_default();
+                    let case = env::var("MOCK_CASE").unwrap_or_default();
+                    let mut log = case.starts_with("collection").then(|| {
+                        fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open("retention.log")
+                            .unwrap()
+                    });
                     let mut preparing = false;
                     for line in std::io::stdin().lock().lines() {
                         let q: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -2477,6 +2583,22 @@ mod native {
                         }
                         let result = match q["operation"].as_str() {
                             Some("retain-original-text") => {
+                                if let Some(log) = &mut log {
+                                    writeln!(log, "{op}").unwrap();
+                                    assert_eq!(q["directory"], format!("{AGGREGATE_OUT}/"));
+                                    assert_eq!(q["prefix"], "native-collection-inputs");
+                                    assert_eq!(
+                                        q["text"].as_str().unwrap().as_bytes(),
+                                        fs::read(PAIR).unwrap()
+                                    );
+                                    if case == "collection-refuse" {
+                                        println!(
+                                            "{}",
+                                            json!({"Err":"storage rejected collection"})
+                                        );
+                                        continue;
+                                    }
+                                }
                                 let bytes = q["text"].as_str().unwrap().as_bytes();
                                 let sha = digest(bytes);
                                 let path = format!(
@@ -2539,6 +2661,12 @@ mod native {
                             other => panic!("unexpected retained artifact operation {other:?}"),
                         };
                         println!("{}", json!({"Ok":result}));
+                    }
+                    if let Some(log) = &mut log {
+                        writeln!(log, "eof").unwrap();
+                        if matches!(case.as_str(), "collection-close" | "collection-refuse") {
+                            std::process::exit(37);
+                        }
                     }
                     if preparing && (fault == "close" || fault == "validate-preparation-result") {
                         std::process::exit(37);
@@ -2641,6 +2769,9 @@ mod native {
                     "detector-corrupt",
                     "detector-install-mismatch",
                     "collection",
+                    "collection-utf8",
+                    "collection-refuse",
+                    "collection-close",
                     "compose",
                     "compose-failure",
                     "compose-jobs",

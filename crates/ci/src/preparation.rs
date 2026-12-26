@@ -165,15 +165,21 @@ impl Originals {
             json!({"operation":"validate-preparation-result","request":request,"result":result}),
         )
     }
-    // verus-boundary b9c06aa52e7e9fafee35f245e5c72dc89e740ba48fd7b025735c8c666c33f443 Transfers UTF-8 bytes and their destination to the retained-original producer.
+    // verus-boundary c35f40720a2f61c0bb151d15ebe9005deef804ffcc43eb79147fe537335cca7f Supplies the standard UTF-8 decoder and the registered storage call to retain_text.
     pub(crate) fn retain(
         &mut self,
         directory: &str,
         prefix: &str,
         bytes: &[u8],
     ) -> Result<Original, String> {
-        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-        self.0.call(json!({"operation":"retain-original-text","directory":directory,"prefix":prefix,"text":text}))
+        retain_text(
+            directory,
+            prefix,
+            std::str::from_utf8(bytes).map_err(|e| e.to_string()),
+            |directory, prefix, text| {
+                self.0.call(json!({"operation":"retain-original-text","directory":directory,"prefix":prefix,"text":text}))
+            },
+        )
     }
     // verus-boundary 1038a8efe3fd7ace7d349d87ac13657e16c1dcde90d7fa9237e7bf55b3140fcd Asks storage for the identity of the original at this path.
     pub(crate) fn identify(&mut self, path: &str) -> Result<Original, String> {
@@ -210,6 +216,23 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 verus! {
+pub(crate) fn retain_text<'a,T,Send>(
+    directory:&'a str, prefix:&'a str, decoded:Result<&'a str,String>, send:Send,
+) -> (out:Result<T,String>)
+    where Send:FnOnce(&'a str,&'a str,&'a str)->Result<T,String>,
+    requires forall|text:&'a str| decoded == Ok::<&str,String>(text)
+        ==> #[trigger] send.requires((directory,prefix,text)),
+    ensures match decoded {
+        Err(e) => out == Err::<T,String>(e),
+        Ok(text) => send.ensures((directory,prefix,text),out),
+    },
+{
+    match decoded {
+        Err(e) => Err(e),
+        Ok(text) => send(directory,prefix,text),
+    }
+}
+
 pub(crate) fn same_scope(selection:RequestScope,scope:RequestScope) -> (ok:bool)
     ensures ok == match (selection,scope) {
         (RequestScope::All,RequestScope::All) | (RequestScope::Collect,RequestScope::Collect) => true,
