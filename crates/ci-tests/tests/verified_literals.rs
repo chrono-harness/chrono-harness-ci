@@ -564,21 +564,38 @@ fn skipped_selected_job_rejects_the_aggregate(rows: &[(Option<bool>, u8, bool)],
 }
 
 #[cfg(verus_keep_ghost)]
-fn declared_output_requires_the_whole_string(actual:&str, expected:&str)
-    requires actual@ != expected@,
+fn declared_output_requires_the_whole_string<'a>(
+    declared: &'a std::collections::BTreeMap<String, String>, key: &String, actual: &'a str,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),
+        vstd::std_specs::btree::btree_map_inv(declared),
+        declared@.contains_key(*key), actual@ != declared@[*key]@,
 {
-    use policy::selected_jobs::prerequisite_matches;
-    let rejected = prerequisite_matches(true, (), 1,
-        |_:()| -> (row:Option<((),Option<&str>,&str)>)
-            ensures row == Some(((),Some(actual),expected)),
-        { Some(((),Some(actual),expected)) });
-    assert(!rejected);
+    use policy::selected_jobs::{field_result,output_scan,prerequisite_matches};
+    let read = |requested: &'a String| -> (value: Option<&'a str>)
+        ensures *requested == *key ==> value == Some(actual),
+    { Some(actual) };
+    let ok = prerequisite_matches(true, declared, read);
+    if ok {
+        let ghost (rows, _end) = choose|rows:Seq<(&'a String,&'a String)>, end:int|
+            #[trigger] output_scan(declared@,read,rows,end,ok);
+        assert(rows.contains((key,&declared@[*key])));
+        let ghost i = choose|i:int| 0 <= i < rows.len() && rows[i] == (key,&declared@[*key]);
+        assert(field_result(read, rows[i], true));
+        assert(false);
+    }
+    assert(!ok);
 }
 
 #[cfg(verus_keep_ghost)]
-fn empty_declaration_still_requires_a_job(present:bool) {
-    let ok = policy::selected_jobs::prerequisite_matches(present, (), 0,
-        |_:()| -> (row:Option<((),Option<&str>,&str)>) { None });
+fn empty_declaration_still_requires_a_job(
+    present:bool, declared:&std::collections::BTreeMap<String, String>,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),
+        vstd::std_specs::btree::btree_map_inv(declared), declared@.dom().len() == 0,
+{
+    let ok = policy::selected_jobs::prerequisite_matches(present, declared,
+        |_:&String| -> (value:Option<&str>) { None });
     assert(ok == present);
 }
 
@@ -2446,23 +2463,32 @@ fn selected_job_results_require_matching_outputs_and_exhaustive_selection() {
 fn prerequisite_reader_stops_at_the_first_failed_field() {
     use chrono_ci::selected_jobs::prerequisite_matches;
     use std::cell::Cell;
+    use std::collections::BTreeMap;
 
+    let fields = BTreeMap::from([
+        ("z".to_string(), "last".to_string()),
+        ("a".to_string(), "yes".to_string()),
+        ("b".to_string(), "true".to_string()),
+    ]);
     let calls = Cell::new(0);
-    let read = |index| {
-        assert_eq!(calls.get(), index);
+    let read = |key: &String| {
+        let index = calls.get();
         calls.set(index + 1);
-        match index {
-            0 => Some((1, Some("yes"), "yes")),
-            1 => Some((2, Some("true "), "true")),
-            _ => panic!("read past the first mismatch"),
+        match (index, key.as_str()) {
+            (0, "a") => Some("yes"),
+            (1, "b") => Some("true "),
+            _ => panic!("unexpected key or read past the first mismatch"),
         }
     };
-    assert!(!prerequisite_matches(false, 0, 3, read));
-    assert!(prerequisite_matches(true, 0, 0, read));
+    assert!(!prerequisite_matches(false, &fields, read));
+    assert!(prerequisite_matches(true, &BTreeMap::new(), read));
     assert_eq!(calls.get(), 0);
-    assert!(!prerequisite_matches(true, 0, 3, read));
+    assert!(!prerequisite_matches(true, &fields, read));
     assert_eq!(calls.get(), 2);
-    assert!(!prerequisite_matches(true, (), 1, |()| None));
+    assert!(!prerequisite_matches(true, &fields, |key| {
+        assert_eq!(key, "a");
+        None
+    }));
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -2485,6 +2511,18 @@ fn prerequisite_rows_distinguish_empty_declarations_missing_values_and_absent_jo
         )
         .unwrap()
     };
+    let declared = json!({"z":"last","a":"first","m":"middle"});
+    let mut prepare = json!({"result":"success","outputs":{"a":"first","m":"middle","z":"last"}});
+    assert_eq!(run(declared.clone(), Some(prepare.clone()), true).0, 0);
+    prepare["outputs"]["z"] = json!("first");
+    let (code, rows) = run(declared, Some(prepare), true);
+    assert_eq!(code, 1, "{rows}");
+    assert_eq!(
+        rows,
+        "CI_REQUIRED_RED unit=prepare hit=true result=success outputs_match=false\n\
+         CI_REQUIRED unit=build hit=true result=success outputs_match=true\n"
+    );
+
     let success = json!({"result":"success"});
     let (code, rows) = run(json!({}), Some(success.clone()), true);
     assert_eq!(code, 0);

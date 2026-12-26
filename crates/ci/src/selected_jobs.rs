@@ -1,12 +1,17 @@
 //! Verify a host's selected jobs and their declared prerequisite outputs.
 #[cfg(verus_keep_ghost)]
-use super::{optional_text_is, text_is, visit, visited};
+use super::text_is;
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_literals::{text_is, visit};
+use crate::verified_literals::text_is;
+use std::collections::BTreeMap;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::btree::{btree_map_inv, increasing_seq};
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 
 verus! {
 pub fn observed_result(status:Option<&str>, required:bool) -> (result:Option<u8>)
@@ -70,54 +75,81 @@ pub fn selected_job_passes(hit: Option<bool>, result: u8, outputs_match: bool) -
     }
 }
 
-/// A map cursor supplies the next cursor, observed string and declared string.
+/// Only the observation of a named JSON field is supplied by the caller.
 #[verifier::prophetic]
-pub open spec fn output_step<'a,S,F: Copy + Fn(S) -> Option<(S,Option<&'a str>,&'a str)>>(
-    read: F, state: S, result: Result<S,()>,
+pub open spec fn field_result<'a,F: Fn(&'a String) -> Option<&'a str>>(
+    read: F, row: (&'a String, &'a String), matched: bool,
 ) -> bool {
-    exists|item: Option<(S,Option<&'a str>,&'a str)>| #[trigger] read.ensures((state,),item)
-        && result == match item {
-            Some((next,actual,expected)) if optional_text_is(actual,expected) => Ok(next),
-            _ => Err(()),
-        }
+    exists|value: Option<&'a str>| #[trigger] read.ensures((row.0,), value)
+        && matched == match value { Some(s) => s@ == row.1@, None => false }
 }
 
-/// An absent job fails even for an empty declaration. Stop at the first missing or unequal output.
-pub fn prerequisite_matches<'a,S,F: Copy + Fn(S) -> Option<(S,Option<&'a str>,&'a str)>>(
-    present: bool, start: S, count: usize, read: F,
+pub open spec fn declared_outputs(
+    declared: Map<String, String>, rows: Seq<(&String, &String)>,
+) -> bool {
+    &&& rows.len() == declared.dom().len()
+    &&& rows.no_duplicates()
+    &&& rows.unref().to_set() == declared.kv_pairs()
+    &&& forall|k:String| #[trigger] declared.contains_key(k) ==> rows.contains((&k, &declared[k]))
+    &&& increasing_seq(rows.map_values(|kv: (&String, &String)| *kv.0))
+}
+
+/// The successful prefix covers the declaration, or ends just before the first bad field.
+#[verifier::prophetic]
+pub open spec fn output_scan<'a,F: Fn(&'a String) -> Option<&'a str>>(
+    declared: Map<String, String>, read: F, rows: Seq<(&'a String, &'a String)>, end: int, ok: bool,
+) -> bool {
+    &&& declared_outputs(declared, rows)
+    &&& 0 <= end <= rows.len()
+    &&& forall|i:int| 0 <= i < end ==> #[trigger] field_result(read, rows[i], true)
+    &&& if ok { end == rows.len() } else { end < rows.len() && field_result(read, rows[end], false) }
+}
+
+/// A missing job fails even with no declarations. The map supplies both keys and expectations.
+pub fn prerequisite_matches<'a,F: Fn(&'a String) -> Option<&'a str>>(
+    present: bool, declared: &'a BTreeMap<String, String>, read: F,
 ) -> (ok: bool)
-    requires forall|s:S| read.requires((s,)),
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(declared),
+        forall|k: &'a String| read.requires((k,)),
     ensures if !present { !ok } else {
-        exists|states: Seq<S>| states.len() > 0 && #[trigger] states[0] == start
-            && (forall|i: int| 0 <= i < states.len()-1 ==>
-                output_step(read, #[trigger] states[i], Ok(states[i+1])))
-            && if ok { states.len() == count+1 }
-               else { states.len() <= count && output_step(read,states.last(),Err(())) }
+        exists|rows: Seq<(&'a String, &'a String)>, end: int|
+            #[trigger] output_scan(declared@, read, rows, end, ok)
     },
 {
     if !present { return false; }
-    let step = |state:S, _i:usize| -> (out:Result<S,()>)
-        ensures output_step(read,state,out),
+    let mut fields = declared.iter();
+    let ghost rows = fields.remaining();
+    let ghost mut end: int = 0;
+    loop
+        invariant present,
+            forall|k: &'a String| read.requires((k,)),
+            declared_outputs(declared@, rows),
+            0 <= end <= rows.len(),
+            forall|i:int| 0 <= i < end ==> #[trigger] field_result(read, rows[i], true),
+            fields.remaining() == rows.skip(end),
+        decreases fields.remaining().len(),
     {
-        let item = read(state);
-        assert(read.ensures((state,),item));
-        match item {
-            Some((next,actual,expected)) => if text_is(actual,expected) { Ok(next) } else { Err(()) },
-            None => Err(()),
-        }
-    };
-    let result = visit(start,count,step);
-    proof {
-        let states = choose|states: Seq<S>| #[trigger] visited(step,start,states) && match result {
-            Ok(last) => states.len() == count+1 && last == states.last(),
-            Err(e) => states.len() <= count && step.ensures((states.last(),(states.len()-1) as usize),Err(e)),
+        let (key, expected) = match fields.next() {
+            None => {
+                assert(output_scan(declared@, read, rows, end, true));
+                return true;
+            },
+            Some(row) => row,
         };
-        assert forall|i:int| 0 <= i < states.len()-1 implies
-            output_step(read, #[trigger] states[i], Ok(states[i+1])) by {
-            assert(step.ensures((states[i],i as usize),Ok(states[i+1])));
+        assert((key, expected) == rows[end]);
+        let actual = read(key);
+        assert(read.ensures((key,), actual));
+        if !text_is(actual, expected.as_str()) {
+            assert(field_result(read, rows[end], false));
+            assert(output_scan(declared@, read, rows, end, false));
+            return false;
+        }
+        proof {
+            assert(field_result(read, rows[end], true));
+            end = end + 1;
+            assert(fields.remaining() =~= rows.skip(end));
         }
     }
-    result.is_ok()
 }
 
 pub open spec fn all_jobs_pass(rows: &[(Option<bool>, u8, bool)]) -> bool {
@@ -224,7 +256,7 @@ mod native {
         )
     }
 
-    // verus-boundary 781866b64af0b8e36ea11dab092050c98a8b0225734ac2d58cd958b55399e8d7 Decode policy and NEEDS maps, project declaration cursors and the union of job and selection keys, and format rows for the verified output and exit decisions.
+    // verus-boundary 338b7938d9260d4193ba3c406086dcf3a8f4d86cac17d95e44157ab73721dcb1 Decode ordered policy and NEEDS maps, read each requested JSON key as a string, project job and selection keys and format result rows.
     pub fn evaluate(
         policy: &str,
         needs: &str,
@@ -332,16 +364,10 @@ mod native {
                     |(jobs, record), i| {
                         let (name, prerequisite) = prerequisites[i];
                         let job = jobs.remove(name);
-                        let matched = prerequisite_matches(
-                            job.is_some(),
-                            prerequisite.outputs.iter(),
-                            prerequisite.outputs.len(),
-                            |mut fields| {
-                                let (key, expected) = fields.next()?;
-                                let actual = job.as_ref()?.outputs.get(key).and_then(Value::as_str);
-                                Some((fields, actual, expected.as_str()))
-                            },
-                        );
+                        let matched =
+                            prerequisite_matches(job.is_some(), &prerequisite.outputs, |key| {
+                                job.as_ref()?.outputs.get(key).and_then(Value::as_str)
+                            });
                         record(
                             name,
                             hits.get(&prerequisite.unit).copied(),
