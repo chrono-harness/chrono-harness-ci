@@ -195,6 +195,62 @@ fn comparison_and_failed_producer() {
     assert(!missing && !partial && failed is Err);
 }
 
+fn path_scope_requires_an_include_before_compilation() {
+    use policy::path_units::compile_scope;
+    let lines = vec!["!skip".to_string()];
+    proof { reveal_strlit("!skip"); }
+    let missing = compile_scope(&lines, |_:&[String],_:bool| -> Result<u8,String>
+        requires false,
+    { Ok(0u8) });
+    assert(missing matches Err(e) && e@ == "path scope has no include"@);
+}
+
+fn path_scope_binds_both_sets_and_stops_on_include_failure() {
+    use policy::path_units::compile_scope;
+    let lines = vec!["!skip".to_string(),"keep".to_string()];
+    proof { reveal_strlit("!skip"); reveal_strlit("keep"); }
+    assert(!policy::path_units::negative(lines@[1]@));
+    assert(policy::path_units::includes(lines@));
+    let good = |input:&[String],exclude:bool| -> (set:Result<u8,String>)
+        requires input@ == lines@,
+        ensures set == Ok::<u8,String>(if exclude { 8u8 } else { 7u8 }),
+    { Ok(if exclude { 8u8 } else { 7u8 }) };
+    let both = compile_scope(&lines,good);
+    assert(both == Ok::<(u8,u8),String>((7u8,8u8)));
+    let broken = |input:&[String],exclude:bool| -> (set:Result<u8,String>)
+        requires input@ == lines@, !exclude,
+        ensures set matches Err(e) && e@ == "bad include"@,
+    { Err("bad include".to_string()) };
+    let first = compile_scope(&lines,broken);
+    assert(first matches Err(e) && e@ == "bad include"@);
+}
+
+fn path_patterns_filter_before_validation_and_drop_one_marker() {
+    use policy::path_units::expression;
+    proof {
+        reveal_strlit("!!"); reveal_strlit("!!x"); reveal_strlit("!@");
+        reveal_strlit(""); reveal_strlit("!"); reveal_strlit("x"); reveal_strlit("@");
+    }
+    let literal = |c:char| -> (s:String)
+        ensures s@ == seq![c],
+    { let mut s = String::new(); s.push(c); s };
+    let other = expression("!@",false,literal);
+    assert(other == Ok::<Option<String>,()>(None));
+    assert(policy::path_units::forbidden("!@"@[1]));
+    assert(!policy::path_units::supported("!@"@));
+    assert(policy::path_units::negative("!@"@));
+    let invalid = expression("!@",true,literal);
+    assert(invalid.is_err());
+    let empty = expression("!!",true,literal);
+    assert(empty.is_err());
+    assert(policy::path_units::supported("!!x"@));
+    assert(policy::path_units::negative("!!x"@));
+    let valid = expression("!!x",true,literal);
+    assert(valid matches Ok(Some(s)) && s@ == "\\A"@ + seq!['!','x'] + "\\z"@) by {
+        reveal_with_fuel(policy::path_units::glob_text,3);
+    }
+}
+
 fn changed_paths_check_later_components_and_preserve_records() {
     use policy::path_units::{changed_path, validate_records, manifest_read};
     proof {
@@ -2646,6 +2702,59 @@ fn read_changed_paths_preserves_manifest_records() {
     let result = run();
     assert_eq!(result.status.code(), Some(1));
     assert!(result.stdout.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn path_patterns_keep_the_first_diagnostic_and_literal_characters() {
+    let root = tempfile::tempdir().unwrap();
+    let run = |unit: Option<&str>, lines: &[&str], changed: &str| {
+        std::fs::write(root.path().join("changes"), changed).unwrap();
+        let args = match unit {
+            Some(name) => vec!["select-path-unit", name, "changes"],
+            None => vec!["select-path-units", "changes"],
+        };
+        run_stdin_command(root.path(), &args, &serde_json::json!(lines).to_string())
+    };
+    let broken = ["[z]", "!x@", "b@", "a@", "[a]", "!", "[ok]", "*"];
+    for (unit, lines, error) in [
+        (
+            Some("z"),
+            broken.as_slice(),
+            "unsupported CI pattern \"a@\"",
+        ),
+        (None, &broken, "unsupported CI pattern \"a@\""),
+        (Some("a"), &broken, "path scope has no include"),
+        (None, &["[z]", "*", "!x@"], "unsupported CI pattern \"!x@\""),
+        (None, &["[z]", "*", "!!"], "unsupported CI pattern \"!!\""),
+        (None, &["[z]", "*", "!"], "unsupported CI pattern \"!\""),
+    ] {
+        let output = run(unit, lines, "");
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("E_CI: {error}\n")
+        );
+    }
+    let escape = ["[z]", "a+b.rs", "文?/x*", "!文?/xy"];
+    for (unit, lines, path, expected) in [
+        ("ok", broken.as_slice(), "x", "true"),
+        ("z", &["[z]", "*", "!!x"], "!x", "false"),
+        ("z", &["[z]", "*", "!!x"], "x", "true"),
+        ("z", &escape, "a+b.rs", "true"),
+        ("z", &escape, "aaab.rs", "false"),
+        ("z", &escape, "a+bXrs", "false"),
+        ("z", &escape, "a+b.rsx", "false"),
+        ("z", &escape, "da+b.rs", "false"),
+        ("z", &escape, "文🦀/xy", "false"),
+        ("z", &escape, "文🦀/x\na/b", "true"),
+    ] {
+        let output = run(Some(unit), lines, &format!("{path}\0"));
+        assert_eq!(output.status.code(), Some(0), "{path}");
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, expected.as_bytes(), "{path}");
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]

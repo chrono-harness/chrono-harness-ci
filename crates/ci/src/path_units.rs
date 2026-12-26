@@ -17,10 +17,167 @@ pub fn section(name:&str,valid_parts:bool) -> (ok:bool)
     name == "*" || valid_parts
 }
 
-pub fn pattern(name:&str,unsupported:bool) -> (ok:bool)
-    ensures ok == (name@ != ""@ && name@ != "!"@ && !unsupported),
+pub(crate) open spec fn negative(line: Seq<char>) -> bool {
+    line.len() > 0 && line[0] == '!'
+}
+
+fn excluded(line: &str) -> (yes: bool)
+    ensures yes == negative(line@),
 {
-    !unsupported && name != "" && name != "!"
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    let mut chars = line.chars();
+    matches!(chars.next(), Some('!'))
+}
+
+pub(crate) open spec fn includes(lines: Seq<String>) -> bool {
+    exists|i:int| 0 <= i < lines.len() && !#[trigger] negative(lines[i]@)
+}
+
+pub(crate) fn has_include(lines: &[String]) -> (yes: bool)
+    ensures yes == includes(lines@),
+{
+    let mut i = 0;
+    while i < lines.len()
+        invariant i <= lines.len(),
+            forall|j:int| 0 <= j < i ==> #[trigger] negative(lines@[j]@),
+        decreases lines.len()-i,
+    {
+        if !excluded(lines[i].as_str()) { return true; }
+        i += 1;
+    }
+    false
+}
+
+/// Both passes receive the original rules. No exclusions are needed after a failed include.
+pub(crate) fn compile_scope<T,F: Fn(&[String],bool) -> Result<T,String>>(
+    lines: &[String], compile: F,
+) -> (out: Result<(T,T),String>)
+    requires includes(lines@) ==> compile.requires((lines,false)),
+        forall|v:T| includes(lines@) && #[trigger] compile.ensures((lines,false),Ok(v))
+            ==> compile.requires((lines,true)),
+    ensures if !includes(lines@) { out matches Err(e) && e@ == "path scope has no include"@ }
+        else {
+            (out matches Err(e) && compile.ensures((lines,false),Err(e)))
+            || exists|yes:T| #[trigger] compile.ensures((lines,false),Ok(yes)) && match out {
+                Err(error) => compile.ensures((lines,true),Err(error)),
+                Ok((a,b)) => a == yes && compile.ensures((lines,true),Ok(b)),
+            }
+        },
+{
+    if !has_include(lines) { return Err("path scope has no include".to_string()); }
+    let yes = compile(lines,false)?;
+    let no = compile(lines,true)?;
+    Ok((yes,no))
+}
+
+pub(crate) open spec fn forbidden(c: char) -> bool {
+    (c as int) < 32 || (c as int) == 127 || c == '[' || c == ']' || c == '{' || c == '}'
+        || c == '(' || c == ')' || c == '|' || c == '\\' || c == '@'
+}
+
+pub(crate) open spec fn supported(line: Seq<char>) -> bool {
+    line != ""@ && line != "!"@ && line != "!!"@
+        && forall|i:int| 0 <= i < line.len() ==> !#[trigger] forbidden(line[i])
+}
+
+// The input still contains its optional marker. A bare "!" after removing it is invalid.
+fn pattern(line: &str) -> (ok: bool)
+    ensures ok == supported(line@),
+{
+    if line == "" || line == "!" || line == "!!" { return false; }
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    let mut chars = line.chars();
+    let ghost mut i = 0int;
+    loop
+        invariant line@ != ""@, line@ != "!"@, line@ != "!!"@,
+            0 <= i <= line@.len(), chars.remaining() == line@.skip(i),
+            forall|j:int| 0 <= j < i ==> !#[trigger] forbidden(line@[j]),
+        decreases line@.len()-i,
+    {
+        let c = match chars.next() { None => return true, Some(c) => c };
+        proof { assert(c == line@[i]); line@.lemma_seq_skip_skip(i); }
+        if (c as u32) < 32 || (c as u32) == 127 || matches!(c,'['|']'|'{'|'}'|'('|')'|'|'|'\\'|'@') {
+            assert(forbidden(line@[i]));
+            return false;
+        }
+        proof { i = i+1; }
+    }
+}
+
+pub(crate) open spec fn glob_text(pieces: Seq<Seq<char>>) -> Seq<char>
+    decreases pieces.len(),
+{
+    if pieces.len() == 0 { "\\A"@ } else { glob_text(pieces.drop_last()) + pieces.last() }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn fragment<F: Fn(char) -> String>(escape: F, c: char, text: Seq<char>) -> bool {
+    if c == '*' { text == ".*"@ }
+    else if c == '?' { text == "."@ }
+    else { exists|s:String| #[trigger] escape.ensures((c,),s) && text == s@ }
+}
+
+/// Skip the other pass, reject malformed rules, and quote literal Unicode scalars with the regex library.
+pub(crate) fn expression<F: Fn(char) -> String>(line:&str, exclude:bool, escape:F)
+    -> (out:Result<Option<String>,()>)
+    requires forall|c:char| escape.requires((c,)),
+    ensures if negative(line@) != exclude { out == Ok::<Option<String>,()>(None) }
+        else if !supported(line@) { out.is_err() }
+        else {
+            let body = if exclude { line@.skip(1) } else { line@ };
+            out matches Ok(Some(text)) && exists|parts:Seq<Seq<char>>|
+                parts.len() == body.len() && text@ == #[trigger] glob_text(parts) + "\\z"@
+                && forall|i:int| 0 <= i < body.len() ==> fragment(escape,body[i],#[trigger] parts[i])
+        },
+{
+    if excluded(line) != exclude { return Ok(None); }
+    if !pattern(line) { return Err(()); }
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    let mut chars = line.chars();
+    if exclude { chars.next(); }
+    let ghost body = if exclude { line@.skip(1) } else { line@ };
+    let mut text = "\\A".to_string();
+    let ghost mut parts = Seq::<Seq<char>>::empty();
+    loop
+        invariant
+            forall|c:char| escape.requires((c,)),
+            negative(line@) == exclude, supported(line@),
+            body == (if exclude { line@.skip(1) } else { line@ }),
+            parts.len() <= body.len(), chars.remaining() == body.skip(parts.len() as int),
+            text@ == glob_text(parts),
+            forall|j:int| 0 <= j < parts.len() ==> fragment(escape,body[j],#[trigger] parts[j]),
+        decreases body.len()-parts.len(),
+    {
+        let c = match chars.next() {
+            None => { text.push_str("\\z"); return Ok(Some(text)); }
+            Some(c) => c,
+        };
+        let ghost piece;
+        match c {
+            '*' => { text.push_str(".*"); proof { piece = ".*"@; } }
+            '?' => { text.push('.'); proof { piece = "."@; reveal_strlit("."); } }
+            _ => {
+                let escaped = escape(c);
+                text.push_str(escaped.as_str());
+                proof { piece = escaped@; assert(escape.ensures((c,),escaped)); }
+            }
+        }
+        proof {
+            let i = parts.len() as int;
+            assert(c == body[i]);
+            body.lemma_seq_skip_skip(i);
+            let next = parts.push(piece);
+            assert(next.drop_last() =~= parts);
+            assert(text@ =~= glob_text(next));
+            assert forall|j:int| 0 <= j < next.len() implies fragment(escape,body[j],#[trigger] next[j]) by {
+                if j < i { assert(fragment(escape,body[j],parts[j])); }
+            }
+            parts = next;
+        }
+    }
 }
 
 pub fn manifest_shape(bytes:&[u8]) -> (result:Result<bool,&'static str>)
@@ -167,32 +324,15 @@ mod native {
     use regex::{RegexSet, RegexSetBuilder};
     use serde::Serializer;
     use std::collections::BTreeSet;
-    // verus-boundary cf09f63d276ce0c22a6d159bfe0814015f227eaa9fc78aff9c8be57796a6ec3c Visits registered lines and compiles escaped regexes after pattern validation.
+    // verus-boundary eb5c0f8f01346bcac2b5e57a7fec7987a4beb1411bf625e82e5e6e0a5f335e7b Supplies literal escaping and builds newline-aware RegexSet values from the verified expressions.
     fn patterns(lines: &[String], exclude: bool) -> Result<RegexSet, String> {
         let expressions = visit(Vec::new(), lines.len(), |mut expressions, i| {
             let line = &lines[i];
-            if line.starts_with('!') != exclude {
-                return Ok(expressions);
+            match super::expression(line, exclude, |c| regex::escape(&c.to_string())) {
+                Ok(None) => {}
+                Ok(Some(text)) => expressions.push(text),
+                Err(()) => return Err(format!("unsupported CI pattern {line:?}")),
             }
-            let pattern = line.strip_prefix('!').unwrap_or(line);
-            if !super::pattern(
-                pattern,
-                pattern
-                    .chars()
-                    .any(|ch| ch.is_ascii_control() || "[]{}()|\\@".contains(ch)),
-            ) {
-                return Err(format!("unsupported CI pattern {line:?}"));
-            }
-            let mut expression = String::from(r"\A");
-            for ch in pattern.chars() {
-                match ch {
-                    '*' => expression.push_str(".*"),
-                    '?' => expression.push('.'),
-                    literal => expression.push_str(&regex::escape(&literal.to_string())),
-                }
-            }
-            expression.push_str(r"\z");
-            expressions.push(expression);
             Ok(expressions)
         })?;
         RegexSetBuilder::new(expressions)
@@ -207,16 +347,10 @@ mod native {
     }
 
     impl PathScope {
-        // verus-boundary 1d9dbabfa60baf41d3f9222732853e91cac3dfc946765594f5e8a0ff04f535e4 Compiles included and excluded native pattern sets with require_all enforcing include presence.
+        // verus-boundary eb4a201013a719db1db1a79ab4e28ee0339448157313f0247fcbff642289e6fb Supplies the native regex compiler to compile_scope and stores both returned sets.
         pub(crate) fn from_lines(lines: &[String]) -> Result<Self, String> {
-            require_all(
-                &[lines.iter().any(|line| !line.starts_with('!'))],
-                "path scope has no include",
-            )?;
-            Ok(Self {
-                includes: patterns(lines, false)?,
-                excludes: patterns(lines, true)?,
-            })
+            let (includes, excludes) = super::compile_scope(lines, patterns)?;
+            Ok(Self { includes, excludes })
         }
 
         // verus-boundary 4974a1b87bcf32691d45bace57679650dbe43b8c572b98868afd06726d495336 Decodes the raw Git paths for the registered path selector.
