@@ -2,6 +2,10 @@
 //! this provider owns their projection and native job/run transport predicate.
 #[cfg(verus_keep_ghost)]
 use super as policy;
+#[cfg(verus_keep_ghost)]
+use super::profile_selection::Original;
+#[cfg(not(verus_keep_ghost))]
+use crate::preparation::Original;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_literals as policy;
 use std::collections::BTreeMap;
@@ -130,6 +134,118 @@ pub fn share_inputs(has_base:bool,original:bool,count:usize,selected:bool) -> (s
     ensures share == (has_base && !original && count > 1 && selected),
 {
     has_base && !original && count > 1 && selected
+}
+
+/// A pre-existing original for this unit and base takes precedence over sharing.
+pub(crate) fn selected_shared_unit<'a, 'b, F: FnOnce(&'a str, Option<&'b str>) -> bool>(
+    registered: Option<&'a str>, base: Option<&'b str>, required: &[String], lookup: F,
+) -> (unit: Option<&'a str>)
+    requires registered.is_some() ==> lookup.requires((registered.unwrap(), base)),
+    ensures match registered {
+        None => unit.is_none(),
+        Some(name) => exists|saved:bool| #[trigger] lookup.ensures((name, base), saved) &&
+            unit == if base.is_some() && !saved && required.len() > 1 &&
+                (exists|i:int| 0 <= i < required.len() && #[trigger] required@[i]@ == name@) {
+                Some(name)
+            } else { None },
+    },
+{
+    let Some(name) = registered else { return None; };
+    let saved = lookup(name, base);
+    assert(lookup.ensures((name, base), saved));
+    if share_inputs(base.is_some(), saved, required.len(), super::allocation::names_batch(required, name)) {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+pub(crate) open spec fn digest_text(text: Seq<char>) -> bool {
+    let bytes = vstd::utf8::encode_utf8(text);
+    bytes.len() == 64 && forall|i:int| 0 <= i < 64 ==> policy::hex_digit(#[trigger] bytes[i])
+}
+
+pub(crate) open spec fn blob_keys_valid(blobs: Map<String, u64>) -> bool {
+    forall|key:String| #[trigger] blobs.contains_key(key) ==> digest_text(key@)
+}
+
+fn valid_blob_keys(blobs: &BTreeMap<String, u64>) -> (valid: bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(blobs),
+    ensures valid == blob_keys_valid(blobs@),
+{
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    let mut entries = blobs.iter();
+    let ghost rows = entries.remaining();
+    let ghost mut end: int = 0;
+    loop
+        invariant
+            super::selected_jobs::declared_entries(blobs@, rows),
+            0 <= end <= rows.len(), entries.remaining() == rows.skip(end),
+            forall|i:int| 0 <= i < end ==> #[trigger] digest_text(rows[i].0@),
+        decreases entries.remaining().len(),
+    {
+        let (key, _length) = match entries.next() {
+            None => {
+                assert forall|k:String| #[trigger] blobs@.contains_key(k) implies digest_text(k@) by {
+                    assert(rows.contains((&k, &blobs@[k])));
+                    let i = choose|i:int| 0 <= i < rows.len() && rows[i] == (&k, &blobs@[k]);
+                    assert(digest_text(rows[i].0@));
+                }
+                return true;
+            },
+            Some(row) => row,
+        };
+        assert((key, _length) == rows[end]);
+        if !super::codec::is_digest(key.as_str()) {
+            assert(rows.unref()[end] == (*key, *_length));
+            assert(blobs@.kv_pairs().contains((*key, *_length)));
+            assert(blobs@.contains_key(*key));
+            assert(!digest_text(key@));
+            return false;
+        }
+        proof {
+            assert(digest_text(rows[end].0@));
+            end = end + 1;
+            assert(entries.remaining() =~= rows.skip(end));
+        }
+    }
+}
+
+/// Check the detector's references here. Collection separately checks the stored bytes.
+pub(crate) fn bound_detector_input<'a>(
+    shared: bool, needed: bool, directory: Option<&str>, original: Option<&'a Original>,
+    blobs: &BTreeMap<String,u64>,
+) -> (out: Result<Option<&'a Original>, &'static str>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(blobs),
+    ensures ({
+        let allowed = (shared || blobs@.dom().len() == 0) && blob_keys_valid(blobs@);
+        let bound = match original {
+            None => !(shared || needed),
+            Some(o) => (shared || needed) && directory.is_some()
+                && o.path@ == directory.unwrap()@ + "native-inputs/manifest.json"@
+                && digest_text(o.sha256@),
+        };
+        &&& out.is_ok() == (allowed && bound)
+        &&& out.is_ok() ==> out.unwrap() == original
+        &&& out.is_err() ==> out->Err_0@ == if !allowed {
+            "invalid detector shared input binding"@
+        } else { "E_NATIVE_INPUTS: missing or invalid detector original binding"@ }
+    }),
+{
+    let empty = blobs.is_empty();
+    let digests = valid_blob_keys(blobs);
+    let (path, digest) = match original {
+        None => (false, false),
+        Some(o) => {
+            let matches = match directory {
+                None => false,
+                Some(dir) => o.path == super::native_inputs::detector_manifest_path(dir),
+            };
+            (matches, super::codec::is_digest(o.sha256.as_str()))
+        },
+    };
+    retained_input(shared, empty, digests, needed, original, path, digest)
 }
 
 pub fn retained_input<T>(shared:bool,empty:bool,digests:bool,needed:bool,
@@ -1488,20 +1604,14 @@ pub(crate) fn native_detection(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f1f325632ac86f18b408bebef3e618283bfa1bc6718634c42c3cd100df80f34a Supplies native baseline and selection observations to share_inputs.
+// verus-boundary 85299ad423968cbf4b4615c7dfaccde9cdaecad19df81122c3dba27b42d5ccff Supplies the configured unit, fixed base, selected names and native baseline lookup to selected_shared_unit.
 fn shared_unit<'a>(c: &'a units::Config, d: &Detection) -> Option<&'a str> {
-    c.job_gating
-        .detector
-        .shared_input_unit
-        .as_deref()
-        .filter(|unit| {
-            share_inputs(
-                d.base.is_some(),
-                c.baseline_unit_original(unit, d.base.as_deref()).is_some(),
-                d.required_units.len(),
-                d.required_units.iter().any(|selected| selected == *unit),
-            )
-        })
+    selected_shared_unit(
+        c.job_gating.detector.shared_input_unit.as_deref(),
+        d.base.as_deref(),
+        &d.required_units,
+        |unit, base| c.baseline_unit_original(unit, base).is_some(),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1514,31 +1624,17 @@ fn needs_detector_inputs(c: &units::Config, d: &Detection) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d63512a93acd44e6df8fd985f8ddc6155db9013cc30cee71677d2e914c84b8cc Decodes detector evidence directory and digest fields for retained_input.
+// verus-boundary df2dc43c8db58ee64bff876b00fd4e6cc4769a81fe3b128d28a15e4626b9d7e1 Supplies the detector directory, original and blob table with the shared and zero-unit capture decisions.
 pub(crate) fn detector_input_original<'a>(
     c: &units::Config,
     d: &'a Detection,
-) -> Result<Option<&'a crate::preparation::Original>, String> {
-    let shared = shared_unit(c, d).is_some();
-    let original = d.input_original.as_ref();
-    retained_input(
-        shared,
-        d.shared_blobs.is_empty(),
-        d.shared_blobs
-            .keys()
-            .all(|digest| crate::codec::is_digest(digest)),
+) -> Result<Option<&'a Original>, String> {
+    bound_detector_input(
+        shared_unit(c, d).is_some(),
         needs_detector_inputs(c, d),
-        original,
-        original.is_some_and(|o| {
-            c.job_gating
-                .detector
-                .evidence_directory
-                .as_deref()
-                .is_some_and(|directory| {
-                    o.path == crate::native_inputs::detector_manifest_path(directory)
-                })
-        }),
-        original.is_some_and(|o| crate::codec::is_digest(&o.sha256)),
+        c.job_gating.detector.evidence_directory.as_deref(),
+        d.input_original.as_ref(),
+        &d.shared_blobs,
     )
     .map_err(str::to_owned)
 }

@@ -103,12 +103,12 @@ pub struct NativeArtifacts {
     pub config_sha256: String,
     pub directory: String,
 }
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize), serde(deny_unknown_fields))]
 pub struct Original {
     pub path: String,
     pub sha256: String,
+}
 }
 
 #[cfg(not(verus_keep_ghost))]

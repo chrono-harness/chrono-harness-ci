@@ -1302,6 +1302,62 @@ fn required_receipt_rejections(plan: &[Vec<u8>], receipts: &[(Vec<u8>, i32)], i:
 }
 
 #[cfg(verus_keep_ghost)]
+fn second_unit_shares_only_without_a_saved_baseline(
+    required:&[String], name:&str, base:&str, saved:bool,
+)
+    requires required.len() > 1, required@[1]@ == name@,
+{
+    let got = policy::gating::selected_shared_unit(Some(name), Some(base), required,
+        |key:&str, b:Option<&str>| -> (ok:bool)
+            requires key == name, b == Some(base),
+            ensures ok == saved,
+        { saved });
+    assert(got == if saved { None } else { Some(name) });
+}
+
+#[cfg(verus_keep_ghost)]
+fn unselected_unit_cannot_share(
+    required:&[String], name:&str, base:&str,
+)
+    requires forall|i:int| 0 <= i < required.len() ==> #[trigger] required@[i]@ != name@,
+{
+    let got = policy::gating::selected_shared_unit(Some(name), Some(base), required,
+        |_:&str, _:Option<&str>| -> (ok:bool) ensures !ok, { false });
+    assert(got.is_none());
+}
+
+#[cfg(verus_keep_ghost)]
+fn short_key_precedes_a_missing_original(
+    blobs:&std::collections::BTreeMap<String,u64>, key:&String,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(blobs),
+        blobs@.contains_key(*key), vstd::utf8::encode_utf8(key@).len() == 63,
+{
+    let out = policy::gating::bound_detector_input(true, false, None, None, blobs);
+    assert(!policy::gating::digest_text(key@));
+    assert(out matches Err(e) && e@ == "invalid detector shared input binding"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn capture_requires_the_exact_manifest(
+    blobs:&std::collections::BTreeMap<String,u64>, dir:&str, o:&policy::profile_selection::Original,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(blobs),
+        blobs@.dom().len() == 0,
+{
+    let path = policy::native_inputs::detector_manifest_path(dir);
+    let got = policy::gating::bound_detector_input(false, true, Some(dir), Some(o), blobs);
+    proof {
+        if o.path@ != path@ {
+            assert(got matches Err(e) &&
+                e@ == "E_NATIVE_INPUTS: missing or invalid detector original binding"@);
+        } else if policy::gating::digest_text(o.sha256@) {
+            assert(got == Ok::<Option<&policy::profile_selection::Original>, &str>(Some(o)));
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn original_error_precedes_a_missing_job(
     units:&std::collections::BTreeMap<String,bool>, raw:&str, original:&str,
 )
@@ -1891,6 +1947,76 @@ fn aggregate_reads_detector_output_and_unit_results_in_order() {
         validate_statuses(&two, &detection, &jobs).unwrap_err(),
         "unit z.x: required=false, native_result=cancelled"
     );
+
+    // The sharing unit is deliberately last. Check every digest before job status.
+    let mut profile = serde_json::to_value(&two).unwrap();
+    profile["schema"] = json!("chrono-github-units/v2");
+    profile["collection"]["include_hidden_files"] = json!(true);
+    profile["job_gating"]["detector"]["evidence_directory"] =
+        json!(".chrono-harness/state/detect/");
+    profile["job_gating"]["detector"]["shared_input_unit"] = json!("z.x");
+    let saved = "a".repeat(40);
+    profile["full_contexts"] = json!({
+        "collection":".chrono-harness/state/collection/full.json",
+        "units":{"ci":".chrono-harness/state/ci/full.json","z.x":".chrono-harness/state/z/full.json"},
+        "worktree_origin":{"retained_inputs":".chrono-harness/state/inputs/pair.json",
+        "baseline_unit_originals":{"z.x":{"commit":saved,"branch":"dev","run":4,"attempt":1,
+            "artifact_id":9,"archive_sha256":"b".repeat(64),
+            "download_action":format!("actions/download-artifact@{saved}")}}}
+    });
+    let sharing: Config = serde_json::from_value(profile).unwrap();
+    chrono_ci::units::validate(&sharing).unwrap();
+    let check = |d: &Detection| {
+        let mut observed = jobs.clone();
+        observed["detect"]["outputs"]["detection"] = json!(serde_json::to_string(d).unwrap());
+        observed["detect"]["outputs"]["unit_z_2ex"] = json!("true");
+        observed["unit_z_2ex"]["result"] = json!("success");
+        validate_statuses(&sharing, d, &observed)
+    };
+    let binding = "E_NATIVE_INPUTS: missing or invalid detector original binding";
+    let blobs = "invalid detector shared input binding";
+    both.base = Some(saved);
+    assert_eq!(check(&both), Ok(()));
+    both.base = None;
+    assert_eq!(check(&both), Ok(()));
+    both.base = Some("c".repeat(40));
+    let mut one = both.clone();
+    one.required_units.remove(0);
+    let mut only = jobs.clone();
+    only["detect"]["outputs"]["detection"] = json!(serde_json::to_string(&one).unwrap());
+    only["detect"]["outputs"]["unit_ci"] = json!("false");
+    only["detect"]["outputs"]["unit_z_2ex"] = json!("true");
+    only["unit_ci"]["result"] = json!("skipped");
+    only["unit_z_2ex"]["result"] = json!("success");
+    assert_eq!(validate_statuses(&sharing, &one, &only), Ok(()));
+    assert_eq!(check(&both).unwrap_err(), binding);
+    let mut descriptor = json!({
+        "path":".chrono-harness/state/detect/native-inputs/manifest.json",
+        "sha256":"d".repeat(64)
+    });
+    both.input_original = serde_json::from_value(descriptor.clone()).unwrap();
+    assert_eq!(check(&both), Ok(()));
+    both.shared_blobs.insert("a".repeat(64), 0);
+    both.shared_blobs.insert("f".repeat(64), 8);
+    assert_eq!(check(&both), Ok(()));
+    both.shared_blobs.insert("g".repeat(64), 8);
+    assert_eq!(check(&both).unwrap_err(), blobs);
+    both.input_original = None;
+    assert_eq!(check(&both).unwrap_err(), blobs);
+    both.shared_blobs.remove(&"g".repeat(64));
+    assert_eq!(check(&both).unwrap_err(), binding);
+    for digest in ["A".repeat(64), "c".repeat(63), "d".repeat(65)] {
+        descriptor["sha256"] = json!(digest);
+        both.input_original = serde_json::from_value(descriptor.clone()).unwrap();
+        assert_eq!(check(&both).unwrap_err(), binding);
+    }
+    descriptor["sha256"] = json!("e".repeat(64));
+    descriptor["path"] = json!(".chrono-harness/state/other/native-inputs/manifest.json");
+    both.input_original = serde_json::from_value(descriptor).unwrap();
+    assert_eq!(check(&both).unwrap_err(), binding);
+    both.input_original = None;
+    both.base = Some("a".repeat(40));
+    assert_eq!(check(&both).unwrap_err(), blobs);
 
     detection.required_units.clear();
     assert_eq!(
