@@ -316,10 +316,8 @@ pub(crate) open spec fn checked_dependencies(
     }
 }
 
-/// Keep the first error in declaration order, before reading any job observations.
-pub(crate) fn validate_policy(p: &Policy) -> (issue: Option<Invalid<'_>>)
-    requires vstd::laws_cmp::obeys_cmp::<String>(), policy_tables(p),
-    ensures if !valid_detector(p) { issue == Some(Invalid::Detector) } else {
+pub(crate) open spec fn policy_result(p:&Policy, issue:Option<Invalid>) -> bool {
+    if !valid_detector(p) { issue == Some(Invalid::Detector) } else {
         exists|keys:Seq<&String>,end:int,bad:Option<&String>,id:&str| id@ == p.detector@ &&
             #[trigger] required_validation(p.required@,keys,end,id,
                 p.excluded.deep_view(),key_texts(p.prerequisites@),bad)
@@ -328,7 +326,13 @@ pub(crate) fn validate_policy(p: &Policy) -> (issue: Option<Invalid<'_>>)
                 None => exists|entries:Seq<(&String,&Prerequisite)>,k:int|
                     #[trigger] checked_dependencies(p,entries,k,issue),
             }
-    },
+    }
+}
+
+/// Keep the first error in declaration order, before reading any job observations.
+pub(crate) fn validate_policy(p: &Policy) -> (issue: Option<Invalid<'_>>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), policy_tables(p),
+    ensures policy_result(p,issue),
 {
     broadcast use vstd::std_specs::btree::group_btree_axioms;
     broadcast use vstd::set::Set::lemma_map_contains;
@@ -1405,6 +1409,132 @@ pub(crate) fn evaluate_jobs<'data,V,T,Read,Parse,Format,Red>(
     out
 }
 
+/// Preserve declaration order and the actual names reported by validation.
+pub(crate) open spec fn policy_diagnostic(issue: Invalid) -> Seq<char> {
+    match issue {
+        Invalid::Detector => "invalid detector or identity output in job policy"@,
+        Invalid::Required(name) => "invalid unconditional job "@ + name@,
+        Invalid::Dependency(name,unit) => "invalid prerequisite "@ + name@ + " for "@ + unit@,
+    }
+}
+
+fn policy_message(issue: Invalid) -> (message:String)
+    ensures message@ == policy_diagnostic(issue),
+{
+    match issue {
+        Invalid::Detector => "invalid detector or identity output in job policy".to_string(),
+        Invalid::Required(name) => {
+            let mut text = "invalid unconditional job ".to_string();
+            text.push_str(name.as_str());
+            text
+        },
+        Invalid::Dependency(name,unit) => {
+            let mut text = "invalid prerequisite ".to_string();
+            text.push_str(name.as_str());
+            text.push_str(" for ");
+            text.push_str(unit.as_str());
+            text
+        },
+    }
+}
+
+/// The jobs document is needed only for a valid policy. The consumer receives
+/// both decoded values and the original, still optional selection document.
+pub(crate) fn evaluate_documents<V,Rules,Needs,Run>(
+    policy: &str, jobs: &str, selection: Option<&str>,
+    rules: Rules, decode: Needs, run: Run,
+) -> (out: Result<(u8,String),String>)
+    where Rules: FnOnce(&str) -> Result<Policy,String>,
+        Needs: FnOnce(&str) -> Result<BTreeMap<String,V>,String>,
+        Run: FnOnce(&Policy,&BTreeMap<String,V>,Option<&str>) -> Result<(u8,String),String>,
+    requires vstd::laws_cmp::obeys_cmp::<String>(), rules.requires((policy,)),
+        forall|p:Policy| #[trigger] rules.ensures((policy,),Ok(p)) ==> policy_tables(&p),
+        forall|p:Policy| #[trigger] rules.ensures((policy,),Ok(p)) && policy_result(&p,None)
+            ==> decode.requires((jobs,)),
+        forall|p:Policy,observations:BTreeMap<String,V>|
+            #[trigger] rules.ensures((policy,),Ok(p)) && policy_result(&p,None)
+            && #[trigger] decode.ensures((jobs,),Ok(observations))
+            ==> run.requires((&p,&observations,selection)),
+    ensures
+        (out matches Err(e) && rules.ensures((policy,),Err(e)))
+        || exists|p:Policy,issue:Option<Invalid>|
+            #[trigger] rules.ensures((policy,),Ok(p)) && #[trigger] policy_result(&p,issue)
+            && match issue {
+                Some(fault) => out matches Err(e) && e@ == policy_diagnostic(fault),
+                None => (out matches Err(e) && decode.ensures((jobs,),Err(e)))
+                    || exists|observations:BTreeMap<String,V>|
+                        #[trigger] decode.ensures((jobs,),Ok(observations))
+                        && run.ensures((&p,&observations,selection),out),
+            },
+{
+    let p = match rules(policy) {
+        Err(error) => return Err(error),
+        Ok(p) => p,
+    };
+    if let Some(fault) = validate_policy(&p) {
+        return Err(policy_message(fault));
+    }
+    let observations = match decode(jobs) {
+        Err(error) => return Err(error),
+        Ok(value) => value,
+    };
+    run(&p,&observations,selection)
+}
+
+/// Accepted and rejected rows use the same spelling and the same pass
+/// criterion as the aggregate. An unrecognized string is still a string.
+pub(crate) fn job_line(name:&String, row:Row, status:Option<&str>) -> (line:String)
+    ensures line@ ==
+        (if all_jobs_pass(seq![row]) { "CI_REQUIRED"@ } else { "CI_REQUIRED_RED"@ })
+        + " unit="@ + name@ + " hit="@ +
+        (match row.0 { Some(true) => "true"@, Some(false) => "false"@, None => "missing"@ })
+        + " result="@ + (match status { Some(s) => s@, None => "missing"@ })
+        + " outputs_match="@ + (if row.2 { "true\n"@ } else { "false\n"@ }),
+{
+    let pass = selected_job_passes(row.0,row.1,row.2);
+    assert(seq![row][0] == row);
+    assert(pass == all_jobs_pass(seq![row]));
+    let (label,hit) = job_label(pass,row.0);
+    let mut text = label.to_string();
+    text.push_str(" unit=");
+    text.push_str(name.as_str());
+    text.push_str(" hit=");
+    text.push_str(hit);
+    text.push_str(" result=");
+    text.push_str(match status { Some(value) => value, None => "missing" });
+    text.push_str(" outputs_match=");
+    text.push_str(if row.2 { "true\n" } else { "false\n" });
+    text
+}
+
+pub(crate) fn job_report(p:&Policy, result:Result<(u8,String),JobError>) -> (out:Result<(u8,String),String>)
+    ensures match result {
+        Ok(report) => out == Ok::<_,String>(report),
+        Err(JobError::Observation(ObservationError::InvalidResult(name))) =>
+            out matches Err(e) && e@ == "NEEDS job "@ + name@ + " has no valid result"@,
+        Err(JobError::Observation(ObservationError::MissingDetector)) =>
+            out matches Err(e) && e@ == "missing detector "@ + p.detector@,
+        Err(JobError::Selection(error)) => out == Err::<(u8,String),_>(error),
+        Err(JobError::Conflict(error)) => out == Err::<(u8,String),_>(error),
+    },
+{
+    match result {
+        Ok(report) => Ok(report),
+        Err(JobError::Observation(ObservationError::InvalidResult(name))) => {
+            let mut text = "NEEDS job ".to_string();
+            text.push_str(name.as_str());
+            text.push_str(" has no valid result");
+            Err(text)
+        },
+        Err(JobError::Observation(ObservationError::MissingDetector)) => {
+            let mut text = "missing detector ".to_string();
+            text.push_str(p.detector.as_str());
+            Err(text)
+        },
+        Err(JobError::Selection(error)) | Err(JobError::Conflict(error)) => Err(error),
+    }
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1412,10 +1542,7 @@ pub use native::{check, evaluate};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{
-        Invalid, JobError, ObservationError, Policy, Row, evaluate_jobs, job_label,
-        selected_job_passes, validate_policy,
-    };
+    use super::{evaluate_documents, evaluate_jobs, job_line, job_report};
     use crate::codec;
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -1437,58 +1564,33 @@ mod native {
         )
     }
 
-    // verus-boundary 29910d946c98a1ba82bd846678cdc86c96c1f68b0fabad59ce09d6fc1f6f13f7 Decode JSON, dispatch policy validation, supply field readers and format native diagnostics.
+    // verus-boundary 2fcab4ffa7b5d134693a765a9a3eec78d2a6c8a56c36703a1f7302a55675299d Supply JSON decoders, borrowed field projections and the JSON rendering of the detector result.
     pub fn evaluate(
         policy: &str,
         needs: &str,
         selection: Option<&str>,
     ) -> Result<(u8, String), String> {
-        let policy: Policy = codec::decode(policy.as_bytes())?;
-        if let Some(error) = validate_policy(&policy) {
-            return Err(match error {
-                Invalid::Detector => {
-                    "invalid detector or identity output in job policy".to_string()
-                }
-                Invalid::Required(name) => format!("invalid unconditional job {name}"),
-                Invalid::Dependency(name, unit) => {
-                    format!("invalid prerequisite {name} for {unit}")
-                }
-            });
-        }
-        let needs: BTreeMap<String, Value> = codec::decode(needs.as_bytes())?;
-        let render = |name: &String, (hit, result, outputs_match): Row| {
-            let accepted = selected_job_passes(hit, result, outputs_match);
-            let (label, selection) = job_label(accepted, hit);
-            let status = needs
-                .get(name)
-                .and_then(|value| value["result"].as_str())
-                .unwrap_or("missing");
-            format!(
-                "{label} unit={name} hit={selection} result={status} outputs_match={outputs_match}\n"
-            )
-        };
-        evaluate_jobs(
-            &policy,
-            &needs,
+        evaluate_documents(
+            policy,
+            needs,
             selection,
-            observe,
             |raw| codec::decode(raw.as_bytes()),
-            render,
-            |name| {
-                format!(
-                    "CI_REQUIRED_RED {} result={}\n",
-                    name, needs[name]["result"]
-                )
+            |raw| codec::decode::<BTreeMap<String, Value>>(raw.as_bytes()),
+            |p, jobs, input| {
+                let report = evaluate_jobs(
+                    p,
+                    jobs,
+                    input,
+                    observe,
+                    |raw| codec::decode(raw.as_bytes()),
+                    |name, row| {
+                        let result = jobs.get(name).and_then(|job| job["result"].as_str());
+                        job_line(name, row, result)
+                    },
+                    |name| format!("CI_REQUIRED_RED {} result={}\n", name, jobs[name]["result"]),
+                );
+                job_report(p, report)
             },
         )
-        .map_err(|error| match error {
-            JobError::Observation(ObservationError::InvalidResult(name)) => {
-                format!("NEEDS job {name} has no valid result")
-            }
-            JobError::Observation(ObservationError::MissingDetector) => {
-                format!("missing detector {}", policy.detector)
-            }
-            JobError::Selection(message) | JobError::Conflict(message) => message,
-        })
     }
 }
