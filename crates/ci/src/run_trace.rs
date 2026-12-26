@@ -1,14 +1,97 @@
 //! Resolve retained collection evidence without dispatching or replaying work.
 #[cfg(verus_keep_ghost)]
 use super::gather::original_field;
+use super::observed::{CommandObservation, capture_error};
+use super::requirements::{Reply, query_reply};
 #[cfg(not(verus_keep_ghost))]
 use crate::gather::original_field;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+/// Only an intact capture and a zero business exit authorize using stdout.
+pub(crate) fn trace_output<P,F:FnOnce(i32,Vec<u8>)->String>(
+    observed:Result<CommandObservation<P>,String>, diagnostic:F,
+) -> (out:Result<Vec<u8>,String>)
+    requires forall|p:CommandObservation<P>| observed == Ok::<_,String>(p) &&
+        p.failure is None && p.stdout_complete && p.stderr_complete && p.exit_code != 0
+        ==> #[trigger] diagnostic.requires((p.exit_code,p.stderr_bytes)),
+    ensures match observed {
+        Err(e) => out == Err::<Vec<u8>,String>(e),
+        Ok(p) => match p.failure {
+            Some(e) => out matches Err(s) && s@ == e@,
+            None => if !p.stdout_complete || !p.stderr_complete {
+                out matches Err(s) && s@ == "incomplete observed command streams"@
+            } else if p.exit_code != 0 {
+                out is Err && diagnostic.ensures((p.exit_code,p.stderr_bytes),out->Err_0)
+            } else { out == Ok::<_,String>(p.stdout_bytes) },
+        },
+    },
+{
+    let p = observed?;
+    let reason = match &p.failure { Some(e) => Some(e.as_str()), None => None };
+    let error = capture_error(reason,p.stdout_complete,p.stderr_complete);
+    match query_reply(error,p.exit_code,p.stdout_bytes.as_slice(),p.stderr_bytes.as_slice()) {
+        Reply::Failed(reason) => Err(reason.to_string()),
+        Reply::Exited(code,_) => Err(diagnostic(code,p.stderr_bytes)),
+        Reply::Output(_) => Ok(p.stdout_bytes),
+    }
+}
+
+/// A successful command still needs an object in the runner's Ok field.
+pub(crate) fn process_reply<V,F:FnOnce(Vec<u8>)->Result<Option<(V,bool)>,String>>(
+    output:Result<Vec<u8>,String>, decode:F,
+) -> (out:Result<V,String>)
+    requires output is Ok ==> decode.requires((output->Ok_0,)),
+    ensures match output {
+        Err(e) => out == Err::<V,String>(e),
+        Ok(bytes) => exists|parsed:Result<Option<(V,bool)>,String>|
+            #[trigger] decode.ensures((bytes,),parsed) && match parsed {
+                Err(e) => out == Err::<V,String>(e),
+                Ok(Some((value,true))) => out == Ok::<V,String>(value),
+                _ => out matches Err(e) && e@ == "runner rejected process-trace"@,
+            },
+    },
+{
+    let bytes = output?;
+    let parsed = decode(bytes);
+    assert(decode.ensures((bytes,),parsed));
+    match parsed? {
+        Some((value,true)) => Ok(value),
+        _ => Err("runner rejected process-trace".to_string()),
+    }
+}
+
+/// Read one byte beyond the limit so an oversized request cannot become a valid prefix.
+pub(crate) fn trace_request<'a,R:FnOnce(u64)->Result<&'a str,String>,Q:FnOnce(&'a str)->Result<String,String>>(
+    read:R, query:Q,
+) -> (out:Result<String,String>)
+    requires read.requires((65537u64,)),
+        forall|text:&'a str| #[trigger] read.ensures((65537u64,),Ok::<_,String>(text))
+            && text.spec_bytes().len() <= 65536 ==> query.requires((text,)),
+    ensures exists|input:Result<&'a str,String>| #[trigger] read.ensures((65537u64,),input)
+        && match input {
+            Err(e) => out == Err::<String,String>(e),
+            Ok(text) => if text.spec_bytes().len() > 65536 {
+                out matches Err(e) && e@ == "trace request exceeds 64 KiB"@
+            } else { query.ensures((text,),out) },
+        },
+{
+    let input = read(65537);
+    assert(read.ensures((65537u64,),input));
+    let text = input?;
+    if text.as_bytes().len() > 65536 {
+        return Err("trace request exceeds 64 KiB".to_string());
+    }
+    let value = query(text);
+    assert(query.ensures((text,),value));
+    value
+}
+
 pub fn archive(duplicate:bool, run:bool, id:Option<u64>, current:bool)
         -> (result:Result<(),bool>)
     ensures result.is_ok() == (!duplicate && run && id.is_some() && id.unwrap() > 0 && current),
@@ -882,7 +965,7 @@ mod native {
         .map_err(str::to_owned)
     }
 
-    // verus-boundary facc9cc7d5b055be7c7f46051946b735e3c4857aeb1ca443255913c04a35d53a Requests process evidence from the installed runner and propagates capture or exit failures.
+    // verus-boundary 55c7de6973c24e4a9f94b565600aaa97fc24669079bb61c072816755f20d735f Supplies the observed runner result, exit formatter and JSON field projection to trace_output and process_reply.
     fn process_trace(process: &Value) -> std::result::Result<Value, String> {
         let root = Path::new(".");
         let runner = observed::installed(root)?;
@@ -901,73 +984,74 @@ mod native {
             timeout_seconds: 60,
             output_limit_bytes: 65536,
         };
-        let result = observed::run(
-            root,
-            &runner,
-            &spec,
-            &input,
-            &digest,
-            Duration::from_secs(60),
-        )?;
-        if let Some(reason) = result.capture_error() {
-            return Err(reason.into());
-        }
-        if result.exit_code != 0 {
-            return Err(format!("judge-evidence-v1 exited {}", result.exit_code));
-        }
-        let value: Value =
-            serde_json::from_slice(&result.stdout_bytes).map_err(|e| e.to_string())?;
-        value
-            .get("Ok")
-            .filter(|v| v.is_object())
-            .cloned()
-            .ok_or_else(|| "runner rejected process-trace".to_owned())
+        let output = super::trace_output(
+            observed::run(
+                root,
+                &runner,
+                &spec,
+                &input,
+                &digest,
+                Duration::from_secs(60),
+            ),
+            |code, _| format!("judge-evidence-v1 exited {code}"),
+        );
+        super::process_reply(output, |bytes| {
+            let mut value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            Ok(value.get_mut("Ok").map(|v| {
+                let object = v.is_object();
+                (v.take(), object)
+            }))
+        })
     }
 
-    // verus-boundary ae72dc7085f5a9b4013c6b7cad8f57748b1fcdf75ac0999d8032f4dff06d4cd1 Bounds stdin and runs the injected trace query with observed gh and runner processes.
+    // verus-boundary 1ffa7ad4a021a23aaf9a86d6eda6642afd50bd982acdcd5e375e02afe7edb542 Supplies the bounded stdin reader, query, observed gh command and exit formatter to trace_request and trace_output.
     pub(crate) fn dispatch() -> std::result::Result<String, String> {
-        let mut input = String::new();
-        std::io::stdin()
-            .take(65537)
-            .read_to_string(&mut input)
-            .map_err(|e| e.to_string())?;
-        if input.len() > 65536 {
-            return Err("trace request exceeds 64 KiB".into());
-        }
-        let root = Path::new(".");
-        let mut program = None;
-        query(
-            &input,
-            |args| {
-                if program.is_none() {
-                    let executable = files::resolve_program(root, "gh", None)?;
-                    let (digest, _) = files::file_identity(&executable)?;
-                    program = Some((executable, digest, observed::installed(root)?));
-                }
-                let (exe, digest, runner) = program.as_ref().unwrap();
-                let spec = observed::CommandSpec {
-                    program: exe.to_str().ok_or("non-UTF8 gh path")?.to_string(),
-                    args: args.to_vec(),
-                    env: std::env::vars().collect(),
-                    timeout_seconds: 300,
-                    output_limit_bytes: 16 * 1024 * 1024,
-                };
-                let result =
-                    observed::run(root, runner, &spec, &[], digest, Duration::from_secs(300))?;
-                if let Some(reason) = result.capture_error() {
-                    return Err(reason.into());
-                }
-                if result.exit_code != 0 {
-                    return Err(format!(
-                        "gh exited {}: {}",
-                        result.exit_code,
-                        String::from_utf8_lossy(&result.stderr_bytes)
-                    ));
-                }
-                Ok(result.stdout_bytes)
+        let mut buffer = String::new();
+        super::trace_request(
+            |limit| {
+                std::io::stdin()
+                    .take(limit)
+                    .read_to_string(&mut buffer)
+                    .map_err(|e| e.to_string())?;
+                Ok(buffer.as_str())
             },
-            process_trace,
+            |input| {
+                let root = Path::new(".");
+                let mut program = None;
+                query(
+                    input,
+                    |args| {
+                        if program.is_none() {
+                            let executable = files::resolve_program(root, "gh", None)?;
+                            let (digest, _) = files::file_identity(&executable)?;
+                            program = Some((executable, digest, observed::installed(root)?));
+                        }
+                        let (exe, digest, runner) = program.as_ref().unwrap();
+                        let spec = observed::CommandSpec {
+                            program: exe.to_str().ok_or("non-UTF8 gh path")?.to_string(),
+                            args: args.to_vec(),
+                            env: std::env::vars().collect(),
+                            timeout_seconds: 300,
+                            output_limit_bytes: 16 * 1024 * 1024,
+                        };
+                        super::trace_output(
+                            observed::run(
+                                root,
+                                runner,
+                                &spec,
+                                &[],
+                                digest,
+                                Duration::from_secs(300),
+                            ),
+                            |code, stderr| {
+                                format!("gh exited {code}: {}", String::from_utf8_lossy(&stderr))
+                            },
+                        )
+                    },
+                    process_trace,
+                )
+                .map(|v| v.to_string())
+            },
         )
-        .map(|v| v.to_string())
     }
 }

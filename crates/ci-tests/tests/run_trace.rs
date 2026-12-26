@@ -6,6 +6,75 @@ use vstd::prelude::*;
 
 verus! {
 #[cfg(verus_keep_ghost)]
+fn capture_and_exit(p:super::policy::observed::CommandObservation<()>) {
+    use super::policy::run_trace::trace_output;
+    let diagnostic = |code:i32, bytes:Vec<u8>| -> (s:String)
+        requires p.failure is None, p.stdout_complete, p.stderr_complete,
+            code == p.exit_code, code != 0, bytes == p.stderr_bytes,
+        ensures s@ == "nonzero"@,
+        { "nonzero".to_string() };
+    let ghost original = p;
+    let out = trace_output(Ok(p),diagnostic);
+    proof {
+        if original.failure is Some {
+            assert(out matches Err(e) && e@ == original.failure.unwrap()@);
+        } else if !original.stdout_complete || !original.stderr_complete {
+            assert(out matches Err(e) && e@ == "incomplete observed command streams"@);
+        } else if original.exit_code != 0 {
+            assert(out matches Err(e) && e@ == "nonzero"@);
+        } else {
+            assert(out == Ok::<_,String>(original.stdout_bytes));
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn trace_error_stops_projection(error:String) {
+    use super::policy::run_trace::{trace_output,process_reply};
+    let failed = trace_output::<(),_>(Err(error), |_:i32, _:Vec<u8>| -> String
+        requires false, { String::new() });
+    let got = process_reply(failed, |_:Vec<u8>| -> Result<Option<(u8,bool)>,String>
+        requires false, { Ok(None) });
+    assert(got == Err::<u8,String>(error));
+}
+
+#[cfg(verus_keep_ghost)]
+fn object_only(raw:Vec<u8>, malformed:bool, present:bool, object:bool, id:u64) {
+    use super::policy::run_trace::process_reply;
+    let decode = |bytes:Vec<u8>| -> (r:Result<Option<(u64,bool)>,String>)
+        requires bytes == raw,
+        ensures if malformed { r matches Err(e) && e@ == "json"@ }
+            else { r == Ok::<_,String>(if present { Some((id,object)) } else { None }) },
+        {
+            if malformed { Err("json".to_string()) }
+            else if present { Ok(Some((id,object))) } else { Ok(None) }
+        };
+    let result = process_reply(Ok(raw),decode);
+    if malformed { assert(result matches Err(e) && e@ == "json"@); }
+    else if !present || !object { assert(result matches Err(e) && e@ == "runner rejected process-trace"@); }
+    else { assert(result == Ok::<u64,String>(id)); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn request_bytes<'a>(text:&'a str, failed:bool) {
+    use super::policy::run_trace::trace_request;
+    use vstd::string::StringSliceAdditionalSpecFns;
+    let read = |limit:u64| -> (r:Result<&'a str,String>)
+        requires limit == 65537,
+        ensures if failed { r matches Err(e) && e@ == "read"@ } else { r == Ok::<_,String>(text) },
+        { if failed { Err("read".to_string()) } else { Ok(text) } };
+    let query = |input:&'a str| -> (r:Result<String,String>)
+        requires !failed, input == text, input.spec_bytes().len() <= 65536,
+        ensures r matches Ok(s) && s@ == input@,
+        { Ok(input.to_string()) };
+    let result = trace_request(read,query);
+    if failed { assert(result matches Err(e) && e@ == "read"@); }
+    else if text.as_bytes().len() > 65536 {
+        assert(result matches Err(e) && e@ == "trace request exceeds 64 KiB"@);
+    } else { assert(result matches Ok(s) && s@ == text@); }
+}
+
+#[cfg(verus_keep_ghost)]
 fn attempts(producer:u64, latest:u64, collection:u64) {
     let ok = ordered(producer, latest, collection);
     if producer == 0 || producer > latest || latest > collection { assert(!ok); }
