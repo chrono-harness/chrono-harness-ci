@@ -90,6 +90,14 @@ pub(crate) fn collection_job<'a>(collector: Option<&'a str>, present: &[bool])
     Ok(name)
 }
 
+pub(crate) fn detector_manifest_path(directory: &str) -> (path: String)
+    ensures path@ == directory@ + "native-inputs/manifest.json"@,
+{
+    let mut path = directory.to_owned();
+    path.push_str("native-inputs/manifest.json");
+    path
+}
+
 pub fn detector_captures_inputs(registered: bool, selected: usize) -> (capture: bool)
     ensures capture == (registered && selected == 0),
 {
@@ -112,14 +120,15 @@ pub fn baseline_endpoints<'a>(delta: bool, base: &'a str, candidate: &'a str)
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(crate) use native::registered_output;
+#[cfg(not(verus_keep_ghost))]
 pub use native::{
     capture_collection, capture_detector, capture_detector_unit, capture_unit, compose_collection,
     composition_source, detector_composition_source, restore_shared_files, shared_detector_files,
 };
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{detector_manifest_path, registered_output};
-#[cfg(not(verus_keep_ghost))]
 mod native {
+    use super::detector_manifest_path;
     use crate::{
         Value, decode,
         files::{file_identity, resolve_program},
@@ -138,11 +147,6 @@ mod native {
     };
 
     const SNAPSHOT: &str = ".chrono-harness/state/ci-base-inputs.json";
-
-    // verus-boundary 9641eb4632bcd0f164f943c0041a460417c91554bfeb5be61bbe4f1b5bc69754 Formats the native input manifest path for the detector.
-    pub(crate) fn detector_manifest_path(directory: &str) -> String {
-        format!("{directory}native-inputs/manifest.json")
-    }
 
     // verus-boundary 16aac15d1ea096a39147137ed7f7c79ff5bb326208e9d233d4602db358f20b93 Reads the optional retained input path from the registered worktree origin.
     pub(crate) fn registered_output(c: &Config) -> Option<&str> {
