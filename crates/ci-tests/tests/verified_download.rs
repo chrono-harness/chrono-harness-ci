@@ -161,6 +161,42 @@ fn original_transport_error<F:FnOnce()->String>(wait:String, reader:String, writ
 }
 
 #[cfg(verus_keep_ghost)]
+fn installed_runner_prefers_the_host() {
+    use policy::observed::installed_runner;
+    let local = |name:&str| -> (id:u8)
+        requires name@ == ".chrono-harness/bin/chrono-harness"@,
+        ensures id == 7u8,
+    { 7u8 };
+    let file = |path:&u8| -> (ok:bool)
+        requires *path == 7u8,
+        ensures ok,
+    { true };
+    let got = installed_runner(local,file,|_:&str| -> Result<u8,String>
+        requires false,
+    { Ok(8u8) });
+    assert(got == Ok::<u8,String>(7u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn installed_runner_preserves_search(answer:Result<u8,String>) {
+    use policy::observed::installed_runner;
+    let local = |name:&str| -> (id:u8)
+        requires name@ == ".chrono-harness/bin/chrono-harness"@,
+        ensures id == 7u8,
+    { 7u8 };
+    let file = |path:&u8| -> (ok:bool)
+        requires *path == 7u8,
+        ensures !ok,
+    { false };
+    let search = |name:&str| -> (out:Result<u8,String>)
+        requires name@ == "chrono-harness"@,
+        ensures out == answer,
+    { answer };
+    let got = installed_runner(local,file,search);
+    assert(got == answer);
+}
+
+#[cfg(verus_keep_ghost)]
 fn observed_failures() {
     use policy::observed::{frame,process_matches,streams_match,completed,Frame};
     let end = frame(79,2,3,0,5);
