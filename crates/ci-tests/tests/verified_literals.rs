@@ -1896,6 +1896,47 @@ fn component_actions_run_after_checkout_for_registered_jobs() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn gather_validates_the_program_and_bounds_before_the_environment() {
+    use chrono_ci::units::{Config, validate};
+
+    let mut config: Config =
+        serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
+    validate(&config).unwrap();
+    for (program, seconds, limit) in [
+        ("gh\0x", 60, 8388608),
+        ("\0gh", 60, 8388608),
+        ("gh\0", 60, 8388608),
+        ("", 60, 8388608),
+        ("gh", 0, 8388608),
+        ("gh", 60, 0),
+        ("gh", 60, 67108865),
+    ] {
+        config.gather.program = program.into();
+        config.gather.timeout_seconds = seconds;
+        config.gather.output_limit_bytes = limit;
+        assert_eq!(
+            validate(&config),
+            Err("invalid command/bounds".into()),
+            "{program:?} {seconds} {limit}"
+        );
+    }
+    config.gather.program = "工具".into();
+    config.gather.timeout_seconds = 1;
+    for limit in [1, 67108864] {
+        config.gather.output_limit_bytes = limit;
+        validate(&config).unwrap();
+    }
+    config.gather.environment.insert("a=b".into(), "v".into());
+    assert_eq!(
+        validate(&config).unwrap_err(),
+        "invalid transport environment or credential omission declaration"
+    );
+    config.gather.program.clear();
+    assert_eq!(validate(&config), Err("invalid command/bounds".into()));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn aggregate_reads_detector_output_and_unit_results_in_order() {
     use chrono_ci::gating::{Detection, validate_statuses};
     use chrono_ci::units::Config;
