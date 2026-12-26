@@ -91,6 +91,27 @@ pub fn completed<T,E,F:FnOnce()->E>(success:bool, diagnostic:F, sent:Result<(),E
 }
 
 
+/// Probe the host path once. Preserve the first PATH result, including its error, only on a miss.
+pub(crate) fn installed_runner<P,L:FnOnce(&str)->P,I:FnOnce(&P)->bool,S:FnOnce(&str)->Result<P,String>>(
+    local:L, is_file:I, search:S,
+) -> (out:Result<P,String>)
+    requires local.requires((".chrono-harness/bin/chrono-harness",)),
+        forall|p:P| local.ensures((".chrono-harness/bin/chrono-harness",),p) ==> #[trigger] is_file.requires((&p,)),
+        forall|p:P| local.ensures((".chrono-harness/bin/chrono-harness",),p)
+            && #[trigger] is_file.ensures((&p,),false) ==> search.requires(("chrono-harness",)),
+    ensures exists|p:P, regular:bool|
+        #[trigger] local.ensures((".chrono-harness/bin/chrono-harness",),p)
+        && #[trigger] is_file.ensures((&p,),regular)
+        && (if regular { out == Ok::<P,String>(p) } else { search.ensures(("chrono-harness",),out) }),
+{
+    let p = local(".chrono-harness/bin/chrono-harness");
+    assert(local.ensures((".chrono-harness/bin/chrono-harness",),p));
+    let regular = is_file(&p);
+    assert(is_file.ensures((&p,),regular));
+    if regular { return Ok(p); }
+    search("chrono-harness")
+}
+
 /// A capture error from the owner takes precedence over incomplete streams.
 pub fn capture_error<'a>(failure: Option<&'a str>, stdout_complete: bool, stderr_complete: bool)
     -> (error: Option<&'a str>)
@@ -339,11 +360,11 @@ pub(crate) fn run(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 53f40c8b2cfd010014d93c73658fd221503ceba1ab57cab45b8777de8acf3945 Resolves the installed binary from regular files in the host and process PATH.
+// verus-boundary 3d7752bceffa4ecbd9caf3c8319a4af96b0f9e5e19f44a8800657d130afc3d68 Supplies the host path join, filesystem observation and process PATH resolver to installed_runner.
 pub(crate) fn installed(root: &Path) -> Result<PathBuf, String> {
-    let local = root.join(".chrono-harness/bin/chrono-harness");
-    if local.is_file() {
-        return Ok(local);
-    }
-    crate::files::resolve_program(root, "chrono-harness", None)
+    installed_runner(
+        |name| root.join(name),
+        |path| path.is_file(),
+        |name| crate::files::resolve_program(root, name, None),
+    )
 }

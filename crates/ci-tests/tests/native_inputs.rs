@@ -261,6 +261,71 @@ mod native {
         out.write_all(bytes).unwrap();
     }
 
+    fn runner_lookup() {
+        for (case, expected) in [
+            ("both", "local"),
+            ("local-only", "local"),
+            ("absent", "search"),
+            ("directory", "search"),
+            ("dangling", "search"),
+            ("missing", "executable not found: chrono-harness"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let local = root.join(".chrono-harness/bin");
+            let search = root.join("search");
+            fs::create_dir_all(&local).unwrap();
+            fs::create_dir(&search).unwrap();
+            fs::write(search.join("gh"), b"lookup fixture").unwrap();
+            let exe = env::current_exe().unwrap();
+            let runner = local.join("chrono-harness");
+            match case {
+                "both" | "local-only" => symlink(&exe, runner).unwrap(),
+                "directory" => fs::create_dir(runner).unwrap(),
+                "dangling" => symlink("missing", runner).unwrap(),
+                _ => {}
+            }
+            if !matches!(case, "local-only" | "missing") {
+                symlink(&exe, search.join("chrono-harness")).unwrap();
+            }
+            let mut child = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
+                .current_dir(&root)
+                .env_clear()
+                .env("PATH", &search)
+                .env("MOCK_CASE", "lookup")
+                .arg("trace-run-v1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            serde_json::to_writer(
+                child.stdin.take().unwrap(),
+                &json!({"repository":"o/r","run_id":7,"attempt":1}),
+            )
+            .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(0), "{case}");
+            assert!(output.stderr.is_empty(), "{case}");
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["status"], "transport", "{case}");
+            assert_eq!(
+                report["diagnostics"],
+                json!([{"kind":"transport",
+                "detail":format!("runs/7/artifacts?per_page=100: {expected}")}]),
+                "{case}"
+            );
+            assert_eq!(report["units"], json!([]));
+            assert!(report["collection"].is_null());
+            let calls = root.join("calls");
+            if case == "missing" {
+                assert!(!calls.exists());
+            } else {
+                assert_eq!(fs::read_to_string(calls).unwrap(), format!("{expected}\n"));
+            }
+        }
+    }
+
     fn mock_observed() {
         let mut input = std::io::stdin().lock();
         let mut line = String::new();
@@ -277,6 +342,40 @@ mod native {
             args[i + 1].as_str()
         };
         let script = env["MOCK_CASE"].as_str().unwrap();
+        if script == "lookup" {
+            let root = env::current_dir().unwrap();
+            let exe = env::args().next().unwrap();
+            assert_eq!(
+                env::args().skip(1).collect::<Vec<_>>(),
+                ["exec-with-descriptors-v1", &exe, "observed-command-v1"]
+            );
+            let source = if Path::new(&exe) == Path::new("./.chrono-harness/bin/chrono-harness") {
+                "local"
+            } else {
+                assert_eq!(Path::new(&exe), root.join("search/chrono-harness"));
+                "search"
+            };
+            assert_eq!(
+                args,
+                [
+                    "api",
+                    "repos/o/r/actions/runs/7/artifacts?per_page=100",
+                    "--paginate",
+                    "--slurp"
+                ]
+            );
+            assert_eq!(command["program"], json!(root.join("search/gh")));
+            assert_eq!(request["expected_sha256"], digest(b"lookup fixture"));
+            assert_eq!(input.read(&mut [0]).unwrap(), 0);
+            let mut calls = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("calls")
+                .unwrap();
+            writeln!(calls, "{source}").unwrap();
+            eprintln!("{source}");
+            std::process::exit(2);
+        }
         if matches!(args[0].as_str(), "capture" | "capture-delta") {
             let here = env::current_dir().unwrap();
             let baseline = here.ends_with("checkout");
@@ -2771,6 +2870,7 @@ mod native {
             Some("retained-artifacts-v1") if args.len() == 1 => traced_report_runner(),
             Some("case") => run_case(&args[1]),
             None => {
+                runner_lookup();
                 let unit = check_native_inputs(PushCase::Unit).unwrap();
                 assert_eq!(check_native_inputs(PushCase::Collect).unwrap(), unit);
                 for op in [
