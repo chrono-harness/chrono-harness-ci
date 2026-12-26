@@ -92,6 +92,51 @@ fn a_stopped_retry_never_reads_the_clock_or_replaces_the_last_error() {
     assert(limited is Ok && ordinary is Ok);
 }
 
+fn get_checks_the_return_time_and_keeps_the_received_value() {
+    use policy::active_publisher::transport::{get_once,Observation,Diagnostic};
+    let body = |ns:u64| -> (r:Observation<u8,u8>)
+        requires ns == 120_000_000_000,
+        ensures r == Observation::<u8,u8>::Response(Some(200u16),true,19),
+        { Observation::Response(Some(200u16),true,19u8) };
+    let expired = || -> (ns:u128) ensures ns == 0, { 0u128 };
+    let fresh = || -> (ns:u128) ensures ns == 1, { 1u128 };
+    let report = |d:Diagnostic| -> (code:u8)
+        ensures code == if d is Expired { 11int } else { 12int },
+        { match d { Diagnostic::Expired => 11u8, _ => 12u8 } };
+    let failed = |_:Option<u16>,_:u8,_:u64| -> (u8,Option<(u64,bool)>) { (13u8,None) };
+    let late = get_once(121_000_000_000,1,body,expired,report,failed);
+    let ok = get_once(121_000_000_000,1,body,fresh,report,failed);
+    assert(late == Err::<u8,_>((11u8,None)) && ok == Ok::<u8,(u8,Option<(u64,bool)>)>(19));
+    let skip = |_:u64| -> Observation<u8,u8> requires false, { panic!() };
+    let before = get_once(0,1,skip,fresh,report,failed);
+    assert(before == late);
+    let denied = |ns:u64| -> (r:Observation<u8,u8>)
+        requires ns == 1, ensures r == Observation::<u8,u8>::Error(17), { Observation::Error(17u8) };
+    let stopped = get_once(1,2,denied,fresh,report,failed);
+    assert(stopped == Err::<u8,_>((17u8,None)));
+}
+
+fn get_continues_from_the_retry_and_stops_on_the_first_terminal_result() {
+    use policy::active_publisher::transport::{get_until_final,get_trace};
+    let read = |s:u8,n:u64| -> (r:(u8,Result<u8,(u8,Option<(u64,bool)>)>))
+        ensures r == if s == 0 && n == 1 { (1u8,Err((3u8,Some((1u64,false))))) }
+            else if s == 1 && n == 2 { (2u8,Err((9u8,None))) }
+            else { (3u8,Ok(7u8)) },
+    {
+        if s == 0 && n == 1 { (1u8,Err((3u8,Some((1u64,false))))) }
+        else if s == 1 && n == 2 { (2u8,Err((9u8,None))) }
+        else { (3u8,Ok(7u8)) }
+    };
+    let clock = || -> (ns:u128) ensures ns == 1_000_000_001, { 1_000_000_001u128 };
+    let expired = |_:u8| -> u8 { 5u8 };
+    let warn = |_:u64,_:u8| {};
+    let sleep = |_:u64| {};
+    let stopped = get_until_final(0u8,read,clock,expired,warn,sleep);
+    let first = get_until_final(2u8,read,clock,expired,warn,sleep);
+    proof { reveal_with_fuel(get_trace,2); }
+    assert(stopped == Err::<u8,u8>(9) && first == Ok::<u8,u8>(7));
+}
+
 fn only_unambiguous_dispatch_responses_name_a_run() {
     use policy::active_publisher::dispatch_id;
     use policy::active_publisher::transport::status_tokens;
@@ -576,6 +621,55 @@ mod native {
         );
         assert_eq!(error, Err("HTTP 403: Retry-After: 3: try 4".to_string()));
         assert_eq!((reads, sleeps.get()), (4, 3));
+    }
+
+    #[test]
+    fn a_success_at_the_deadline_is_too_late() {
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let deadline = start + Duration::from_secs(5);
+        let result = transport::read_with_recovery(
+            "fixture",
+            deadline,
+            || clock.get(),
+            |_| panic!("late success must not retry"),
+            |until| {
+                assert_eq!(clock.replace(until), start);
+                assert_eq!(until, deadline);
+                response(0, "HTTP/2 200\n\nlate", "")
+            },
+        );
+        assert_eq!(result, Err("GitHub parent check deadline expired".into()));
+    }
+
+    #[test]
+    fn a_non_timeout_after_a_retry_is_final() {
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let mut calls = 0;
+        let result = transport::read_with_recovery(
+            "fixture",
+            start + Duration::from_secs(125),
+            || clock.get(),
+            |delay| {
+                assert_eq!(delay, Duration::from_secs(1));
+                assert_eq!(clock.replace(start + delay), start);
+            },
+            |until| {
+                assert_eq!(until, clock.get() + Duration::from_secs(120));
+                calls += 1;
+                match calls {
+                    1 => response(1, "HTTP/2 503\n\n", "retry"),
+                    2 => Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "read denied",
+                    )),
+                    _ => response(0, "HTTP/2 200\n\nwrong", ""),
+                }
+            },
+        );
+        assert_eq!(result, Err("read denied".into()));
+        assert_eq!(calls, 2);
     }
 
     fn response(code: i32, stdout: &str, stderr: &str) -> io::Result<Output> {
