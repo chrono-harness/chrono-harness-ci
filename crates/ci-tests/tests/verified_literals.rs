@@ -587,6 +587,49 @@ fn skipped_selected_job_rejects_the_aggregate(rows: &[(Option<bool>, u8, bool)],
 }
 
 #[cfg(verus_keep_ghost)]
+fn missing_mandatory_job_survives_both_later_stages<'a,T: Fn(&'a String) -> Option<&'a str> + 'a>(
+    p: &'a policy::selected_jobs::Policy,
+    jobs: &'a mut std::collections::BTreeMap<String,policy::selected_jobs::Job<T>>,
+    hits: &'a std::collections::BTreeMap<String,bool>,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp::<&String>(),
+        policy::selected_jobs::policy_tables(p), policy::selected_jobs::readable(old(jobs)@),
+        vstd::std_specs::btree::btree_map_inv(old(jobs)), vstd::std_specs::btree::btree_map_inv(hits),
+        forall|k:String| #[trigger] p.prerequisites@.contains_key(k) ==>
+            vstd::std_specs::btree::btree_map_inv(&p.prerequisites@[k].outputs),
+        p.required@.len() == 1,
+        forall|k:String| #[trigger] p.required@.contains(k) ==>
+            !policy::selected_jobs::key_texts(hits@).contains(k@)
+            && !policy::selected_jobs::key_texts(old(jobs)@).contains(k@),
+{
+    use policy::selected_jobs::{Job,Stage,evaluate_rows,verdict,required_entries,
+        required_prefix,key_texts,mandatory_result,all_jobs_pass};
+    let render = |name:&'a String,_:(Option<bool>,u8,bool)| -> (line:String) { name.clone() };
+    let out = evaluate_rows(p,jobs,hits,render);
+    let ghost (remaining,first,prefix,rows) = choose|remaining:Map<String,Job<T>>,first:Stage<T>,prefix:Stage<T>,rows:Seq<(Option<bool>,u8,bool)>|
+        #[trigger] verdict(p,hits@,render,old(jobs)@,remaining,first,prefix,rows,out);
+    proof {
+        let conflict = match out { Err(name) => Some(name), Ok(_) => None };
+        let (keys,trace) = choose|keys:Seq<&'a String>,trace:Seq<(Map<String,Job<T>>,Seq<char>)>|
+            #[trigger] required_entries(p.required@,keys) && #[trigger] trace[0] == (old(jobs)@,Seq::empty())
+            && required_prefix(p.required@,keys,first.1.len() as int,hits@,render,
+                old(jobs)@,first.0,first.1,first.2,trace)
+            && match conflict {
+                None => first.1.len() == keys.len(),
+                Some(bad) => first.1.len() < keys.len() && bad == keys[first.1.len() as int]
+                    && key_texts(hits@).contains(bad@),
+            };
+        assert(keys.unref()[0] == *keys[0]);
+        assert(p.required@.contains(*keys[0]));
+        assert(conflict.is_none());
+        assert(mandatory_result(keys[0],trace[0].0,trace[1].0,first.1[0]));
+        assert(first.1[0] == (Some(true),0u8,true));
+        assert(!all_jobs_pass(first.1));
+        assert(out matches Ok((code,_)) && code == 1);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn no_dependency_may_target_the_detector(
     p: &policy::selected_jobs::Policy, key: &String,
 )
@@ -4988,4 +5031,53 @@ fn observation_ignores_exclusions_and_precedes_the_detector_decision() {
     );
     needs.as_object_mut().unwrap().remove("route");
     assert_eq!(run(&policy, &needs).unwrap_err(), "missing detector route");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn later_success_does_not_mask_required_or_prerequisite_failure() {
+    use serde_json::json;
+    let policy = json!({"detector":"route","identity_output":"task","required":["verify"],
+        "prerequisites":{"prepare":{"unit":"a","outputs":{"ready":"yes"}}}})
+    .to_string();
+    let mut jobs = json!({"route":{"result":"success"},"verify":{"result":"failure"},
+        "prepare":{"result":"success","outputs":{"ready":"yes"}},
+        "a":{"result":"success","outputs":{"task":"a"}}, "m":{"result":"skipped"},
+        "z":{"result":"success","outputs":{"task":"z"}}});
+    let check = |jobs: &serde_json::Value, code, verify: &str, prepare: &str| {
+        let (actual, output) = chrono_ci::selected_jobs::evaluate(
+            &policy,
+            &jobs.to_string(),
+            Some(r#"{"z":true,"m":false,"a":true}"#),
+        )
+        .unwrap();
+        assert_eq!(actual, code, "{output}");
+        assert_eq!(
+            output,
+            format!(
+                "{verify}\n{prepare}\n\
+             CI_REQUIRED unit=a hit=true result=success outputs_match=true\n\
+             CI_REQUIRED unit=m hit=false result=skipped outputs_match=false\n\
+             CI_REQUIRED unit=z hit=true result=success outputs_match=true\n"
+            )
+        );
+    };
+    let verify_ok = "CI_REQUIRED unit=verify hit=true result=success outputs_match=true";
+    let prepare_ok = "CI_REQUIRED unit=prepare hit=true result=success outputs_match=true";
+    check(
+        &jobs,
+        1,
+        "CI_REQUIRED_RED unit=verify hit=true result=failure outputs_match=true",
+        prepare_ok,
+    );
+    jobs["verify"]["result"] = json!("success");
+    jobs["prepare"]["outputs"]["ready"] = json!("yes ");
+    check(
+        &jobs,
+        1,
+        verify_ok,
+        "CI_REQUIRED_RED unit=prepare hit=true result=success outputs_match=false",
+    );
+    jobs["prepare"]["outputs"]["ready"] = json!("yes");
+    check(&jobs, 0, verify_ok, prepare_ok);
 }
