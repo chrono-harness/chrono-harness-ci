@@ -65,7 +65,7 @@ impl Session {
         Self::selected_config_at(root, &program, path)
     }
 
-    // verus-boundary 362c8811c8edee13d6fcaf05d2ec677909b06f5287d97a3d290572f0638919bf Pipes the serialized path to the runner and decodes only after submitted accepts both IO outcomes.
+    // verus-boundary ae47b3dadbe692a21b0d01158b3b3aa0c93a99df33070b4c2bc24487a0c72862 Supplies the native configuration write, wait, stderr formatter and JSON decoder to command_reply.
     pub(crate) fn selected_config_at(
         root: &Path,
         program: &Path,
@@ -81,13 +81,17 @@ impl Session {
             .map_err(|e| e.to_string())?;
         let stdin = child.stdin.take().unwrap();
         let sent = serde_json::to_writer(stdin, path);
-        let output = child.wait_with_output().map_err(|e| e.to_string())?;
-        submitted(
-            output.status.success(),
-            sent.map_err(|e| e.to_string()),
-            || String::from_utf8_lossy(&output.stderr).trim_end().into(),
-        )?;
-        crate::decode(&output.stdout)
+        let waited = child
+            .wait_with_output()
+            .map(|output| {
+                (output.status.success(), output.stdout, move || {
+                    String::from_utf8_lossy(&output.stderr).trim_end().into()
+                })
+            })
+            .map_err(|e| e.to_string());
+        command_reply(waited, sent.map_err(|e| e.to_string()), |bytes| {
+            crate::decode(&bytes)
+        })
     }
 
     // verus-boundary 07e3b0d1fa584bb825ed28c00252b7f0ced16539e50f5e5f990911fa4fb811e0 Supplies the socket write and flush result, buffered reader and JSON decoder to read_reply.
@@ -150,6 +154,33 @@ pub fn submitted<E,F:FnOnce()->E>(success:bool, sent:Result<(),E>, failure:F) ->
         !success ==> out is Err && failure.ensures((),out.unwrap_err()),
 {
     if success { sent } else { Err(failure()) }
+}
+
+/// A failed wait or command takes priority over a broken input pipe.
+/// Only a successful exchange hands the original stdout to the decoder.
+pub(crate) fn command_reply<T,F:FnOnce()->String,D:FnOnce(Vec<u8>)->Result<T,String>>(
+    waited:Result<(bool,Vec<u8>,F),String>, sent:Result<(),String>, decode:D,
+) -> (out:Result<T,String>)
+    requires match waited {
+        Err(_) => true,
+        Ok((success,bytes,failure)) => if !success { failure.requires(()) }
+            else { sent is Ok ==> decode.requires((bytes,)) },
+    },
+    ensures match waited {
+        Err(e) => out == Err::<T,String>(e),
+        Ok((success,bytes,failure)) => if !success {
+            out is Err && failure.ensures((),out->Err_0)
+        } else {
+            match sent {
+                Err(e) => out == Err::<T,String>(e),
+                Ok(()) => decode.ensures((bytes,),out),
+            }
+        },
+    },
+{
+    let (success,bytes,failure) = waited?;
+    submitted(success,sent,failure)?;
+    decode(bytes)
 }
 
 /// A reply can leave a one-shot session only after that same session closes.
