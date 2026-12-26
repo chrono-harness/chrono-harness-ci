@@ -587,6 +587,73 @@ fn skipped_selected_job_rejects_the_aggregate(rows: &[(Option<bool>, u8, bool)],
 }
 
 #[cfg(verus_keep_ghost)]
+fn unreadable_policy_preserves_the_decoder_error()
+    requires vstd::laws_cmp::obeys_cmp::<String>(),
+{
+    use policy::selected_jobs::{Policy,evaluate_documents};
+    use std::collections::BTreeMap;
+    let out = evaluate_documents("{","",None,
+        |raw:&str| -> (r:Result<Policy,String>)
+            requires raw@ == "{"@,
+            ensures r matches Err(e) && e@ == "bad policy document"@,
+        { Err("bad policy document".to_string()) },
+        |_:&str| -> (r:Result<BTreeMap<String,bool>,String>) requires false, { Err(String::new()) },
+        |_:&Policy,_:&BTreeMap<String,bool>,_:Option<&str>| -> (r:Result<(u8,String),String>)
+            requires false, { Err(String::new()) });
+    assert(out matches Err(e) && e@ == "bad policy document"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn missing_identity_stops_before_the_jobs_decoder(p:policy::selected_jobs::Policy)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), policy::selected_jobs::policy_tables(&p),
+        p.identity_output@ == ""@,
+{
+    use policy::selected_jobs::{Policy,evaluate_documents};
+    use std::collections::BTreeMap;
+    let out = evaluate_documents("policy","{",Some("{}"),
+        |_:&str| -> (r:Result<Policy,String>) ensures r == Ok::<_,String>(p), { Ok(p) },
+        |_:&str| -> (r:Result<BTreeMap<String,bool>,String>) requires false, { Err(String::new()) },
+        |_:&Policy,_:&BTreeMap<String,bool>,_:Option<&str>| -> (r:Result<(u8,String),String>)
+            requires false, { Err(String::new()) });
+    assert(out matches Err(e) && e@ == "invalid detector or identity output in job policy"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn valid_documents_forward_the_exact_selection_and_report(
+    p:policy::selected_jobs::Policy, jobs:std::collections::BTreeMap<String,bool>, raw:&str,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), policy::selected_jobs::policy_tables(&p),
+        policy::selected_jobs::valid_detector(&p), p.required@.len() == 0,
+        p.prerequisites@.dom().len() == 0,
+{
+    use policy::selected_jobs::{Policy,evaluate_documents};
+    use std::collections::BTreeMap;
+    let out = evaluate_documents("policy","jobs",Some(raw),
+        |text:&str| -> (r:Result<Policy,String>)
+            requires text@ == "policy"@, ensures r == Ok::<_,String>(p), { Ok(p) },
+        |text:&str| -> (r:Result<BTreeMap<String,bool>,String>)
+            requires text@ == "jobs"@, ensures r == Ok::<_,String>(jobs), { Ok(jobs) },
+        |policy:&Policy,seen:&BTreeMap<String,bool>,input:Option<&str>| -> (r:Result<(u8,String),String>)
+            requires *policy == p, *seen == jobs, input == Some(raw),
+            ensures r matches Ok((code,text)) && code == 1 && text@ == raw@,
+        { Ok((1,raw.to_string())) });
+    assert(out matches Ok((code,text)) && code == 1 && text@ == raw@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn unrecognized_required_result_stays_visible(p:&policy::selected_jobs::Policy, name:&String) {
+    use policy::selected_jobs::{job_line,job_report,JobError,ObservationError};
+    let row = (Some(true),0u8,true);
+    let line = job_line(name,row,Some("unknown"));
+    assert(seq![row][0] == row);
+    assert(!policy::selected_jobs::all_jobs_pass(seq![row]));
+    assert(line@ == "CI_REQUIRED_RED"@ + " unit="@ + name@ + " hit="@ + "true"@
+        + " result="@ + "unknown"@ + " outputs_match="@ + "true\n"@);
+    let error = job_report(p,Err(JobError::Observation(ObservationError::InvalidResult(name))));
+    assert(error matches Err(e) && e@ == "NEEDS job "@ + name@ + " has no valid result"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn skipped_detection_rejects_before_parsing() {
     use std::collections::BTreeMap;
     let plan = policy::selected_jobs::detection_plan(2,Some("{"),
@@ -5194,4 +5261,44 @@ fn detection_precedes_decoding_and_an_empty_selection_never_passes() {
             "CI_REQUIRED_RED unit=build hit=false result=missing outputs_match=false\n".into()
         ))
     );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn malformed_policy_precedes_job_decoding() {
+    use chrono_ci::selected_jobs::evaluate;
+    assert_eq!(
+        evaluate("{", "", None).unwrap_err(),
+        "EOF while parsing an object at line 1 column 1"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn required_status_keeps_its_spelling_even_when_unrecognized() {
+    use chrono_ci::selected_jobs::evaluate;
+    use serde_json::json;
+
+    let policy = r#"{"detector":"route","identity_output":"id","required":["gate"]}"#;
+    for (raw, printed) in [
+        (json!("unknown"), "unknown"),
+        (json!("cancelled"), "cancelled"),
+        (json!("failure"), "failure"),
+        (json!(""), ""),
+        (json!(null), "missing"),
+        (json!(false), "missing"),
+    ] {
+        let jobs = json!({"route":{"result":"success"},"gate":{"result":raw},
+            "docs":{"result":"skipped"}})
+        .to_string();
+        assert_eq!(
+            evaluate(policy, &jobs, Some(r#"{"docs":false}"#)),
+            Ok((
+                1,
+                format!(
+                    "CI_REQUIRED_RED unit=gate hit=true result={printed} outputs_match=true\nCI_REQUIRED unit=docs hit=false result=skipped outputs_match=false\n"
+                )
+            ))
+        );
+    }
 }
