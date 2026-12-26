@@ -195,6 +195,96 @@ fn comparison_and_failed_producer() {
     assert(!missing && !partial && failed is Err);
 }
 
+fn path_group_names_and_local_duplicates()
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp::<&str>(),
+{
+    use policy::path_units::{groups, register_line, RuleError, section, unit_byte};
+    proof {
+        reveal_strlit("a-1"); reveal_strlit("[a-1]"); reveal_strlit("a--b"); reveal_strlit("x");
+        reveal_strlit("*");
+        assert("[a-1]"@.subrange(1,4) =~= "a-1"@);
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("a-1") && vstd::string::is_ascii("[a-1]")
+            && vstd::string::is_ascii("a--b") && vstd::string::is_ascii("x"));
+        assert("a-1".spec_bytes() =~= seq![97u8,45,49]);
+        assert("[a-1]".spec_bytes() =~= seq![91u8,97,45,49,93]);
+        assert("a--b".spec_bytes() =~= seq![97u8,45,45,98]);
+        assert("x".spec_bytes() =~= seq![120u8]);
+        assert forall|i:int| 0 <= i < 3 implies #[trigger] unit_byte("a-1".spec_bytes(),i) by {
+            assert(i == 0 || i == 1 || i == 2);
+        }
+        assert(!unit_byte("a--b".spec_bytes(),2));
+    }
+    let bad = section("a--b");
+    assert(!bad);
+    let mut g = groups();
+    let header = register_line(&mut g,"[a-1]",Some("a-1"));
+    assert(header is Ok && !g.in_shared && g.data.units.len() == 1);
+    let first = register_line(&mut g,"x",None);
+    assert(first is Ok);
+    let duplicate = register_line(&mut g,"x",None);
+    assert(duplicate matches Err(RuleError::Duplicate(s)) && s@ == "x"@);
+}
+
+fn path_shared_errors_are_deferred_until_after_line_errors()
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp::<&str>(),
+{
+    use policy::path_units::{groups, register_line, finish_groups, RuleError};
+    proof {
+        reveal_strlit("[*]"); reveal_strlit("!x"); reveal_strlit("*");
+        assert("[*]"@.subrange(1,2) =~= "*"@);
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("[*]") && vstd::string::is_ascii("!x"));
+        assert("[*]".spec_bytes() =~= seq![91u8,42,93]);
+        assert("!x".spec_bytes() =~= seq![33u8,120]);
+    }
+    let mut g = groups();
+    let header = register_line(&mut g,"[*]",Some("*"));
+    assert(header is Ok && g.in_shared);
+    let rule = register_line(&mut g,"!x",None);
+    assert(rule is Ok);
+    let end = finish_groups(g);
+    assert(end matches Err(RuleError::Exclusion));
+}
+
+fn path_selection_preserves_the_manifest_error(g: policy::path_units::Registration) {
+    use policy::path_units::select_units;
+    let out = select_units(Ok(g),Some("missing"),
+        || -> (r:Result<Vec<u8>,String>) ensures r matches Ok(v) && v@ =~= seq![120u8],
+        { Ok(vec![120u8]) },
+        |bytes:&[u8]| -> (r:Result<Vec<&str>,String>)
+            ensures bytes@ == seq![120u8] ==> (r matches Err(e) && e@ == "unterminated changed path list"@),
+        {
+            match policy::path_units::manifest_shape(bytes) {
+                Ok(_) => Ok(Vec::new()),
+                Err(e) => Err(e.to_string()),
+            }
+        },
+        |_:&std::collections::BTreeSet<String>,_:std::collections::BTreeSet<String>,_:&[&str]|
+            -> Result<bool,String> { Ok(false) });
+    assert(out matches Err(e) && e@ == "unterminated changed path list"@);
+}
+
+fn path_hits_bind_the_declared_order()
+    requires vstd::laws_cmp::obeys_cmp::<String>(),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    use policy::path_units::{Registration,Selection,choose_units};
+    use std::collections::BTreeSet;
+    let mut local = BTreeSet::new();
+    local.insert("x".to_string());
+    let g = Registration {
+        shared: BTreeSet::new(),
+        units: vec![("z",local),("a",BTreeSet::new())],
+    };
+    let paths:Vec<&str> = Vec::new();
+    let out = choose_units(g,None,&paths,
+        |_:&BTreeSet<String>,rules:BTreeSet<String>,_:&[&str]| -> (r:Result<bool,String>)
+            ensures r == Ok::<bool,String>(!rules@.is_empty()),
+        { Ok(!rules.is_empty()) });
+    assert(out matches Ok(Selection::All(hits)) && hits@ == seq![("z",true),("a",false)]);
+}
+
 fn path_scope_requires_an_include_before_compilation() {
     use policy::path_units::compile_scope;
     let lines = vec!["!skip".to_string()];
@@ -2705,16 +2795,128 @@ fn read_changed_paths_preserves_manifest_records() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn run_path_rules(
+    root: &std::path::Path,
+    unit: Option<&str>,
+    lines: &[&str],
+    changed: &str,
+) -> std::process::Output {
+    std::fs::write(root.join("changes"), changed).unwrap();
+    let args = match unit {
+        Some(name) => vec!["select-path-unit", name, "changes"],
+        None => vec!["select-path-units", "changes"],
+    };
+    run_stdin_command(root, &args, &serde_json::json!(lines).to_string())
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn path_units_validate_registration_then_manifest_then_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let reject = |unit, rules: &[&str], changed, expected: &str| {
+        let result = run_path_rules(root.path(), unit, rules, changed);
+        assert_eq!(result.status.code(), Some(1), "{rules:?}");
+        assert!(result.stdout.is_empty(), "{rules:?}");
+        assert_eq!(
+            String::from_utf8(result.stderr).unwrap(),
+            format!("E_CI: {expected}\n"),
+            "{rules:?}"
+        );
+    };
+    reject(None, &["[z]", "x", " x "], "x\0", "duplicate pattern \"x\"");
+    reject(
+        Some("missing"),
+        &["[z]", "a@"],
+        "bad",
+        "unterminated changed path list",
+    );
+    reject(
+        Some("missing"),
+        &["[z]", "a@"],
+        "x\0",
+        "unknown path unit \"missing\"",
+    );
+    reject(
+        None,
+        &["[ok]", "*", "[z]", "z@", "[a]", "a@"],
+        "x\0",
+        "unsupported CI pattern \"z@\"",
+    );
+    reject(
+        None,
+        &["[*]", "!x", "!x"],
+        "bad",
+        "duplicate pattern \"!x\"",
+    );
+    for unit in [None, Some("ok")] {
+        reject(
+            unit,
+            &["[ok]", "*", "[z]", "x\r x "],
+            "bad",
+            "duplicate pattern \"x\"",
+        );
+        reject(
+            unit,
+            &["[*]", "!x", "[ok]", "[ok]"],
+            "bad",
+            "duplicate section ok",
+        );
+        reject(
+            unit,
+            &["[*]", "!x"],
+            "bad",
+            "shared exclusions are unsupported",
+        );
+        reject(unit, &["[*]", "x"], "bad", "no registered path unit");
+        reject(
+            unit,
+            &["# skip", " x ", "[ok]"],
+            "bad",
+            "pattern before section",
+        );
+        reject(unit, &["[ok", "x"], "bad", "invalid section");
+        for bad in [
+            "[]", "[-x]", "[x-]", "[x--y]", "[x-B]", "[x.y]", "[x_y]", "[é]", "[**]",
+        ] {
+            reject(
+                unit,
+                &[bad, "*"],
+                "bad",
+                &format!("invalid section {bad:?}"),
+            );
+        }
+    }
+    let rules = [
+        "\u{1f}# header\u{2028}[z-1]",
+        "x",
+        "!shared",
+        "[*]",
+        "shared",
+        "[a]",
+        "x",
+        "shared",
+        "[0]",
+        "zero",
+    ];
+    for (unit, changed, expected) in [
+        (None, "shared\0", r#"{"z-1":false,"a":true,"0":true}"#),
+        (None, "x\0", r#"{"z-1":true,"a":true,"0":false}"#),
+        (Some("0"), "zero\0", "true"),
+        (Some("z-1"), "shared\0", "false"),
+    ] {
+        let result = run_path_rules(root.path(), unit, &rules, changed);
+        assert_eq!(result.status.code(), Some(0));
+        assert!(result.stderr.is_empty());
+        assert_eq!(result.stdout, expected.as_bytes());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn path_patterns_keep_the_first_diagnostic_and_literal_characters() {
     let root = tempfile::tempdir().unwrap();
     let run = |unit: Option<&str>, lines: &[&str], changed: &str| {
-        std::fs::write(root.path().join("changes"), changed).unwrap();
-        let args = match unit {
-            Some(name) => vec!["select-path-unit", name, "changes"],
-            None => vec!["select-path-units", "changes"],
-        };
-        run_stdin_command(root.path(), &args, &serde_json::json!(lines).to_string())
+        run_path_rules(root.path(), unit, lines, changed)
     };
     let broken = ["[z]", "!x@", "b@", "a@", "[a]", "!", "[ok]", "*"];
     for (unit, lines, error) in [
