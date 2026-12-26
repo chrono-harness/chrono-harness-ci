@@ -6082,3 +6082,228 @@ fn malformed_detector_and_absent_detector_have_distinct_first_errors() {
         assert_eq!(evaluate(policy, needs, Some("{")).unwrap_err(), expected);
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn incremental_receipts_carry_the_bound_candidate_and_actual_exit() {
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::{fs, process::Command};
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = std::env::var("CHRONO_TEST_CI").unwrap();
+    let invoke = |args: &[&str], vars: &[(&str, &str)], error: &str| {
+        let out = Command::new(&bin)
+            .current_dir(dir.path())
+            .env_clear()
+            .args(args)
+            .envs(vars.iter().copied())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(!error.is_empty())),
+            "{args:?} {out:?}"
+        );
+        if error.is_empty() {
+            assert!(out.stderr.is_empty());
+            assert!(out.stdout.ends_with(b"\n"));
+        } else {
+            assert_eq!(out.stderr, format!("E_CI: {error}\n").as_bytes());
+            assert!(out.stdout.is_empty());
+        }
+        String::from_utf8(out.stdout).unwrap()
+    };
+    fs::write(dir.path().join("contract"), b"manifest").unwrap();
+    fs::write(dir.path().join("paths"), b"changed\0").unwrap();
+    let base = "a".repeat(40);
+    let head = "b".repeat(64);
+    let selection = r#"{"z":true,"ignored":false,"a":true}"#;
+    let bind = |run: &str, selected: &str, error: &str| {
+        invoke(
+            &[
+                "bind-units",
+                "contract",
+                "paths",
+                &base,
+                &head,
+                run,
+                selected,
+            ],
+            &[],
+            error,
+        )
+    };
+    let run = "18446744073709551615-2";
+    let bound = bind(run, selection, "");
+    let sha = |data: &[u8]| {
+        Sha256::digest(data)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let plan = format!(
+        r#"{{"contract":"{}","paths":"{}","units":{{"a":true,"ignored":false,"z":true}}}}"#,
+        sha(b"manifest"),
+        sha(b"changed\0")
+    );
+    let expected = json!({"base":base,"candidate":head,"plan":sha(plan.as_bytes()),"run":run});
+    assert_eq!(serde_json::from_str::<Value>(&bound).unwrap(), expected);
+    let record = |unit: &str, code: &str, error: &str| {
+        invoke(
+            &["record-unit", unit, code],
+            &[("CHRONO_UNIT_BINDING", &bound)],
+            error,
+        )
+    };
+    let a = record("a", "+00", "");
+    let z = record("z", "0", "");
+    let failed = record("z", "-2147483648", "");
+    let check = |jobs: Value, error: &str| {
+        invoke(
+            &["check-unit-receipts"],
+            &[
+                ("CHRONO_UNIT_BINDING", &bound),
+                ("CHRONO_UNIT_SELECTION", selection),
+                ("CHRONO_CI_NEEDS", &jobs.to_string()),
+            ],
+            error,
+        )
+    };
+    let jobs = |output: &str| {
+        json!({
+            "first":{"result":"success","outputs":{"receipt":output}},
+            "second":{"result":"failure","outputs":{"receipt":""}},
+            "third":{"result":"skipped"},
+            "last":{"result":"success","outputs":{"receipt":a}}
+        })
+    };
+    assert_eq!(check(jobs(&z), ""), "required CI receipts accepted\n");
+    check(
+        jobs(&failed),
+        "missing, extra, unsuccessful or mismatched CI unit receipt",
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&failed).unwrap(),
+        json!({"binding":expected,"unit":"z","exit_code":i32::MIN})
+    );
+    let mut wrong = jobs("not JSON");
+    wrong["first"]["result"] = json!("cancelled");
+    wrong["last"]["outputs"]["receipt"] = Value::Null;
+    check(wrong.clone(), "receipt from unsuccessful job first");
+    wrong["first"]["outputs"]["receipt"] = json!("");
+    check(wrong, "receipt must be JSON text");
+    record("bad/name", "oops", "invalid receipt unit");
+    record("a", "2147483648", "invalid unit exit");
+    bind("1", selection, "expected a run ID and attempt");
+    for bad in ["18446744073709551616-2", "01-2", "1-0", "1-+2", "1-2-3"] {
+        bind(bad, selection, "invalid CI receipt binding");
+    }
+    bind("1", r#"{"a":true,"/":false}"#, "invalid selected units");
+    invoke(&["check-unit-receipts"], &[], "missing CHRONO_UNIT_BINDING");
+    invoke(
+        &["record-unit", "a"],
+        &[],
+        "invalid incremental CI receipt arguments",
+    );
+}
+
+#[cfg(verus_keep_ghost)]
+use policy::incremental_receipts as receipts;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn receipt_no_attempt(b:receipts::Binding)
+    requires vstd::utf8::encode_utf8(b.run@) == seq![49u8,50u8],
+{
+    let s = b.run.as_str().as_bytes();
+    let out = b.validate();
+    assert(receipts::first_dash(s@,2));
+    let ghost i = choose|i:int| receipts::first_dash(s@,i);
+    assert(i == 2);
+    assert(out matches Err(e) && e@ == "expected a run ID and attempt"@);
+}
+
+fn receipt_leading_zero(b:receipts::Binding)
+    requires vstd::utf8::encode_utf8(b.run@) == seq![49u8,45u8,48u8,49u8],
+{
+    let s = b.run.as_str().as_bytes();
+    let out = b.validate();
+    assert(receipts::first_dash(s@,1));
+    let ghost i = choose|i:int| receipts::first_dash(s@,i);
+    assert(i == 1);
+    assert(!receipts::positive(s@.skip(2)));
+    assert(out matches Err(e) && e@ == "invalid CI receipt binding"@);
+}
+
+fn receipt_preserves_exit(b:receipts::Binding, unit:&str, code:&str)
+    requires receipts::binding_error(&b) is None, receipts::unit_name(unit@),
+{
+    let result = receipts::record(b,unit,code,
+        |s:&str| -> (n:Option<i32>) ensures n == Some(-9i32) { Some(-9) });
+    assert(result matches Ok(row) && row.exit_code == -9 && row.binding == b && row.unit@ == unit@);
+}
+
+fn receipt_bad_unit_before_exit(b:receipts::Binding, code:&str)
+    requires receipts::binding_error(&b) is None,
+{
+    proof { reveal_strlit(""); }
+    let result = receipts::record(b,"",code,|s:&str| -> Option<i32> requires false { None });
+    assert(result matches Err(e) && e@ == "invalid receipt unit"@);
+}
+
+fn receipt_rejected_before_decode(job:&String, text:&str)
+    requires text@.len() > 0,
+{
+    proof { reveal_strlit(""); reveal_strlit("success"); reveal_strlit("failure"); }
+    let decode = |raw:&str| -> (out:Result<receipts::Receipt,String>)
+        ensures out matches Err(e) && e@ == "parse"@ { Err("parse".to_string()) };
+    let failed = receipts::admit(job,receipts::Output::Text(text,Some("failure")),&decode);
+    assert(failed matches Err(e) && e@ == "receipt from unsuccessful job "@ + job@);
+    let ignored = receipts::admit(job,receipts::Output::Text("",None),&decode);
+    assert(ignored == Ok::<Option<receipts::Receipt>,String>(None));
+    let bad = receipts::admit(job,receipts::Output::Text(text,Some("success")),&decode);
+    assert(bad matches Err(e) && e@ == "parse"@);
+}
+
+fn receipt_original_failure(rows:&[receipts::Receipt], expected:&[Vec<u8>], k:usize)
+    requires k < rows.len(), rows[k as int].exit_code != 0,
+{
+    let encode = |b:&receipts::Binding,u:&String| -> (out:Result<Vec<u8>,String>)
+        ensures out is Ok { Ok(Vec::new()) };
+    let result = receipts::compare_rows(expected,rows,encode);
+    proof {
+        assert forall|ids:Seq<(Vec<u8>,i32)>| #[trigger] receipts::observed(rows,encode,ids)
+                && ids.len() == rows.len() implies ids[k as int].1 != 0 by {
+            assert(encode.ensures((&rows[k as int].binding,&rows[k as int].unit),Ok(ids[k as int].0)));
+            assert(ids[k as int].1 == rows[k as int].exit_code);
+        }
+        assert forall|ids:Seq<(Vec<u8>,i32)>| #[trigger] receipts::observed(rows,encode,ids)
+                && ids.len() == rows.len() && expected.len() == ids.len()
+            implies !(forall|i:int| 0 <= i < ids.len() ==> #[trigger] expected@[i]@ == ids[i].0@ && ids[i].1 == 0) by {
+            assert(ids[k as int].1 != 0);
+            let _bytes = expected@[k as int]@;
+        }
+    }
+    assert(result is Err);
+}
+
+fn receipt_unselected_invalid_key(map:&std::collections::BTreeMap<String,bool>, k:String)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(map),
+        map@.contains_key(k), !map@[k], !receipts::unit_name(k@),
+{
+    let result = receipts::selection(map,true);
+    assert(result is None);
+}
+
+fn receipt_wrong_arity(args:&[String])
+    requires args.len() == 2,
+{
+    let result = receipts::route(args,
+        |c:&String,p:&String,b:&String,h:&String,r:&String,s:&String| -> Result<String,String>
+            requires false { Ok(String::new()) },
+        |u:&String,e:&String| -> Result<String,String> requires false { Ok(String::new()) },
+        || -> Result<String,String> requires false { Ok(String::new()) });
+    assert(result matches Err(e) && e@ == "invalid incremental CI receipt arguments"@);
+}
+}
