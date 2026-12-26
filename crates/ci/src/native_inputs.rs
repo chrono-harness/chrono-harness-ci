@@ -136,6 +136,68 @@ fn joined(prefix: &str, suffix: &str) -> (text: String)
     text
 }
 
+/// Only read the registered pair after its producer has succeeded.
+pub(crate) fn captured_pair<'a,C,R>(output:Option<&'a str>, capture:C, read:R)
+    -> (out:Result<Vec<u8>,String>)
+    where C:FnOnce(&'a str)->Result<(),String>, R:FnOnce(&'a str)->Result<Vec<u8>,String>,
+    requires forall|path:&'a str| output == Some(path) ==> #[trigger] capture.requires((path,)),
+        forall|path:&'a str, r:Result<(),String>| output == Some(path)
+            && #[trigger] capture.ensures((path,),r) && r.is_ok() ==> read.requires((path,)),
+    ensures match output {
+        None => out matches Err(e) && e@ == "native inputs not registered"@,
+        Some(path) => exists|r:Result<(),String>| #[trigger] capture.ensures((path,),r)
+            && match r {
+                Err(e) => out == Err::<Vec<u8>,String>(e),
+                Ok(()) => read.ensures((path,),out),
+            },
+    },
+{
+    let Some(path) = output else { return Err("native inputs not registered".to_owned()); };
+    let result = capture(path);
+    assert(capture.ensures((path,),result));
+    match result {
+        Err(e) => Err(e),
+        Ok(()) => {
+            assert(read.requires((path,)));
+            read(path)
+        },
+    }
+}
+
+/// A failed save keeps its own diagnostic. Only a successful close releases the identity.
+pub(crate) fn retain_collection<'a,S,T,Save,Close>(
+    opened:Result<S,String>, directory:&str, pair:&'a [u8], save:Save, close:Close,
+) -> (out:Result<T,String>)
+    where Save:FnOnce(S,String,&'static str,&'a [u8])->(S,Result<T,String>),
+        Close:FnOnce(S)->Result<(),String>,
+    requires forall|s:S,dir:String| #[trigger] save.requires((s,dir,"native-collection-inputs",pair)),
+        forall|s:S| #[trigger] close.requires((s,)),
+    ensures match opened {
+        Err(e) => out == Err::<T,String>(e),
+        Ok(s) => exists|dir:String, next:S, r:Result<T,String>|
+            #[trigger] save.ensures((s,dir,"native-collection-inputs",pair),(next,r))
+            && dir@ == directory@ + "preparation/"@
+            && match r {
+                Err(_) => out == r,
+                Ok(_) => exists|end:Result<(),String>| #[trigger] close.ensures((next,),end)
+                    && match end {
+                        Err(e) => out == Err::<T,String>(e),
+                        Ok(()) => out == r,
+                    },
+            },
+    },
+{
+    let s = opened?;
+    let dir = joined(directory,"preparation/");
+    let (next,r) = save(s,dir,"native-collection-inputs",pair);
+    assert(save.ensures((s,dir,"native-collection-inputs",pair),(next,r)));
+    let original = r?;
+    let end = close(next);
+    assert(close.ensures((next,),end));
+    end?;
+    Ok(original)
+}
+
 #[verifier::prophetic]
 pub(crate) open spec fn restored<P,Link:Fn(&P,String,String,&str)->Result<(),String>>(
     files: Map<String,P>, destination: &str, request: Option<&str>, link:Link, result:Result<(),String>,
@@ -902,24 +964,27 @@ mod native {
     }
 
     /// Capture this job's endpoint identities when transported unit pairs use another platform.
-    // verus-boundary 0943ddd1a6dd7def7931973af2e29ddf9f65bd96c6e81b42f04837142a069604 Invokes capture_pair with collection context and its registered output.
+    // verus-boundary 5113bebc65eb3e217ffa15f5b3be6c11f480959e4d228f20860165d14e8428e3 Binds captured_pair and retain_collection to the registered producer, filesystem and runner storage session.
     pub fn capture_collection(
         root: &Path,
         c: &Config,
         context: &Value,
     ) -> Result<Original, String> {
-        let output = registered_output(c).ok_or("native inputs not registered")?;
-        capture_pair(root, c, Producer::Collection, context, output)?;
-        let pair =
-            fs::read(no_symlink_parents(root, output)?).map_err(|error| error.to_string())?;
-        let mut originals = crate::preparation::Originals::open(root, &c.collection.runner)?;
-        let retained = originals.retain(
-            &format!("{}preparation/", c.collection.artifact_directory),
-            "native-collection-inputs",
-            &pair,
+        let pair = super::captured_pair(
+            registered_output(c),
+            |output| capture_pair(root, c, Producer::Collection, context, output),
+            |output| fs::read(no_symlink_parents(root, output)?).map_err(|error| error.to_string()),
         )?;
-        originals.close()?;
-        Ok(retained)
+        super::retain_collection(
+            crate::preparation::Originals::open(root, &c.collection.runner),
+            &c.collection.artifact_directory,
+            &pair,
+            |mut originals, directory, prefix, bytes| {
+                let result = originals.retain(&directory, prefix, bytes);
+                (originals, result)
+            },
+            crate::preparation::Originals::close,
+        )
     }
 
     // verus-boundary 8f9a7c93a7dad427ead73379d19fdc621c9aec45aa47ee8eaacb124bc811ab9f Checks original detector push metadata with require_all and resolves the retained manifest and its files.
