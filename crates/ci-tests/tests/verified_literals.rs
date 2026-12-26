@@ -487,6 +487,32 @@ fn ambiguous_branch_history_is_rejected() {
     assert(tied is Ambiguous && old is Done && broken is Err && stale is Err && missed is Err);
 }
 
+fn runner_path_preserves_the_first_failure_and_the_original_file() {
+    use policy::units::checked_runner;
+    proof { reveal_strlit("tools/bin"); reveal_strlit(""); }
+    let invalid = checked_runner("tools/../runner",Err("lexical".to_owned()),Some("tools/bin"),
+        |_:&str| -> Result<(),String> requires false, { Ok(()) });
+    assert(invalid matches Err(e) && e@ == "lexical"@);
+    let local = checked_runner("runner",Ok(()),Some(""),
+        |_:&str| -> Result<(),String> requires false, { Ok(()) });
+    assert(local == Ok::<&str,String>("runner"));
+    let absent = checked_runner("runner",Ok(()),None,
+        |_:&str| -> Result<(),String> requires false, { Ok(()) });
+    assert(absent == Ok::<&str,String>("runner"));
+    let denied = checked_runner("tools/bin/runner",Ok(()),Some("tools/bin"),
+        |p:&str| -> (r:Result<(),String>)
+            requires p == "tools/bin",
+            ensures r matches Err(e) && e@ == p@,
+        { Err(p.to_owned()) });
+    assert(denied matches Err(e) && e@ == "tools/bin"@);
+    let allowed = checked_runner("tools/bin/runner",Ok(()),Some("tools/bin"),
+        |p:&str| -> (r:Result<(),String>)
+            requires p == "tools/bin",
+            ensures r == Ok::<(),String>(()),
+        { Ok(()) });
+    assert(allowed == Ok::<&str,String>("tools/bin/runner"));
+}
+
 fn paths_and_action_names() {
     let bad = [97u8,47,46,46,47,98];
     let parent = policy::files::lexical_path(&bad);
@@ -1889,6 +1915,39 @@ fn partial_openers_and_nonadjacent_bytes_are_accepted() {
     expect(&[36u8, 123, 32, 123], true);
 }
 
+}
+
+#[cfg(all(unix, not(verus_keep_ghost)))]
+#[test]
+fn installed_runner_checks_every_parent_but_not_the_file_link() {
+    use chrono_ci::units::installed_runner_sha256;
+    use std::{fs, os::unix::fs::symlink};
+
+    let root = tempfile::tempdir().unwrap();
+    let host = root.path();
+    fs::create_dir_all(host.join("tools/bin")).unwrap();
+    fs::write(host.join("package"), b"abc").unwrap();
+    symlink("../../package", host.join("tools/bin/runner")).unwrap();
+    symlink("tools", host.join("alias")).unwrap();
+    symlink("bin", host.join("tools/current")).unwrap();
+
+    assert_eq!(
+        installed_runner_sha256(host, "tools/bin/runner").unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    for (name, link) in [
+        ("alias/bin/runner", "alias"),
+        ("tools/current/runner", "tools/current"),
+    ] {
+        assert_eq!(
+            installed_runner_sha256(host, name).unwrap_err(),
+            format!("symlink path is not allowed: {}", host.join(link).display())
+        );
+    }
+    assert_eq!(
+        installed_runner_sha256(host, "alias/../package").unwrap_err(),
+        "invalid relative path: \"alias/../package\""
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]

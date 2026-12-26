@@ -102,6 +102,33 @@ pub fn separate_upload(inside:bool,overlaps:bool) -> (ok:bool)
     inside && !overlaps
 }
 
+/// Validate the runner spelling first. Only a nonempty parent is inspected:
+/// the executable itself may link to a package manager installation.
+pub(crate) fn checked_runner<'a,P,F:FnOnce(&'a str)->Result<P,String>>(
+    runner:&'a str, lexical:Result<(),String>, parent:Option<&'a str>, inspect:F,
+) -> (out:Result<&'a str,String>)
+    requires forall|p:&str| lexical is Ok && parent == Some(p) && p@.len() > 0
+        ==> #[trigger] inspect.requires((p,)),
+    ensures match lexical {
+        Err(e) => out == Err::<&str,String>(e),
+        Ok(()) => match parent {
+            Some(p) if p@.len() > 0 => exists|r:Result<P,String>| #[trigger] inspect.ensures((p,),r)
+                && out == match r { Ok(_) => Ok(runner), Err(e) => Err(e) },
+            _ => out == Ok::<&str,String>(runner),
+        },
+    },
+{
+    if let Err(e) = lexical { return Err(e); }
+    if let Some(p) = parent {
+        if !p.is_empty() {
+            let result = inspect(p);
+            assert(inspect.ensures((p,),result));
+            if let Err(e) = result { return Err(e); }
+        }
+    }
+    Ok(runner)
+}
+
 pub fn overlaps(a_parent:bool,b_parent:bool) -> (hit:bool)
     ensures hit == (a_parent || b_parent),
 {
@@ -268,18 +295,15 @@ pub enum BranchSource {
 /// Locate the configured runner, including a file linked to the host's package manager.
 /// Parent directories are part of the host checkout and must be real directories.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary bc9cafc2e3fd429c93e8405337a7d317e509b19494f9659968cea7309fa216f2 Resolves a host-relative executable after checking parent directory metadata.
+// verus-boundary 4b662eb9654f539f1bb763d5147f4cbbfa1d1b75c09ff5c7bfb783e61fe5c261 Supplies the native parent and filesystem inspection to checked_runner and joins the accepted spelling to the host root.
 pub(crate) fn installed_runner_path(root: &Path, runner: &str) -> Result<PathBuf, String> {
-    crate::files::relative_path(runner)?;
-    let path = Path::new(runner);
-    if let Some(parent) = path
-        .parent()
-        .and_then(Path::to_str)
-        .filter(|p| !p.is_empty())
-    {
-        no_symlink_parents(root, parent)?;
-    }
-    Ok(root.join(path))
+    let checked = checked_runner(
+        runner,
+        crate::files::relative_path(runner),
+        Path::new(runner).parent().and_then(Path::to_str),
+        |parent| no_symlink_parents(root, parent),
+    )?;
+    Ok(root.join(checked))
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary f1bd366dd63f18957d2b13c3f0c4fc667f25bc112939eb279b9afe528f0d47a7 Obtains the SHA-256 of the resolved runner from file_identity.
