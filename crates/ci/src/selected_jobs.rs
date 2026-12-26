@@ -132,14 +132,14 @@ pub open spec fn field_result<'a,F: Fn(&'a String) -> Option<&'a str>>(
         && matched == match value { Some(s) => s@ == row.1@, None => false }
 }
 
-pub open spec fn declared_outputs(
-    declared: Map<String, String>, rows: Seq<(&String, &String)>,
+pub open spec fn declared_entries<V>(
+    declared: Map<String, V>, rows: Seq<(&String, &V)>,
 ) -> bool {
     &&& rows.len() == declared.dom().len()
     &&& rows.no_duplicates()
     &&& rows.unref().to_set() == declared.kv_pairs()
     &&& forall|k:String| #[trigger] declared.contains_key(k) ==> rows.contains((&k, &declared[k]))
-    &&& increasing_seq(rows.map_values(|kv: (&String, &String)| *kv.0))
+    &&& increasing_seq(rows.map_values(|kv: (&String, &V)| *kv.0))
 }
 
 /// The successful prefix covers the declaration, or ends just before the first bad field.
@@ -147,7 +147,7 @@ pub open spec fn declared_outputs(
 pub open spec fn output_scan<'a,F: Fn(&'a String) -> Option<&'a str>>(
     declared: Map<String, String>, read: F, rows: Seq<(&'a String, &'a String)>, end: int, ok: bool,
 ) -> bool {
-    &&& declared_outputs(declared, rows)
+    &&& declared_entries(declared, rows)
     &&& 0 <= end <= rows.len()
     &&& forall|i:int| 0 <= i < end ==> #[trigger] field_result(read, rows[i], true)
     &&& if ok { end == rows.len() } else { end < rows.len() && field_result(read, rows[end], false) }
@@ -171,7 +171,7 @@ pub fn prerequisite_matches<'a,F: Fn(&'a String) -> Option<&'a str>>(
     loop
         invariant present,
             forall|k: &'a String| read.requires((k,)),
-            declared_outputs(declared@, rows),
+            declared_entries(declared@, rows),
             0 <= end <= rows.len(),
             forall|i:int| 0 <= i < end ==> #[trigger] field_result(read, rows[i], true),
             fields.remaining() == rows.skip(end),
@@ -257,15 +257,177 @@ fn add_names<'a,V>(names: &mut BTreeSet<&'a String>, map: &'a BTreeMap<String,V>
     }
 }
 
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize), serde(deny_unknown_fields))]
+pub(crate) struct Prerequisite {
+    pub(crate) unit: String,
+    pub(crate) outputs: BTreeMap<String,String>,
+}
+
+pub(crate) open spec fn selection_for(hits: Map<String,bool>, unit: &String, hit: Option<bool>) -> bool {
+    match hit {
+        Some(value) => exists|k:String| #[trigger] hits.contains_key(k) && k@ == unit@ && hits[k] == value,
+        None => !key_texts(hits).contains(unit@),
+    }
+}
+
+fn selection(hits: &BTreeMap<String,bool>, unit: &String) -> (hit: Option<bool>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(hits),
+    ensures selection_for(hits@,unit,hit),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    }
+    match hits.get(unit) { Some(value) => Some(*value), None => None }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn checked_outputs<'a,T: Fn(&'a String) -> Option<&'a str>>(
+    fields: Map<String,String>, read: T, ok: bool,
+) -> bool {
+    exists|entries:Seq<(&'a String,&'a String)>,end:int|
+        #[trigger] output_scan(fields,read,entries,end,ok)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn prerequisite_result<'a,T: Fn(&'a String) -> Option<&'a str>>(
+    name: &String, rule: &'a Prerequisite, before: Map<String,Job<T>>, after: Map<String,Job<T>>,
+    hits: Map<String,bool>, row: Row,
+) -> bool {
+    &&& selection_for(hits,&rule.unit,row.0)
+    &&& if key_texts(before).contains(name@) {
+        exists|k:String| #[trigger] before.contains_key(k) && k@ == name@
+            && after == before.remove(k) && row.1 == before[k].result
+            && checked_outputs(rule.outputs@,before[k].outputs,row.2)
+    } else {
+        after == before && row.1 == 0 && !row.2
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn readable<'a,T: Fn(&'a String) -> Option<&'a str>>(
+    jobs: Map<String,Job<T>>,
+) -> bool {
+    forall|k:String| #[trigger] jobs.contains_key(k) ==> forall|field:&'a String|
+        jobs[k].outputs.requires((field,))
+}
+
+/// Take the job by its own name but look up the selection by its constrained unit.
+pub(crate) fn take_prerequisite<'a,T: Fn(&'a String) -> Option<&'a str>>(
+    name: &String, rule: &'a Prerequisite, jobs: &mut BTreeMap<String,Job<T>>,
+    hits: &BTreeMap<String,bool>,
+) -> (row: Row)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(old(jobs)), btree_map_inv(hits),
+        btree_map_inv(&rule.outputs), readable(old(jobs)@),
+    ensures btree_map_inv(final(jobs)), readable(final(jobs)@),
+        prerequisite_result(name,rule,old(jobs)@,final(jobs)@,hits@,row),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::Set::lemma_map_contains;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    }
+    let hit = selection(hits, &rule.unit);
+    match jobs.remove(name) {
+        None => (hit, 0, false),
+        Some(job) => {
+            let matched = prerequisite_matches(true, &rule.outputs, job.outputs);
+            assert(checked_outputs(rule.outputs@,job.outputs,matched));
+            (hit, job.result, matched)
+        },
+    }
+}
+
+/// Each transition consumes exactly the named job if present and reports its own rule.
+#[verifier::prophetic]
+pub(crate) open spec fn prerequisite_prefix<'a,T,Format>(
+    rules: Map<String,Prerequisite>, entries: Seq<(&'a String,&'a Prerequisite)>, end: int,
+    hits: Map<String,bool>, format: Format,
+    initial: (Map<String,Job<T>>,Seq<Row>,Seq<char>),
+    result: (Map<String,Job<T>>,Seq<Row>,Seq<char>), trace: Seq<(Map<String,Job<T>>,Seq<char>)>,
+) -> bool
+    where T: Fn(&'a String) -> Option<&'a str>, Format: Fn(&'a String,Row) -> String,
+{
+    &&& declared_entries(rules,entries)
+    &&& 0 <= end <= entries.len()
+    &&& trace.len() == end + 1 && trace[0] == (initial.0, initial.2) && trace[end] == (result.0,result.2)
+    &&& result.1.len() == initial.1.len() + end
+    &&& result.1.take(initial.1.len() as int) == initial.1
+    &&& forall|i:int| 0 <= i < end ==> {
+        let (name,rule) = #[trigger] entries[i];
+        let row = result.1[initial.1.len() + i];
+        &&& prerequisite_result(name,rule,trace[i].0,trace[i+1].0,hits,row)
+        &&& reported(format,name,row,trace[i].1,trace[i+1].1)
+    }
+}
+
+pub(crate) fn record_prerequisites<'a,T,Format>(
+    rules: &'a BTreeMap<String,Prerequisite>, jobs: &mut BTreeMap<String,Job<T>>,
+    hits: &BTreeMap<String,bool>, rows: &mut Vec<Row>, output: &mut String, format: &Format,
+)
+    where T: Fn(&'a String) -> Option<&'a str>, Format: Fn(&'a String,Row) -> String,
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(old(jobs)), btree_map_inv(hits),
+        readable(old(jobs)@), btree_map_inv(rules),
+        forall|k:String| #[trigger] rules@.contains_key(k) ==> btree_map_inv(&rules@[k].outputs),
+        forall|name:&'a String, r:Row| format.requires((name,r)),
+    ensures btree_map_inv(final(jobs)), readable(final(jobs)@),
+        exists|entries:Seq<(&'a String,&'a Prerequisite)>, trace:Seq<(Map<String,Job<T>>,Seq<char>)>|
+            #[trigger] declared_entries(rules@,entries) && #[trigger] trace[0] == (old(jobs)@,old(output)@)
+            && prerequisite_prefix(rules@,entries,entries.len() as int,hits@,*format,
+                (old(jobs)@,old(rows)@,old(output)@),(final(jobs)@,final(rows)@,final(output)@),trace),
+{
+    let mut iter = rules.iter();
+    let ghost entries = iter.remaining();
+    let ghost initial = (jobs@,rows@,output@);
+    let ghost mut trace = seq![(jobs@,output@)];
+    let ghost mut end = 0int;
+    assert(rows@.take(rows@.len() as int) =~= rows@);
+    loop
+        invariant vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(jobs), btree_map_inv(hits), readable(jobs@),
+            forall|k:String| #[trigger] rules@.contains_key(k) ==> btree_map_inv(&rules@[k].outputs),
+            forall|name:&'a String, r:Row| format.requires((name,r)),
+            initial == (old(jobs)@,old(rows)@,old(output)@),
+            prerequisite_prefix(rules@,entries,end,hits@,*format,initial,(jobs@,rows@,output@),trace),
+            iter.remaining() == entries.skip(end),
+        decreases iter.remaining().len(),
+    {
+        let (name,rule) = match iter.next() {
+            Some(pair) => pair,
+            None => {
+                assert(end == entries.len());
+                return;
+            },
+        };
+        assert(entries[end] == (name,rule));
+        assert(entries.unref()[end] == (*name,*rule));
+        assert(rules@.kv_pairs().contains((*name,*rule)));
+        assert(rules@.contains_key(*name) && rules@[*name] == *rule);
+        let row = take_prerequisite(name,rule,jobs,hits);
+        let line = format(name,row);
+        output.push_str(line.as_str());
+        rows.push(row);
+        proof {
+            assert(prerequisite_result(name,rule,trace[end].0,jobs@,hits@,row));
+            assert(format.ensures((name,row),line));
+            assert(reported(*format,name,row,trace[end].1,output@));
+            assert(rows@.take(initial.1.len() as int) =~= initial.1);
+            trace = trace.push((jobs@,output@));
+            end = end + 1;
+            assert(iter.remaining() =~= entries.skip(end));
+        }
+    }
+}
+
 /// The only value observed outside the proof is the configured identity field.
 #[verifier::prophetic]
 pub(crate) open spec fn row_for<'a,T: 'a,Read: Fn(&'a T) -> Option<&'a str>>(
     jobs: Map<String,Job<T>>, hits: Map<String,bool>, read: Read, name: &String, row: Row,
 ) -> bool {
-    &&& match row.0 {
-        Some(hit) => exists|k:String| #[trigger] hits.contains_key(k) && k@ == name@ && hits[k] == hit,
-        None => !key_texts(hits).contains(name@),
-    }
+    &&& selection_for(hits,name,row.0)
     &&& if key_texts(jobs).contains(name@) {
         exists|k:String, identity:Option<&'a str>| #[trigger] jobs.contains_key(k) && k@ == name@
             && row.1 == jobs[k].result && #[trigger] read.ensures((&jobs[k].outputs,), identity)
@@ -287,10 +449,7 @@ fn selected_row<'a,T: 'a,Read: Fn(&'a T) -> Option<&'a str>>(
         reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
         assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
     }
-    let hit = match hits.get(name) {
-        Some(value) => Some(*value),
-        None => None,
-    };
+    let hit = selection(hits, name);
     match jobs.get(name) {
         None => (hit, 0, false),
         Some(job) => {
@@ -468,8 +627,8 @@ pub use native::{check, evaluate};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::{
-        Job, Row, admitted_dependency, admitted_job, after_detection, finish_jobs, job_label,
-        observed_result, prerequisite_matches, selected_job_passes,
+        Job, Prerequisite, Row, admitted_dependency, admitted_job, after_detection, finish_jobs,
+        job_label, observed_result, record_prerequisites, selected_job_passes,
     };
     use crate::codec;
     use crate::verified_literals::{require_all, visit};
@@ -490,20 +649,18 @@ mod native {
         required: BTreeSet<String>,
     }
 
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Prerequisite {
-        unit: String,
-        outputs: BTreeMap<String, String>,
-    }
-
-    // verus-boundary 710cc3c3233d61a3a6a4bfa0f4938b63cf14960f0d05ed4e1d53c1fd8d298197 Extract the provider result for observed_result and retain the original outputs.
-    fn observe(name: &str, job: &Value, required: bool) -> Result<Job<Value>, String> {
+    // verus-boundary edc7cdf0fbd88541782fdbaa2f7d78a35177f7b9130b594fb532508b2ae10fa6 Read the provider status and expose the original JSON fields as optional strings.
+    fn observe<'a>(
+        name: &str,
+        job: &'a Value,
+        required: bool,
+    ) -> Result<Job<impl Fn(&String) -> Option<&'a str> + 'a>, String> {
         let result = observed_result(job["result"].as_str(), required)
             .ok_or_else(|| format!("NEEDS job {name} has no valid result"))?;
+        let fields = &job["outputs"];
         Ok(Job {
             result,
-            outputs: job["outputs"].clone(),
+            outputs: move |key: &String| fields.get(key).and_then(Value::as_str),
         })
     }
 
@@ -516,7 +673,7 @@ mod native {
         )
     }
 
-    // verus-boundary 13257387dd899f97aab7cbe34e67f5886fe4a0ce37b2f2a56e3c92b04e66697b Decode policy and NEEDS, prepare mandatory jobs and prerequisites, supply JSON fields and format diagnostics for the verified union.
+    // verus-boundary 622928633720b67905d50580d50293aa080e23e0648d5782857386098580da29 Decode and validate policy and NEEDS, prepare mandatory jobs, supply the configured identity key and format diagnostics.
     pub fn evaluate(
         policy: &str,
         needs: &str,
@@ -603,51 +760,34 @@ mod native {
                         "{label} unit={name} hit={selection} result={status} outputs_match={outputs_match}\n"
                     )
                 };
-                let mut record = |name: &String,
-                                  hit: Option<bool>,
-                                  job: Option<&Job<Value>>,
-                                  outputs_match: bool| {
-                    let row = (hit, job.map_or(0, |job| job.result), outputs_match);
-                    output.push_str(&render(name, row));
-                    rows.push(row);
-                };
                 visit(
-                    (&mut jobs, &mut record),
+                    (&mut jobs, &mut rows, &mut output),
                     required.len(),
-                    |(jobs, record), i| {
+                    |(jobs, rows, output), i| {
                         let name = required[i];
                         require_all(&[!hits.contains_key(name)], "unconditional job")
                             .map_err(|e| format!("{e} {name} is also a selectable unit"))?;
-                        let job = jobs.remove(name);
-                        record(name, Some(true), job.as_ref(), true);
-                        Ok::<_, String>((jobs, record))
+                        let result = jobs.remove(name).map_or(0, |job| job.result);
+                        let row = (Some(true), result, true);
+                        output.push_str(&render(name, row));
+                        rows.push(row);
+                        Ok::<_, String>((jobs, rows, output))
                     },
                 )?;
-                visit(
-                    (&mut jobs, &mut record),
-                    prerequisites.len(),
-                    |(jobs, record), i| {
-                        let (name, prerequisite) = prerequisites[i];
-                        let job = jobs.remove(name);
-                        let matched =
-                            prerequisite_matches(job.is_some(), &prerequisite.outputs, |key| {
-                                job.as_ref()?.outputs.get(key).and_then(Value::as_str)
-                            });
-                        record(
-                            name,
-                            hits.get(&prerequisite.unit).copied(),
-                            job.as_ref(),
-                            matched,
-                        );
-                        Ok::<_, String>((jobs, record))
-                    },
-                )?;
+                record_prerequisites(
+                    &policy.prerequisites,
+                    &mut jobs,
+                    &hits,
+                    &mut rows,
+                    &mut output,
+                    &render,
+                );
                 Ok(finish_jobs(
                     &jobs,
                     &hits,
                     &mut rows,
                     output,
-                    |outputs| outputs.get(&policy.identity_output).and_then(Value::as_str),
+                    |read| read(&policy.identity_output),
                     render,
                 ))
             },

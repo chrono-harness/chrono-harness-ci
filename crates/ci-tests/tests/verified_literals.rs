@@ -587,6 +587,56 @@ fn skipped_selected_job_rejects_the_aggregate(rows: &[(Option<bool>, u8, bool)],
 }
 
 #[cfg(verus_keep_ghost)]
+fn missing_prerequisite_uses_the_constrained_selection<'a,T: Fn(&'a String) -> Option<&'a str>>(
+    name: &String, rule: &'a policy::selected_jobs::Prerequisite,
+    jobs: &mut std::collections::BTreeMap<String,policy::selected_jobs::Job<T>>,
+    hits: &std::collections::BTreeMap<String,bool>,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(jobs)), vstd::std_specs::btree::btree_map_inv(hits),
+        vstd::std_specs::btree::btree_map_inv(&rule.outputs), policy::selected_jobs::readable(old(jobs)@),
+        forall|k:String| #[trigger] old(jobs)@.contains_key(k) ==> k@ != name@,
+        hits@.contains_key(rule.unit), name@ != rule.unit@,
+{
+    broadcast use vstd::set::Set::lemma_map_contains;
+    let row = policy::selected_jobs::take_prerequisite(name, rule, jobs, hits);
+    assert(policy::selected_jobs::key_texts(hits@).contains(rule.unit@));
+    assert(row.0 is Some && row.1 == 0 && !row.2);
+    assert(jobs@ == old(jobs)@);
+    let accepted = policy::selected_jobs::selected_job_passes(row.0,row.1,row.2);
+    assert(!accepted);
+}
+
+#[cfg(verus_keep_ghost)]
+fn every_prerequisite_adds_a_row<'a,T: Fn(&'a String) -> Option<&'a str>>(
+    rules: &'a std::collections::BTreeMap<String,policy::selected_jobs::Prerequisite>,
+    jobs: &mut std::collections::BTreeMap<String,policy::selected_jobs::Job<T>>,
+    hits: &std::collections::BTreeMap<String,bool>,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(jobs)), vstd::std_specs::btree::btree_map_inv(hits),
+        policy::selected_jobs::readable(old(jobs)@), vstd::std_specs::btree::btree_map_inv(rules),
+        forall|k:String| #[trigger] rules@.contains_key(k) ==> vstd::std_specs::btree::btree_map_inv(&rules@[k].outputs),
+{
+    use policy::selected_jobs::{Job,Prerequisite,declared_entries,prerequisite_prefix,record_prerequisites};
+    let render = |name: &'a String, _: (Option<bool>, u8, bool)| -> (line: String) { name.clone() };
+    let mut rows = Vec::new();
+    rows.push((Some(true),3u8,true));
+    let ghost start = rows@;
+    let mut text = String::new();
+    record_prerequisites(rules,jobs,hits,&mut rows,&mut text,&render);
+    let ghost (entries,trace) = choose|entries:Seq<(&'a String,&'a Prerequisite)>, trace:Seq<(Map<String,Job<T>>,Seq<char>)>|
+        #[trigger] declared_entries(rules@,entries) && #[trigger] trace[0] == (old(jobs)@,Seq::empty())
+        && prerequisite_prefix(rules@,entries,entries.len() as int,hits@,render,
+            (old(jobs)@,start,Seq::empty()),(jobs@,rows@,text@),trace);
+    assert(rows@.len() == 1 + rules@.dom().len());
+    assert(rows@.take(1)[0] == (Some(true),3u8,true));
+    assert(rows@[0].1 == 3);
+    let code = policy::selected_jobs::selected_jobs_exit(rows.as_slice());
+    assert(code == 1);
+}
+
+#[cfg(verus_keep_ghost)]
 fn every_selection_without_a_job_is_red<'a>(
     jobs: &'a std::collections::BTreeMap<String, policy::selected_jobs::Job<bool>>,
     hits: &'a std::collections::BTreeMap<String, bool>, key: &String,
@@ -4658,5 +4708,52 @@ fn selected_jobs_report_every_name_once_after_required_and_prerequisite_rows() {
         selected,
         1,
         "CI_REQUIRED_RED unit=z hit=true result=success outputs_match=false\n",
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn each_prerequisite_uses_its_own_unit_and_precedes_all_selectable_rows() {
+    use serde_json::json;
+    let policy = json!({"detector":"route","identity_output":"unit","prerequisites":{
+        "pack":{"unit":"docs","outputs":{"key":"signed"}},
+        "extract":{"unit":"code","outputs":{}}
+    }});
+    let plan = r#"{"code":false,"docs":true}"#;
+    let mut needs = json!({
+        "route":{"result":"success"}, "extract":{"result":"skipped"},
+        "code":{"result":"skipped"}, "docs":{"result":"success","outputs":{"unit":"docs"}}
+    });
+    let check = |jobs: &serde_json::Value, code, second: &str| {
+        let (actual, output) =
+            chrono_ci::selected_jobs::evaluate(&policy.to_string(), &jobs.to_string(), Some(plan))
+                .unwrap();
+        assert_eq!(actual, code, "{output}");
+        assert_eq!(
+            output,
+            format!(
+                "CI_REQUIRED unit=extract hit=false result=skipped outputs_match=true\n\
+             {second}\n\
+             CI_REQUIRED unit=code hit=false result=skipped outputs_match=false\n\
+             CI_REQUIRED unit=docs hit=true result=success outputs_match=true\n"
+            )
+        );
+    };
+    check(
+        &needs,
+        1,
+        "CI_REQUIRED_RED unit=pack hit=true result=missing outputs_match=false",
+    );
+    needs["pack"] = json!({"result":"success","outputs":{"key":"signed"}});
+    check(
+        &needs,
+        0,
+        "CI_REQUIRED unit=pack hit=true result=success outputs_match=true",
+    );
+    needs["pack"]["outputs"]["key"] = json!("signed ");
+    check(
+        &needs,
+        1,
+        "CI_REQUIRED_RED unit=pack hit=true result=success outputs_match=false",
     );
 }
