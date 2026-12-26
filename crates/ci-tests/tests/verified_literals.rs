@@ -534,6 +534,29 @@ fn source_replay_cannot_replace_a_pin_or_a_required_current_profile(historical: 
 }
 
 #[cfg(verus_keep_ghost)]
+fn invalid_job_arguments_need_no_environment(args: &[String])
+    requires args.len() > 0,
+{
+    let outcome = policy::selected_jobs::check_inputs(args,
+        |_: &'static str| -> (value: Option<String>) requires false, { None },
+        |_: String, _: String, _: Option<String>| -> (r: Result<(u8,String),String>)
+            requires false, { Err(String::new()) });
+    assert(outcome matches Err(e) && e@ == "check-selected-jobs reads its policy, needs and selection from the environment"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn missing_job_policy_stops_before_needs() {
+    let outcome = policy::selected_jobs::check_inputs(&[],
+        |key: &'static str| -> (value: Option<String>)
+            requires key@ == "CHRONO_JOB_POLICY"@,
+            ensures value == None::<String>,
+        { None },
+        |_: String, _: String, _: Option<String>| -> (r: Result<(u8,String),String>)
+            requires false, { Err(String::new()) });
+    assert(outcome matches Err(e) && e@ == "CHRONO_JOB_POLICY must be set to JSON"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn detector_and_role_failures_precede_unit_acceptance() {
     use policy::selected_jobs::{admitted_dependency,admitted_job,after_detection,observed_result};
     let cancelled = observed_result(Some("cancelled"),false);
@@ -2456,6 +2479,80 @@ fn selected_job_results_require_matching_outputs_and_exhaustive_selection() {
     check(&red.to_string(), "invalid after failed detection", 1);
     red["build"]["result"] = json!("invalid");
     check(&red.to_string(), selected, 2);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn selected_job_command_reads_only_the_declared_inputs_in_order() {
+    use chrono_ci::selected_jobs::{check_inputs, evaluate};
+    use std::cell::RefCell;
+
+    let policy = r#"{"detector":"route","identity_output":"task"}"#;
+    let needs =
+        r#"{"route":{"result":"success"},"build":{"result":"success","outputs":{"task":"build"}}}"#;
+    let selection = r#"{"build":true}"#;
+    let names = [
+        "CHRONO_JOB_POLICY",
+        "CHRONO_CI_NEEDS",
+        "CHRONO_UNIT_SELECTION",
+    ];
+    let run = |args: &[String], values: [Option<&str>; 3], count: usize| {
+        let calls = RefCell::new(Vec::new());
+        let result = check_inputs(
+            args,
+            |name| {
+                calls.borrow_mut().push(name);
+                let index = names
+                    .iter()
+                    .position(|&s| s == name)
+                    .expect("unknown input");
+                values[index].map(String::from)
+            },
+            |p, n, s| {
+                assert_eq!(count, 3, "evaluated before both required inputs");
+                assert_eq!([Some(p.as_str()), Some(n.as_str()), s.as_deref()], values);
+                evaluate(&p, &n, s.as_deref())
+            },
+        );
+        assert_eq!(*calls.borrow(), names[..count]);
+        result
+    };
+    let valid = [Some(policy), Some(needs), Some(selection)];
+    assert_eq!(
+        run(&[], valid, 3),
+        Ok((
+            0,
+            "CI_REQUIRED unit=build hit=true result=success outputs_match=true\n".into()
+        ))
+    );
+    assert_eq!(
+        run(&["extra".into()], valid, 0).unwrap_err(),
+        "check-selected-jobs reads its policy, needs and selection from the environment"
+    );
+    assert_eq!(
+        run(&[], [None; 3], 1).unwrap_err(),
+        "CHRONO_JOB_POLICY must be set to JSON"
+    );
+    assert_eq!(
+        run(&[], [Some("malformed"), None, Some(selection)], 2).unwrap_err(),
+        "CHRONO_CI_NEEDS must be set to JSON"
+    );
+    assert_eq!(
+        run(&[], [Some(policy), Some(needs), None], 3).unwrap_err(),
+        "CHRONO_UNIT_SELECTION must be set to JSON"
+    );
+    assert_eq!(
+        run(
+            &[],
+            [
+                Some(policy),
+                Some(r#"{"route":{"result":"failure"}}"#),
+                None
+            ],
+            3
+        ),
+        Ok((1, "CI_REQUIRED_RED route result=\"failure\"\n".into()))
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
