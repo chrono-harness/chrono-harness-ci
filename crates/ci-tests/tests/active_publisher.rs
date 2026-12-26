@@ -137,6 +137,44 @@ fn get_continues_from_the_retry_and_stops_on_the_first_terminal_result() {
     assert(stopped == Err::<u8,u8>(9) && first == Ok::<u8,u8>(7));
 }
 
+fn cleanup_errors_precede_the_wait_error_but_never_replace_a_normal_exit() {
+    use policy::active_publisher::transport::request_status;
+    let start = || -> (r:Result<u8,u8>) ensures r == Ok::<u8,u8>(1), { Ok(1u8) };
+    let failed = |c:u8| -> (r:(u8,Result<Option<u8>,u8>))
+        ensures r == (c,Err::<Option<u8>,u8>(2)), { (c,Err(2u8)) };
+    let exited = |c:u8| -> (r:(u8,Result<Option<u8>,u8>))
+        ensures r == (c,Ok::<Option<u8>,u8>(Some(7u8))), { (c,Ok(Some(7u8))) };
+    let sent = |c:u8| -> (r:(u8,bool)) ensures r == (c,true), { (c,true) };
+    let missed = |c:u8| -> (r:(u8,bool)) ensures r == (c,false), { (c,false) };
+    let kill = |c:u8| -> (r:Result<u8,u8>) ensures r == Err::<u8,u8>(3), { Err(3u8) };
+    let reap = |c:u8| -> (r:Result<u8,u8>) ensures r == Err::<u8,u8>(4), { Err(4u8) };
+    let done = |c:u8| -> (r:Result<u8,u8>) ensures r == Ok::<u8,u8>(c), { Ok(c) };
+    let timeout = || -> (e:u8) ensures e == 5, { 5u8 };
+    let normal = request_status(1,start,exited,missed,kill,reap,timeout);
+    let original = request_status(1,start,failed,sent,kill,done,timeout);
+    let fallback = request_status(1,start,failed,missed,kill,reap,timeout);
+    let cleanup = request_status(1,start,failed,missed,done,reap,timeout);
+    assert(normal == Ok::<u8,u8>(7) && original == Err::<u8,u8>(2));
+    assert(fallback == Err::<u8,u8>(3) && cleanup == Err::<u8,u8>(4));
+}
+
+fn rewind_failures_precede_reads_and_streams_stay_in_order() {
+    use policy::active_publisher::transport::request_streams;
+    let rewind = |f:u8| -> (r:Result<u8,u8>) ensures r == Ok::<u8,u8>(f), { Ok(f) };
+    let fail_second = |f:u8| -> (r:Result<u8,u8>)
+        ensures r == if f == 2 { Err::<u8,u8>(9) } else { Ok(f) },
+        { if f == 2 { Err(9u8) } else { Ok(f) } };
+    let failed = |f:u8| -> (r:Result<u8,u8>) ensures r == Err::<u8,u8>(f), { Err(f) };
+    let status:Result<u8,u8> = Ok(7u8);
+    let ready = request_streams(status,1u8,2u8,rewind,rewind);
+    let seek = request_streams(status,1u8,2u8,fail_second,failed);
+    let read = request_streams(status,1u8,2u8,rewind,failed);
+    let last = request_streams(status,1u8,2u8,rewind,fail_second);
+    assert(ready == Ok::<_,u8>((7u8,1u8,2u8)));
+    assert(seek == Err::<(u8,u8,u8),_>(9u8) && last == seek);
+    assert(read == Err::<(u8,u8,u8),_>(1u8));
+}
+
 fn only_unambiguous_dispatch_responses_name_a_run() {
     use policy::active_publisher::dispatch_id;
     use policy::active_publisher::transport::status_tokens;
@@ -842,6 +880,94 @@ mod native {
             );
             assert!(result.unwrap_err().contains(diagnostic));
         }
+    }
+
+    #[test]
+    fn wait_cleanup_stops_at_the_first_failed_operation() {
+        for (sent, fallback, reap, expected, steps) in [
+            (true, Err(3), Ok(0), 2, "wgr"),
+            (true, Ok(()), Err(4), 4, "wgr"),
+            (false, Err(3), Err(4), 3, "wgk"),
+            (false, Ok(()), Err(4), 4, "wgkr"),
+            (false, Ok(()), Ok(0), 2, "wgkr"),
+        ] {
+            let calls = RefCell::new(String::new());
+            let status = transport::request_status(
+                1,
+                || Ok(17),
+                |child| {
+                    assert_eq!(child, 17);
+                    calls.borrow_mut().push('w');
+                    (child, Err(2))
+                },
+                |child| {
+                    assert_eq!(child, 17);
+                    calls.borrow_mut().push('g');
+                    (child, sent)
+                },
+                |child| {
+                    assert_eq!(child, 17);
+                    calls.borrow_mut().push('k');
+                    fallback.map(|()| child)
+                },
+                |child| {
+                    assert_eq!(child, 17);
+                    calls.borrow_mut().push('r');
+                    reap
+                },
+                || panic!("a wait error is not a timeout"),
+            );
+            assert_eq!(status, Err(expected));
+            assert_eq!(calls.into_inner(), steps);
+        }
+    }
+
+    #[test]
+    fn a_failed_request_or_stream_stops_before_any_later_io() {
+        for (exit, fail, expected, steps) in [
+            (Err('x'), 'a', Err('x'), ""),
+            (Ok(7), 'a', Err('a'), "a"),
+            (Ok(7), 'b', Err('b'), "ab"),
+            (Ok(7), 'A', Err('A'), "abA"),
+            (Ok(7), 'B', Err('B'), "abAB"),
+            (Ok(7), '-', Ok((7, 'A', 'B')), "abAB"),
+        ] {
+            let calls = RefCell::new(String::new());
+            let visit = |file| {
+                calls.borrow_mut().push(file);
+                if file == fail { Err(file) } else { Ok(file) }
+            };
+            let output = transport::request_streams(
+                exit,
+                'a',
+                'b',
+                |file| visit(file).map(|f| f.to_ascii_uppercase()),
+                visit,
+            );
+            assert_eq!(output, expected);
+            assert_eq!(calls.into_inner(), steps);
+        }
+    }
+
+    #[test]
+    fn expired_request_stops_before_a_failing_spawn() {
+        let replay = Replay::new();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mock-publisher-gh"));
+        // If spawned, the missing working directory would mask the deadline.
+        command.current_dir(replay.root.path().join("absent"));
+        let error = transport::request(&mut command, Instant::now()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(replay.request_count(), 0);
+    }
+
+    #[test]
+    fn failed_get_keeps_the_entire_diagnostic() {
+        let replay = Replay::new();
+        replay.set_response(&replay.fixture["original_observations"][0]["row"]);
+        let message = "publisher unavailable\nrequest was denied";
+        fs::write(replay.root.path().join("failure"), message).unwrap();
+        expect(replay.verify(), 2, message);
+        assert_eq!(replay.request_count(), 1);
     }
 
     #[test]
