@@ -3,18 +3,203 @@
 use super::cache_action::has_part;
 #[cfg(verus_keep_ghost)]
 use super::cache_action::path_part;
+use std::collections::BTreeSet;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
+use vstd::std_specs::btree::btree_set_inv;
+#[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
-pub fn section(name:&str,valid_parts:bool) -> (ok:bool)
-    ensures ok == (name@ == "*"@ || valid_parts),
+pub(crate) open spec fn unit_byte(b: Seq<u8>, i: int) -> bool {
+    48 <= b[i] <= 57 || 97 <= b[i] <= 122 ||
+        (b[i] == 45 && i > 0 && i + 1 < b.len() && b[i-1] != 45)
+}
+
+pub(crate) open spec fn valid_section(name: &str) -> bool {
+    name@ == "*"@ || (name.spec_bytes().len() > 0 && forall|i:int|
+        0 <= i < name.spec_bytes().len() ==> #[trigger] unit_byte(name.spec_bytes(),i))
+}
+
+pub(crate) fn section(name: &str) -> (ok: bool)
+    ensures ok == valid_section(name),
 {
-    name == "*" || valid_parts
+    if name == "*" { return true; }
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len()
+        invariant name@ != "*"@, bytes@ == name.spec_bytes(), i <= bytes.len(),
+            forall|j:int| 0 <= j < i ==> #[trigger] unit_byte(bytes@,j),
+        decreases bytes.len()-i,
+    {
+        let b = bytes[i];
+        if !(b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9'
+            || (b == b'-' && i > 0 && i + 1 < bytes.len() && bytes[i-1] != b'-')) {
+            assert(!unit_byte(name.spec_bytes(),i as int));
+            return false;
+        }
+        i += 1;
+    }
+    i > 0
+}
+
+type Patterns = BTreeSet<String>;
+
+pub(crate) struct Registration<'a> {
+    pub(crate) shared: Patterns,
+    pub(crate) units: Vec<(&'a str,Patterns)>,
+}
+
+pub(crate) struct Groups<'a> {
+    pub(crate) data: Registration<'a>,
+    pub(crate) names: BTreeSet<&'a str>,
+    pub(crate) in_shared: bool,
+    pub(crate) shared_exclusion: bool,
+}
+
+pub(crate) enum RuleError<'a> {
+    Incomplete,
+    Invalid(&'a str),
+    Repeated(&'a str),
+    Orphan,
+    Duplicate(&'a str),
+    Exclusion,
+    Empty,
+}
+
+pub(crate) open spec fn ready(g: Groups) -> bool {
+    btree_set_inv(&g.names) && btree_set_inv(&g.data.shared)
+        && forall|i:int| 0 <= i < g.data.units.len() ==> btree_set_inv(&g.data.units@[i].1)
+}
+
+pub(crate) fn groups<'a>() -> (g: Groups<'a>)
+    ensures ready(g), g.names.deep_view() == Set::<Seq<char>>::empty(),
+        g.data.units.len() == 0, g.data.shared.deep_view() == Set::<Seq<char>>::empty(),
+        !g.in_shared, !g.shared_exclusion,
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    Groups {
+        data: Registration { shared: BTreeSet::new(), units: Vec::new() },
+        names: BTreeSet::new(), in_shared: false, shared_exclusion: false,
+    }
+}
+
+fn add_pattern(patterns: &mut Patterns, line: &str) -> (new: bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_set_inv(old(patterns)),
+    ensures btree_set_inv(final(patterns)),
+        new == !old(patterns).deep_view().contains(line@),
+        final(patterns).deep_view() == old(patterns).deep_view().insert(line@),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    }
+    patterns.insert(line.to_string())
+}
+
+/// The reader borrows the exact text between the outer brackets, without trimming it.
+pub(crate) open spec fn bracket_interior(line: &str, interior: Option<&str>) -> bool {
+    let s = line@;
+    let paired = s.len() >= 2 && s[0] == '[' && s.last() == ']';
+    match interior {
+        Some(name) => paired && name@ == s.subrange(1,s.len()-1),
+        None => !paired,
+    }
+}
+
+/// Unicode splitting, trimming and the borrowed bracket interior come from the reader.
+pub(crate) fn register_line<'a>(g: &mut Groups<'a>, line: &'a str, interior: Option<&'a str>)
+    -> (result: Result<(),RuleError<'a>>)
+    requires ready(*old(g)), vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp::<&str>(),
+        bracket_interior(line,interior),
+    ensures
+        result is Ok ==> ready(*final(g)),
+        ({
+            let bytes = line.spec_bytes();
+            let a = *old(g);
+            let b = *final(g);
+            let units = a.data.units@;
+            let next = b.data.units@;
+            let same = b.names.deep_view() == a.names.deep_view() && b.in_shared == a.in_shared;
+            let shared = a.data.shared.deep_view();
+            if bytes.len() == 0 || bytes[0] == 35 {
+                result is Ok && a == b
+            } else if bytes[0] == 91 {
+                match interior {
+                    None => result == Err::<(),_>(RuleError::Incomplete),
+                    Some(name) => if !valid_section(name) {
+                        result == Err::<(),_>(RuleError::Invalid(line))
+                    } else if a.names.deep_view().contains(name@) {
+                        result == Err::<(),_>(RuleError::Repeated(name))
+                    } else {
+                        result is Ok && b.names.deep_view() == a.names.deep_view().insert(name@)
+                        && b.shared_exclusion == a.shared_exclusion && b.data.shared == a.data.shared
+                        && b.in_shared == (name@ == "*"@)
+                        && (if b.in_shared { next == units } else {
+                            next.len() == units.len()+1 && next.drop_last() == units
+                                && next.last().0 == name && next.last().1.deep_view().is_empty()
+                        })
+                    },
+                }
+            } else if a.in_shared {
+                if shared.contains(line@) { result == Err::<(),_>(RuleError::Duplicate(line)) }
+                else { result is Ok && same && units == next
+                    && b.data.shared.deep_view() == shared.insert(line@)
+                    && b.shared_exclusion == (a.shared_exclusion || negative(line@)) }
+            } else if units.len() == 0 { result == Err::<(),_>(RuleError::Orphan) }
+            else if units.last().1.deep_view().contains(line@) {
+                result == Err::<(),_>(RuleError::Duplicate(line))
+            } else {
+                result is Ok && same && b.data.shared == a.data.shared && b.shared_exclusion == a.shared_exclusion
+                    && next.len() == units.len() && next.drop_last() == units.drop_last()
+                    && next.last().0 == units.last().0
+                    && next.last().1.deep_view() == units.last().1.deep_view().insert(line@)
+            }
+        }),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    let bytes = line.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'#' { return Ok(()); }
+    if bytes[0] == b'[' {
+        let Some(name) = interior else { return Err(RuleError::Incomplete); };
+        if !section(name) { return Err(RuleError::Invalid(line)); }
+        proof {
+            reveal(vstd::laws_cmp::obeys_cmp_ord);
+            reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+            assert(vstd::laws_cmp::obeys_cmp_deep_eq::<&str>());
+        }
+        if !g.names.insert(name) { return Err(RuleError::Repeated(name)); }
+        g.in_shared = name == "*";
+        if !g.in_shared {
+            g.data.units.push((name,BTreeSet::new()));
+            assert(g.data.units@.drop_last() =~= old(g).data.units@);
+        }
+    } else if g.in_shared {
+        if !add_pattern(&mut g.data.shared,line) { return Err(RuleError::Duplicate(line)); }
+        g.shared_exclusion = g.shared_exclusion || excluded(line);
+    } else {
+        let n = g.data.units.len();
+        if n == 0 { return Err(RuleError::Orphan); }
+        if !add_pattern(&mut g.data.units[n-1].1,line) { return Err(RuleError::Duplicate(line)); }
+        assert(g.data.units@.drop_last() =~= old(g).data.units@.drop_last());
+    }
+    Ok(())
+}
+
+/// Defer whole-registration errors until every individual line was accepted.
+pub(crate) fn finish_groups<'a>(g: Groups<'a>) -> (out: Result<Registration<'a>,RuleError<'a>>)
+    ensures out == if g.shared_exclusion { Err(RuleError::Exclusion) }
+        else if g.data.units.len() == 0 { Err(RuleError::Empty) }
+        else { Ok(g.data) },
+{
+    if g.shared_exclusion { return Err(RuleError::Exclusion); }
+    if g.data.units.is_empty() { return Err(RuleError::Empty); }
+    Ok(g.data)
 }
 
 pub(crate) open spec fn negative(line: Seq<char>) -> bool {
@@ -301,6 +486,124 @@ pub(crate) fn manifest_read<T,E>(read: Result<T,(bool,E)>) -> (out: Result<Optio
     }
 }
 
+pub(crate) enum Selection<'a> {
+    Missing(&'a str),
+    Single(bool),
+    All(Vec<(&'a str,bool)>),
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn hits_prefix<'a,F: Fn(&Patterns,Patterns,&[&str]) -> Result<bool,String>>(
+    g: Registration<'a>, paths: &[&str], check: F, hits: Seq<(&'a str,bool)>,
+) -> bool {
+    hits.len() <= g.units.len() && forall|i:int| 0 <= i < hits.len() ==>
+        (#[trigger] hits[i]).0 == g.units@[i].0 &&
+        check.ensures((&g.shared,g.units@[i].1,paths),Ok(hits[i].1))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn selected<'a,F: Fn(&Patterns,Patterns,&[&str]) -> Result<bool,String>>(
+    g: Registration<'a>, unit: Option<&'a str>, paths: &[&str], check: F, out: Result<Selection<'a>,String>,
+) -> bool {
+    match unit {
+        Some(wanted) => if out matches Ok(Selection::Missing(_)) {
+            out == Ok::<_,String>(Selection::Missing(wanted)) &&
+            forall|i:int| 0 <= i < g.units.len() ==> (#[trigger] g.units@[i]).0@ != wanted@
+        } else {
+            exists|i:int| 0 <= i < g.units.len() && (#[trigger] g.units@[i]).0@ == wanted@
+                && (forall|j:int| 0 <= j < i ==> (#[trigger] g.units@[j]).0@ != wanted@)
+                && match out {
+                    Ok(Selection::Single(b)) => check.ensures((&g.shared,g.units@[i].1,paths),Ok(b)),
+                    Err(e) => check.ensures((&g.shared,g.units@[i].1,paths),Err(e)),
+                    _ => false,
+                }
+        },
+        None => match out {
+            Ok(Selection::All(hits)) => hits.len() == g.units.len() && hits_prefix(g,paths,check,hits@),
+            Err(e) => exists|prefix:Seq<(&'a str,bool)>| #[trigger] hits_prefix(g,paths,check,prefix)
+                && prefix.len() < g.units.len()
+                && check.ensures((&g.shared,g.units@[prefix.len() as int].1,paths),Err(e)),
+            _ => false,
+        },
+    }
+}
+
+/// Compile only the requested group, or every group in declaration order until the first error.
+pub(crate) fn choose_units<'a,F: Fn(&Patterns,Patterns,&[&str]) -> Result<bool,String>>(
+    g: Registration<'a>, unit: Option<&'a str>, paths: &[&str], check: F,
+) -> (out: Result<Selection<'a>,String>)
+    requires forall|p:Patterns| #[trigger] check.requires((&g.shared,p,paths)),
+    ensures selected(g,unit,paths,check,out),
+{
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    let capacity = if unit.is_some() { 0 } else { g.units.len() };
+    let mut units = g.units.into_iter();
+    let mut hits = Vec::with_capacity(capacity);
+    let ghost mut i = 0int;
+    loop
+        invariant 0 <= i <= g.units.len(), units.remaining() == g.units@.skip(i),
+            forall|p:Patterns| #[trigger] check.requires((&g.shared,p,paths)),
+            match unit {
+                Some(wanted) => forall|j:int| 0 <= j < i ==> (#[trigger] g.units@[j]).0@ != wanted@,
+                None => hits.len() == i && hits_prefix(g,paths,check,hits@),
+            },
+        decreases g.units.len()-i,
+    {
+        let Some((name,patterns)) = units.next() else {
+            return Ok(match unit { Some(name) => Selection::Missing(name), None => Selection::All(hits) });
+        };
+        proof { assert((name,patterns) == g.units@[i]); g.units@.lemma_seq_skip_skip(i); }
+        if let Some(wanted) = unit {
+            if name == wanted {
+                let selected = check(&g.shared,patterns,paths)?;
+                return Ok(Selection::Single(selected));
+            }
+        } else {
+            let selected = check(&g.shared,patterns,paths)?;
+            let ghost before = hits@;
+            hits.push((name,selected));
+            assert forall|j:int| 0 <= j < hits.len() implies
+                (#[trigger] hits@[j]).0 == g.units@[j].0 &&
+                check.ensures((&g.shared,g.units@[j].1,paths),Ok(hits@[j].1)) by {
+                if j < i { assert(hits@[j] == before[j]); }
+            }
+        }
+        proof { i = i+1; }
+    }
+}
+
+pub(crate) fn select_units<'a,R,D,F>(
+    registered: Result<Registration<'a>,String>, unit: Option<&'a str>, read: R, decode: D, check: F,
+) -> (out: Result<Selection<'a>,String>)
+    where R: FnOnce() -> Result<Vec<u8>,String>,
+        D: FnOnce(&[u8]) -> Result<Vec<&str>,String>,
+        F: Fn(&Patterns,Patterns,&[&str]) -> Result<bool,String>,
+    requires registered.is_ok() ==> read.requires(()),
+        forall|bytes:&[u8]| #[trigger] decode.requires((bytes,)),
+        forall|s:&Patterns,p:Patterns,paths:&[&str]| #[trigger] check.requires((s,p,paths)),
+    ensures match registered {
+        Err(e) => out == Err::<Selection,String>(e),
+        Ok(g) => (out matches Err(e) && read.ensures((),Err(e))) || exists|bytes:Vec<u8>,data:&[u8]|
+            #[trigger] read.ensures((),Ok(bytes)) && #[trigger] data@ == bytes@ && (
+                (out matches Err(e) && decode.ensures((data,),Err(e))) ||
+                exists|paths:Vec<&str>,list:&[&str]| #[trigger] decode.ensures((data,),Ok(paths))
+                    && list@ == paths@ && #[trigger] selected(g,unit,list,check,out)
+            ),
+    },
+{
+    let g = registered?;
+    let input = read();
+    assert(read.ensures((),input));
+    let bytes = input?;
+    let data = bytes.as_slice();
+    let decoded = decode(data);
+    assert(decode.ensures((data,),decoded));
+    let paths = decoded?;
+    let list = paths.as_slice();
+    choose_units(g,unit,list,check)
+}
+
 pub fn selects_path(matches: &[(bool, bool)]) -> (hit: bool)
     ensures hit == (exists|i: int| 0 <= i < matches.len()
         && #[trigger] matches@[i].0 && !matches@[i].1),
@@ -320,7 +623,8 @@ pub fn selects_path(matches: &[(bool, bool)]) -> (hit: bool)
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use crate::verified_literals::{require_all, visit};
+    use super::{Registration, RuleError, Selection};
+    use crate::verified_literals::visit;
     use regex::{RegexSet, RegexSetBuilder};
     use serde::Serializer;
     use std::collections::BTreeSet;
@@ -368,16 +672,19 @@ mod native {
         }
     }
 
-    struct Registration<'a> {
-        shared: BTreeSet<String>,
-        units: Vec<(&'a str, BTreeSet<String>)>,
-    }
-
-    // verus-boundary 2b23a6a096e4b591d1a1c0f3cafe585d6e94502ed711848196465eb2dca46842 Parses Unicode section and pattern lines using section and set insertions for uniqueness.
+    // verus-boundary 77857fa19fdecb18933385b1f21ef77ebb3f8634202ac5cb3b41211f2a21fda4 Supplies trimmed Unicode lines and bracket interiors in source order, formatting the first registration error.
     fn registration(rules: &[String]) -> Result<Registration<'_>, String> {
-        let mut sections = Vec::new();
-        let mut names = BTreeSet::new();
-        for line in rules
+        let diagnostic = |e| match e {
+            RuleError::Incomplete => "invalid section".to_string(),
+            RuleError::Invalid(line) => format!("invalid section {line:?}"),
+            RuleError::Repeated(name) => format!("duplicate section {name}"),
+            RuleError::Orphan => "pattern before section".to_string(),
+            RuleError::Duplicate(line) => format!("duplicate pattern {line:?}"),
+            RuleError::Exclusion => "shared exclusions are unsupported".to_string(),
+            RuleError::Empty => "no registered path unit".to_string(),
+        };
+        let mut groups = super::groups();
+        rules
             .iter()
             // Each JSON string may contain several section or pattern lines.
             .flat_map(|line| {
@@ -387,51 +694,12 @@ mod native {
                 ])
             })
             .map(|line| line.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{1f}'))
-        {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if line.starts_with('[') {
-                let name = line
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .ok_or("invalid section")?;
-                if !super::section(
-                    name,
-                    name.split('-').all(|part| {
-                        !part.is_empty()
-                            && part
-                                .bytes()
-                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                    }),
-                ) {
-                    return Err(format!("invalid section {line:?}").into());
-                }
-                if !names.insert(name) {
-                    return Err(format!("duplicate section {name}").into());
-                }
-                sections.push((name, BTreeSet::new()));
-            } else {
-                let (_, patterns) = sections.last_mut().ok_or("pattern before section")?;
-                if !patterns.insert(line.to_owned()) {
-                    return Err(format!("duplicate pattern {line:?}"));
-                }
-            }
-        }
-        let shared = sections
-            .iter()
-            .position(|(name, _)| *name == "*")
-            .map(|i| sections.remove(i).1)
-            .unwrap_or_default();
-        require_all(
-            &[!shared.iter().any(|line| line.starts_with('!'))],
-            "shared exclusions are unsupported",
-        )?;
-        require_all(&[!sections.is_empty()], "no registered path unit")?;
-        Ok(Registration {
-            shared,
-            units: sections,
-        })
+            .try_for_each(|line| {
+                let interior = line.strip_prefix('[').and_then(|s| s.strip_suffix(']'));
+                super::register_line(&mut groups, line, interior)
+            })
+            .map_err(diagnostic)?;
+        super::finish_groups(groups).map_err(diagnostic)
     }
 
     // verus-boundary 3b750c7d16db2b2716beea5f06316e544a9421930ff2a12440e8da5d9f45d355 Passes shared and local patterns to the native glob compiler.
@@ -467,35 +735,21 @@ mod native {
         }
     }
 
-    // verus-boundary 22f5f9bb988dc5565f90095034f334e1a5c671080e20b4a7efba9fd98a336cc5 Feeds the declaration order and Git path bytes to visit and selects_path before JSON encoding.
+    // verus-boundary 06b362b200472a91db91867b7e0d32f4edc27bd2d5382a82a6b0c8587b6acfea Supplies JSON rules, the file reader, decoder and regex evaluator to select_units and serializes its result.
     pub(super) fn select(unit: Option<&str>, manifest: &str) -> Result<String, String> {
         let rules: Vec<String> =
             serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
-        let registered = registration(&rules)?;
-        let bytes = std::fs::read(manifest).map_err(|e| e.to_string())?;
-        let paths = changed_paths(&bytes)?;
-        if let Some(unit) = unit {
-            let (_, patterns) = registered
-                .units
-                .into_iter()
-                .find(|(name, _)| *name == unit)
-                .ok_or_else(|| format!("unknown path unit {unit:?}"))?;
-            return Ok(scope(&registered.shared, patterns)?
-                .selects_paths(&paths)
-                .to_string());
-        }
-
-        let count = registered.units.len();
-        let (hits, _) = visit(
-            (Vec::with_capacity(count), registered.units.into_iter()),
-            count,
-            |(mut hits, mut units), _| {
-                let (name, patterns) = units.next().ok_or("registered unit missing")?;
-                let selected = scope(&registered.shared, patterns)?.selects_paths(&paths);
-                hits.push((name, selected));
-                Ok::<_, String>((hits, units))
-            },
-        )?;
+        let hits = match super::select_units(
+            registration(&rules),
+            unit,
+            || std::fs::read(manifest).map_err(|e| e.to_string()),
+            changed_paths,
+            |shared, patterns, paths| Ok(scope(shared, patterns)?.selects_paths(paths)),
+        )? {
+            Selection::Missing(name) => return Err(format!("unknown path unit {name:?}")),
+            Selection::Single(hit) => return Ok(hit.to_string()),
+            Selection::All(hits) => hits,
+        };
         let mut output = Vec::new();
         serde_json::Serializer::new(&mut output)
             .collect_map(hits)
