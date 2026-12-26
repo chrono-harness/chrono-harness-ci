@@ -587,6 +587,71 @@ fn skipped_selected_job_rejects_the_aggregate(rows: &[(Option<bool>, u8, bool)],
 }
 
 #[cfg(verus_keep_ghost)]
+fn skipped_detection_rejects_before_parsing() {
+    use std::collections::BTreeMap;
+    let plan = policy::selected_jobs::detection_plan(2,Some("{"),
+        |_:&str| -> (result:Result<BTreeMap<String,bool>,String>)
+            requires false, { Err(String::new()) });
+    assert(plan.is_none());
+}
+
+#[cfg(verus_keep_ghost)]
+fn successful_detection_rejects_an_empty_map() {
+    use std::collections::BTreeMap;
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    let plan = policy::selected_jobs::detection_plan(1,Some("{}"),
+        |raw:&str| -> (result:Result<BTreeMap<String,bool>,String>)
+            requires raw@ == "{}"@,
+            ensures result matches Ok(hits) && vstd::std_specs::btree::btree_map_inv(&hits)
+                && hits@.dom().len() == 0,
+        { Ok(BTreeMap::new()) });
+    assert(plan matches Some(Err(error)) && error@ == "empty unit selection"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn selection_decoder_error_is_preserved(raw:&str) {
+    use std::collections::BTreeMap;
+    let plan = policy::selected_jobs::detection_plan(1,Some(raw),
+        |document:&str| -> (result:Result<BTreeMap<String,bool>,String>)
+            ensures result matches Err(error) && error@ == document@,
+        { Err(document.to_string()) });
+    assert(plan matches Some(Err(error)) && error@ == raw@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn excluded_jobs_cannot_move_evaluation_past_detection<'a,T,Read>(
+    p: &policy::selected_jobs::Policy, needs: &'a std::collections::BTreeMap<String,bool>, read: Read,
+)
+    where T: Fn(&String) -> Option<&'a str>, Read: Fn(&'a bool) -> (Option<&'a str>,T),
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp::<&String>(),
+        policy::selected_jobs::policy_tables(p), vstd::std_specs::btree::btree_map_inv(needs),
+        forall|k:String| #[trigger] p.prerequisites@.contains_key(k) ==>
+            vstd::std_specs::btree::btree_map_inv(&p.prerequisites@[k].outputs),
+        needs@.dom().len() == 1,
+        forall|k:String| #[trigger] needs@.contains_key(k) ==> p.excluded.deep_view().contains(k@),
+{
+    use std::collections::BTreeMap;
+    use policy::selected_jobs::{Job,JobError,ObservationError,evaluate_jobs,observed_jobs,observation_step,delivered};
+    let parse = |_:&str| -> (r:Result<BTreeMap<String,bool>,String>) requires false, { Err(String::new()) };
+    let format = |_:&String,_:(Option<bool>,u8,bool)| { String::new() };
+    let red = |_:&String| { String::new() };
+    let out = evaluate_jobs(p,needs,None,read,parse,format,red);
+    let ghost (entries,end,trace,observed) = choose|entries:Seq<(&'a String,&'a bool)>,end:int,
+        trace:Seq<Map<String,Job<T>>>,observed:Result<(u8,BTreeMap<String,Job<T>>),ObservationError<'a>>|
+        #[trigger] observed_jobs(p,needs@,read,entries,end,trace,observed)
+        && delivered(p,None,parse,format,red,observed,out);
+    assert(entries.unref()[0] == (*entries[0].0,*entries[0].1));
+    assert(needs@.kv_pairs().contains((*entries[0].0,*entries[0].1)));
+    assert(needs@.contains_key(*entries[0].0));
+    assert(end == 1);
+    let ghost i = end - 1;
+    assert(observation_step(p,read,entries[i],trace[i],trace[i+1]));
+    assert(trace[1] == Map::<String,Job<T>>::empty());
+    assert(observed matches Err(ObservationError::MissingDetector));
+    assert(out matches Err(JobError::Observation(ObservationError::MissingDetector)));
+}
+
+#[cfg(verus_keep_ghost)]
 fn missing_mandatory_job_survives_both_later_stages<'a,T: Fn(&'a String) -> Option<&'a str> + 'a>(
     p: &'a policy::selected_jobs::Policy,
     jobs: &'a mut std::collections::BTreeMap<String,policy::selected_jobs::Job<T>>,
@@ -5080,4 +5145,38 @@ fn later_success_does_not_mask_required_or_prerequisite_failure() {
     );
     jobs["prepare"]["outputs"]["ready"] = json!("yes");
     check(&jobs, 0, verify_ok, prepare_ok);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn detection_precedes_decoding_and_an_empty_selection_never_passes() {
+    use chrono_ci::selected_jobs::evaluate;
+    let policy = r#"{"detector":"route","identity_output":"unit"}"#;
+    let needs = r#"{"route":{"result":"success"}}"#;
+    for status in ["skipped", "cancelled", "failure"] {
+        let failed = serde_json::json!({"route":{"result":status}}).to_string();
+        for selection in [None, Some(""), Some("{"), Some("{}")] {
+            assert_eq!(
+                evaluate(policy, &failed, selection),
+                Ok((1, format!("CI_REQUIRED_RED route result=\"{status}\"\n")))
+            );
+        }
+    }
+    assert_eq!(
+        evaluate(policy, needs, Some("{}")).unwrap_err(),
+        "empty unit selection"
+    );
+    for invalid in ["", "{", r#"{"build":1}"#, r#"{"build":true,"build":false}"#] {
+        let error = evaluate(policy, needs, Some(invalid)).unwrap_err();
+        assert!(!error.is_empty());
+        assert_ne!(error, "empty unit selection");
+        assert_ne!(error, "CHRONO_UNIT_SELECTION must be set to JSON");
+    }
+    assert_eq!(
+        evaluate(policy, needs, Some(r#"{"build":false}"#)),
+        Ok((
+            1,
+            "CI_REQUIRED_RED unit=build hit=false result=missing outputs_match=false\n".into()
+        ))
+    );
 }

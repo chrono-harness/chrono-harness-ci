@@ -963,6 +963,7 @@ pub(crate) open spec fn observed_jobs<'a,V:'a,T,Read:Fn(&'a V) -> (Option<&'a st
         Err(ObservationError::MissingDetector) => end == entries.len()
             && !key_texts(trace[end]).contains(p.detector@),
         Ok((code,jobs)) => end == entries.len() && btree_map_inv(&jobs)
+            && !key_texts(jobs@).contains(p.detector@)
             && exists|k:String| #[trigger] trace[end].contains_key(k) && k@ == p.detector@
                 && trace[end][k].result == code && jobs@ == trace[end].remove(k),
     }
@@ -1195,10 +1196,215 @@ pub(crate) fn evaluate_rows<'a,'data: 'a,T:'a,Format>(
             assert(all_jobs_pass(first.1));
         }
         assert((!all_jobs_pass(first.1) || !all_jobs_pass(prefix.1)) ==> result.0 == 1);
-        assert(verdict(p,hits@,format,old(jobs)@,jobs@,first,prefix,rows@,Ok(result)));
+        assert(verdict(p,hits@,format,old(jobs)@,jobs@,first,prefix,rows@,Ok(result))) by {
+            reveal(verdict);
+            assert(ordinary_stage(p,hits@,format,prefix,rows@,result.1@,keys,history));
+        }
     }
     Ok(result)
 }
+
+/// A field reader is needed only for jobs that reach the row evaluator.
+/// Follow each retained key back to its actual insertion, without requiring
+/// access to excluded values or the detector's own output fields.
+#[verifier::prophetic]
+pub(crate) open spec fn usable_fields<'data,V:'data,T,Read>(
+    p: &Policy, needs: Map<String,V>, read: Read,
+) -> bool
+    where T: Fn(&String) -> Option<&'data str>, Read: Fn(&'data V) -> (Option<&'data str>,T),
+{
+    forall|name:String,status:Option<&'data str>,fields:T|
+        #[trigger] needs.contains_key(name) && !p.excluded.deep_view().contains(name@)
+        && name@ != p.detector@ && #[trigger] read.ensures((&needs[name],),(status,fields))
+        ==> forall|key:&String| fields.requires((key,))
+}
+
+proof fn retained_field<'data,V:'data,T,Read>(
+    p: &Policy, needs: Map<String,V>, read: Read, entries: Seq<(&'data String,&'data V)>,
+    trace: Seq<Map<String,Job<T>>>, end: int, k: String,
+)
+    where T: Fn(&String) -> Option<&'data str>, Read: Fn(&'data V) -> (Option<&'data str>,T),
+    requires usable_fields(p,needs,read), declared_entries(needs,entries),
+        0 <= end <= entries.len(), end < trace.len(), trace[0] == Map::<String,Job<T>>::empty(),
+        forall|i:int| 0 <= i < end ==> #[trigger] observation_step(p,read,entries[i],trace[i],trace[i+1]),
+        trace[end].contains_key(k), k@ != p.detector@,
+    ensures forall|key:&String| trace[end][k].outputs.requires((key,)),
+    decreases end,
+{
+    assert(end > 0);
+    let i = end - 1;
+    let (name,value) = entries[i];
+    assert(observation_step(p,read,entries[i],trace[i],trace[i+1]));
+    if trace[i].contains_key(k) && trace[i][k] == trace[end][k] {
+        retained_field(p,needs,read,entries,trace,i,k);
+    } else {
+        assert(!p.excluded.deep_view().contains(name@));
+        let (status,fields,code,stored) = choose|status:Option<&'data str>,fields:T,code:u8,stored:String|
+            #[trigger] read.ensures((value,),(status,fields)) && stored@ == name@
+            && status_code(status,p.required.deep_view().contains(name@)) == Some(code)
+            && trace[end] == #[trigger] trace[i].insert(stored,Job { result:code, outputs:fields });
+        assert(k == stored);
+        assert(entries.unref()[i] == (*name,*value));
+        assert(needs.kv_pairs().contains((*name,*value)));
+        assert(needs.contains_key(*name) && needs[*name] == *value);
+        assert(forall|key:&String| fields.requires((key,)));
+    }
+}
+
+proof fn prepared_readers<'data,V:'data,T,Read>(
+    p: &Policy, needs: Map<String,V>, read: Read, entries: Seq<(&'data String,&'data V)>,
+    end: int, trace: Seq<Map<String,Job<T>>>, code: u8, jobs: BTreeMap<String,Job<T>>,
+)
+    where T: Fn(&String) -> Option<&'data str>, Read: Fn(&'data V) -> (Option<&'data str>,T),
+    requires usable_fields(p,needs,read), observed_jobs(p,needs,read,entries,end,trace,Ok((code,jobs))),
+    ensures readable(jobs@),
+{
+    let detector = choose|k:String| #[trigger] trace[end].contains_key(k) && k@ == p.detector@
+        && trace[end][k].result == code && jobs@ == trace[end].remove(k);
+    assert forall|k:String| #[trigger] jobs@.contains_key(k) implies
+        forall|key:&String| jobs@[k].outputs.requires((key,)) by {
+        assert(k != detector);
+        retained_field(p,needs,read,entries,trace,end,k);
+    }
+}
+
+/// On success the exact selection document must decode to a nonempty map.
+/// Other detector results stop before parsing, even for malformed input.
+#[verifier::prophetic]
+pub(crate) open spec fn plan_for<Parse: FnOnce(&str) -> Result<BTreeMap<String,bool>,String>>(
+    input: Option<&str>, parse: Parse, answer: Result<BTreeMap<String,bool>,String>,
+) -> bool {
+    match input {
+        None => answer matches Err(e) && e@ == "CHRONO_UNIT_SELECTION must be set to JSON"@,
+        Some(raw) => match answer {
+            Ok(hits) => parse.ensures((raw,),Ok(hits)) && btree_map_inv(&hits) && hits@.dom().len() > 0,
+            Err(e) => parse.ensures((raw,),Err(e))
+                || (e@ == "empty unit selection"@ && exists|empty:BTreeMap<String,bool>|
+                    #[trigger] parse.ensures((raw,),Ok(empty)) && empty@.dom().len() == 0),
+        },
+    }
+}
+
+pub(crate) fn detection_plan<Parse: FnOnce(&str) -> Result<BTreeMap<String,bool>,String>>(
+    detector: u8, input: Option<&str>, parse: Parse,
+) -> (out:Option<Result<BTreeMap<String,bool>,String>>)
+    requires forall|raw:&str| detector == 1 && input == Some(raw) ==> parse.requires((raw,)),
+        forall|raw:&str,hits:BTreeMap<String,bool>| detector == 1 && input == Some(raw)
+            && #[trigger] parse.ensures((raw,),Ok(hits)) ==> btree_map_inv(&hits),
+    ensures if detector == 1 { out matches Some(answer) && plan_for(input,parse,answer) }
+        else { out == None::<Result<BTreeMap<String,bool>,String>> },
+{
+    after_detection(detector,
+        || -> (result:Option<Result<BTreeMap<String,bool>,String>>)
+            requires detector == 1,
+            ensures result matches Some(answer) && plan_for(input,parse,answer),
+        {
+            let raw = match input {
+                Some(raw) => raw,
+                None => return Some(Err("CHRONO_UNIT_SELECTION must be set to JSON".to_string())),
+            };
+            let decoded = parse(raw);
+            assert(parse.ensures((raw,),decoded));
+            match decoded {
+                Err(error) => Some(Err(error)),
+                Ok(hits) => {
+                    if hits.is_empty() { Some(Err("empty unit selection".to_string())) }
+                    else { Some(Ok(hits)) }
+                },
+            }
+        },
+        || -> (result:Option<Result<BTreeMap<String,bool>,String>>)
+            ensures result.is_none(),
+        { None })
+}
+
+pub(crate) enum JobError<'a> {
+    Observation(ObservationError<'a>),
+    Selection(String),
+    Conflict(String),
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn delivered<'data,T,Parse,Format,Red>(
+    p: &Policy, input: Option<&str>, parse: Parse, format: Format, red: Red,
+    observed: Result<(u8,BTreeMap<String,Job<T>>),ObservationError<'data>>,
+    out: Result<(u8,String),JobError<'data>>,
+) -> bool
+    where T: Fn(&String) -> Option<&'data str>, Parse: FnOnce(&str) -> Result<BTreeMap<String,bool>,String>,
+        Format: Fn(&String,Row) -> String, Red: FnOnce(&String) -> String,
+{
+    match observed {
+        Err(error) => out == Err::<(u8,String),_>(JobError::Observation(error)),
+        Ok((code,jobs)) => if code != 1 {
+            out matches Ok((status,message)) && status == 1 && red.ensures((&p.detector,),message)
+        } else {
+            match out {
+                Err(JobError::Selection(error)) => plan_for(input,parse,Err(error)),
+                _ => exists|hits:BTreeMap<String,bool>,remaining:Map<String,Job<T>>,first:Stage<T>,
+                            prefix:Stage<T>,rows:Seq<Row>,answer:Result<(u8,String),&String>|
+                    #[trigger] plan_for(input,parse,Ok(hits))
+                    && #[trigger] verdict(p,hits@,format,jobs@,remaining,first,prefix,rows,answer)
+                    && match answer {
+                        Ok(report) => out == Ok::<_,JobError>(report),
+                        Err(bad) => out matches Err(JobError::Conflict(message))
+                            && message@ == "unconditional job "@ + bad@ + " is also a selectable unit"@,
+                    },
+            }
+        },
+    }
+}
+
+/// Use the observations that were actually accepted. Invalid job data precedes
+/// detector status, and only successful detection admits a selection document.
+pub(crate) fn evaluate_jobs<'data,V,T,Read,Parse,Format,Red>(
+    p: &Policy, needs: &'data BTreeMap<String,V>, input: Option<&str>,
+    read: Read, parse: Parse, format: Format, red: Red,
+) -> (out:Result<(u8,String),JobError<'data>>)
+    where T: Fn(&String) -> Option<&'data str>, Read: Fn(&'data V) -> (Option<&'data str>,T),
+        Parse: FnOnce(&str) -> Result<BTreeMap<String,bool>,String>,
+        Format: Fn(&String,Row) -> String, Red: FnOnce(&String) -> String,
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp::<&String>(),
+        policy_tables(p), btree_map_inv(needs),
+        forall|k:String| #[trigger] needs@.contains_key(k) && !p.excluded.deep_view().contains(k@)
+            ==> read.requires((&needs@[k],)),
+        usable_fields(p,needs@,read),
+        forall|k:String| #[trigger] p.prerequisites@.contains_key(k) ==> btree_map_inv(&p.prerequisites@[k].outputs),
+        forall|raw:&str| input == Some(raw) ==> parse.requires((raw,)),
+        forall|raw:&str,hits:BTreeMap<String,bool>| input == Some(raw) &&
+            #[trigger] parse.ensures((raw,),Ok(hits)) ==> btree_map_inv(&hits),
+        forall|name:&String,r:Row| format.requires((name,r)), red.requires((&p.detector,)),
+    ensures exists|entries:Seq<(&'data String,&'data V)>,end:int,trace:Seq<Map<String,Job<T>>>,
+            observed:Result<(u8,BTreeMap<String,Job<T>>),ObservationError<'data>>|
+        #[trigger] observed_jobs(p,needs@,read,entries,end,trace,observed)
+        && delivered(p,input,parse,format,red,observed,out),
+{
+    let prepared = prepare_jobs(p,needs,read);
+    let ghost (entries,end,trace) = choose|entries:Seq<(&'data String,&'data V)>,end:int,trace:Seq<Map<String,Job<T>>>|
+        #[trigger] observed_jobs(p,needs@,read,entries,end,trace,prepared);
+    let (detector,mut jobs) = match prepared {
+        Err(error) => return Err(JobError::Observation(error)),
+        Ok(pair) => pair,
+    };
+    let hits = match detection_plan(detector,input,parse) {
+        None => return Ok((1,red(&p.detector))),
+        Some(Err(error)) => return Err(JobError::Selection(error)),
+        Some(Ok(hits)) => hits,
+    };
+    proof { prepared_readers(p,needs@,read,entries,end,trace,detector,jobs); }
+    let answer = evaluate_rows(p,&mut jobs,&hits,format);
+    let out = match answer {
+        Ok(report) => Ok(report),
+        Err(name) => {
+            let mut message = "unconditional job ".to_string();
+            message.push_str(name.as_str());
+            message.push_str(" is also a selectable unit");
+            Err(JobError::Conflict(message))
+        },
+    };
+    assert(delivered(p,input,parse,format,red,prepared,out));
+    out
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1207,11 +1413,10 @@ pub use native::{check, evaluate};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::{
-        Invalid, ObservationError, Policy, Row, after_detection, evaluate_rows, job_label,
-        prepare_jobs, selected_job_passes, validate_policy,
+        Invalid, JobError, ObservationError, Policy, Row, evaluate_jobs, job_label,
+        selected_job_passes, validate_policy,
     };
     use crate::codec;
-    use crate::verified_literals::require_all;
     use serde_json::Value;
     use std::collections::BTreeMap;
 
@@ -1232,7 +1437,7 @@ mod native {
         )
     }
 
-    // verus-boundary b159689a4442635d51b1da99b38be64dfeee37046ff42d41643b67e8c4ea9a11 Decode policy, NEEDS and selection, observe fields and format diagnostics.
+    // verus-boundary 29910d946c98a1ba82bd846678cdc86c96c1f68b0fabad59ce09d6fc1f6f13f7 Decode JSON, dispatch policy validation, supply field readers and format native diagnostics.
     pub fn evaluate(
         policy: &str,
         needs: &str,
@@ -1251,48 +1456,39 @@ mod native {
             });
         }
         let needs: BTreeMap<String, Value> = codec::decode(needs.as_bytes())?;
-        let (detector, mut jobs) =
-            prepare_jobs(&policy, &needs, observe).map_err(|error| match error {
-                ObservationError::InvalidResult(name) => {
-                    format!("NEEDS job {name} has no valid result")
-                }
-                ObservationError::MissingDetector => {
-                    format!("missing detector {}", policy.detector)
-                }
-            })?;
-        after_detection(
-            detector,
-            || {
-                let hits: BTreeMap<String, bool> = codec::decode(
-                    selection
-                        .ok_or("CHRONO_UNIT_SELECTION must be set to JSON")?
-                        .as_bytes(),
-                )?;
-                require_all(&[!hits.is_empty()], "empty unit selection")?;
-
-                let render = |name: &String, (hit, result, outputs_match): Row| {
-                    let accepted = selected_job_passes(hit, result, outputs_match);
-                    let (label, selection) = job_label(accepted, hit);
-                    let status = needs
-                        .get(name)
-                        .and_then(|value| value["result"].as_str())
-                        .unwrap_or("missing");
-                    format!(
-                        "{label} unit={name} hit={selection} result={status} outputs_match={outputs_match}\n"
-                    )
-                };
-                evaluate_rows(&policy, &mut jobs, &hits, render)
-                    .map_err(|name| format!("unconditional job {name} is also a selectable unit"))
-            },
-            || {
-                Ok((
-                    1,
-                    format!(
-                        "CI_REQUIRED_RED {} result={}\n",
-                        policy.detector, needs[&policy.detector]["result"]
-                    ),
-                ))
+        let render = |name: &String, (hit, result, outputs_match): Row| {
+            let accepted = selected_job_passes(hit, result, outputs_match);
+            let (label, selection) = job_label(accepted, hit);
+            let status = needs
+                .get(name)
+                .and_then(|value| value["result"].as_str())
+                .unwrap_or("missing");
+            format!(
+                "{label} unit={name} hit={selection} result={status} outputs_match={outputs_match}\n"
+            )
+        };
+        evaluate_jobs(
+            &policy,
+            &needs,
+            selection,
+            observe,
+            |raw| codec::decode(raw.as_bytes()),
+            render,
+            |name| {
+                format!(
+                    "CI_REQUIRED_RED {} result={}\n",
+                    name, needs[name]["result"]
+                )
             },
         )
+        .map_err(|error| match error {
+            JobError::Observation(ObservationError::InvalidResult(name)) => {
+                format!("NEEDS job {name} has no valid result")
+            }
+            JobError::Observation(ObservationError::MissingDetector) => {
+                format!("missing detector {}", policy.detector)
+            }
+            JobError::Selection(message) | JobError::Conflict(message) => message,
+        })
     }
 }
