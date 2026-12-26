@@ -653,6 +653,67 @@ fn unrecognized_required_result_stays_visible(p:&policy::selected_jobs::Policy, 
     assert(error matches Err(e) && e@ == "NEEDS job "@ + name@ + " has no valid result"@);
 }
 
+
+#[cfg(verus_keep_ghost)]
+fn invalid_detector_cannot_be_reported_as_missing<'a,T,Read>(
+    p:&policy::selected_jobs::Policy, jobs:&'a std::collections::BTreeMap<String,bool>, read:Read,
+)
+    where T: Fn(&String) -> Option<&'a str>, Read: Fn(&'a bool) -> (Option<&'a str>,T),
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp::<&String>(),
+        policy::selected_jobs::policy_tables(p), vstd::std_specs::btree::btree_map_inv(jobs),
+        p.prerequisites@.dom().len() == 0, jobs@.dom().len() == 1,
+        !p.required.deep_view().contains(p.detector@), !p.excluded.deep_view().contains(p.detector@),
+        forall|k:String| #[trigger] jobs@.contains_key(k) ==> k@ == p.detector@,
+        forall|v:&'a bool| read.requires((v,)),
+        forall|v:&'a bool,s:Option<&'a str>,fields:T| #[trigger] read.ensures((v,),(s,fields)) ==> s.is_none(),
+{
+    use std::collections::BTreeMap;
+    use policy::selected_jobs::{Job,JobError,ObservationError,delivered,evaluate_decoded,mapped_report,
+        observed_jobs,observation_step};
+    let parse = |_:&str| -> (r:Result<BTreeMap<String,bool>,String>) requires false, { Err(String::new()) };
+    let format = |_:&String,_:(Option<bool>,u8,bool)| { String::new() };
+    let red = |_:&String| { String::new() };
+    let out = evaluate_decoded(p,jobs,None,read,parse,format,red);
+    let ghost (entries,end,trace,observed,result) = choose|entries:Seq<(&'a String,&'a bool)>,end:int,
+        trace:Seq<Map<String,Job<T>>>,observed:Result<(u8,BTreeMap<String,Job<T>>),ObservationError<'a>>,
+        result:Result<(u8,String),JobError<'a>>|
+        #[trigger] observed_jobs(p,jobs@,read,entries,end,trace,observed)
+        && delivered(p,None,parse,format,red,observed,result)
+        && #[trigger] mapped_report(p,result,out);
+    assert(entries.unref()[0] == (*entries[0].0,*entries[0].1));
+    assert(jobs@.kv_pairs().contains((*entries[0].0,*entries[0].1)));
+    assert(jobs@.contains_key(*entries[0].0));
+    assert(entries[0].0@ == p.detector@);
+    proof {
+        if end > 0 {
+            let i = end - 1;
+            assert(i == 0);
+            assert(observation_step(p,read,entries[i],trace[i],trace[i+1]));
+            assert(false);
+        }
+    }
+    assert(observed matches Err(ObservationError::InvalidResult(name)) && name == entries[0].0);
+    assert(out matches Err(e) && e@ == "NEEDS job "@ + p.detector@ + " has no valid result"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn status_is_read_only_for_the_named_job(jobs:&std::collections::BTreeMap<String,bool>, name:&String)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(jobs),
+{
+    use policy::selected_jobs::{key_texts,projected_line};
+    let row = (Some(true),0u8,true);
+    let line = projected_line(jobs,name,row,
+        |_:&bool| -> (s:Option<&str>)
+            requires key_texts(jobs@).contains(name@),
+            ensures s matches Some(text) && text@ == "unknown"@,
+        { Some("unknown") });
+    assert(seq![row][0] == row);
+    assert(!policy::selected_jobs::all_jobs_pass(seq![row]));
+    let ghost value = if key_texts(jobs@).contains(name@) { "unknown"@ } else { "missing"@ };
+    assert(line@ == "CI_REQUIRED_RED"@ + " unit="@ + name@ + " hit="@ + "true"@
+        + " result="@ + value + " outputs_match="@ + "true\n"@);
+}
+
 #[cfg(verus_keep_ghost)]
 fn skipped_detection_rejects_before_parsing() {
     use std::collections::BTreeMap;
@@ -5300,5 +5361,25 @@ fn required_status_keeps_its_spelling_even_when_unrecognized() {
                 )
             ))
         );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn malformed_detector_and_absent_detector_have_distinct_first_errors() {
+    use chrono_ci::selected_jobs::evaluate;
+    let policy = r#"{"detector":"route","identity_output":"unit"}"#;
+    for (needs, expected) in [
+        (
+            r#"{"z":{},"route":{}}"#,
+            "NEEDS job route has no valid result",
+        ),
+        (
+            r#"{"route":{"result":"failure"},"z":{}}"#,
+            "NEEDS job z has no valid result",
+        ),
+        (r#"{"z":{"result":"success"}}"#, "missing detector route"),
+    ] {
+        assert_eq!(evaluate(policy, needs, Some("{")).unwrap_err(), expected);
     }
 }

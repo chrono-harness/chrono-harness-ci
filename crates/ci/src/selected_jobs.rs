@@ -1358,6 +1358,28 @@ pub(crate) open spec fn delivered<'data,T,Parse,Format,Red>(
     }
 }
 
+#[verifier::prophetic]
+pub(crate) open spec fn evaluation_inputs<'data,V:'data,T,Read,Parse,Format,Red>(
+    p: &Policy, needs: &'data BTreeMap<String,V>, input: Option<&str>,
+    read: Read, parse: Parse, format: Format, red: Red,
+) -> bool
+    where T: Fn(&String) -> Option<&'data str>, Read: Fn(&'data V) -> (Option<&'data str>,T),
+        Parse: FnOnce(&str) -> Result<BTreeMap<String,bool>,String>,
+        Format: Fn(&String,Row) -> String, Red: FnOnce(&String) -> String,
+{
+    &&& vstd::laws_cmp::obeys_cmp::<String>() && vstd::laws_cmp::obeys_cmp::<&String>()
+    &&& policy_tables(p) && btree_map_inv(needs)
+    &&& forall|k:String| #[trigger] needs@.contains_key(k) && !p.excluded.deep_view().contains(k@)
+        ==> read.requires((&needs@[k],))
+    &&& usable_fields(p,needs@,read)
+    &&& forall|k:String| #[trigger] p.prerequisites@.contains_key(k) ==> btree_map_inv(&p.prerequisites@[k].outputs)
+    &&& forall|raw:&str| input == Some(raw) ==> parse.requires((raw,))
+    &&& forall|raw:&str,hits:BTreeMap<String,bool>| input == Some(raw) &&
+        #[trigger] parse.ensures((raw,),Ok(hits)) ==> btree_map_inv(&hits)
+    &&& forall|name:&String,r:Row| format.requires((name,r))
+    &&& red.requires((&p.detector,))
+}
+
 /// Use the observations that were actually accepted. Invalid job data precedes
 /// detector status, and only successful detection admits a selection document.
 pub(crate) fn evaluate_jobs<'data,V,T,Read,Parse,Format,Red>(
@@ -1367,16 +1389,7 @@ pub(crate) fn evaluate_jobs<'data,V,T,Read,Parse,Format,Red>(
     where T: Fn(&String) -> Option<&'data str>, Read: Fn(&'data V) -> (Option<&'data str>,T),
         Parse: FnOnce(&str) -> Result<BTreeMap<String,bool>,String>,
         Format: Fn(&String,Row) -> String, Red: FnOnce(&String) -> String,
-    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp::<&String>(),
-        policy_tables(p), btree_map_inv(needs),
-        forall|k:String| #[trigger] needs@.contains_key(k) && !p.excluded.deep_view().contains(k@)
-            ==> read.requires((&needs@[k],)),
-        usable_fields(p,needs@,read),
-        forall|k:String| #[trigger] p.prerequisites@.contains_key(k) ==> btree_map_inv(&p.prerequisites@[k].outputs),
-        forall|raw:&str| input == Some(raw) ==> parse.requires((raw,)),
-        forall|raw:&str,hits:BTreeMap<String,bool>| input == Some(raw) &&
-            #[trigger] parse.ensures((raw,),Ok(hits)) ==> btree_map_inv(&hits),
-        forall|name:&String,r:Row| format.requires((name,r)), red.requires((&p.detector,)),
+    requires evaluation_inputs(p,needs,input,read,parse,format,red),
     ensures exists|entries:Seq<(&'data String,&'data V)>,end:int,trace:Seq<Map<String,Job<T>>>,
             observed:Result<(u8,BTreeMap<String,Job<T>>),ObservationError<'data>>|
         #[trigger] observed_jobs(p,needs@,read,entries,end,trace,observed)
@@ -1481,15 +1494,18 @@ pub(crate) fn evaluate_documents<V,Rules,Needs,Run>(
     run(&p,&observations,selection)
 }
 
+pub(crate) open spec fn line_text(name:&String, row:Row, status:Option<&str>) -> Seq<char> {
+    (if all_jobs_pass(seq![row]) { "CI_REQUIRED"@ } else { "CI_REQUIRED_RED"@ })
+    + " unit="@ + name@ + " hit="@ +
+    (match row.0 { Some(true) => "true"@, Some(false) => "false"@, None => "missing"@ })
+    + " result="@ + (match status { Some(s) => s@, None => "missing"@ })
+    + " outputs_match="@ + (if row.2 { "true\n"@ } else { "false\n"@ })
+}
+
 /// Accepted and rejected rows use the same spelling and the same pass
 /// criterion as the aggregate. An unrecognized string is still a string.
 pub(crate) fn job_line(name:&String, row:Row, status:Option<&str>) -> (line:String)
-    ensures line@ ==
-        (if all_jobs_pass(seq![row]) { "CI_REQUIRED"@ } else { "CI_REQUIRED_RED"@ })
-        + " unit="@ + name@ + " hit="@ +
-        (match row.0 { Some(true) => "true"@, Some(false) => "false"@, None => "missing"@ })
-        + " result="@ + (match status { Some(s) => s@, None => "missing"@ })
-        + " outputs_match="@ + (if row.2 { "true\n"@ } else { "false\n"@ }),
+    ensures line@ == line_text(name,row,status),
 {
     let pass = selected_job_passes(row.0,row.1,row.2);
     assert(seq![row][0] == row);
@@ -1507,8 +1523,37 @@ pub(crate) fn job_line(name:&String, row:Row, status:Option<&str>) -> (line:Stri
     text
 }
 
-pub(crate) fn job_report(p:&Policy, result:Result<(u8,String),JobError>) -> (out:Result<(u8,String),String>)
-    ensures match result {
+/// A missing job and a job with a non-string status both have no display
+/// value. A present job supplies its own result, even for an unknown state.
+pub(crate) fn projected_line<'data,V,Status>(
+    jobs:&'data BTreeMap<String,V>, name:&String, row:Row, status:Status,
+) -> (line:String)
+    where Status:FnOnce(&'data V) -> Option<&'data str>,
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(jobs),
+        forall|k:String| #[trigger] jobs@.contains_key(k) && k@ == name@ ==> status.requires((&jobs@[k],)),
+    ensures if key_texts(jobs@).contains(name@) {
+        exists|k:String,value:Option<&'data str>| #[trigger] jobs@.contains_key(k) && k@ == name@
+            && #[trigger] status.ensures((&jobs@[k],),value) && line@ == line_text(name,row,value)
+    } else { line@ == line_text(name,row,None) },
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::Set::lemma_map_contains;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    }
+    let result = match jobs.get(name) {
+        None => None,
+        Some(job) => status(job),
+    };
+    job_line(name,row,result)
+}
+
+pub(crate) open spec fn mapped_report(
+    p:&Policy, result:Result<(u8,String),JobError>, out:Result<(u8,String),String>,
+) -> bool {
+    match result {
         Ok(report) => out == Ok::<_,String>(report),
         Err(JobError::Observation(ObservationError::InvalidResult(name))) =>
             out matches Err(e) && e@ == "NEEDS job "@ + name@ + " has no valid result"@,
@@ -1516,7 +1561,11 @@ pub(crate) fn job_report(p:&Policy, result:Result<(u8,String),JobError>) -> (out
             out matches Err(e) && e@ == "missing detector "@ + p.detector@,
         Err(JobError::Selection(error)) => out == Err::<(u8,String),_>(error),
         Err(JobError::Conflict(error)) => out == Err::<(u8,String),_>(error),
-    },
+    }
+}
+
+pub(crate) fn job_report(p:&Policy, result:Result<(u8,String),JobError>) -> (out:Result<(u8,String),String>)
+    ensures mapped_report(p,result,out),
 {
     match result {
         Ok(report) => Ok(report),
@@ -1535,6 +1584,27 @@ pub(crate) fn job_report(p:&Policy, result:Result<(u8,String),JobError>) -> (out
     }
 }
 
+/// Map the result of these observations, with the same policy and selection.
+/// No native decision may reinterpret an observation error as a missing job.
+pub(crate) fn evaluate_decoded<'data,V,T,Read,Parse,Format,Red>(
+    p: &Policy, needs: &'data BTreeMap<String,V>, input: Option<&str>,
+    read: Read, parse: Parse, format: Format, red: Red,
+) -> (out:Result<(u8,String),String>)
+    where T: Fn(&String) -> Option<&'data str>, Read: Fn(&'data V) -> (Option<&'data str>,T),
+        Parse: FnOnce(&str) -> Result<BTreeMap<String,bool>,String>,
+        Format: Fn(&String,Row) -> String, Red: FnOnce(&String) -> String,
+    requires evaluation_inputs(p,needs,input,read,parse,format,red),
+    ensures exists|entries:Seq<(&'data String,&'data V)>,end:int,trace:Seq<Map<String,Job<T>>>,
+            observed:Result<(u8,BTreeMap<String,Job<T>>),ObservationError<'data>>,
+            result:Result<(u8,String),JobError<'data>>|
+        #[trigger] observed_jobs(p,needs@,read,entries,end,trace,observed)
+        && delivered(p,input,parse,format,red,observed,result)
+        && #[trigger] mapped_report(p,result,out),
+{
+    let result = evaluate_jobs(p,needs,input,read,parse,format,red);
+    job_report(p,result)
+}
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1542,7 +1612,7 @@ pub use native::{check, evaluate};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{evaluate_documents, evaluate_jobs, job_line, job_report};
+    use super::{evaluate_decoded, evaluate_documents, projected_line};
     use crate::codec;
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -1564,7 +1634,7 @@ mod native {
         )
     }
 
-    // verus-boundary 2fcab4ffa7b5d134693a765a9a3eec78d2a6c8a56c36703a1f7302a55675299d Supply JSON decoders, borrowed field projections and the JSON rendering of the detector result.
+    // verus-boundary 3e31c695a31bc2342c7f0d775c6fa9951ec9d13fd021cbe8083c5bf76d963579 Supply JSON decoders, borrowed field projections and the JSON rendering of the detector result.
     pub fn evaluate(
         policy: &str,
         needs: &str,
@@ -1577,19 +1647,15 @@ mod native {
             |raw| codec::decode(raw.as_bytes()),
             |raw| codec::decode::<BTreeMap<String, Value>>(raw.as_bytes()),
             |p, jobs, input| {
-                let report = evaluate_jobs(
+                evaluate_decoded(
                     p,
                     jobs,
                     input,
                     observe,
                     |raw| codec::decode(raw.as_bytes()),
-                    |name, row| {
-                        let result = jobs.get(name).and_then(|job| job["result"].as_str());
-                        job_line(name, row, result)
-                    },
+                    |name, row| projected_line(jobs, name, row, |job| job["result"].as_str()),
                     |name| format!("CI_REQUIRED_RED {} result={}\n", name, jobs[name]["result"]),
-                );
-                job_report(p, report)
+                )
             },
         )
     }
