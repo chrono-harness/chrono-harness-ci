@@ -5166,11 +5166,26 @@ fn detection_precedes_decoding_and_an_empty_selection_never_passes() {
         evaluate(policy, needs, Some("{}")).unwrap_err(),
         "empty unit selection"
     );
-    for invalid in ["", "{", r#"{"build":1}"#, r#"{"build":true,"build":false}"#] {
-        let error = evaluate(policy, needs, Some(invalid)).unwrap_err();
-        assert!(!error.is_empty());
-        assert_ne!(error, "empty unit selection");
-        assert_ne!(error, "CHRONO_UNIT_SELECTION must be set to JSON");
+    assert_eq!(
+        evaluate(policy, needs, None).unwrap_err(),
+        "CHRONO_UNIT_SELECTION must be set to JSON"
+    );
+    for (invalid, expected) in [
+        ("", "EOF while parsing a value at line 1 column 0"),
+        ("{", "EOF while parsing an object at line 1 column 1"),
+        (
+            r#"{"build":1}"#,
+            "invalid type: integer `1`, expected a boolean",
+        ),
+        (
+            r#"{"build":true,"build":false}"#,
+            "duplicate JSON member build at line 1 column 21",
+        ),
+    ] {
+        assert_eq!(
+            evaluate(policy, needs, Some(invalid)).unwrap_err(),
+            expected
+        );
     }
     assert_eq!(
         evaluate(policy, needs, Some(r#"{"build":false}"#)),
