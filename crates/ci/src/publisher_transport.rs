@@ -223,8 +223,12 @@ pub fn retry_slot(attempt:u32,request:Option<(u64,bool)>) -> (slot:Option<(u64,b
     if attempt >= 3 { None } else { request }
 }
 
+pub open spec fn delay_at(attempt:u32) -> Option<u64> {
+    match attempt { 1 => Some(1u64), 2 => Some(2u64), 3 => Some(4u64), 4 => Some(8u64), _ => None }
+}
+
 pub fn backoff(attempt:u32) -> (delay:Option<u64>)
-    ensures delay == match attempt { 1 => Some(1u64), 2 => Some(2u64), 3 => Some(4u64), 4 => Some(8u64), _ => None },
+    ensures delay == delay_at(attempt),
 {
     match attempt { 1 => Some(1), 2 => Some(2), 3 => Some(4), 4 => Some(8), _ => None }
 }
@@ -234,6 +238,21 @@ pub(crate) fn retry_delay_fits(delay_ns: u128, remaining_ns: u128) -> (fits: boo
     ensures fits == (delay_ns < remaining_ns),
 {
     delay_ns < remaining_ns
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn retry_result<E,C,D,W,S>(attempt:u32, retry:Option<(u64,bool)>, diagnostic:E,
+    remaining:C, expired:D, warn:W, sleep:S, out:Result<(),E>) -> bool
+    where C:FnOnce() -> u128, D:FnOnce(E) -> E, W:FnOnce(u64,E), S:FnOnce(u64),
+{
+    if attempt >= 3 || retry is None { out == Err::<(),E>(diagnostic) } else {
+        let (seconds, rate) = retry.unwrap();
+        exists|ns:u128| #[trigger] remaining.ensures((),ns) &&
+            if seconds * 1_000_000_000 < ns {
+                out is Ok && sleep.ensures((seconds,),())
+                    && (rate ==> warn.ensures((seconds,diagnostic),()))
+            } else { out is Err && expired.ensures((diagnostic,),out->Err_0) }
+    }
 }
 
 /// Preserve the failed request's diagnostic. A new GET must have time left after sleeping.
@@ -247,14 +266,7 @@ pub(crate) fn wait_for_retry<E,C,D,W,S>(attempt: u32, retry: Option<(u64,bool)>,
                 sleep.requires((retry.unwrap().0,)) &&
                 (retry.unwrap().1 ==> warn.requires((retry.unwrap().0,diagnostic)))
             } else { expired.requires((diagnostic,)) },
-    ensures if attempt >= 3 || retry is None { out == Err::<(),E>(diagnostic) } else {
-        let (seconds, rate) = retry.unwrap();
-        exists|ns:u128| #[trigger] remaining.ensures((),ns) &&
-            if seconds * 1_000_000_000 < ns {
-                out is Ok && sleep.ensures((seconds,),())
-                    && (rate ==> warn.ensures((seconds,diagnostic),()))
-            } else { out is Err && expired.ensures((diagnostic,),out->Err_0) }
-    },
+    ensures retry_result(attempt,retry,diagnostic,remaining,expired,warn,sleep,out),
 {
     let (seconds, rate) = match retry_slot(attempt, retry) {
         Some(slot) => slot,
@@ -270,12 +282,143 @@ pub(crate) fn wait_for_retry<E,C,D,W,S>(attempt: u32, retry: Option<(u64,bool)>,
     Ok(())
 }
 
+pub(crate) enum Observation<T,E> { Timeout, Error(E), Response(Option<u16>,bool,T) }
+pub(crate) enum Diagnostic { Expired, Timeout, Cached, Invalid(u16) }
+type Failure<E> = (E,Option<(u64,bool)>);
+
+pub(crate) open spec fn request_ns(left:u128) -> u64 {
+    if left < 120_000_000_000 { left as u64 } else { 120_000_000_000u64 }
 }
 
-#[cfg(not(verus_keep_ghost))]
-const ATTEMPTS: u32 = 4;
-#[cfg(not(verus_keep_ghost))]
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// The native reader owns the wire response. Only return that very response, and
+/// only after a successful command, an acceptable status and a fresh clock sample.
+pub(crate) fn get_once<T,E,R,C,D,F>(left:u128, delay:u64, read:R, remaining:C, report:D, failed:F)
+    -> (out:Result<T,Failure<E>>)
+    where R:FnOnce(u64) -> Observation<T,E>, C:FnOnce() -> u128,
+        D:FnOnce(Diagnostic) -> E, F:FnOnce(Option<u16>,T,u64) -> Failure<E>,
+    requires
+        left > 0 ==> read.requires((request_ns(left),)),
+        remaining.requires(()),
+        forall|d:Diagnostic| report.requires((d,)),
+        forall|s:Option<u16>,v:T| failed.requires((s,v,delay)),
+    ensures if left == 0 {
+        out is Err && out->Err_0.1 is None && report.ensures((Diagnostic::Expired,),out->Err_0.0)
+    } else {
+        let cap = request_ns(left);
+        exists|reply:Observation<T,E>| #[trigger] read.ensures((cap,),reply) && match reply {
+            Observation::Error(e) => out == Err::<T,_>((e,None)),
+            Observation::Timeout => out is Err && out->Err_0.1 == Some((delay,false))
+                && report.ensures((Diagnostic::Timeout,),out->Err_0.0),
+            Observation::Response(status,success,value) =>
+                if status == Some(304u16) {
+                    out is Err && out->Err_0.1 is None && report.ensures((Diagnostic::Cached,),out->Err_0.0)
+                } else if !success {
+                    out is Err && failed.ensures((status,value,delay),out->Err_0)
+                } else if status is Some && !(200 <= status.unwrap() < 300) {
+                    out is Err && out->Err_0.1 is None
+                        && report.ensures((Diagnostic::Invalid(status.unwrap()),),out->Err_0.0)
+                } else {
+                    exists|ns:u128| #[trigger] remaining.ensures((),ns) &&
+                        if ns > 0 { out == Ok::<T,Failure<E>>(value) }
+                        else { out is Err && out->Err_0.1 is None && report.ensures((Diagnostic::Expired,),out->Err_0.0) }
+                },
+        }
+    },
+{
+    if left == 0 { return Err((report(Diagnostic::Expired),None)); }
+    let cap = if left < 120_000_000_000 { left as u64 } else { 120_000_000_000u64 };
+    let reply = read(cap);
+    assert(read.ensures((request_ns(left),),reply));
+    match reply {
+        Observation::Error(e) => return Err((e,None)),
+        Observation::Timeout => return Err((report(Diagnostic::Timeout),Some((delay,false)))),
+        Observation::Response(status,success,value) => match classify(status,success) {
+            Reply::Cached => return Err((report(Diagnostic::Cached),None)),
+            Reply::Invalid(code) => return Err((report(Diagnostic::Invalid(code)),None)),
+            Reply::Failure => return Err(failed(status,value,delay)),
+            Reply::Body => {
+                let ns = remaining();
+                assert(remaining.ensures((),ns));
+                if ns == 0 { return Err((report(Diagnostic::Expired),None)) } else { Ok(value) }
+            }
+        },
+    }
+}
+
+/// The witness links a request's successor state to the next GET. Only an
+/// accepted retry can extend the trace, and only the terminal read can supply out.
+#[verifier::prophetic]
+pub(crate) open spec fn get_trace<S,T,E,F,C,D,W,L>(
+    i:u32, state:S, read:F, remaining:C, expired:D, warn:W, sleep:L, out:Result<T,E>,
+) -> bool
+    where F:Fn(S,u64) -> (S,Result<T,Failure<E>>), C:Fn() -> u128,
+        D:Fn(E) -> E, W:Fn(u64,E), L:Fn(u64),
+    decreases 4 - i,
+{
+    i < 4 && exists|next:S, r:Result<T,Failure<E>>|
+        #[trigger] read.ensures((state,delay_at((i+1) as u32).unwrap()),(next,r)) &&
+        match r {
+            Ok(value) => out == Ok::<T,E>(value),
+            Err((message,retry)) => exists|wait:Result<(),E>|
+                #[trigger] retry_result(i,retry,message,remaining,expired,warn,sleep,wait) &&
+                match wait {
+                    Err(e) => out == Err::<T,E>(e),
+                    Ok(()) => i < 3 && get_trace((i+1) as u32,next,read,remaining,expired,warn,sleep,out),
+                },
+        }
+}
+
+pub(crate) fn get_until_final<S,T,E,F,C,D,W,L>(
+    start:S, read:F, remaining:C, expired:D, warn:W, sleep:L,
+) -> (out:Result<T,E>)
+    where F:Fn(S,u64) -> (S,Result<T,Failure<E>>), C:Fn() -> u128 + Copy,
+        D:Fn(E) -> E + Copy, W:Fn(u64,E) + Copy, L:Fn(u64) + Copy,
+    requires remaining.requires(()),
+        forall|s:S,n:u64| read.requires((s,n)),
+        forall|e:E| expired.requires((e,)),
+        forall|s:u64,e:E| warn.requires((s,e)),
+        forall|s:u64| sleep.requires((s,)),
+    ensures get_trace(0u32,start,read,remaining,expired,warn,sleep,out),
+{
+    let mut i = 0u32;
+    let mut state = start;
+    loop
+        invariant
+            i < 4, remaining.requires(()),
+            forall|s:S,n:u64| read.requires((s,n)),
+            forall|e:E| expired.requires((e,)),
+            forall|s:u64,e:E| warn.requires((s,e)),
+            forall|s:u64| sleep.requires((s,)),
+            forall|out:Result<T,E>| #[trigger] get_trace(i,state,read,remaining,expired,warn,sleep,out)
+                ==> get_trace(0u32,start,read,remaining,expired,warn,sleep,out),
+        decreases 4-i,
+    {
+        let delay = backoff(i+1).unwrap();
+        let (next,r) = read(state,delay);
+        assert(read.ensures((state,delay),(next,r)));
+        let (message,retry) = match r {
+            Ok(value) => {
+                assert(get_trace(i,state,read,remaining,expired,warn,sleep,Ok(value)));
+                return Ok(value);
+            }
+            Err(failure) => failure,
+        };
+        let wait = wait_for_retry(i,retry,message,remaining,expired,warn,sleep);
+        assert(retry_result(i,retry,message,remaining,expired,warn,sleep,wait));
+        if let Err(e) = wait {
+            assert(get_trace(i,state,read,remaining,expired,warn,sleep,Err(e)));
+            return Err(e);
+        }
+        assert forall|out:Result<T,E>| #[trigger] get_trace((i+1) as u32,next,read,remaining,expired,warn,sleep,out)
+            implies get_trace(0u32,start,read,remaining,expired,warn,sleep,out) by {
+            assert(get_trace(i,state,read,remaining,expired,warn,sleep,out));
+        }
+        state = next;
+        i += 1;
+    }
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
 const DEADLINE: Duration = Duration::from_secs(65 * 60);
 
@@ -346,87 +489,86 @@ pub(super) fn request(command: &mut Command, until: Instant) -> io::Result<Outpu
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3e5c8423eaa96816f0acabfffbcd5081e008e6224bb377ab42cc2e6e6546565e Supply GET results to classify and the remaining monotonic time, diagnostics and sleep to wait_for_retry.
-pub(super) fn read_with_recovery(
+// verus-boundary 9be65799e29f2cf49324922d6f58a4fe5f4b7e2dabe303167765cfacf474af8f Supply monotonic time, gh observations and diagnostics to get_once, and pass its result unchanged to get_until_final.
+pub(super) fn read_with_recovery<R: FnMut(Instant) -> io::Result<Output>>(
     endpoint: &str,
     deadline: Instant,
     now: impl Fn() -> Instant,
     sleep: impl Fn(Duration),
-    mut request: impl FnMut(Instant) -> io::Result<Output>,
+    request: R,
 ) -> Result<Vec<u8>, String> {
-    for attempt in 0..ATTEMPTS {
-        let started = now();
-        if started >= deadline {
-            return Err("GitHub parent check deadline expired".into());
-        }
-        let until = (started + REQUEST_TIMEOUT).min(deadline);
-        let backoff = backoff(attempt + 1).ok_or("invalid GET attempt")?;
-        let (diagnostic, retry) = match request(until) {
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                ("gh request timed out".into(), Some((backoff, false)))
-            }
-            Err(error) => return Err(error.to_string()),
-            Ok(output) => {
-                let (status, headers, received_body) = split_response(&output.stdout)?;
-                match classify(status, output.status.success()) {
-                    Reply::Cached => {
-                        return Err("unexpected HTTP 304 without a cached observation".into());
-                    }
-                    Reply::Invalid(status) => {
-                        return Err(format!(
-                            "unexpected HTTP {status} from successful gh command"
-                        ));
-                    }
-                    Reply::Body => {
-                        if now() >= deadline {
-                            return Err("GitHub parent check deadline expired".into());
+    let remaining = || deadline.saturating_duration_since(now()).as_nanos();
+    get_until_final(
+        request,
+        |mut request: R, delay| {
+            let started = now();
+            let result = get_once(
+                deadline.saturating_duration_since(started).as_nanos(),
+                delay,
+                |ns| match request(started + Duration::from_nanos(ns)) {
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut => Observation::Timeout,
+                    Err(error) => Observation::Error(error.to_string()),
+                    Ok(output) => match split_response(&output.stdout) {
+                        Err(error) => Observation::Error(error),
+                        Ok((status, headers, body)) => {
+                            let offset = output.stdout.len() - body.len();
+                            Observation::Response(
+                                status,
+                                output.status.success(),
+                                (output, headers, offset),
+                            )
                         }
-                        return Ok(received_body.to_vec());
+                    },
+                },
+                remaining,
+                |reason| match reason {
+                    Diagnostic::Expired => "GitHub parent check deadline expired".into(),
+                    Diagnostic::Timeout => "gh request timed out".into(),
+                    Diagnostic::Cached => "unexpected HTTP 304 without a cached observation".into(),
+                    Diagnostic::Invalid(status) => {
+                        format!("unexpected HTTP {status} from successful gh command")
                     }
-                    Reply::Failure => {}
-                }
-                static HTTP_STATUS: LazyLock<Regex> =
-                    LazyLock::new(|| Regex::new(r"\bHTTP ([0-9]{3})\b").unwrap());
-                let message = String::from_utf8_lossy(&output.stderr);
-                let status = status.or_else(|| {
-                    HTTP_STATUS
-                        .captures(&message)?
-                        .get(1)?
-                        .as_str()
-                        .parse()
-                        .ok()
-                });
-                let mut diagnostic = vec![status.map_or_else(
-                    || output.status.to_string(),
-                    |status| format!("HTTP {status}"),
-                )];
-                for name in ["Retry-After", "X-GitHub-Request-Id"] {
-                    if let Some(value) = headers.get(&name.to_ascii_lowercase()) {
-                        diagnostic.push(format!("{name}: {value}"));
+                },
+                |status, (output, headers, _), backoff| {
+                    static HTTP_STATUS: LazyLock<Regex> =
+                        LazyLock::new(|| Regex::new(r"\bHTTP ([0-9]{3})\b").unwrap());
+                    let message = String::from_utf8_lossy(&output.stderr);
+                    let status = status.or_else(|| {
+                        HTTP_STATUS
+                            .captures(&message)?
+                            .get(1)?
+                            .as_str()
+                            .parse()
+                            .ok()
+                    });
+                    let mut diagnostic = vec![status.map_or_else(
+                        || output.status.to_string(),
+                        |status| format!("HTTP {status}"),
+                    )];
+                    for name in ["Retry-After", "X-GitHub-Request-Id"] {
+                        if let Some(value) = headers.get(&name.to_ascii_lowercase()) {
+                            diagnostic.push(format!("{name}: {value}"));
+                        }
                     }
-                }
-                if !message.trim().is_empty() {
-                    diagnostic.push(message.trim().into());
-                }
-                (
-                    diagnostic.join(": "),
-                    retry_delay(status, &headers, &message, backoff, SystemTime::now()),
-                )
-            }
-        };
-        wait_for_retry(
-            attempt,
-            retry,
-            diagnostic,
-            || deadline.saturating_duration_since(now()).as_nanos(),
-            |message| format!("retry would reach the GitHub parent check deadline: {message}"),
-            |seconds, message| {
-                eprintln!("GitHub rate limit for {endpoint}; retry in {seconds}s ({message})")
-            },
-            |seconds| sleep(Duration::from_secs(seconds)),
-        )?;
-    }
-    unreachable!("last attempt returns its result")
+                    if !message.trim().is_empty() {
+                        diagnostic.push(message.trim().into());
+                    }
+                    (
+                        diagnostic.join(": "),
+                        retry_delay(status, &headers, &message, backoff, SystemTime::now()),
+                    )
+                },
+            );
+            (request, result)
+        },
+        remaining,
+        |message| format!("retry would reach the GitHub parent check deadline: {message}"),
+        |seconds, message| {
+            eprintln!("GitHub rate limit for {endpoint}; retry in {seconds}s ({message})")
+        },
+        |seconds| sleep(Duration::from_secs(seconds)),
+    )
+    .map(|(output, _, offset)| output.stdout[offset..].to_vec())
 }
 
 #[cfg(not(verus_keep_ghost))]
