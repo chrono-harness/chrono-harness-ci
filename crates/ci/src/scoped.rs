@@ -1,14 +1,196 @@
 //! Compare a single declared operation through the independent routes and projects judges.
 #[cfg(verus_keep_ghost)]
-use super::{require_all, text_is};
+use super::{full_oid, incremental_receipts, require_all, text_is, units};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_literals::{require_all, text_is};
+use crate::{
+    incremental_receipts, units,
+    verified_literals::{full_oid, require_all, text_is},
+};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::{identifier_byte, object_id, selected_jobs::key_texts};
+use std::collections::BTreeMap;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::btree::btree_map_inv;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::cmp::OrdSpec;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
 verus! {
+/// Check the two supplied IDs before Git. An absent base still takes precedence over an empty run.
+pub(crate) fn endpoints<'a,Lookup:Fn(&'a str)->Result<String,String>>(
+    base:&'a str, candidate:&str, run:&str, lookup:Lookup,
+) -> (out:Result<(),String>)
+    requires
+        object_id(base.spec_bytes()) && object_id(candidate.spec_bytes()) ==> lookup.requires(("HEAD",)),
+        forall|head:String| object_id(base.spec_bytes()) && object_id(candidate.spec_bytes())
+            && #[trigger] lookup.ensures(("HEAD",),Ok(head)) && head@ == candidate@
+            ==> lookup.requires((base,)),
+    ensures ({
+        let bad = out matches Err(e) && e@ == "invalid scoped CI endpoint or run"@;
+        if !object_id(base.spec_bytes()) || !object_id(candidate.spec_bytes()) { bad }
+        else {
+            exists|head:Result<String,String>| #[trigger] lookup.ensures(("HEAD",),head) &&
+                match head {
+                    Err(e) => out == Err::<(),String>(e),
+                    Ok(h) => if h@ != candidate@ { bad } else {
+                        exists|resolved:Result<String,String>| #[trigger] lookup.ensures((base,),resolved) &&
+                            match resolved {
+                                Err(e) => out == Err::<(),String>(e),
+                                Ok(b) => if b@ == base@ && run@.len() > 0 { out is Ok } else { bad },
+                            }
+                    },
+                }
+        }
+    }),
+{
+    let invalid = "invalid scoped CI endpoint or run";
+    if !full_oid(base) || !full_oid(candidate) {
+        return Err(invalid.to_string());
+    }
+    let head = lookup("HEAD");
+    assert(lookup.ensures(("HEAD",),head));
+    if head?.as_str() != candidate { return Err(invalid.to_string()); }
+    let resolved = lookup(base);
+    assert(lookup.ensures((base,),resolved));
+    if resolved?.as_str() != base || run.is_empty() { return Err(invalid.to_string()); }
+    Ok(())
+}
+
+pub(crate) fn registration(unit:&str, operation:&str, evidence:&str) -> (out:Result<(),&'static str>)
+    ensures ({
+        let prefix = ".chrono-harness/state/".spec_bytes();
+        let bytes = unit.spec_bytes();
+        if bytes.len() > 0 && (forall|i:int| 0 <= i < bytes.len() ==> identifier_byte(#[trigger] bytes[i],false))
+            && operation@.len() > 0 && evidence.spec_bytes().len() >= prefix.len()
+            && evidence.spec_bytes().take(prefix.len() as int) == prefix
+        { out is Ok } else { out matches Err(e) && e@ == "invalid scoped unit or evidence directory"@ }
+    }),
+{
+    let prefix = ".chrono-harness/state/".as_bytes();
+    let bytes = evidence.as_bytes();
+    if !units::valid_id(unit) || operation.is_empty() || bytes.len() < prefix.len()
+        || !incremental_receipts::equal_bytes(bytes.split_at(prefix.len()).0,prefix) {
+        return Err("invalid scoped unit or evidence directory");
+    }
+    Ok(())
+}
+
+pub(crate) struct PlanInputs<'a> {
+    pub names: Vec<&'a str>,
+    pub report_path: String,
+    pub environment: BTreeMap<String,String>,
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn inherited_step<'a,Read:Fn(&'a String)->Option<String>>(
+    key:&'a String, read:Read, before:Map<String,String>, after:Map<String,String>,
+) -> bool {
+    &&& !key_texts(before).contains(key@)
+    &&& exists|k:String,v:String| k@ == key@ && #[trigger] read.ensures((key,),Some(v))
+        && after == #[trigger] before.insert(k,v)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn inherited_prefix<'a,Read:Fn(&'a String)->Option<String>>(
+    initial:Map<String,String>, keys:&'a [String], read:Read, end:int,
+    trace:Seq<Map<String,String>>,
+) -> bool {
+    &&& 0 <= end <= keys.len() && trace.len() == end+1 && trace[0] == initial
+    &&& forall|i:int| 0 <= i < end ==>
+        inherited_step(&keys[i],read,#[trigger] trace[i],trace[i+1])
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn planned<'a,Read:Fn(&'a String)->Option<String>>(
+    unit:&str, selected:bool, evidence:&str, initial:Map<String,String>, keys:&'a [String],
+    read:Read, end:int, trace:Seq<Map<String,String>>, out:Result<PlanInputs,String>,
+) -> bool {
+    &&& inherited_prefix(initial,keys,read,end,trace)
+    &&& match out {
+        Ok(p) => end == keys.len() && p.environment@ == trace[end]
+            && p.report_path@ == evidence@ + "/check.json"@
+            && p.names@ == (if selected { seq![unit] } else { seq![] }),
+        Err(e) => end < keys.len() && (
+            (read.ensures((&keys[end],),None) && e@ == "missing inherited variable "@ + keys[end]@)
+            || ((exists|v:String| #[trigger] read.ensures((&keys[end],),Some(v)))
+                && key_texts(trace[end]).contains(keys[end]@)
+                && e@ == "duplicated environment variable "@ + keys[end]@)),
+    }
+}
+
+/// Read before detecting a collision, including a collision with an explicit declaration.
+pub(crate) fn plan_inputs<'a,Read:Fn(&'a String)->Option<String>>(
+    unit:&'a str, selected:bool, evidence:&str, initial:BTreeMap<String,String>,
+    keys:&'a [String], read:Read,
+) -> (out:Result<PlanInputs<'a>,String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(&initial),
+        forall|j:int,t:Seq<Map<String,String>>| j < keys.len()
+            && #[trigger] inherited_prefix(initial@,keys,read,j,t) ==> read.requires((&keys[j],)),
+    ensures exists|end:int,trace:Seq<Map<String,String>>|
+        #[trigger] planned(unit,selected,evidence,initial@,keys,read,end,trace,out),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::Set::lemma_map_contains;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    }
+    let mut environment = initial;
+    let mut i = 0;
+    let ghost mut trace = seq![initial@];
+    while i < keys.len()
+        invariant
+            i <= keys.len(), vstd::laws_cmp::obeys_cmp::<String>(),
+            vstd::laws_cmp::obeys_cmp_deep_eq::<String>(), btree_map_inv(&environment),
+            inherited_prefix(initial@,keys,read,i as int,trace), environment@ == trace[i as int],
+            forall|j:int,t:Seq<Map<String,String>>| j < keys.len()
+                && #[trigger] inherited_prefix(initial@,keys,read,j,t) ==> read.requires((&keys[j],)),
+        decreases keys.len()-i,
+    {
+        let key = &keys[i];
+        assert(read.requires((key,)));
+        let observed = read(key);
+        assert(read.ensures((key,),observed));
+        let Some(value) = observed else {
+            let mut msg = "missing inherited variable ".to_string();
+            msg.push_str(key.as_str());
+            let out = Err(msg);
+            assert(planned(unit,selected,evidence,initial@,keys,read,i as int,trace,out));
+            return out;
+        };
+        let stored = key.clone();
+        if environment.insert(stored,value).is_some() {
+            let mut msg = "duplicated environment variable ".to_string();
+            msg.push_str(key.as_str());
+            let out = Err(msg);
+            assert(planned(unit,selected,evidence,initial@,keys,read,i as int,trace,out));
+            return out;
+        }
+        proof {
+            assert(environment@ == trace[i as int].insert(stored,value));
+            assert(!key_texts(trace[i as int]).contains(key@));
+            assert(inherited_step(key,read,trace[i as int],environment@));
+            trace = trace.push(environment@);
+            assert(inherited_prefix(initial@,keys,read,i+1,trace));
+        }
+        i += 1;
+    }
+    let mut names = Vec::new();
+    if selected { names.push(unit); }
+    let mut report_path = evidence.to_string();
+    report_path.push_str("/check.json");
+    let out = Ok(PlanInputs {names,report_path,environment});
+    assert(planned(unit,selected,evidence,initial@,keys,read,i as int,trace,out));
+    out
+}
+
 pub fn consistent_process(exit:i64, passed:bool, failed:bool, diagnostics_clear:bool,
         unblocked:bool, operation:bool) -> (ok:bool)
     ensures ok == (diagnostics_clear && unblocked && operation &&
@@ -166,7 +348,7 @@ pub(crate) use native::dispatch;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use crate::{codec, files, runtime_session::command_reply, units, verified_literals};
+    use crate::{codec, files, runtime_session::command_reply};
     use serde::Deserialize;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -251,7 +433,7 @@ mod native {
         })
     }
 
-    // verus-boundary d60da8e2b6a3eecc54ebaa3c199dc9416dceb22484239c10995272a4d0606e41 Reads endpoints, registration and environment, runs judges and supplies retained JSON projections to replay_exit and compare_unit.
+    // verus-boundary 779377bef1b562d2ed909acabbaec545e856d1612d77955d6fd071f0048a2e7a Supplies Git, filesystem, JSON, environment and judge I/O to endpoints, registration, plan_inputs, replay_exit and compare_unit.
     pub(crate) fn dispatch(args: &[String]) -> Result<String> {
         let [
             _,
@@ -270,23 +452,11 @@ mod native {
             );
         };
         let root = std::env::current_dir().map_err(|e| e.to_string())?;
-        if !verified_literals::full_oid(base)
-            || !verified_literals::full_oid(candidate)
-            || git_commit(&root, "HEAD")? != *candidate
-            || git_commit(&root, base)? != *base
-            || run.is_empty()
-        {
-            return Err("invalid scoped CI endpoint or run".into());
-        }
+        super::endpoints(base, candidate, run, |revision| git_commit(&root, revision))?;
         let reg: Registration = codec::decode(
             &fs::read(files::no_symlink_parents(&root, config)?).map_err(|e| e.to_string())?,
         )?;
-        if !units::valid_id(&reg.unit)
-            || reg.operation.is_empty()
-            || !reg.evidence.starts_with(".chrono-harness/state/")
-        {
-            return Err("invalid scoped unit or evidence directory".into());
-        }
+        super::registration(&reg.unit, &reg.operation, &reg.evidence)?;
         let selected = selection.parse::<bool>().map_err(|e| e.to_string())?;
         let contract = files::file_identity(&files::no_symlink_parents(&root, &reg.contract)?)?.0;
         let output = files::no_symlink_parents(&root, &reg.evidence)?;
@@ -296,22 +466,20 @@ mod native {
         fs::create_dir(&output).map_err(|e| format!("creating new evidence directory: {e}"))?;
         let binding = json!({"base":base,"candidate":candidate,"unit":reg.unit,"run":run,"contract_sha256":contract});
         retain(&output, "binding.json", &binding)?;
-        let report_path = format!("{}/check.json", reg.evidence);
-        let mut environment = reg.environment;
-        for key in reg.inherit {
-            let value =
-                std::env::var(&key).map_err(|_| format!("missing inherited variable {key}"))?;
-            if environment.insert(key.clone(), value).is_some() {
-                return Err(format!("duplicated environment variable {key}"));
-            }
-        }
+        let super::PlanInputs {
+            names,
+            report_path,
+            environment,
+        } = super::plan_inputs(
+            &reg.unit,
+            selected,
+            &reg.evidence,
+            reg.environment,
+            &reg.inherit,
+            |key| std::env::var(key).ok(),
+        )?;
         let routes = files::resolve_program(&root, "chrono-judge-routes", None)?;
         let projects = files::resolve_program(&root, "chrono-judge-projects", None)?;
-        let names = if selected {
-            vec![reg.unit.as_str()]
-        } else {
-            vec![]
-        };
         let plan = query(
             &root,
             &routes,
