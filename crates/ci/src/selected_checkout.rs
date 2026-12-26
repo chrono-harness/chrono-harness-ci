@@ -117,7 +117,7 @@ mod native {
     }
 
     impl Scope {
-        // verus-boundary 31d78314a0e50d5cf4901afabbd75dd09cd807749505abeaa88d83847da58937 Compiles registered patterns or retains Bash syntax for native matching.
+        // verus-boundary 481240f26444a21fdecf8db2f56b1f1600ddb4fdd8b63eda98d5de96b0ff14d2 Decodes scope lines and retains the Bash fallback after has_include accepts the scope.
         fn new(text: &str) -> Result<Self, String> {
             let lines: Vec<String> = text
                 .lines()
@@ -125,7 +125,7 @@ mod native {
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
                 .map(str::to_owned)
                 .collect();
-            if !lines.iter().any(|line| !line.starts_with('!')) {
+            if !crate::path_units::has_include(&lines) {
                 return Err("path scope has no include".into());
             }
             Ok(match PathScope::from_lines(&lines) {
