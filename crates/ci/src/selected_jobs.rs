@@ -62,13 +62,17 @@ pub fn check_inputs<R,E>(args: &[String], read: R, evaluate: E) -> (out: Result<
     evaluate(policy, needs, selection)
 }
 
-pub fn observed_result(status:Option<&str>, required:bool) -> (result:Option<u8>)
-    ensures result == match status {
+pub open spec fn status_code(status:Option<&str>, required:bool) -> Option<u8> {
+    match status {
         Some(s) if s@ == "success"@ => Some(1u8),
         Some(s) if s@ == "skipped"@ => Some(2u8),
         Some(s) if s@ == "failure"@ || s@ == "cancelled"@ => Some(3u8),
         _ => if required { Some(0u8) } else { None },
-    },
+    }
+}
+
+pub fn observed_result(status:Option<&str>, required:bool) -> (result:Option<u8>)
+    ensures result == status_code(status,required),
 {
     if let Some(s) = status {
         if s == "success" { return Some(1); }
@@ -261,6 +265,124 @@ fn add_names<'a,V>(names: &mut BTreeSet<&'a String>, map: &'a BTreeMap<String,V>
 pub(crate) struct Prerequisite {
     pub(crate) unit: String,
     pub(crate) outputs: BTreeMap<String,String>,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize), serde(deny_unknown_fields))]
+pub(crate) struct Policy {
+    pub(crate) detector: String,
+    pub(crate) identity_output: String,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    pub(crate) prerequisites: BTreeMap<String,Prerequisite>,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    pub(crate) excluded: BTreeSet<String>,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    pub(crate) required: BTreeSet<String>,
+}
+
+pub(crate) enum Invalid<'a> {
+    Detector,
+    Required(&'a String),
+    Dependency(&'a String, &'a String),
+}
+
+pub(crate) open spec fn policy_tables(p: &Policy) -> bool {
+    btree_set_inv(&p.excluded) && btree_set_inv(&p.required) && btree_map_inv(&p.prerequisites)
+}
+
+pub(crate) open spec fn valid_detector(p: &Policy) -> bool {
+    &&& p.detector@ != ""@ && p.identity_output@ != ""@
+    &&& !p.excluded.deep_view().contains(p.detector@)
+    &&& !key_texts(p.prerequisites@).contains(p.detector@)
+}
+
+pub(crate) open spec fn valid_dependency(p: &Policy, name: &String, unit: &String) -> bool {
+    &&& name@ != ""@ && !p.excluded.deep_view().contains(name@)
+    &&& !p.required.deep_view().contains(unit@)
+    &&& unit@ != ""@ && unit@ != p.detector@ && !p.excluded.deep_view().contains(unit@)
+    &&& !key_texts(p.prerequisites@).contains(unit@)
+}
+
+pub(crate) open spec fn checked_dependencies(
+    p: &Policy, entries: Seq<(&String,&Prerequisite)>, end: int, issue: Option<Invalid>,
+) -> bool {
+    &&& declared_entries(p.prerequisites@,entries)
+    &&& 0 <= end <= entries.len()
+    &&& forall|i:int| 0 <= i < end ==> #[trigger] valid_dependency(p,entries[i].0,&entries[i].1.unit)
+    &&& match issue {
+        None => end == entries.len(),
+        Some(Invalid::Dependency(name, unit)) => end < entries.len()
+            && name == entries[end].0 && *unit == entries[end].1.unit && !valid_dependency(p,name,unit),
+        _ => false,
+    }
+}
+
+/// Keep the first error in declaration order, before reading any job observations.
+pub(crate) fn validate_policy(p: &Policy) -> (issue: Option<Invalid<'_>>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), policy_tables(p),
+    ensures if !valid_detector(p) { issue == Some(Invalid::Detector) } else {
+        exists|keys:Seq<&String>,end:int,bad:Option<&String>,id:&str| id@ == p.detector@ &&
+            #[trigger] required_validation(p.required@,keys,end,id,
+                p.excluded.deep_view(),key_texts(p.prerequisites@),bad)
+            && match bad {
+                Some(name) => issue == Some(Invalid::Required(name)),
+                None => exists|entries:Seq<(&String,&Prerequisite)>,k:int|
+                    #[trigger] checked_dependencies(p,entries,k,issue),
+            }
+    },
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::Set::lemma_map_contains;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    }
+    let detector = p.detector.as_str();
+    let nested = p.prerequisites.contains_key(&p.detector);
+    assert(nested == key_texts(p.prerequisites@).contains(p.detector@));
+    if detector == "" || p.identity_output.as_str() == "" || p.excluded.contains(&p.detector) || nested {
+        return Some(Invalid::Detector);
+    }
+    let bad = invalid_required(&p.required,detector,&p.excluded,&p.prerequisites);
+    let ghost (keys,count) = choose|keys:Seq<&String>,count:int|
+        #[trigger] required_validation(p.required@,keys,count,detector,p.excluded.deep_view(),
+            key_texts(p.prerequisites@),bad);
+    if let Some(name) = bad { return Some(Invalid::Required(name)); }
+    let mut iter = p.prerequisites.iter();
+    let ghost entries = iter.remaining();
+    let ghost mut end = 0int;
+    loop
+        invariant vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            policy_tables(p), valid_detector(p), detector@ == p.detector@,
+            required_validation(p.required@,keys,count,detector,p.excluded.deep_view(),key_texts(p.prerequisites@),None),
+            declared_entries(p.prerequisites@,entries), 0 <= end <= entries.len(),
+            forall|i:int| 0 <= i < end ==> #[trigger] valid_dependency(p,entries[i].0,&entries[i].1.unit),
+            iter.remaining() == entries.skip(end),
+        decreases iter.remaining().len(),
+    {
+        let (name,rule) = match iter.next() {
+            None => {
+                assert(checked_dependencies(p,entries,end,None));
+                return None;
+            },
+            Some(entry) => entry,
+        };
+        assert((name,rule) == entries[end]);
+        let unit = &rule.unit;
+        let nested = p.prerequisites.contains_key(unit);
+        assert(nested == key_texts(p.prerequisites@).contains(unit@));
+        if !admitted_dependency(name.as_str(),p.excluded.contains(name),unit.as_str(),detector,
+            p.required.contains(unit),p.excluded.contains(unit),nested) {
+            let error = Some(Invalid::Dependency(name,unit));
+            assert(checked_dependencies(p,entries,end,error));
+            return error;
+        }
+        proof {
+            assert(valid_dependency(p,name,unit));
+            end = end + 1;
+            assert(iter.remaining() =~= entries.skip(end));
+        }
+    }
 }
 
 pub(crate) open spec fn required_entries(required: Set<String>, keys: Seq<&String>) -> bool {
@@ -799,6 +921,144 @@ pub fn selected_jobs_exit(rows: &[(Option<bool>, u8, bool)]) -> (code: u8)
 {
     if selected_jobs_pass(rows) { 0 } else { 1 }
 }
+
+pub(crate) enum ObservationError<'a> {
+    InvalidResult(&'a String),
+    MissingDetector,
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn observation_step<'a,V:'a,T,Read:Fn(&'a V) -> (Option<&'a str>,T)>(
+    p: &Policy, read: Read, entry: (&String,&'a V),
+    before: Map<String,Job<T>>, after: Map<String,Job<T>>,
+) -> bool {
+    if p.excluded.deep_view().contains(entry.0@) {
+        after == before
+    } else {
+        exists|status:Option<&'a str>,fields:T,code:u8,k:String|
+            #[trigger] read.ensures((entry.1,),(status,fields)) && k@ == entry.0@
+            && status_code(status,p.required.deep_view().contains(entry.0@)) == Some(code)
+            && after == #[trigger] before.insert(k,Job { result:code, outputs:fields })
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn observed_prefix<'a,V:'a,T,Read:Fn(&'a V) -> (Option<&'a str>,T)>(
+    p: &Policy, needs: Map<String,V>, read: Read, entries: Seq<(&'a String,&'a V)>,
+    end: int, trace: Seq<Map<String,Job<T>>>,
+) -> bool {
+    &&& declared_entries(needs,entries)
+    &&& 0 <= end <= entries.len()
+    &&& trace.len() == end + 1 && trace[0] == Map::empty()
+    &&& forall|i:int| 0 <= i < end ==>
+        #[trigger] observation_step(p,read,entries[i],trace[i],trace[i+1])
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn observed_jobs<'a,V:'a,T,Read:Fn(&'a V) -> (Option<&'a str>,T)>(
+    p: &Policy, needs: Map<String,V>, read: Read, entries: Seq<(&'a String,&'a V)>,
+    end: int, trace: Seq<Map<String,Job<T>>>,
+    outcome: Result<(u8,BTreeMap<String,Job<T>>),ObservationError<'a>>,
+) -> bool {
+    &&& observed_prefix(p,needs,read,entries,end,trace)
+    &&& match outcome {
+        Err(ObservationError::InvalidResult(name)) => {
+            &&& end < entries.len() && entries[end].0 == name
+            &&& !p.excluded.deep_view().contains(name@)
+            &&& exists|status:Option<&'a str>,fields:T|
+                #[trigger] read.ensures((entries[end].1,),(status,fields))
+                && status_code(status,p.required.deep_view().contains(name@)) == None
+        },
+        Err(ObservationError::MissingDetector) => end == entries.len()
+            && !key_texts(trace[end]).contains(p.detector@),
+        Ok((code,jobs)) => end == entries.len() && btree_map_inv(&jobs)
+            && exists|k:String| #[trigger] trace[end].contains_key(k) && k@ == p.detector@
+                && trace[end][k].result == code && jobs@ == trace[end].remove(k),
+    }
+}
+
+/// The reader supplies only raw fields. Ignore excluded jobs before checking their status.
+pub(crate) fn prepare_jobs<'a,V,T,Read>(
+    p: &Policy, needs: &'a BTreeMap<String,V>, read: Read,
+) -> (out: Result<(u8,BTreeMap<String,Job<T>>),ObservationError<'a>>)
+    where Read: Fn(&'a V) -> (Option<&'a str>,T),
+    requires vstd::laws_cmp::obeys_cmp::<String>(), policy_tables(p), btree_map_inv(needs),
+        forall|k:String| #[trigger] needs@.contains_key(k) && !p.excluded.deep_view().contains(k@)
+            ==> read.requires((&needs@[k],)),
+    ensures exists|entries:Seq<(&'a String,&'a V)>,end:int,trace:Seq<Map<String,Job<T>>>|
+        #[trigger] observed_jobs(p,needs@,read,entries,end,trace,out),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::Set::lemma_map_contains;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    }
+    let mut jobs: BTreeMap<String,Job<T>> = BTreeMap::new();
+    let mut iter = needs.iter();
+    let ghost entries = iter.remaining();
+    let ghost mut trace = seq![jobs@];
+    let ghost mut end = 0int;
+    loop
+        invariant vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            policy_tables(p), btree_map_inv(&jobs),
+            forall|k:String| #[trigger] needs@.contains_key(k) && !p.excluded.deep_view().contains(k@)
+                ==> read.requires((&needs@[k],)),
+            observed_prefix(p,needs@,read,entries,end,trace), jobs@ == trace[end],
+            iter.remaining() == entries.skip(end),
+        decreases iter.remaining().len(),
+    {
+        let (name,value) = match iter.next() {
+            None => {
+                assert(end == entries.len());
+                let out = match jobs.remove(&p.detector) {
+                    None => Err(ObservationError::MissingDetector),
+                    Some(detector) => Ok((detector.result,jobs)),
+                };
+                assert(observed_jobs(p,needs@,read,entries,end,trace,out));
+                return out;
+            },
+            Some(entry) => entry,
+        };
+        assert((name,value) == entries[end]);
+        if !p.excluded.contains(name) {
+            assert(entries.unref()[end] == (*name,*value));
+            assert(needs@.kv_pairs().contains((*name,*value)));
+            assert(needs@.contains_key(*name) && needs@[*name] == *value);
+            let (status,outputs) = read(value);
+            assert(read.ensures((value,),(status,outputs)));
+            let result = match observed_result(status,p.required.contains(name)) {
+                None => {
+                    let out = Err(ObservationError::InvalidResult(name));
+                    assert(observed_jobs(p,needs@,read,entries,end,trace,out));
+                    return out;
+                },
+                Some(code) => code,
+            };
+            let key = name.clone();
+            let job = Job { result, outputs };
+            let _prior = jobs.insert(key,job);
+            proof {
+                if _prior.is_some() {
+                    let ghost stored = choose|k:String| trace[end].contains_key(k)
+                        && key.cmp_spec(&k) is Equal && jobs@ == trace[end].insert(k,job);
+                    assert(stored@ == name@);
+                    assert(observation_step(p,read,entries[end],trace[end],jobs@));
+                } else {
+                    assert(jobs@ == trace[end].insert(key,job));
+                    assert(observation_step(p,read,entries[end],trace[end],jobs@));
+                }
+            }
+        }
+        proof {
+            assert(observation_step(p,read,entries[end],trace[end],jobs@));
+            trace = trace.push(jobs@);
+            end = end + 1;
+            assert(iter.remaining() =~= entries.skip(end));
+        }
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -807,41 +1067,19 @@ pub use native::{check, evaluate};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::{
-        Job, Prerequisite, Row, admitted_dependency, after_detection, finish_jobs,
-        invalid_required, job_label, observed_result, record_prerequisites, required_rows,
-        selected_job_passes,
+        Invalid, ObservationError, Policy, Row, after_detection, finish_jobs, job_label,
+        prepare_jobs, record_prerequisites, required_rows, selected_job_passes, validate_policy,
     };
     use crate::codec;
-    use crate::verified_literals::{require_all, visit};
-    use serde::Deserialize;
+    use crate::verified_literals::require_all;
     use serde_json::Value;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Policy {
-        detector: String,
-        identity_output: String,
-        #[serde(default)]
-        prerequisites: BTreeMap<String, Prerequisite>,
-        #[serde(default)]
-        excluded: BTreeSet<String>,
-        #[serde(default)]
-        required: BTreeSet<String>,
-    }
-
-    // verus-boundary edc7cdf0fbd88541782fdbaa2f7d78a35177f7b9130b594fb532508b2ae10fa6 Read the provider status and expose the original JSON fields as optional strings.
-    fn observe<'a>(
-        name: &str,
-        job: &'a Value,
-        required: bool,
-    ) -> Result<Job<impl Fn(&String) -> Option<&'a str> + 'a>, String> {
-        let result = observed_result(job["result"].as_str(), required)
-            .ok_or_else(|| format!("NEEDS job {name} has no valid result"))?;
+    // verus-boundary bf431dd7a90720c8e73ec7887c9a29692f3690e57a371a78d3787abc2a48e14e Read the JSON result and expose borrowed output fields as optional strings.
+    fn observe<'a>(job: &'a Value) -> (Option<&'a str>, impl Fn(&String) -> Option<&'a str> + 'a) {
         let fields = &job["outputs"];
-        Ok(Job {
-            result,
-            outputs: move |key: &String| fields.get(key).and_then(Value::as_str),
+        (job["result"].as_str(), move |key: &String| {
+            fields.get(key).and_then(Value::as_str)
         })
     }
 
@@ -854,66 +1092,36 @@ mod native {
         )
     }
 
-    // verus-boundary 484e7a7ffaaee4d4d1acc72adb3456d38b1c0eb0862857f2dd86f449fa3d998e Decode policy and NEEDS, prepare the detector and dependency declarations, supply identity fields and format diagnostics.
+    // verus-boundary 9dd10617739f87ba458fc8b2d429b0df8628769612d5658604618742afd57a93 Decode policy, NEEDS and selection, supply identity fields and format diagnostics.
     pub fn evaluate(
         policy: &str,
         needs: &str,
         selection: Option<&str>,
     ) -> Result<(u8, String), String> {
         let policy: Policy = codec::decode(policy.as_bytes())?;
-        require_all(
-            &[
-                !policy.detector.is_empty(),
-                !policy.identity_output.is_empty(),
-                !policy.excluded.contains(&policy.detector),
-                !policy.prerequisites.contains_key(&policy.detector),
-            ],
-            "invalid detector or identity output in job policy",
-        )?;
-        if let Some(name) = invalid_required(
-            &policy.required,
-            &policy.detector,
-            &policy.excluded,
-            &policy.prerequisites,
-        ) {
-            return Err(format!("invalid unconditional job {name}"));
+        if let Some(error) = validate_policy(&policy) {
+            return Err(match error {
+                Invalid::Detector => {
+                    "invalid detector or identity output in job policy".to_string()
+                }
+                Invalid::Required(name) => format!("invalid unconditional job {name}"),
+                Invalid::Dependency(name, unit) => {
+                    format!("invalid prerequisite {name} for {unit}")
+                }
+            });
         }
-        let prerequisites: Vec<_> = policy.prerequisites.iter().collect();
-        visit((), prerequisites.len(), |(), i| {
-            let (name, prerequisite) = prerequisites[i];
-            let unit = &prerequisite.unit;
-            require_all(
-                &[admitted_dependency(
-                    name,
-                    policy.excluded.contains(name),
-                    unit,
-                    &policy.detector,
-                    policy.required.contains(unit),
-                    policy.excluded.contains(unit),
-                    policy.prerequisites.contains_key(unit),
-                )],
-                "invalid prerequisite",
-            )
-            .map_err(|e| format!("{e} {name} for {unit}"))
-        })?;
         let needs: BTreeMap<String, Value> = codec::decode(needs.as_bytes())?;
-        let entries: Vec<_> = needs
-            .iter()
-            .filter(|(n, _)| !policy.excluded.contains(*n))
-            .collect();
-        let mut jobs = visit(BTreeMap::new(), entries.len(), |mut jobs, i| {
-            let (name, value) = entries[i];
-            jobs.insert(
-                name.clone(),
-                observe(name, value, policy.required.contains(name))?,
-            );
-            Ok::<_, String>(jobs)
-        })?;
-        let detector = jobs
-            .remove(&policy.detector)
-            .ok_or_else(|| format!("missing detector {}", policy.detector))?;
+        let (detector, mut jobs) =
+            prepare_jobs(&policy, &needs, observe).map_err(|error| match error {
+                ObservationError::InvalidResult(name) => {
+                    format!("NEEDS job {name} has no valid result")
+                }
+                ObservationError::MissingDetector => {
+                    format!("missing detector {}", policy.detector)
+                }
+            })?;
         after_detection(
-            detector.result,
+            detector,
             || {
                 let hits: BTreeMap<String, bool> = codec::decode(
                     selection

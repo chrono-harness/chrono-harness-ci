@@ -587,6 +587,57 @@ fn skipped_selected_job_rejects_the_aggregate(rows: &[(Option<bool>, u8, bool)],
 }
 
 #[cfg(verus_keep_ghost)]
+fn no_dependency_may_target_the_detector(
+    p: &policy::selected_jobs::Policy, key: &String,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), policy::selected_jobs::policy_tables(p),
+        p.prerequisites@.contains_key(*key), p.prerequisites@[*key].unit@ == p.detector@,
+{
+    use policy::selected_jobs::{validate_policy, required_validation, checked_dependencies,
+        valid_dependency, key_texts, Prerequisite, Invalid};
+    let issue = validate_policy(p);
+    if issue.is_none() {
+        let ghost (keys,end,bad,id) = choose|keys:Seq<&String>,end:int,bad:Option<&String>,id:&str|
+            id@ == p.detector@ && #[trigger] required_validation(p.required@,keys,end,id,
+                p.excluded.deep_view(),key_texts(p.prerequisites@),bad)
+            && match bad {
+                Some(name) => issue == Some(Invalid::Required(name)),
+                None => exists|entries:Seq<(&String,&Prerequisite)>,k:int|
+                    #[trigger] checked_dependencies(p,entries,k,issue),
+            };
+        let ghost (entries,k) = choose|entries:Seq<(&String,&Prerequisite)>,k:int|
+            #[trigger] checked_dependencies(p,entries,k,issue);
+        assert(entries.contains((key,&p.prerequisites@[*key])));
+        let ghost i = choose|i:int| 0 <= i < entries.len() && entries[i] == (key,&p.prerequisites@[*key]);
+        assert(valid_dependency(p,entries[i].0,&entries[i].1.unit));
+        assert(false);
+    }
+    assert(issue.is_some());
+}
+
+#[cfg(verus_keep_ghost)]
+fn one_excluded_result_cannot_supply_the_detector<'a,Read: Fn(&'a bool) -> (Option<&'a str>,bool)>(
+    p: &policy::selected_jobs::Policy, needs: &'a std::collections::BTreeMap<String,bool>, read: Read,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), policy::selected_jobs::policy_tables(p),
+        vstd::std_specs::btree::btree_map_inv(needs), needs@.dom().len() == 1,
+        forall|k:String| #[trigger] needs@.contains_key(k) ==> p.excluded.deep_view().contains(k@),
+{
+    use policy::selected_jobs::{Job, observation_step, observed_jobs, prepare_jobs, ObservationError};
+    let out = prepare_jobs(p,needs,read);
+    let ghost (entries,end,trace) = choose|entries:Seq<(&'a String,&'a bool)>,end:int,trace:Seq<Map<String,Job<bool>>>|
+        #[trigger] observed_jobs(p,needs@,read,entries,end,trace,out);
+    assert(entries.unref()[0] == (*entries[0].0,*entries[0].1));
+    assert(needs@.kv_pairs().contains((*entries[0].0,*entries[0].1)));
+    assert(needs@.contains_key(*entries[0].0));
+    assert(end == 1);
+    let ghost i = end - 1;
+    assert(observation_step(p,read,entries[i],trace[i],trace[i+1]));
+    assert(trace[1] == Map::<String,Job<bool>>::empty());
+    assert(out matches Err(ObservationError::MissingDetector));
+}
+
+#[cfg(verus_keep_ghost)]
 fn required_detector_is_always_invalid(
     required: &std::collections::BTreeSet<String>, detector: &String,
     excluded: &std::collections::BTreeSet<String>,
@@ -4871,4 +4922,70 @@ fn every_required_job_must_succeed_even_if_no_units_are_selected() {
         run(&needs, r#"{"verify":true,"docs":false,"alpha":false}"#).unwrap_err(),
         "unconditional job alpha is also a selectable unit"
     );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn policy_reports_the_first_invalid_declaration_before_decoding_jobs() {
+    use chrono_ci::selected_jobs::evaluate;
+    use serde_json::json;
+    let mut policy = json!({"detector":"route","identity_output":"",
+        "required":["zeta","alpha"], "excluded":["zeta","alpha"],
+        "prerequisites":{"pack":{"unit":"route","outputs":{}},
+                         "extract":{"unit":"code","outputs":{}}}});
+    let error = |p: &serde_json::Value| evaluate(&p.to_string(), "{", None).unwrap_err();
+    assert_eq!(
+        error(&policy),
+        "invalid detector or identity output in job policy"
+    );
+    policy["identity_output"] = json!("unit");
+    assert_eq!(error(&policy), "invalid unconditional job alpha");
+    policy["required"] = json!([]);
+    assert_eq!(error(&policy), "invalid prerequisite pack for route");
+    for unit in ["", "zeta", "extract", "pack"] {
+        policy["prerequisites"]["extract"]["unit"] = json!(unit);
+        assert_eq!(
+            error(&policy),
+            format!("invalid prerequisite extract for {unit}")
+        );
+    }
+    policy["prerequisites"]["extract"]["unit"] = json!("code");
+    policy["prerequisites"]["pack"]["unit"] = json!("docs");
+    assert_eq!(
+        error(&policy),
+        "EOF while parsing an object at line 1 column 1"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn observation_ignores_exclusions_and_precedes_the_detector_decision() {
+    use chrono_ci::selected_jobs::evaluate;
+    use serde_json::json;
+    let mut policy = json!({"detector":"route","identity_output":"unit","required":["always"]});
+    let mut needs = json!({"b":{"result":null},"always":{"result":false},"a":{}});
+    let run = |p: &serde_json::Value, n: &serde_json::Value| {
+        evaluate(&p.to_string(), &n.to_string(), Some("{"))
+    };
+    assert_eq!(
+        run(&policy, &needs).unwrap_err(),
+        "NEEDS job a has no valid result"
+    );
+    policy["excluded"] = json!(["a"]);
+    assert_eq!(
+        run(&policy, &needs).unwrap_err(),
+        "NEEDS job b has no valid result"
+    );
+    needs["route"] = json!({"result":"failure"});
+    assert_eq!(
+        run(&policy, &needs).unwrap_err(),
+        "NEEDS job b has no valid result"
+    );
+    policy["excluded"] = json!(["a", "b"]);
+    assert_eq!(
+        run(&policy, &needs).unwrap(),
+        (1, "CI_REQUIRED_RED route result=\"failure\"\n".to_string())
+    );
+    needs.as_object_mut().unwrap().remove("route");
+    assert_eq!(run(&policy, &needs).unwrap_err(), "missing detector route");
 }
