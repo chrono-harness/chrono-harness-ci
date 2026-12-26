@@ -587,6 +587,53 @@ fn skipped_selected_job_rejects_the_aggregate(rows: &[(Option<bool>, u8, bool)],
 }
 
 #[cfg(verus_keep_ghost)]
+fn every_selection_without_a_job_is_red<'a>(
+    jobs: &'a std::collections::BTreeMap<String, policy::selected_jobs::Job<bool>>,
+    hits: &'a std::collections::BTreeMap<String, bool>, key: &String,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp::<&String>(),
+        vstd::std_specs::btree::btree_map_inv(jobs), vstd::std_specs::btree::btree_map_inv(hits),
+        hits@.contains_key(*key), forall|k:String| #[trigger] jobs@.contains_key(k) ==> k@ != key@,
+{
+    use policy::selected_jobs::{finish_jobs, key_texts, report_prefix, row_for, union_order};
+    broadcast use vstd::set::Set::lemma_map_contains;
+    let read = |_: &'a bool| -> (id: Option<&'a str>) { None };
+    let render = |name: &'a String, _: (Option<bool>,u8,bool)| -> (line: String) { name.clone() };
+    let mut rows = Vec::new();
+    let (code, text) = finish_jobs(jobs,hits,&mut rows,String::new(),read,render);
+    let ghost (order, history) = choose|order:Seq<&'a String>, history:Seq<Seq<char>>|
+        #[trigger] union_order(jobs@, hits@, order) && #[trigger] history[0] == Seq::empty()
+        && report_prefix(jobs@,hits@,order,order.len() as int,read,render,
+            Seq::empty(),rows@,Seq::empty(),text@,history);
+    assert(key_texts(hits@).contains(key@));
+    assert(order.to_set().map(|k:&String| k.deep_view()).contains(key@));
+    let ghost name = choose|n:&String| order.to_set().contains(n) && n@ == key@;
+    let ghost i = choose|i:int| 0 <= i < order.len() && order[i] == name;
+    assert(row_for(jobs@, hits@, read, order[i], rows@[i]));
+    assert(rows@[i].0 is Some && rows@[i].1 == 0);
+    assert(code == 1);
+}
+
+#[cfg(verus_keep_ghost)]
+fn earlier_failed_job_survives_the_union<'a>(
+    jobs: &'a std::collections::BTreeMap<String, policy::selected_jobs::Job<bool>>,
+    hits: &'a std::collections::BTreeMap<String, bool>,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp::<&String>(),
+        vstd::std_specs::btree::btree_map_inv(jobs), vstd::std_specs::btree::btree_map_inv(hits),
+{
+    let mut rows = Vec::new();
+    rows.push((Some(true), 3u8, true));
+    let (code, _) = policy::selected_jobs::finish_jobs(jobs,hits,&mut rows,String::new(),
+        |_: &'a bool| -> (id: Option<&'a str>) { None },
+        |name: &'a String, _: (Option<bool>,u8,bool)| -> (line: String) { name.clone() });
+    assert(rows@.len() >= 1);
+    assert(rows@.take(1)[0] == (Some(true),3u8,true));
+    assert(rows@[0] == (Some(true),3u8,true));
+    assert(code == 1);
+}
+
+#[cfg(verus_keep_ghost)]
 fn declared_output_requires_the_whole_string<'a>(
     declared: &'a std::collections::BTreeMap<String, String>, key: &String, actual: &'a str,
 )
@@ -4554,4 +4601,62 @@ fn rewritten_branch_requires_native_creation_and_every_intervening_source_update
     ] {
         assert!(accept(bad).is_err());
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn selected_jobs_report_every_name_once_after_required_and_prerequisite_rows() {
+    use serde_json::json;
+    let policy = json!({"detector":"route","identity_output":"task","required":["verify"],
+        "prerequisites":{"prepare":{"unit":"a","outputs":{"ready":"yes"}}}})
+    .to_string();
+    let mut jobs = json!({"route":{"result":"success"},"verify":{"result":"success"},
+        "prepare":{"result":"success","outputs":{"ready":"yes"}},
+        "a":{"result":"success","outputs":{"task":"a"}}, "m":{"result":"skipped"}});
+    let check = |jobs: &serde_json::Value, selection: &str, code: u8, suffix: &str| {
+        let (actual, output) =
+            chrono_ci::selected_jobs::evaluate(&policy, &jobs.to_string(), Some(selection))
+                .unwrap();
+        assert_eq!(actual, code, "{output}");
+        let prefix = concat!(
+            "CI_REQUIRED unit=verify hit=true result=success outputs_match=true\n",
+            "CI_REQUIRED unit=prepare hit=true result=success outputs_match=true\n",
+            "CI_REQUIRED unit=a hit=true result=success outputs_match=true\n",
+            "CI_REQUIRED unit=m hit=false result=skipped outputs_match=false\n",
+        );
+        assert_eq!(output, format!("{prefix}{suffix}"));
+    };
+    let selected = r#"{"z":true,"m":false,"a":true}"#;
+    check(
+        &jobs,
+        selected,
+        1,
+        "CI_REQUIRED_RED unit=z hit=true result=missing outputs_match=false\n",
+    );
+    check(
+        &jobs,
+        r#"{"a":true,"z":false,"m":false}"#,
+        1,
+        "CI_REQUIRED_RED unit=z hit=false result=missing outputs_match=false\n",
+    );
+    jobs["z"] = json!({"result":"success","outputs":{"task":"z"}});
+    check(
+        &jobs,
+        selected,
+        0,
+        "CI_REQUIRED unit=z hit=true result=success outputs_match=true\n",
+    );
+    check(
+        &jobs,
+        r#"{"a":true,"m":false}"#,
+        1,
+        "CI_REQUIRED_RED unit=z hit=missing result=success outputs_match=true\n",
+    );
+    jobs["z"]["outputs"]["task"] = json!("a");
+    check(
+        &jobs,
+        selected,
+        1,
+        "CI_REQUIRED_RED unit=z hit=true result=success outputs_match=false\n",
+    );
 }
