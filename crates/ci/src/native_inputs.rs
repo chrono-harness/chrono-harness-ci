@@ -8,6 +8,14 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::selected_jobs::key_texts;
+use std::collections::BTreeMap;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::btree::btree_map_inv;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::cmp::OrdSpec;
+
 verus! {
 pub fn inherit(name:&str, credential:bool, transport:bool) -> (keep:bool)
     ensures keep == (!credential && !transport && name@ != "GH_TOKEN"@ && name@ != "GITHUB_TOKEN"@),
@@ -96,6 +104,340 @@ pub(crate) fn detector_manifest_path(directory: &str) -> (path: String)
     let mut path = directory.to_owned();
     path.push_str("native-inputs/manifest.json");
     path
+}
+
+/// Match keys by Rust string content (the two strings need not share an allocation).
+pub(crate) open spec fn found<P>(files: Map<String,P>, digest: &str, file: Option<&P>) -> bool {
+    match file {
+        None => !key_texts(files).contains(digest@),
+        Some(p) => exists|k:String| #[trigger] files.contains_key(k) && k@ == digest@ && files[k] == *p,
+    }
+}
+
+fn lookup<'a,P>(files: &'a BTreeMap<String,P>, digest: &str) -> (file: Option<&'a P>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(files),
+    ensures found(files@, digest, file),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::Set::lemma_map_contains;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    }
+    files.get(&digest.to_owned())
+}
+
+fn joined(prefix: &str, suffix: &str) -> (text: String)
+    ensures text@ == prefix@ + suffix@,
+{
+    let mut text = prefix.to_owned();
+    text.push_str(suffix);
+    text
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn restored<P,Link:Fn(&P,String,String,&str)->Result<(),String>>(
+    files: Map<String,P>, destination: &str, request: Option<&str>, link:Link, result:Result<(),String>,
+) -> bool {
+    match request {
+        None => result matches Err(e) && e@ == "invalid shared blob digest"@,
+        Some(digest) => if key_texts(files).contains(digest@) {
+            exists|p:&P, dir:String, output:String|
+                #[trigger] link.ensures((p,dir,output,digest),result)
+                && found(files,digest,Some(p)) && dir@ == destination@ + "/blobs"@
+                && output@ == dir@ + "/"@ + digest@
+        } else {
+            result matches Err(e) && e@ == "unit depends on missing detector original "@ + digest@
+        },
+    }
+}
+
+fn restore_one<P,Link:Fn(&P,String,String,&str)->Result<(),String>>(
+    files:&BTreeMap<String,P>, destination:&str, request:Option<&str>, link:&Link,
+) -> (result:Result<(),String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(files),
+        forall|p:&P,d:String,o:String,k:&str| link.requires((p,d,o,k)),
+    ensures restored(files@,destination,request,*link,result),
+{
+    broadcast use vstd::set::Set::lemma_map_contains;
+    let Some(digest) = request else { return Err("invalid shared blob digest".to_owned()); };
+    let Some(original) = lookup(files,digest) else {
+        return Err(joined("unit depends on missing detector original ",digest));
+    };
+    let dir = joined(destination,"/blobs");
+    let mut output = joined(dir.as_str(),"/");
+    output.push_str(digest);
+    let result = link(original,dir,output,digest);
+    assert(link.ensures((original,dir,output,digest),result));
+    result
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn link_passed<P,Link:Fn(&P,String,String,&str)->Result<(),String>>(
+    files:Map<String,P>, dest:&str, request:Option<&str>, link:Link,
+) -> bool {
+    exists|r:Result<(),String>| #[trigger] restored(files,dest,request,link,r) && r.is_ok()
+}
+
+/// Preserve the request order, including duplicates. Stop at the first failed link.
+#[verifier::prophetic]
+pub(crate) open spec fn restored_prefix<P,Link:Fn(&P,String,String,&str)->Result<(),String>>(
+    files:Map<String,P>, dest:&str, requests:Seq<Option<&str>>, link:Link, end:int, out:Result<(),String>,
+) -> bool {
+    &&& 0 <= end <= requests.len()
+    &&& forall|i:int| 0 <= i < end ==> #[trigger] link_passed(files,dest,requests[i],link)
+    &&& if out.is_ok() { end == requests.len() }
+        else { end < requests.len() && restored(files,dest,requests[end],link,out) }
+}
+
+pub(crate) fn restore_batch<P,Link:Fn(&P,String,String,&str)->Result<(),String>>(
+    files:&BTreeMap<String,P>, dest:&str, requests:Option<Option<Vec<Option<&str>>>>, link:Link,
+) -> (out:Result<(),String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(files),
+        forall|p:&P,d:String,o:String,k:&str| link.requires((p,d,o,k)),
+    ensures if requests.is_none() { out.is_ok() } else if requests.unwrap().is_none() {
+        out matches Err(e) && e@ == "invalid shared blob projection"@
+    } else { exists|end:int| #[trigger] restored_prefix(files@,dest,requests.unwrap().unwrap()@,link,end,out)
+    },
+{
+    let Some(projection) = requests else { return Ok(()); };
+    let Some(rows) = projection else { return Err("invalid shared blob projection".to_owned()); };
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant requests == Some(Some(rows)), i <= rows.len(), vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(files),
+            forall|p:&P,d:String,o:String,k:&str| link.requires((p,d,o,k)),
+            forall|j:int| 0 <= j < i ==> #[trigger] link_passed(files@,dest,rows@[j],link),
+        decreases rows.len() - i,
+    {
+        let result = restore_one(files,dest,rows[i],&link);
+        if result.is_err() {
+            assert(requests.unwrap().unwrap()@ == rows@);
+            assert(restored_prefix(files@,dest,requests.unwrap().unwrap()@,link,i as int,result));
+            return result;
+        }
+        assert(result.is_ok());
+        assert(link_passed(files@,dest,rows@[i as int],link));
+        i += 1;
+    }
+    assert(restored_prefix(files@,dest,rows@,link,i as int,Ok(())));
+    Ok(())
+}
+
+/// Native code borrows the manifest fields in their original iteration order.
+pub(crate) struct Descriptor<'a> {
+    pub digest: Option<&'a str>,
+    pub storage: Option<&'a str>,
+    pub schema: Option<&'a str>,
+    pub length: Option<u64>,
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn descriptor_result<P,Read:Fn(String)->Result<(P,String,u64),String>>(
+    expected: Map<String,u64>, dir:&str, prefix:&str, row:&Descriptor, read:Read,
+    out: Result<Option<(String,P)>,String>,
+) -> bool {
+    match row.digest {
+        None => out matches Err(e) && e@ == "missing detector digest"@,
+        Some(digest) => {
+            let member = "native-inputs/blobs/"@ + digest@;
+            if !key_texts(expected).contains(digest@)
+                || !(row.storage matches Some(path) && path@ == prefix@ + member) {
+                out == Ok::<Option<(String,P)>,String>(None)
+            } else {
+                exists|n:&u64| #[trigger] found(expected,digest,Some(n)) && (
+                    if !policy::optional_text_is(row.schema, "chrono-retained-blob/v1") || row.length != Some(*n) {
+                        out matches Err(e) && e@ == "detector descriptor differs for "@ + digest@
+                    } else {
+                        exists|path:String,r:Result<(P,String,u64),String>|
+                            #[trigger] read.ensures((path,),r) && path@ == dir@ + member && match r {
+                                Err(e) => out == Err::<Option<(String,P)>,String>(e),
+                                Ok((file,hash,len)) => if hash@ == digest@ && len == *n {
+                                    out matches Ok(Some((k,p))) && k@ == digest@ && p == file
+                                } else {
+                                    out matches Err(e) && e@ == "shared detector original differs for "@ + digest@
+                                },
+                            }
+                    }
+                )
+            }
+        },
+    }
+}
+
+fn check_descriptor<P,Read:Fn(String)->Result<(P,String,u64),String>>(
+    expected:&BTreeMap<String,u64>, dir:&str, prefix:&str, row:&Descriptor, read:&Read,
+) -> (out:Result<Option<(String,P)>,String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(expected),
+        forall|path:String| read.requires((path,)),
+    ensures descriptor_result(expected@,dir,prefix,row,*read,out),
+{
+    broadcast use vstd::set::Set::lemma_map_contains;
+    let Some(digest) = row.digest else { return Err("missing detector digest".to_owned()); };
+    let Some(length) = lookup(expected,digest) else { return Ok(None); };
+    let member = joined("native-inputs/blobs/",digest);
+    let storage = joined(prefix,member.as_str());
+    if !policy::text_is(row.storage,storage.as_str()) { return Ok(None); }
+    assert(found(expected@,digest,Some(length)));
+    if !policy::text_is(row.schema,"chrono-retained-blob/v1") || row.length != Some(*length) {
+        return Err(joined("detector descriptor differs for ",digest));
+    }
+    let path = joined(dir,member.as_str());
+    let observed = read(path);
+    assert(read.ensures((path,),observed));
+    let (file,hash,len) = match observed { Ok(item) => item, Err(e) => return Err(e) };
+    if !str::eq(hash.as_str(),digest) || len != *length {
+        return Err(joined("shared detector original differs for ",digest));
+    }
+    Ok(Some((digest.to_owned(),file)))
+}
+
+// BTreeMap counts distinct keys, even when equal text came from different allocations.
+proof fn file_count<P>(files:&BTreeMap<String,P>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(files),
+    ensures key_texts(files@).len() == files@.dom().len(),
+{
+    reveal(vstd::laws_cmp::obeys_cmp_ord);
+    reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+    assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    vstd::set_lib::lemma_map_size(files@.dom(), key_texts(files@), |k:String| k@);
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn collected<P,Read:Fn(String)->Result<(P,String,u64),String>>(
+    expected:Map<String,u64>,dir:&str,prefix:&str,row:&Descriptor,read:Read,
+    before:Map<String,P>,after:Map<String,P>,
+) -> bool {
+    ||| after == before && descriptor_result(expected,dir,prefix,row,read,Ok(None))
+    ||| exists|k:String,p:P| after == #[trigger] before.insert(k,p)
+        && descriptor_result(expected,dir,prefix,row,read,Ok(Some((k,p))))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn scan_result<P,Read:Fn(String)->Result<(P,String,u64),String>>(
+    expected:Map<String,u64>,dir:&str,prefix:&str,rows:Seq<Descriptor>,read:Read,
+    trace:Seq<Map<String,P>>,end:int,out:Result<BTreeMap<String,P>,String>,
+) -> bool {
+    &&& 0 <= end <= rows.len() && trace.len() == end+1 && trace[0] == Map::empty()
+    &&& forall|i:int| 0 <= i < end ==>
+        #[trigger] collected(expected,dir,prefix,&rows[i],read,trace[i],trace[i+1])
+    &&& if end < rows.len() {
+        out matches Err(e) && descriptor_result(expected,dir,prefix,&rows[end],read,Err(e))
+    } else if key_texts(trace[end]) != key_texts(expected) {
+        out matches Err(e) && e@ == "shared detector manifest is incomplete"@
+    } else {
+        out matches Ok(files) && btree_map_inv(&files) && files@ == trace[end]
+    }
+}
+
+/// A later entry may contradict an earlier one, even after all keys were seen.
+fn scan_manifest<P,Read:Fn(String)->Result<(P,String,u64),String>>(
+    expected:&BTreeMap<String,u64>,dir:&str,prefix:&str,rows:&[Descriptor],read:Read,
+) -> (out:Result<BTreeMap<String,P>,String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(expected),
+        forall|path:String| read.requires((path,)),
+    ensures
+        out matches Ok(files) ==> key_texts(files@) == key_texts(expected@),
+        exists|trace:Seq<Map<String,P>>,end:int| #[trigger] scan_result(expected@,dir,prefix,rows@,read,trace,end,out),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::Set::lemma_map_contains;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    }
+    let mut files:BTreeMap<String,P> = BTreeMap::new();
+    let ghost mut trace = seq![files@];
+    let mut i = 0usize;
+    while i < rows.len()
+        invariant i <= rows.len(), vstd::laws_cmp::obeys_cmp::<String>(),
+            vstd::laws_cmp::obeys_cmp_deep_eq::<String>(), btree_map_inv(expected), btree_map_inv(&files),
+            forall|path:String| read.requires((path,)),
+            trace.len() == i + 1 && trace[0] == Map::empty() && trace[i as int] == files@,
+            forall|j:int| 0 <= j < i ==>
+                #[trigger] collected(expected@,dir,prefix,&rows@[j],read,trace[j],trace[j+1]),
+            key_texts(files@).subset_of(key_texts(expected@)),
+        decreases rows.len() - i,
+    {
+        let row = &rows[i];
+        let ghost at = i as int;
+        match check_descriptor(expected,dir,prefix,row,&read) {
+            Err(e) => {
+                let out = Err(e);
+                assert(scan_result(expected@,dir,prefix,rows@,read,trace,at,out));
+                return out;
+            },
+            Ok(None) => {},
+            Ok(Some((key,file))) => {
+                assert(key_texts(expected@).contains(key@));
+                let _prior = files.insert(key,file);
+                proof {
+                    if _prior.is_some() {
+                        let stored = choose|k:String| trace[at].contains_key(k)
+                            && key.cmp_spec(&k) is Equal && files@ == trace[at].insert(k,file);
+                        assert(stored@ == key@);
+                        assert(descriptor_result(expected@,dir,prefix,row,read,Ok(Some((stored,file)))));
+                        assert(collected(expected@,dir,prefix,row,read,trace[at],files@));
+                    } else {
+                        assert(files@ == trace[at].insert(key,file));
+                        assert(collected(expected@,dir,prefix,row,read,trace[at],files@));
+                    }
+                    assert(key_texts(files@).subset_of(key_texts(expected@)));
+                }
+            },
+        }
+        proof {
+            assert(collected(expected@,dir,prefix,&rows@[at],read,trace[at],files@));
+            trace = trace.push(files@);
+        }
+        i += 1;
+    }
+    proof { file_count(expected); file_count(&files); }
+    if files.len() != expected.len() {
+        let out = Err("shared detector manifest is incomplete".to_owned());
+        assert(scan_result(expected@,dir,prefix,rows@,read,trace,i as int,out));
+        return out;
+    }
+    proof { vstd::set_lib::lemma_subset_equality(key_texts(files@),key_texts(expected@)); }
+    let out = Ok(files);
+    assert(scan_result(expected@,dir,prefix,rows@,read,trace,i as int,out));
+    out
+}
+
+pub(crate) fn detector_files<'a,P,Rows,Read>(
+    expected:&BTreeMap<String,u64>, directory:Option<&str>, prefix:Option<&str>, rows:Rows, read:Read,
+) -> (out:Result<BTreeMap<String,P>,String>)
+    where Rows:FnOnce() -> Option<Vec<Descriptor<'a>>>, Read:Fn(String)->Result<(P,String,u64),String>,
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(expected),
+        rows.requires(()), forall|path:String| read.requires((path,)),
+    ensures
+        out matches Ok(files) ==> btree_map_inv(&files) && key_texts(files@) == key_texts(expected@),
+        if expected@.dom().len() == 0 {
+            out matches Ok(files) && files@ == Map::empty()
+        } else if directory.is_none() {
+            out matches Err(e) && e@ == "missing detector download directory"@
+        } else if prefix.is_none() {
+            out matches Err(e) && e@ == "missing detector upload directory"@
+        } else {
+            ||| rows.ensures((),None) && (out matches Err(e) && e@ == "missing detector artifacts"@)
+            ||| exists|items:Vec<Descriptor<'a>>,trace:Seq<Map<String,P>>,end:int|
+                #[trigger] rows.ensures((),Some(items))
+                && #[trigger] scan_result(expected@,directory.unwrap(),prefix.unwrap(),items@,read,trace,end,out)
+        },
+{
+    if expected.is_empty() {
+        let files = BTreeMap::new();
+        assert(expected@ =~= Map::empty());
+        assert(key_texts(files@) =~= key_texts(expected@));
+        return Ok(files);
+    }
+    let Some(dir) = directory else { return Err("missing detector download directory".to_owned()); };
+    let Some(source) = prefix else { return Err("missing detector upload directory".to_owned()); };
+    let projected = rows();
+    assert(rows.ensures((),projected));
+    let Some(items) = projected else { return Err("missing detector artifacts".to_owned()); };
+    scan_manifest(expected,dir,source,&items,read)
 }
 
 pub fn detector_captures_inputs(registered: bool, selected: usize) -> (capture: bool)
@@ -479,78 +821,63 @@ mod native {
         ))
     }
 
-    // verus-boundary 109faf46c1255b2e5539fdbef65ceb22375cc14fa3927405f68dfaa1850f80f8 Reads detector storage descriptors and verifies each expected physical file identity and completeness.
+    // verus-boundary 9de2412a3905cb523780b085e4a7157634f9e542d85650fa376e3c58316af452 Borrows JSON in manifest order and observes file identity under checked parents for detector_files.
     pub fn shared_detector_files(
         root: &Path,
         expected: &BTreeMap<String, u64>,
         source: &Value,
     ) -> Result<BTreeMap<String, std::path::PathBuf>, String> {
-        if expected.is_empty() {
-            return Ok(BTreeMap::new());
-        }
         let transport = &source["transport"];
-        let directory = transport["directory"]
-            .as_str()
-            .ok_or("missing detector download directory")?;
-        let prefix = transport["source_directory"]
-            .as_str()
-            .ok_or("missing detector upload directory")?;
-        let artifacts = source["artifacts"]
-            .as_object()
-            .ok_or("missing detector artifacts")?;
-        let mut files = BTreeMap::new();
-        for entry in artifacts.values() {
-            let digest = entry["sha256"].as_str().ok_or("missing detector digest")?;
-            let Some(length) = expected.get(digest) else {
-                continue;
-            };
-            let member = format!("native-inputs/blobs/{digest}");
-            if entry["storage"] != format!("{prefix}{member}") {
-                continue;
-            }
-            if entry["schema"] != "chrono-retained-blob/v1"
-                || entry["length"].as_u64() != Some(*length)
-            {
-                return Err(format!("detector descriptor differs for {digest}"));
-            }
-            let physical = no_symlink_parents(root, &format!("{directory}{member}"))?;
-            if file_identity(&physical)? != (digest.to_owned(), *length) {
-                return Err(format!("shared detector original differs for {digest}"));
-            }
-            files.insert(digest.to_owned(), physical);
-        }
-        if files.len() != expected.len() {
-            return Err("shared detector manifest is incomplete".into());
-        }
-        Ok(files)
+        super::detector_files(
+            expected,
+            transport["directory"].as_str(),
+            transport["source_directory"].as_str(),
+            || {
+                source["artifacts"].as_object().map(|table| {
+                    table
+                        .values()
+                        .map(|entry| super::Descriptor {
+                            digest: entry["sha256"].as_str(),
+                            storage: entry["storage"].as_str(),
+                            schema: entry["schema"].as_str(),
+                            length: entry["length"].as_u64(),
+                        })
+                        .collect()
+                })
+            },
+            |path| {
+                let physical = no_symlink_parents(root, &path)?;
+                let (sha, length) = file_identity(&physical)?;
+                Ok((physical, sha, length))
+            },
+        )
     }
 
-    // verus-boundary a27850bf25c31412b69ee3a66a6c0407bc75c5d2094976f9b68de1f114ca14eb Restores requested shared digests into registered paths from the retained file map.
+    // verus-boundary affd778067e29bf8fcb2386221839d9e9b71f13cc5f200392afeabe8ff0ae57c Projects the JSON request without reordering and performs checked directory creation and non-replacing hard links for restore_batch.
     pub fn restore_shared_files(
         root: &Path,
         destination: &str,
         production: &Value,
         files: &BTreeMap<String, std::path::PathBuf>,
     ) -> Result<(), String> {
-        let Some(requested) = production.get("shared_blobs") else {
-            return Ok(());
-        };
-        for digest in requested
-            .as_array()
-            .ok_or("invalid shared blob projection")?
-        {
-            let digest = digest.as_str().ok_or("invalid shared blob digest")?;
-            let original = files
-                .get(digest)
-                .ok_or_else(|| format!("unit depends on missing detector original {digest}"))?;
-            let directory = no_symlink_parents(root, &format!("{destination}/blobs"))?;
-            fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-            let output = no_symlink_parents(root, &format!("{destination}/blobs/{digest}"))?;
-            // Both archives are in the same acquisition directory. Never replace an unexpected entry.
-            fs::hard_link(original, output)
-                .map_err(|e| format!("restore shared original {digest}: {e}"))?;
-        }
-        Ok(())
+        let requests = production.get("shared_blobs").map(|value| {
+            value
+                .as_array()
+                .map(|items| items.iter().map(Value::as_str).collect())
+        });
+        super::restore_batch(
+            files,
+            destination,
+            requests,
+            |original, dir, output, digest| {
+                let directory = no_symlink_parents(root, &dir)?;
+                fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+                let output = no_symlink_parents(root, &output)?;
+                // Preserve an existing destination, including one from an earlier request.
+                fs::hard_link(original, output)
+                    .map_err(|e| format!("restore shared original {digest}: {e}"))
+            },
+        )
     }
 
     // verus-boundary c6f7a154d8f42b2cba524cdaa99cbbe1e91ed5764d3a724e4d952c93a14467be Borrows the evidence directory from deserialized job settings.
