@@ -5,6 +5,74 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn empty_manifest_cannot_satisfy_a_nonempty_request(
+    expected:&std::collections::BTreeMap<String,u64>, dir:&str, prefix:&str,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(expected),
+        expected@.dom().len() > 0,
+{
+    use super::policy::native_inputs::{detector_files, Descriptor, scan_result};
+    let project = || -> (out:Option<Vec<Descriptor>>)
+        ensures out.is_some() && out.unwrap()@.len() == 0,
+    { Some(Vec::new()) };
+    let read = |_:String| -> Result<(bool,String,u64),String> { Err("unexpected read".to_owned()) };
+    let got = detector_files(expected,Some(dir),Some(prefix),project,read);
+    proof {
+        let (items,trace,end) = choose|items:Vec<Descriptor>,trace:Seq<Map<String,bool>>,end:int|
+            #[trigger] project.ensures((),Some(items))
+            && #[trigger] scan_result(expected@,dir,prefix,items@,read,trace,end,got);
+        assert(end == 0 && trace[0] == Map::empty());
+        let k = expected@.dom().choose();
+        assert(!expected@.dom().is_empty());
+        assert(expected@.contains_key(k));
+        broadcast use vstd::set::Set::lemma_map_contains;
+        assert(super::policy::selected_jobs::key_texts(expected@).contains(k@));
+        assert(!super::policy::selected_jobs::key_texts(trace[0]).contains(k@));
+    }
+    assert(got matches Err(e) && e@ == "shared detector manifest is incomplete"@);
+}
+
+fn download_precedes_missing_upload_and_table(expected:&std::collections::BTreeMap<String,u64>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(expected),
+{
+    use super::policy::native_inputs::{detector_files, Descriptor};
+    let got = detector_files(expected,None,None,
+        || -> Option<Vec<Descriptor>> { None },
+        |_:String| -> Result<(bool,String,u64),String> { Err(String::new()) });
+    assert(expected@.dom().len() == 0 ==> got.is_ok() && got.unwrap()@ == Map::empty());
+    assert(expected@.dom().len() > 0 ==> (got matches Err(e) && e@ == "missing detector download directory"@));
+}
+
+fn earlier_link_error_wins_over_a_malformed_tail(
+    files:&std::collections::BTreeMap<String,u64>, key:&String, dir:&str, reason:&str,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(files),
+        files@.contains_key(*key),
+{
+    use super::policy::native_inputs::{restore_batch,restored_prefix,link_passed,restored};
+    let link = |_:&u64, _:String, _:String, _:&str| -> (out:Result<(),String>)
+        ensures out matches Err(e) && e@ == reason@,
+    { Err(reason.to_owned()) };
+    let mut rows = Vec::new();
+    rows.push(Some(key.as_str()));
+    rows.push(None);
+    let out = restore_batch(files,dir,Some(Some(rows)),link);
+    proof {
+        broadcast use vstd::set::Set::lemma_map_contains;
+        assert(super::policy::selected_jobs::key_texts(files@).contains(key@));
+        let end = choose|end:int| #[trigger] restored_prefix(files@,dir,rows@,link,end,out);
+        if end > 0 {
+            assert(link_passed(files@,dir,rows@[0],link));
+            let r = choose|r:Result<(),String>| #[trigger] restored(files@,dir,rows@[0],link,r) && r.is_ok();
+            assert(false);
+        }
+        assert(end == 0 && out.is_err());
+        assert(restored(files@,dir,rows@[0],link,out));
+    }
+    assert(out matches Err(e) && e@ == reason@);
+}
+
+
 fn composition_source_identity() {
     use super::policy::native_inputs::{needs_source_jobs, collection_job};
     let empty = needs_source_jobs(0);
@@ -827,6 +895,109 @@ mod native {
         cfg
     }
 
+    fn shared_batch(root: &Path, source: &Value, downloaded: &str) {
+        use chrono_ci::native_inputs::{restore_shared_files, shared_detector_files};
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::MetadataExt;
+        let a = digest(BLOB);
+        let b = digest(b"second");
+        let c = digest(b"third");
+        let mut expected = BTreeMap::from([(a.clone(), BLOB.len() as u64), (b.clone(), 6)]);
+        let read = |table: &BTreeMap<String, u64>, manifest: &Value| {
+            shared_detector_files(root, table, manifest)
+        };
+        assert!(read(&BTreeMap::new(), &Value::Null).unwrap().is_empty());
+        assert_eq!(
+            read(&expected, source).unwrap_err(),
+            "shared detector manifest is incomplete"
+        );
+
+        let mut manifest = source.clone();
+        let row = |key: &str, size: u64| {
+            json!({
+                "sha256":key, "length":size, "schema":"chrono-retained-blob/v1",
+                "storage":format!("{DETECTOR}native-inputs/blobs/{key}")
+            })
+        };
+        // An unrelated storage for a known digest is not its detector original.
+        manifest["artifacts"]["alias"] = row(&b, 7);
+        manifest["artifacts"]["alias"]["storage"] = json!("other");
+        manifest["artifacts"]["second"] = row(&b, 6);
+        let second = root.join(downloaded).join(&b);
+        publish(&second, b"SECOND");
+        assert_eq!(
+            read(&expected, &manifest).unwrap_err(),
+            format!("shared detector original differs for {b}")
+        );
+        publish(&second, b"second");
+        let mut bad = manifest.clone();
+        bad["artifacts"]["z"] = row(&b, 7);
+        assert_eq!(
+            read(&expected, &bad).unwrap_err(),
+            format!("detector descriptor differs for {b}")
+        );
+        bad["artifacts"]["z"] = row(&b, 6);
+        bad["artifacts"]["z"]["schema"] = json!("other");
+        assert_eq!(
+            read(&expected, &bad).unwrap_err(),
+            format!("detector descriptor differs for {b}")
+        );
+        bad["artifacts"]["z"] = json!({});
+        assert_eq!(
+            read(&expected, &bad).unwrap_err(),
+            "missing detector digest"
+        );
+        manifest["artifacts"]["third"] = row(&c, 5);
+        publish(&root.join(downloaded).join(&c), b"third");
+        expected.insert(c.clone(), 5);
+        let files = read(&expected, &manifest).unwrap();
+        assert_eq!(files.len(), 3);
+        let restore =
+            |dest: &str, request: Value| restore_shared_files(root, dest, &request, &files);
+        let dest = ".chrono-harness/state/collection/downloads/two/41/2";
+        let dir = root.join(dest).join("blobs");
+        restore(dest, json!({})).unwrap();
+        restore(dest, json!({"shared_blobs":[]})).unwrap();
+        assert_eq!(
+            restore(dest, json!({"shared_blobs":null})).unwrap_err(),
+            "invalid shared blob projection"
+        );
+        assert_eq!(
+            restore(dest, json!({"shared_blobs":[false]})).unwrap_err(),
+            "invalid shared blob digest"
+        );
+        assert!(!dir.exists());
+        restore(dest, json!({"shared_blobs":[a,b]})).unwrap();
+        assert_eq!(fs::read(dir.join(&a)).unwrap(), BLOB);
+        assert_eq!(fs::read(dir.join(&b)).unwrap(), b"second");
+        assert_eq!(
+            fs::metadata(dir.join(&b)).unwrap().ino(),
+            fs::metadata(&second).unwrap().ino()
+        );
+        assert!(!dir.join(&c).exists());
+
+        let dest = ".chrono-harness/state/collection/downloads/conflict/41/2";
+        let dir = root.join(dest).join("blobs");
+        publish(&dir.join(&b), b"previous");
+        let error = restore(dest, json!({"shared_blobs":[a,b,c]})).unwrap_err();
+        assert!(
+            error.starts_with(&format!("restore shared original {b}: ")),
+            "{error}"
+        );
+        assert_eq!(fs::read(dir.join(&a)).unwrap(), BLOB);
+        assert_eq!(fs::read(dir.join(&b)).unwrap(), b"previous");
+        assert!(!dir.join(&c).exists());
+        let error = restore(dest, json!({"shared_blobs":["missing",c]})).unwrap_err();
+        assert_eq!(error, "unit depends on missing detector original missing");
+        assert!(!dir.join(&c).exists());
+        let error = restore(dest, json!({"shared_blobs":[c,c]})).unwrap_err();
+        assert!(
+            error.starts_with(&format!("restore shared original {c}: ")),
+            "{error}"
+        );
+        assert_eq!(fs::read(dir.join(c)).unwrap(), b"third");
+    }
+
     fn run_case(case: &str) {
         let root = env::current_dir().unwrap();
         let mut config: Value =
@@ -942,6 +1113,7 @@ mod native {
                     ".chrono-harness/state/collection/downloads/detect/41/2/native-inputs/blobs";
                 let source_file = root.join(downloaded).join(&sha);
                 publish(&source_file, BLOB);
+                shared_batch(&root, &source, downloaded);
                 let files = shared_detector_files(&root, &expected, &source).unwrap();
                 let projection = json!({"shared_blobs":[sha]});
                 let directory = ".chrono-harness/state/collection/downloads/ci/41/2";
