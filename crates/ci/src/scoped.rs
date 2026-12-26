@@ -35,7 +35,7 @@ pub(crate) use native::dispatch;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use crate::{codec, files, units, verified_literals};
+    use crate::{codec, files, runtime_session::command_reply, units, verified_literals};
     use serde::Deserialize;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -62,7 +62,7 @@ mod native {
         inherit: Vec<String>,
     }
 
-    // verus-boundary a124df31cf83d5b80f344d34fff5fd2a6ae39001d43486675bec3b6bd0e4e124 Sends JSON to a judge subprocess, waits for its exit and decodes its successful reply.
+    // verus-boundary 18ec08159c449791d7dedadd63af20cd7826653758018e1ffc3c77dc26708969 Supplies the judge pipe write, wait, exit formatter and JSON decoder to command_reply.
     fn query(root: &Path, executable: &Path, operation: &str, request: &Value) -> Result<Value> {
         let mut child = Command::new(executable)
             .arg(operation)
@@ -74,12 +74,17 @@ mod native {
             .map_err(|e| format!("{operation}: {e}"))?;
         let bytes = serde_json::to_vec(request).map_err(|e| e.to_string())?;
         let sent = child.stdin.take().unwrap().write_all(&bytes);
-        let reply = child.wait_with_output().map_err(|e| e.to_string())?;
-        if !reply.status.success() {
-            return Err(format!("{operation} exited {}", reply.status));
-        }
-        sent.map_err(|e| e.to_string())?;
-        codec::json(&reply.stdout)
+        let waited = child
+            .wait_with_output()
+            .map(|reply| {
+                (reply.status.success(), reply.stdout, move || {
+                    format!("{operation} exited {}", reply.status)
+                })
+            })
+            .map_err(|e| e.to_string());
+        command_reply(waited, sent.map_err(|e| e.to_string()), |bytes| {
+            codec::json(&bytes)
+        })
     }
 
     // verus-boundary 13902571a28725228646a7758a5433f633adbbbeafe9b9d781b9e6e84b55c30d Serializes and writes scoped evidence at the requested path.
@@ -91,21 +96,25 @@ mod native {
         .map_err(|e| format!("write {name}: {e}"))
     }
 
-    // verus-boundary f0f85c9a05d14114e38f9830c62f143bee0c5b1b939feff0e34604516408b82d Resolves a commit using the Git process status and UTF-8 stdout.
+    // verus-boundary 91d42464c5f302eda71d66a8f55d280958b627425f7fb25ac2a365f7cf304a07 Supplies the Git output, missing-commit diagnostic and trimmed UTF-8 decoder to command_reply.
     fn git_commit(root: &Path, revision: &str) -> Result<String> {
-        let out = Command::new("git")
+        let waited = Command::new("git")
             .arg("-C")
             .arg(root)
             .args(["rev-parse", "--verify", "--end-of-options"])
             .arg(format!("{revision}^{{commit}}"))
             .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!("absent Git commit {revision}"));
-        }
-        String::from_utf8(out.stdout)
-            .map(|s| s.trim().to_owned())
-            .map_err(|e| e.to_string())
+            .map(|out| {
+                (out.status.success(), out.stdout, || {
+                    format!("absent Git commit {revision}")
+                })
+            })
+            .map_err(|e| e.to_string());
+        command_reply(waited, Ok(()), |stdout| {
+            String::from_utf8(stdout)
+                .map(|s| s.trim().to_owned())
+                .map_err(|e| e.to_string())
+        })
     }
 
     // verus-boundary 3865d1df8b54f2410508ec5f1ed80a15838cd32d224280cf40799c62916b0d08 Retains judge plans and receipts, feeding the original process and native status to consistent_process and scoped_comparison.

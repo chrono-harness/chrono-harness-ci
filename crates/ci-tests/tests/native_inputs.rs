@@ -4,6 +4,34 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn wait_error_precedes_input<F:FnOnce()->String>(error:String) {
+    use super::policy::session_completion::command_reply;
+    let result = command_reply::<u8,F,_>(Err(error),Err("send".to_string()),
+        |_:Vec<u8>| -> Result<u8,String> requires false, { Ok(0) });
+    assert(result == Err::<u8,String>(error));
+}
+
+fn command_error_precedes_input(success:bool, error:String, raw:Vec<u8>) {
+    use super::policy::session_completion::command_reply;
+    let result = command_reply(Ok((success,raw,|| -> (s:String)
+        requires !success, ensures s@ == "exit"@, { "exit".to_string() })),
+        Err(error), |_:Vec<u8>| -> Result<u8,String> requires false, { Ok(0) });
+    assert(success ==> result == Err::<u8,String>(error));
+    assert(!success ==> (result matches Err(s) && s@ == "exit"@));
+}
+
+fn command_delivers_exact_reply(raw:Vec<u8>, result:Result<u8,String>) {
+    use super::policy::session_completion::command_reply;
+    let ghost expected = raw;
+    let ghost original = result;
+    let value = command_reply(Ok((true,raw,|| -> String requires false, { String::new() })), Ok(()),
+        |bytes:Vec<u8>| -> (out:Result<u8,String>)
+            requires bytes == expected,
+            ensures out == original,
+        { result });
+    assert(value == original);
+}
+
 
 fn query_reports_the_first_error(input:u64, refused:bool, closed:bool) {
     use super::policy::session_completion::query_once;
@@ -1253,6 +1281,35 @@ mod native {
     fn selected_config() {
         let path: String = serde_json::from_reader(std::io::stdin()).unwrap();
         assert_eq!(path, ".chrono-harness/ci/check.json");
+        if let Ok(case) = fs::read_to_string("config-reply") {
+            let runner = env::current_dir()
+                .unwrap()
+                .join(".chrono-harness/bin/chrono-harness");
+            assert_eq!(
+                env::args().skip(1).collect::<Vec<_>>(),
+                [
+                    "exec-with-descriptors-v1",
+                    runner.to_str().unwrap(),
+                    "selected-host-config-v1"
+                ]
+            );
+            if case == "bad" {
+                println!("!");
+                return;
+            }
+            println!(
+                "{}",
+                json!({"execution_units":{"units":{"ci":{"tests":["ci"],"report_path":".chrono-harness/state/ci/check.json"}},
+                 "report_path":".chrono-harness/state/collection/check.json"}})
+            );
+            if case == "exit" {
+                std::io::stderr()
+                    .write_all(b"config refused\xff \n")
+                    .unwrap();
+                std::process::exit(23);
+            }
+            return;
+        }
         println!("{}", configuration(false));
     }
 
@@ -2949,6 +3006,257 @@ mod native {
         }
     }
 
+    fn check_selected_reply() {
+        let mut cfg: Value =
+            serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
+        cfg["schema"] = json!("chrono-github-units/v2");
+        cfg["collection"]["include_hidden_files"] = json!(true);
+        cfg["job_gating"]["detector"]["evidence_directory"] = json!(DETECTOR);
+        cfg["full_contexts"] = json!({"worktree_origin":{"retained_inputs":PAIR},
+            "collection":".chrono-harness/state/collection/full.json","units":{"ci":".chrono-harness/state/ci/full.json"}});
+        let config: chrono_ci::units::Config = serde_json::from_value(cfg).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let runner = root.join(&config.collection.runner);
+        fs::create_dir_all(runner.parent().unwrap()).unwrap();
+        symlink(env::current_exe().unwrap(), runner).unwrap();
+        publish(
+            &root.join(".github/workflows/actions.lock"),
+            include_bytes!("fixtures/github-actions.lock"),
+        );
+        for (case, error) in [
+            ("exit", "config refused\u{fffd}"),
+            ("bad", "expected value at line 1 column 1"),
+        ] {
+            fs::write(root.join("config-reply"), case).unwrap();
+            assert_eq!(
+                chrono_ci::units::generate(&root, PROVIDER, &config, false),
+                Err(error.to_owned()),
+                "{case}"
+            );
+            assert!(!root.join(WORKFLOW).exists());
+        }
+        fs::write(root.join("config-reply"), "valid").unwrap();
+        assert_eq!(
+            chrono_ci::units::generate(&root, PROVIDER, &config, false),
+            Ok(true)
+        );
+        assert!(root.join(WORKFLOW).is_file());
+    }
+
+    // A valid payload cannot override a failed process, even when it names the right commit.
+    fn scoped_replies() {
+        for (case, error) in [
+            ("head", "absent Git commit HEAD"),
+            ("utf8", "invalid utf-8 sequence of 1 bytes from index 0"),
+            ("plan", "prepare-scoped-plan-v1 exited exit status: 37"),
+            ("malformed", "expected value at line 1 column 1"),
+            ("identity", "check-scoped-plan-v1 exited exit status: 37"),
+            ("execute", "execute-plan-v1 exited exit status: 37"),
+            ("receipts", "check-plan-receipts-v1 exited exit status: 37"),
+            ("selected", ""),
+            ("skip", ""),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            for name in ["git", "chrono-judge-routes", "chrono-judge-projects"] {
+                symlink(env::current_exe().unwrap(), root.join(name)).unwrap();
+            }
+            fs::write(root.join("contract"), b"operation").unwrap();
+            let dir = ".chrono-harness/state/scoped";
+            let reg = json!({"unit":"ci","operation":"probe","program":"tool","args":["check"],
+                "version_args":["version"],"contract":"contract","evidence":dir,
+                "timeout_seconds":5,"output_limit_bytes":100,"environment":{},"inherit":[]});
+            fs::write(root.join("config"), reg.to_string()).unwrap();
+            let (selected, status) = if case == "skip" {
+                ("false", "skipped")
+            } else {
+                ("true", "failure")
+            };
+            let out = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
+                .current_dir(&root)
+                .env_clear()
+                .env("PATH", &root)
+                .env("SCOPED_MOCK", case)
+                .args([
+                    "compare-scoped-unit",
+                    "config",
+                    BASE,
+                    CANDIDATE,
+                    "7",
+                    selected,
+                    status,
+                    "ci",
+                ])
+                .output()
+                .unwrap();
+            if error.is_empty() {
+                assert_eq!(
+                    out.status.code(),
+                    Some(0),
+                    "{case}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(out.stderr.is_empty());
+                assert_eq!(out.stdout, b"ci \"bound\"\n");
+            } else {
+                assert_eq!(
+                    out.stderr,
+                    format!("E_CI: {error}\n").as_bytes(),
+                    "{case}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(out.status.code(), Some(1));
+                assert!(out.stdout.is_empty());
+            }
+            let (steps, count) = match case {
+                "head" | "utf8" => (1, 0),
+                "plan" | "malformed" => (3, 1),
+                "identity" => (4, 2),
+                "skip" => (4, 3),
+                "execute" => (5, 3),
+                "receipts" => (6, 4),
+                "selected" => (6, 5),
+                _ => unreachable!(),
+            };
+            let calls = [
+                "HEAD",
+                "base",
+                "prepare-scoped-plan-v1",
+                "check-scoped-plan-v1",
+                "execute-plan-v1",
+                "check-plan-receipts-v1",
+            ];
+            assert_eq!(
+                fs::read_to_string(root.join("calls")).unwrap(),
+                calls[..steps].join("\n") + "\n"
+            );
+            let files = [
+                "binding.json",
+                "plan.json",
+                "identity.json",
+                "check.json",
+                "receipt-check.json",
+            ];
+            for (i, name) in files.iter().enumerate() {
+                assert_eq!(
+                    root.join(dir).join(name).is_file(),
+                    i < count,
+                    "{case}: {name}"
+                );
+            }
+        }
+    }
+
+    fn scoped_mock(args: &[String], case: &str) {
+        let mut calls = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("calls")
+            .unwrap();
+        let root = env::current_dir().unwrap();
+        if args[0] == "-C" {
+            assert_eq!(env::args().next().unwrap(), "git");
+            assert_eq!(args.len(), 6);
+            assert_eq!(
+                &args[..5],
+                [
+                    "-C",
+                    root.to_str().unwrap(),
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options"
+                ]
+            );
+            let head = args[5] == "HEAD^{commit}";
+            if !head {
+                assert_eq!(args[5], format!("{BASE}^{{commit}}"));
+            }
+            writeln!(calls, "{}", if head { "HEAD" } else { "base" }).unwrap();
+            if case == "utf8" {
+                std::io::stdout().write_all(&[255]).unwrap();
+            } else {
+                println!(" {} ", if head { CANDIDATE } else { BASE });
+            }
+            if case == "head" {
+                std::process::exit(23);
+            }
+            return;
+        }
+        assert_eq!(args.len(), 1);
+        let judge = if args[0] == "execute-plan-v1" {
+            "chrono-judge-projects"
+        } else {
+            "chrono-judge-routes"
+        };
+        assert_eq!(
+            env::args().next().unwrap(),
+            root.join(judge).to_str().unwrap()
+        );
+        writeln!(calls, "{}", args[0]).unwrap();
+        let request: Value = serde_json::from_reader(std::io::stdin()).unwrap();
+        let binding = json!({"base":BASE,"candidate":CANDIDATE,"unit":"ci","run":"7","contract_sha256":digest(b"operation")});
+        let plan = if case == "skip" {
+            json!({"selected":{},"operations":[]})
+        } else {
+            json!({"selected":{"ci":true},"operations":["probe"]})
+        };
+        let receipt = json!({"process":{"exit_code":19}});
+        let (stage, reply) = match args[0].as_str() {
+            "prepare-scoped-plan-v1" => {
+                assert_eq!(request["binding"], binding);
+                assert_eq!(
+                    request["report_path"],
+                    ".chrono-harness/state/scoped/check.json"
+                );
+                assert_eq!(
+                    request["graph"]["selected"],
+                    if case == "skip" {
+                        json!([])
+                    } else {
+                        json!(["ci"])
+                    }
+                );
+                ("plan", plan)
+            }
+            "check-scoped-plan-v1" => {
+                assert_eq!(
+                    request,
+                    json!({"plan":plan,"binding":binding,"report_path":".chrono-harness/state/scoped/check.json"})
+                );
+                ("identity", json!({"plan":"bound"}))
+            }
+            "execute-plan-v1" => {
+                assert_eq!(request["plan"], plan);
+                assert_eq!(
+                    request["routes"]["executable"],
+                    json!(root.join("chrono-judge-routes"))
+                );
+                (
+                    "execute",
+                    json!({"diagnostic_error":null,"results":{"executed":[{"operation":"probe","receipt":receipt}],
+                    "blocked":[],"tests":{"ci":"failed"}}}),
+                )
+            }
+            "check-plan-receipts-v1" => {
+                assert_eq!(request, json!({"plan":plan,"receipts":{"probe":receipt}}));
+                (
+                    "receipts",
+                    json!({"plan":"bound","operations":{"probe":null}}),
+                )
+            }
+            _ => panic!("unexpected scoped command"),
+        };
+        if case == "malformed" {
+            println!("!");
+        } else {
+            println!("{reply}");
+        }
+        if case == stage {
+            std::process::exit(37);
+        }
+    }
+
     // Exercise the actual scoped profile lookup before any workflow can be written.
     fn check_profile_reply() {
         let config: chrono_ci::units::Config =
@@ -3028,6 +3336,9 @@ mod native {
 
     pub fn run() {
         let args: Vec<String> = env::args().skip(1).collect();
+        if let Ok(case) = env::var("SCOPED_MOCK") {
+            return scoped_mock(&args, &case);
+        }
         match args.first().map(String::as_str) {
             Some("exec-with-descriptors-v1") => match args[2].as_str() {
                 "git-facts-v1" => mock_event_git(),
@@ -3219,6 +3530,8 @@ mod native {
             Some("case") => run_case(&args[1]),
             None => {
                 check_profile_reply();
+                scoped_replies();
+                check_selected_reply();
                 runner_lookup();
                 trace_replies();
                 let unit = check_native_inputs(PushCase::Unit).unwrap();
