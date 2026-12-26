@@ -5,6 +5,87 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn query_reports_the_first_error(input:u64, refused:bool, closed:bool) {
+    use super::policy::session_completion::query_once;
+    let call = |s:u8, request:u64| -> (r:(u8,Result<u64,String>))
+        requires s == 1, request == input,
+        ensures r.0 == 2, refused ==> (r.1 matches Err(e) && e@ == "reply"@),
+            !refused ==> r.1 == Ok::<u64,String>(input),
+        { (2u8, if refused { Err("reply".to_owned()) } else { Ok(request) }) };
+    let close = |s:u8| -> (r:Result<(),String>)
+        requires !refused, s == 2,
+        ensures closed ==> r == Ok::<(),String>(()),
+            !closed ==> (r matches Err(e) && e@ == "close"@),
+        { if closed { Ok(()) } else { Err("close".to_owned()) } };
+    let got = query_once(Ok(1u8),input,call,close);
+    assert(refused ==> (got matches Err(e) && e@ == "reply"@));
+    assert(!refused && !closed ==> (got matches Err(e) && e@ == "close"@));
+    assert(!refused && closed ==> got == Ok::<u64,String>(input));
+    let unopened = query_once(Err("open".to_owned()),input,
+        |s:u8,_:u64| -> (u8,Result<u64,String>) requires false, { (s,Ok(0)) },
+        |_:u8| -> Result<(),String> requires false, { Ok(()) });
+    assert(unopened matches Err(e) && e@ == "open"@);
+}
+
+fn io_fault_or_partial_line_stops_before_decoding(sent:bool, failed:bool) {
+    use super::policy::session_completion::read_reply;
+    let got = read_reply(if sent { Ok(()) } else { Err("send".to_owned()) },
+        |delimiter:u8| -> (r:Result<Vec<u8>,String>)
+            requires sent, delimiter == 10,
+            ensures failed ==> (r matches Err(e) && e@ == "read"@),
+                !failed ==> (r matches Ok(line) && line@ == seq![125u8]),
+        {
+            let mut bytes = Vec::new();
+            bytes.push(125u8);
+            if failed { Err("read".to_owned()) } else { Ok(bytes) }
+        },
+        |_:Vec<u8>| -> Result<Result<u8,String>,String> requires false, { Ok(Ok(0)) });
+    assert(!sent ==> (got matches Err(e) && e@ == "send"@));
+    assert(sent && failed ==> (got matches Err(e) && e@ == "read"@));
+    assert(sent && !failed ==> (got matches Err(e) && e@ == "E_PROTOCOL: incomplete runner response"@));
+}
+
+fn complete_reply_preserves_bytes_and_error_source(malformed:bool, refused:bool, value:u8) {
+    use super::policy::session_completion::read_reply;
+    let got = read_reply(Ok(()),
+        |delimiter:u8| -> (r:Result<Vec<u8>,String>)
+            requires delimiter == 10,
+            ensures r matches Ok(line) && line@.len() == 2 && line@[0] == value && line@[1] == 10u8,
+        {
+            let mut bytes = Vec::new();
+            bytes.push(value);
+            bytes.push(delimiter);
+            Ok(bytes)
+        },
+        |line:Vec<u8>| -> (r:Result<Result<u8,String>,String>)
+            requires line@.len() == 2 && line@[0] == value && line@[1] == 10u8,
+            ensures malformed ==> (r matches Err(e) && e@ == "json"@),
+                !malformed && refused ==> (r matches Ok(Err(e)) && e@ == "denied"@),
+                !malformed && !refused ==> r == Ok::<Result<u8,String>,String>(Ok(value)),
+        {
+            if malformed { Err("json".to_owned()) }
+            else if refused { Ok(Err("denied".to_owned())) }
+            else { Ok(Ok(line[0])) }
+        });
+    proof { reveal_strlit("E_PROTOCOL: "); reveal_strlit("json"); reveal_strlit("E_PROTOCOL: json"); }
+    assert("E_PROTOCOL: "@ + "json"@ =~= "E_PROTOCOL: json"@);
+    assert(malformed ==> (got matches Err(e) && e@ == "E_PROTOCOL: json"@));
+    assert(!malformed && refused ==> (got matches Err(e) && e@ == "denied"@));
+    assert(!malformed && !refused ==> got == Ok::<u8,String>(value));
+}
+
+fn wait_precedes_status<F:FnOnce()->String>(error:String, success:bool) {
+    use super::policy::session_completion::close_result;
+    let failed = close_result::<F>(Err(error));
+    assert(failed == Err::<(),String>(error));
+    let status = close_result(Ok((success, || -> (s:String)
+        requires !success,
+        ensures s@ == "abnormal exit"@,
+        { "abnormal exit".to_owned() })));
+    assert(success ==> status == Ok::<(),String>(()));
+    assert(!success ==> (status matches Err(e) && e@ == "abnormal exit"@));
+}
+
 fn empty_manifest_cannot_satisfy_a_nonempty_request(
     expected:&std::collections::BTreeMap<String,u64>, dir:&str, prefix:&str,
 )
@@ -2681,6 +2762,83 @@ mod native {
         }
     }
 
+    // Exercise the actual scoped profile lookup before any workflow can be written.
+    fn check_profile_reply() {
+        let config: chrono_ci::units::Config =
+            serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let runner = root.join(&config.collection.runner);
+        fs::create_dir_all(runner.parent().unwrap()).unwrap();
+        symlink(env::current_exe().unwrap(), runner).unwrap();
+        publish(
+            &root.join(".github/workflows/actions.lock"),
+            include_bytes!("fixtures/github-actions.lock"),
+        );
+        for (case, expected) in [
+            ("cut", "E_PROTOCOL: incomplete runner response"),
+            ("empty", "E_PROTOCOL: incomplete runner response"),
+            ("invalid", "E_PROTOCOL: expected value at line 1 column 1"),
+            ("refuse", "profile denied"),
+            ("close", "retained-artifacts-v1 exited exit status: 37"),
+        ] {
+            fs::write(root.join("profile-reply"), case).unwrap();
+            let result = chrono_ci::units::generate(&root, PROVIDER, &config, false);
+            assert_eq!(result, Err(expected.to_owned()), "{case}");
+            assert!(!root.join(WORKFLOW).exists());
+        }
+        fs::write(root.join("profile-reply"), "accept").unwrap();
+        assert_eq!(
+            chrono_ci::units::generate(&root, PROVIDER, &config, false),
+            Ok(true)
+        );
+        assert!(root.join(WORKFLOW).is_file());
+    }
+
+    fn profile_reply(args: &[String], case: &str) {
+        let runner = env::current_dir()
+            .unwrap()
+            .join(".chrono-harness/bin/chrono-harness");
+        assert_eq!(
+            args,
+            [
+                "exec-with-descriptors-v1",
+                runner.to_str().unwrap(),
+                "retained-artifacts-v1"
+            ]
+        );
+        let mut input = std::io::stdin().lock();
+        let mut request = String::new();
+        input.read_line(&mut request).unwrap();
+        assert!(request.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<Value>(&request).unwrap(),
+            json!({"operation":"scoped-check-profile","path":PROFILE})
+        );
+        let profile = json!({"Ok":{
+            "schema":"chrono-ci-check/v3",
+            "judge":{"program":"judge","timeout_seconds":60,"output_limit_bytes":4096},
+            "units":{"ci":{"tests":["ci"],"report_path":".chrono-harness/state/ci/check.json"}},
+            "report_path":".chrono-harness/state/collection/check.json","retained_reference":false
+        }});
+        match case {
+            "empty" => return,
+            "cut" => {
+                print!("{profile}");
+                std::io::stdout().flush().unwrap();
+                return;
+            }
+            "invalid" => println!("!"),
+            "refuse" => println!(r#"{{"Err":"profile denied"}}"#),
+            "accept" | "close" => println!("{profile}"),
+            _ => panic!("unexpected profile fixture"),
+        }
+        assert_eq!(input.read_line(&mut request).unwrap(), 0);
+        if case != "accept" {
+            std::process::exit(37);
+        }
+    }
+
     pub fn run() {
         let args: Vec<String> = env::args().skip(1).collect();
         match args.first().map(String::as_str) {
@@ -2714,6 +2872,9 @@ mod native {
                     }
                 }
                 "retained-artifacts-v1" => {
+                    if let Ok(case) = fs::read_to_string("profile-reply") {
+                        return profile_reply(&args, &case);
+                    }
                     let fault = fs::read_to_string("storage-fault").unwrap_or_default();
                     let case = env::var("MOCK_CASE").unwrap_or_default();
                     let mut log = case.starts_with("collection").then(|| {
@@ -2870,6 +3031,7 @@ mod native {
             Some("retained-artifacts-v1") if args.len() == 1 => traced_report_runner(),
             Some("case") => run_case(&args[1]),
             None => {
+                check_profile_reply();
                 runner_lookup();
                 let unit = check_native_inputs(PushCase::Unit).unwrap();
                 assert_eq!(check_native_inputs(PushCase::Collect).unwrap(), unit);
