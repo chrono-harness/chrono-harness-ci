@@ -14,6 +14,52 @@ use vstd::std_specs::btree::{btree_map_inv, increasing_seq};
 use vstd::std_specs::iter::IteratorSpec;
 
 verus! {
+/// Check the command line before reading the environment. Only the evaluator
+/// knows whether detection succeeded and selection is therefore mandatory.
+pub fn check_inputs<R,E>(args: &[String], read: R, evaluate: E) -> (out: Result<(u8,String),String>)
+    where R: Fn(&'static str) -> Option<String>,
+        E: FnOnce(String, String, Option<String>) -> Result<(u8, String), String>,
+    requires
+        args.len() == 0 ==> read.requires(("CHRONO_JOB_POLICY",)),
+        forall|p:String| args.len() == 0 && #[trigger] read.ensures(("CHRONO_JOB_POLICY",),Some(p))
+            ==> read.requires(("CHRONO_CI_NEEDS",)),
+        forall|p:String,n:String| args.len() == 0
+            && #[trigger] read.ensures(("CHRONO_JOB_POLICY",),Some(p))
+            && #[trigger] read.ensures(("CHRONO_CI_NEEDS",),Some(n))
+            ==> read.requires(("CHRONO_UNIT_SELECTION",)),
+        forall|p:String,n:String,s:Option<String>| args.len() == 0
+            && read.ensures(("CHRONO_JOB_POLICY",),Some(p))
+            && read.ensures(("CHRONO_CI_NEEDS",),Some(n))
+            && read.ensures(("CHRONO_UNIT_SELECTION",),s)
+            ==> #[trigger] evaluate.requires((p,n,s)),
+    ensures if args.len() != 0 {
+        out matches Err(e) && e@ == "check-selected-jobs reads its policy, needs and selection from the environment"@
+    } else {
+        ||| read.ensures(("CHRONO_JOB_POLICY",),None)
+            && (out matches Err(e) && e@ == "CHRONO_JOB_POLICY must be set to JSON"@)
+        ||| exists|p:String| #[trigger] read.ensures(("CHRONO_JOB_POLICY",),Some(p)) && (
+            (read.ensures(("CHRONO_CI_NEEDS",),None)
+                && (out matches Err(e) && e@ == "CHRONO_CI_NEEDS must be set to JSON"@))
+            || exists|n:String,s:Option<String>| read.ensures(("CHRONO_CI_NEEDS",),Some(n))
+                && read.ensures(("CHRONO_UNIT_SELECTION",),s)
+                && #[trigger] evaluate.ensures((p,n,s),out))
+    },
+{
+    if !args.is_empty() {
+        return Err("check-selected-jobs reads its policy, needs and selection from the environment".to_string());
+    }
+    let policy = match read("CHRONO_JOB_POLICY") {
+        Some(value) => value,
+        None => return Err("CHRONO_JOB_POLICY must be set to JSON".to_string()),
+    };
+    let needs = match read("CHRONO_CI_NEEDS") {
+        Some(value) => value,
+        None => return Err("CHRONO_CI_NEEDS must be set to JSON".to_string()),
+    };
+    let selection = read("CHRONO_UNIT_SELECTION");
+    evaluate(policy, needs, selection)
+}
+
 pub fn observed_result(status:Option<&str>, required:bool) -> (result:Option<u8>)
     ensures result == match status {
         Some(s) if s@ == "success"@ => Some(1u8),
@@ -223,11 +269,6 @@ mod native {
         outputs: BTreeMap<String, String>,
     }
 
-    // verus-boundary ee2f2d6608b92b546d8460d5884d3e920b2e8d787681c5ee3a2b3351a77da05c Read a named environment value as Unicode for the JSON decoder.
-    fn env(name: &str) -> Result<String, String> {
-        std::env::var(name).map_err(|_| format!("{name} must be set to JSON"))
-    }
-
     struct Job {
         result: u8,
         outputs: Value,
@@ -243,16 +284,12 @@ mod native {
         })
     }
 
-    // verus-boundary 4d92efd4533d23f516d017f07417fa2563d825f2376e3cdbdeac14991ab48d64 Read the three registered job inputs from the environment after validating argument count.
+    // verus-boundary 46b3052af0e6956ac1644e8cfda1c5669252bba2278e1162a1807f12697d0431 Supply Unicode environment observations and pass the selected strings to the JSON evaluator.
     pub fn check(args: &[String]) -> Result<(u8, String), String> {
-        require_all(
-            &[args.is_empty()],
-            "check-selected-jobs reads its policy, needs and selection from the environment",
-        )?;
-        evaluate(
-            &env("CHRONO_JOB_POLICY")?,
-            &env("CHRONO_CI_NEEDS")?,
-            std::env::var("CHRONO_UNIT_SELECTION").ok().as_deref(),
+        super::check_inputs(
+            args,
+            |name| std::env::var(name).ok(),
+            |policy, needs, selection| evaluate(&policy, &needs, selection.as_deref()),
         )
     }
 
