@@ -80,6 +80,35 @@ fn paired_storage_failures() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn command_admission_edges() {
+    use policy::observed::valid_command;
+    use vstd::string::StringSliceAdditionalSpecFns;
+    proof {
+        reveal_strlit("");
+        reveal_strlit("x");
+        reveal_strlit("g\0h");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("") && vstd::string::is_ascii("x")
+            && vstd::string::is_ascii("g\0h"));
+        assert("".spec_bytes().len() == 0);
+        assert("x".spec_bytes() =~= seq![120u8]);
+        assert("g\0h".spec_bytes() =~= seq![103u8, 0, 104]);
+    }
+    let first = valid_command("x", true, true, 1, 1);
+    let last = valid_command("x", true, true, u64::MAX, 67108864);
+    let absent = valid_command("", true, true, 60, 1);
+    let nul = valid_command("g\0h", true, true, 60, 1);
+    let args = valid_command("x", false, true, 60, 1);
+    let env = valid_command("x", true, false, 60, 1);
+    let timeout = valid_command("x", true, true, 0, 1);
+    let zero = valid_command("x", true, true, 1, 0);
+    let large = valid_command("x", true, true, 1, 67108865);
+    assert(first is Ok && last is Ok);
+    assert(absent is Err && nul is Err && nul->Err_0@ == "invalid command/bounds"@);
+    assert(args is Err && env is Err && timeout is Err && zero is Err && large is Err);
+}
+
+#[cfg(verus_keep_ghost)]
 fn observed_failures() {
     use policy::observed::{frame,process_matches,streams_match,completed,Frame};
     let end = frame(79,2,3,0,5);

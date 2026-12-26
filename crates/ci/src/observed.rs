@@ -4,11 +4,36 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
 verus! {
-pub fn valid_command(program:bool, args:bool, env:bool, seconds:u64, limit:usize) -> (ok:bool)
-    ensures ok == (program && args && env && seconds > 0 && 0 < limit <= 67108864),
+pub fn valid_command(program: &str, args: bool, env: bool, seconds: u64, limit: usize)
+    -> (result: Result<(), String>)
+    ensures
+        (result is Ok) == (program.spec_bytes().len() > 0
+            && (forall|i:int| 0 <= i < program.spec_bytes().len() ==> #[trigger] program.spec_bytes()[i] != 0)
+            && args && env && seconds > 0 && 0 < limit <= 67108864),
+        result is Err ==> result->Err_0@ == "invalid command/bounds"@,
 {
-    program && args && env && seconds != 0 && limit != 0 && limit <= 67108864
+    let bytes = program.as_bytes();
+    let error = "invalid command/bounds";
+    if bytes.is_empty() || !args || !env || seconds == 0 || limit == 0 || limit > 67108864 {
+        return Err(error.to_string());
+    }
+    let mut i = 0;
+    while i < bytes.len()
+        invariant
+            bytes@ == program.spec_bytes(),
+            error@ == "invalid command/bounds"@,
+            i <= bytes.len(),
+            forall|j:int| 0 <= j < i ==> #[trigger] bytes@[j] != 0,
+        decreases bytes.len() - i,
+    {
+        if bytes[i] == 0 { return Err(error.to_string()); }
+        i += 1;
+    }
+    Ok(())
 }
 
 pub enum Frame { Stdout(usize), Stderr(usize), Terminal }
@@ -111,10 +136,10 @@ pub(crate) struct CommandSpec {
 }
 #[cfg(not(verus_keep_ghost))]
 impl CommandSpec {
-    // verus-boundary 1cba6d67cbc31f3934ea83842db83938911e3b2bada4cea82a374d7274eaa201 Converts native argv and environment strings to valid_command observations.
+    // verus-boundary be8a94b15f5daab5983324b33b3283f1b986785ca86d7857586a265309ef9430 Projects native argv and environment iterators, passing the program and bounds directly to valid_command.
     pub fn validate(&self) -> Result<(), String> {
         valid_command(
-            !self.program.is_empty() && !self.program.contains('\0'),
+            &self.program,
             self.args.iter().all(|a| !a.contains('\0')),
             self.env
                 .iter()
@@ -122,8 +147,6 @@ impl CommandSpec {
             self.timeout_seconds,
             self.output_limit_bytes,
         )
-        .then_some(())
-        .ok_or_else(|| "invalid command/bounds".into())
     }
 }
 #[cfg(not(verus_keep_ghost))]
