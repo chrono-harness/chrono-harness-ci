@@ -4,6 +4,70 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn scoped_evidence_keeps_bytes(name:&str, value:u64, raw:Vec<u8>, result:Result<(),String>) {
+    use super::policy::scoped::write_evidence;
+    let ghost bytes = raw;
+    let ghost expected = result;
+    let written = write_evidence(name,&value,
+        |v:&u64| -> (r:Result<Vec<u8>,String>) requires *v == value, ensures r == Ok::<_,String>(bytes),
+            { Ok(raw) },
+        |file:&str,data:Vec<u8>| -> (r:Result<(),String>)
+            requires file == name, data == bytes, ensures r == expected,
+            { result });
+    assert(written == expected);
+}
+
+fn scoped_encode_failure_stops_write(error:String) {
+    use super::policy::scoped::write_evidence;
+    let ghost original = error;
+    let written = write_evidence("plan.json",&1u8,
+        |_:&u8| -> (r:Result<Vec<u8>,String>) ensures r == Err::<Vec<u8>,_>(original), { Err(error) },
+        |_:&str,_:Vec<u8>| -> Result<(),String> requires false, { Ok(()) });
+    assert(written == Err::<(),String>(original));
+}
+
+fn scoped_non_unique_stops_read(rows:&[u8])
+    requires rows.len() != 1,
+{
+    use super::policy::scoped::{replay_exit,Process};
+    let out = replay_exit(Some(rows),"op",
+        |_:&u8| -> Option<Process> requires false, { None },
+        |_:&u8| -> Result<(bool,bool),String> requires false, { Ok((true,true)) });
+    assert(out matches Err(e) && e@ == "expected exactly one executed operation"@);
+}
+
+fn scoped_replays_same_row(rows:&[u64], exit:i64, replay:Result<(bool,bool),String>)
+    requires rows.len() == 1,
+{
+    use super::policy::scoped::{replay_exit,Process};
+    let ghost expected = replay;
+    let result = replay_exit(Some(rows),"op",
+        |r:&u64| -> (out:Option<Process>)
+            requires *r == rows[0],
+            ensures out matches Some(p) && p.exit == exit && p.passed == (exit == 0)
+                && p.failed == (exit != 0) && p.diagnostics_clear && p.unblocked
+                && (p.operation matches Some(s) && s@ == "op"@),
+        { Some(Process {exit,passed:exit == 0,failed:exit != 0,diagnostics_clear:true,
+            unblocked:true,operation:Some("op")}) },
+        |r:&u64| -> (out:Result<(bool,bool),String>)
+            requires *r == rows[0], ensures out == expected, { replay });
+    assert(match expected {
+        Err(e) => result == Err::<i64,String>(e),
+        Ok((true,true)) => result == Ok::<i64,String>(exit),
+        _ => result matches Err(e) && e@ == "scoped receipt differs from the plan"@,
+    });
+}
+
+fn scoped_native_comparison(selected:bool, empty:bool, status:&str) {
+    use super::policy::scoped::compare_unit;
+    let result = compare_unit(selected,status,"other","ci",
+        || -> (r:Result<i64,String>) requires selected, ensures r == Ok::<i64,String>(19), { Ok(19) },
+        || -> (r:(bool,bool)) requires !selected, ensures r == (true,empty), { (true,empty) });
+    assert(result.is_ok() == if selected { status@ == "failure"@ }
+        else { empty && status@ == "skipped"@ });
+    assert(!selected && !empty ==> (result matches Err(e) && e@ == "unselected plan is not empty"@));
+}
+
 fn wait_error_precedes_input<F:FnOnce()->String>(error:String) {
     use super::policy::session_completion::command_reply;
     let result = command_reply::<u8,F,_>(Err(error),Err("send".to_string()),
@@ -3046,6 +3110,10 @@ mod native {
 
     // A valid payload cannot override a failed process, even when it names the right commit.
     fn scoped_replies() {
+        let inconsistent = "scoped execution status differs from its process";
+        let different = "scoped process outcome differs from native unit";
+        let receipt = "scoped receipt differs from the plan";
+        let cardinality = "expected exactly one executed operation";
         for (case, error) in [
             ("head", "absent Git commit HEAD"),
             ("utf8", "invalid utf-8 sequence of 1 bytes from index 0"),
@@ -3056,6 +3124,23 @@ mod native {
             ("receipts", "check-plan-receipts-v1 exited exit status: 37"),
             ("selected", ""),
             ("skip", ""),
+            ("absent", "missing executed rows"),
+            ("empty", cardinality),
+            ("duplicate", cardinality),
+            ("no-exit", "missing process exit"),
+            ("diagnostic", inconsistent),
+            ("blocked", inconsistent),
+            ("operation", inconsistent),
+            ("wrong-result", inconsistent),
+            ("plan-mismatch", receipt),
+            ("receipt-operation", receipt),
+            ("skip-selection", "unselected plan is not empty"),
+            ("skip-operation", "unselected plan is not empty"),
+            ("skip-status", different),
+            ("wrong-status", different),
+            ("wrong-unit", different),
+            ("success", ""),
+            ("write", "write check.json: "),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().canonicalize().unwrap();
@@ -3068,10 +3153,11 @@ mod native {
                 "version_args":["version"],"contract":"contract","evidence":dir,
                 "timeout_seconds":5,"output_limit_bytes":100,"environment":{},"inherit":[]});
             fs::write(root.join("config"), reg.to_string()).unwrap();
-            let (selected, status) = if case == "skip" {
-                ("false", "skipped")
-            } else {
-                ("true", "failure")
+            let (selected, status) = match case {
+                "skip-status" => ("false", "success"),
+                _ if case.starts_with("skip") => ("false", "skipped"),
+                "success" | "wrong-unit" | "wrong-status" => ("true", "success"),
+                _ => ("true", "failure"),
             };
             let out = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
                 .current_dir(&root)
@@ -3086,7 +3172,7 @@ mod native {
                     "7",
                     selected,
                     status,
-                    "ci",
+                    if case == "wrong-unit" { "other" } else { "ci" },
                 ])
                 .output()
                 .unwrap();
@@ -3100,9 +3186,16 @@ mod native {
                 assert!(out.stderr.is_empty());
                 assert_eq!(out.stdout, b"ci \"bound\"\n");
             } else {
+                let expected = if case == "write" {
+                    let file = root.join(dir).join("check.json");
+                    assert!(file.is_dir());
+                    format!("{error}{}", fs::write(file, []).unwrap_err())
+                } else {
+                    error.to_owned()
+                };
                 assert_eq!(
                     out.stderr,
-                    format!("E_CI: {error}\n").as_bytes(),
+                    format!("E_CI: {expected}\n").as_bytes(),
                     "{case}: {}",
                     String::from_utf8_lossy(&out.stderr)
                 );
@@ -3113,10 +3206,13 @@ mod native {
                 "head" | "utf8" => (1, 0),
                 "plan" | "malformed" => (3, 1),
                 "identity" => (4, 2),
-                "skip" => (4, 3),
-                "execute" => (5, 3),
+                _ if case.starts_with("skip") => (4, 3),
+                "execute" | "write" => (5, 3),
+                "absent" | "empty" | "duplicate" | "no-exit" | "diagnostic" | "blocked"
+                | "operation" | "wrong-result" => (5, 4),
                 "receipts" => (6, 4),
-                "selected" => (6, 5),
+                "selected" | "plan-mismatch" | "receipt-operation" | "wrong-status"
+                | "wrong-unit" | "success" => (6, 5),
                 _ => unreachable!(),
             };
             let calls = [
@@ -3144,6 +3240,14 @@ mod native {
                     i < count,
                     "{case}: {name}"
                 );
+                if i < count {
+                    let source = ["binding", "plan", "identity", "execute", "receipts"][i];
+                    assert_eq!(
+                        fs::read(root.join(dir).join(name)).unwrap(),
+                        fs::read(root.join(source)).unwrap(),
+                        "{case}: retained {name}"
+                    );
+                }
             }
         }
     }
@@ -3196,22 +3300,30 @@ mod native {
         writeln!(calls, "{}", args[0]).unwrap();
         let request: Value = serde_json::from_reader(std::io::stdin()).unwrap();
         let binding = json!({"base":BASE,"candidate":CANDIDATE,"unit":"ci","run":"7","contract_sha256":digest(b"operation")});
-        let plan = if case == "skip" {
+        let mut plan = if case.starts_with("skip") {
             json!({"selected":{},"operations":[]})
         } else {
             json!({"selected":{"ci":true},"operations":["probe"]})
         };
-        let receipt = json!({"process":{"exit_code":19}});
-        let (stage, reply) = match args[0].as_str() {
+        if case == "skip-selection" {
+            plan["selected"] = json!({"ci":true});
+        }
+        if case == "skip-operation" {
+            plan["operations"] = json!(["probe"]);
+        }
+        let success = matches!(case, "success" | "wrong-unit");
+        let receipt = json!({"process":{"exit_code":if success { 0 } else { 19 }}});
+        let (stage, mut reply) = match args[0].as_str() {
             "prepare-scoped-plan-v1" => {
                 assert_eq!(request["binding"], binding);
+                fs::write("binding", binding.to_string()).unwrap();
                 assert_eq!(
                     request["report_path"],
                     ".chrono-harness/state/scoped/check.json"
                 );
                 assert_eq!(
                     request["graph"]["selected"],
-                    if case == "skip" {
+                    if case.starts_with("skip") {
                         json!([])
                     } else {
                         json!(["ci"])
@@ -3247,6 +3359,33 @@ mod native {
             }
             _ => panic!("unexpected scoped command"),
         };
+        if stage == "execute" {
+            let rows = &mut reply["results"]["executed"];
+            match case {
+                "absent" => *rows = Value::Null,
+                "empty" => *rows = json!([]),
+                "duplicate" => *rows = json!([rows[0], rows[0]]),
+                "no-exit" => rows[0]["receipt"]["process"]["exit_code"] = Value::Null,
+                "diagnostic" => reply["diagnostic_error"] = json!("error"),
+                "blocked" => reply["results"]["blocked"] = json!(["blocked"]),
+                "operation" => rows[0]["operation"] = json!("other"),
+                "success" | "wrong-unit" | "wrong-result" => {
+                    reply["results"]["tests"]["ci"] = json!("passed");
+                }
+                "write" => {
+                    fs::create_dir(".chrono-harness/state/scoped/check.json").unwrap();
+                    reply = Value::Null;
+                }
+                _ => {}
+            }
+        } else if stage == "receipts" {
+            match case {
+                "plan-mismatch" => reply["plan"] = json!("other"),
+                "receipt-operation" => reply["operations"] = json!({"other":null}),
+                _ => {}
+            }
+        }
+        fs::write(stage, reply.to_string()).unwrap();
         if case == "malformed" {
             println!("!");
         } else {
