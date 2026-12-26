@@ -417,6 +417,111 @@ pub(crate) fn get_until_final<S,T,E,F,C,D,W,L>(
         i += 1;
     }
 }
+
+#[verifier::prophetic]
+pub(crate) open spec fn after_stop<C,S,E,Reap,Timeout>(
+    stopped:Result<C,E>, waited:Result<Option<S>,E>, reap:Reap, timeout:Timeout, out:Result<S,E>,
+) -> bool
+    where Reap:FnOnce(C) -> Result<S,E>, Timeout:FnOnce() -> E,
+{
+    match stopped {
+        Err(e) => out == Err::<S,E>(e),
+        Ok(dead) => exists|joined:Result<S,E>| #[trigger] reap.ensures((dead,),joined)
+            && match joined {
+                Err(e) => out == Err::<S,E>(e),
+                Ok(_) => match waited {
+                    Err(e) => out == Err::<S,E>(e),
+                    _ => out is Err && timeout.ensures((),out->Err_0),
+                },
+            },
+    }
+}
+
+/// A failed wait leaves the child unreaped. Try the group first, fall back
+/// only on failure, then reap. Cleanup errors precede the original wait error.
+pub(crate) fn request_status<C,S,E,Start,Wait,Group,Kill,Reap,Timeout>(
+    left_ns:u128, start:Start, wait:Wait, group:Group, kill:Kill, reap:Reap, timeout:Timeout,
+) -> (out:Result<S,E>)
+    where Start:FnOnce() -> Result<C,E>, Wait:FnOnce(C) -> (C,Result<Option<S>,E>),
+        Group:FnOnce(C) -> (C,bool), Kill:FnOnce(C) -> Result<C,E>,
+        Reap:FnOnce(C) -> Result<S,E>, Timeout:FnOnce() -> E,
+    requires
+        left_ns > 0 ==> start.requires(()),
+        forall|c:C| wait.requires((c,)),
+        forall|c:C| group.requires((c,)),
+        forall|c:C| kill.requires((c,)),
+        forall|c:C| reap.requires((c,)),
+        timeout.requires(()),
+    ensures if left_ns == 0 { out is Err && timeout.ensures((),out->Err_0) } else {
+        exists|started:Result<C,E>| #[trigger] start.ensures((),started) && match started {
+            Err(e) => out == Err::<S,E>(e),
+            Ok(c) => exists|child:C, waited:Result<Option<S>,E>|
+                #[trigger] wait.ensures((c,),(child,waited)) && match waited {
+                    Ok(Some(status)) => out == Ok::<S,E>(status),
+                    _ => exists|next:C, sent:bool| #[trigger] group.ensures((child,),(next,sent)) &&
+                        if sent { after_stop(Ok(next),waited,reap,timeout,out) }
+                        else { exists|fallback:Result<C,E>| #[trigger] kill.ensures((next,),fallback)
+                            && after_stop(fallback,waited,reap,timeout,out) },
+                },
+        }
+    },
+{
+    if left_ns == 0 { return Err(timeout()); }
+    let started = start();
+    assert(start.ensures((),started));
+    let c = match started { Ok(c) => c, Err(e) => return Err(e) };
+    let (child, waited) = wait(c);
+    assert(wait.ensures((c,),(child,waited)));
+    if let Ok(Some(status)) = waited { return Ok(status); }
+    let (next,sent) = group(child);
+    assert(group.ensures((child,),(next,sent)));
+    let stopped = if sent { Ok(next) } else { kill(next) };
+    let dead = match stopped { Ok(c) => c, Err(e) => return Err(e) };
+    let joined = reap(dead);
+    assert(reap.ensures((dead,),joined));
+    if let Err(e) = joined { return Err(e); }
+    match waited { Err(e) => Err(e), _ => Err(timeout()) }
+}
+
+/// Rewind both files before reading either. Bind each read to its own
+/// rewound handle and preserve the exact status even on a nonzero exit.
+pub(crate) fn request_streams<S,F,V,E,W,R>(exit:Result<S,E>, stdout:F, stderr:F, rewind:W, read:R)
+    -> (out:Result<(S,V,V),E>)
+    where W:Fn(F) -> Result<F,E>, R:Fn(F) -> Result<V,E>,
+    requires forall|f:F| rewind.requires((f,)),
+        forall|f:F| read.requires((f,)),
+    ensures match exit {
+        Err(e) => out == Err::<(S,V,V),E>(e),
+        Ok(status) => exists|first:Result<F,E>| #[trigger] rewind.ensures((stdout,),first) && match first {
+            Err(e) => out == Err::<(S,V,V),E>(e),
+            Ok(a) => exists|second:Result<F,E>| #[trigger] rewind.ensures((stderr,),second) && match second {
+                Err(e) => out == Err::<(S,V,V),E>(e),
+                Ok(b) => exists|body:Result<V,E>| #[trigger] read.ensures((a,),body) && match body {
+                    Err(e) => out == Err::<(S,V,V),E>(e),
+                    Ok(v) => exists|message:Result<V,E>| #[trigger] read.ensures((b,),message)
+                        && match message {
+                            Err(e) => out == Err::<(S,V,V),E>(e),
+                            Ok(m) => out == Ok::<(S,V,V),E>((status,v,m)),
+                        },
+                },
+            },
+        },
+    },
+{
+    let status = match exit { Ok(s) => s, Err(e) => return Err(e) };
+    let first = rewind(stdout);
+    assert(rewind.ensures((stdout,),first));
+    let a = match first { Ok(f) => f, Err(e) => return Err(e) };
+    let second = rewind(stderr);
+    assert(rewind.ensures((stderr,),second));
+    let b = match second { Ok(f) => f, Err(e) => return Err(e) };
+    let body = read(a);
+    assert(read.ensures((a,),body));
+    let v = match body { Ok(v) => v, Err(e) => return Err(e) };
+    let message = read(b);
+    assert(read.ensures((b,),message));
+    match message { Ok(m) => Ok((status,v,m)), Err(e) => Err(e) }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -448,44 +553,56 @@ pub(super) fn read_current_run(endpoint: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 16ad77df35b695c11db8e5e03e1dcff2a0008b27691e519a050dd393b062967e Starts the OS process group and drains temporary output files after wait or termination.
+// verus-boundary f52b62f13e860b868021e0426f62e7c6aca6057591ba6878f74a75b840108ee9 Bind the monotonic deadline and OS child operations to request_status, and the file-backed streams to request_streams.
 pub(super) fn request(command: &mut Command, until: Instant) -> io::Result<Output> {
     // File-backed streams can be captured without waiting for pipe EOF after killing gh.
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
-    if Instant::now() >= until {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
-    let mut child = command
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .spawn()?;
-    let status = match child.wait_timeout(until.saturating_duration_since(Instant::now())) {
-        Ok(Some(status)) => status,
-        result => {
-            // The timed wait leaves the child unreaped, so its process group still has
-            // the same identity. Finish termination and reap before another GET.
-            if kill_process_group(Pid::from_child(&child), Signal::KILL).is_err() {
-                child.kill()?;
-            }
-            child.wait()?;
-            return Err(result
-                .err()
-                .unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
-        }
-    };
-    stdout.rewind()?;
-    stderr.rewind()?;
-    let mut output = Output {
+    let stdout = tempfile::tempfile()?;
+    let stderr = tempfile::tempfile()?;
+    let exit = request_status(
+        until.saturating_duration_since(Instant::now()).as_nanos(),
+        || {
+            command
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(stdout.try_clone()?)
+                .stderr(stderr.try_clone()?)
+                .spawn()
+        },
+        |mut child| {
+            let status = child.wait_timeout(until.saturating_duration_since(Instant::now()));
+            (child, status)
+        },
+        |child| {
+            // The timed wait leaves this group leader unreaped, preserving its identity.
+            let sent = kill_process_group(Pid::from_child(&child), Signal::KILL).is_ok();
+            (child, sent)
+        },
+        |mut child| {
+            child.kill()?;
+            Ok(child)
+        },
+        |mut child| child.wait(),
+        || io::ErrorKind::TimedOut.into(),
+    );
+    let (status, stdout, stderr) = request_streams(
+        exit,
+        stdout,
+        stderr,
+        |mut file| {
+            file.rewind()?;
+            Ok(file)
+        },
+        |mut file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        },
+    )?;
+    Ok(Output {
         status,
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    };
-    stdout.read_to_end(&mut output.stdout)?;
-    stderr.read_to_end(&mut output.stderr)?;
-    Ok(output)
+        stdout,
+        stderr,
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
