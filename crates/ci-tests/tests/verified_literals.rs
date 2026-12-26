@@ -2481,7 +2481,8 @@ fn prerequisite_reader_stops_at_the_first_failed_field() {
         }
     };
     assert!(!prerequisite_matches(false, &fields, read));
-    assert!(prerequisite_matches(true, &BTreeMap::new(), read));
+    let empty = BTreeMap::new();
+    assert!(prerequisite_matches(true, &empty, read));
     assert_eq!(calls.get(), 0);
     assert!(!prerequisite_matches(true, &fields, read));
     assert_eq!(calls.get(), 2);
