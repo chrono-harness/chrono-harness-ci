@@ -446,6 +446,52 @@ fn charge_boundaries(limit_bits: u64, limit: u32)
     assert(exact && negative_zero && !over && !empty && !excess_limit);
 }
 
+fn preparation_arguments(name:String,other:String,manifest:String)
+    requires name@ != other@,
+{
+    use policy::{profile_selection::Selection, units::Scope};
+    let request = Selection::Unit{unit:name.clone()};
+    let job = Scope::Unit{unit:name.clone()};
+    let wrong = Scope::Unit{unit:other};
+    let bare = Selection::All;
+    let collect = Selection::Collect;
+    let collector = Scope::Collect{manifest};
+    let unit_args = request.argv();
+    let declared = job.short_argv();
+    let combined = collect.argv();
+    let suffix = collector.short_argv();
+    let all = bare.argv();
+    assert(all@.len()==0);
+    assert(unit_args@.len()==2 && declared@.len()==2);
+    assert(unit_args@[0]@ == "--unit"@ && unit_args@[1]@ == name@);
+    assert(declared@[0]@ == "--unit"@ && declared@[1]@ == name@);
+    assert(combined@.len()==1 && combined@[0]@ == "--collect"@);
+    assert(suffix@.len()==1 && suffix@[0]@ == "--collect"@);
+    let none = bare.matches(&None);
+    let missing = request.matches(&None);
+    let named = request.matches(&Some(job));
+    let mismatch = request.matches(&Some(wrong));
+    let agg = Some(collector);
+    let extra = bare.matches(&agg);
+    let mixed = request.matches(&agg);
+    let match_collect = collect.matches(&agg);
+    assert(none && !missing && named && !mismatch && !extra && !mixed && match_collect);
+}
+
+fn inventory_profile_for_requests(current:&str, alternate:&str, unit:String) {
+    use policy::profile_selection::Selection;
+    let bare = Selection::All.profile(true,current,Some(alternate));
+    let agg = Selection::Collect.profile(true,current,Some(alternate));
+    let selected = Selection::Unit{unit};
+    let denied = selected.profile(true,current,Some(alternate));
+    let fallback = selected.profile(true,current,None);
+    let regular = selected.profile(false,current,Some(alternate));
+    assert(bare == Ok::<&str,String>(alternate));
+    assert(denied matches Err(e) && e@ == "initial inventory requires the standalone bare check"@);
+    assert(agg matches Err(e) && e@ == "initial inventory requires the standalone bare check"@);
+    assert(fallback == Ok::<&str,String>(current) && regular == fallback);
+}
+
 fn preparation_and_cli_boundaries(current: &str, alternate: &str, code: u8) {
     use policy::{cli_completion::diagnostic_exit,retained_descriptors::transfer_marker,
         initial_profile::inventory_header,profile_selection::selected_profile,session_completion::complete_line};

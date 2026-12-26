@@ -1861,6 +1861,7 @@ mod native {
 
     #[derive(Clone, Copy)]
     enum PushCase {
+        Storage(&'static str),
         Unit,
         Collect,
         Reject(&'static str, usize, &'static str),
@@ -1868,8 +1869,58 @@ mod native {
         RewrittenContext,
     }
 
+    fn verify_preparation(root: &Path, request: &Value, prepared: &Value, collect: bool) {
+        let read = |file: &str| fs::read(root.join(file)).unwrap();
+        let received: Value = serde_json::from_slice(&read("validated-result")).unwrap();
+        assert_eq!(received["request"], *request);
+        assert_eq!(received["result"], *prepared);
+        assert_eq!(prepared["profile"], PROFILE);
+        let originals = prepared["originals"].as_array().unwrap();
+        let directory = request["native_artifacts"]["directory"].as_str().unwrap();
+        let report = prepared["evidence"]["report_path"].as_str().unwrap();
+        let report_bytes = read(report);
+        let saved: Value = serde_json::from_slice(&report_bytes).unwrap();
+        let runner = ".chrono-harness/bin/chrono-harness";
+        assert_eq!(
+            saved["canonical_argv"],
+            if collect {
+                json!([runner, "check", "--collect"])
+            } else {
+                json!([runner, "check", "--unit", "ci"])
+            }
+        );
+        let identity = |path: &str| json!({"path":path, "sha256":digest(&read(path))});
+        let context = prepared["context"]["path"].as_str().unwrap();
+        let mut expected = Vec::new();
+        if collect {
+            for field in ["gather", "manifest", "input_composition"] {
+                expected.push(identity(saved[field]["path"].as_str().unwrap()));
+                assert_eq!(expected.last().unwrap(), &saved[field]);
+            }
+        }
+        for (prefix, path) in [
+            (
+                "native-context",
+                saved["context_original"]["path"].as_str().unwrap(),
+            ),
+            ("native-payload", saved["payload"]["path"].as_str().unwrap()),
+            ("full-context", context),
+            ("ci-inputs", report),
+        ] {
+            let sha = digest(&read(path));
+            assert_eq!(path, format!("{directory}preparation/{prefix}-{sha}.json"));
+            expected.push(json!({"path":path,"sha256":sha}));
+        }
+        assert_eq!(originals, &expected);
+    }
+
     fn check_native_inputs(scenario: PushCase) -> Result<Value, String> {
-        let collect = matches!(scenario, PushCase::Collect | PushCase::Reject(..));
+        let collect = matches!(
+            scenario,
+            PushCase::Collect
+                | PushCase::Storage("verify-original" | "verify-composition")
+                | PushCase::Reject(..)
+        );
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();
         let bin = root.join(".chrono-harness/bin");
@@ -1886,6 +1937,13 @@ mod native {
         let mut config: Value =
             serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
         config["schema"] = json!("chrono-github-units/v2");
+        if let PushCase::Storage(fault) = scenario {
+            fs::write(root.join("storage-fault"), fault).unwrap();
+            if fault == "validate-preparation-request" {
+                symlink(env::current_exe().unwrap(), bin.join("alternate")).unwrap();
+                config["collection"]["runner"] = json!(".chrono-harness/bin/alternate");
+            }
+        }
         config["requirements_program"] = json!(".chrono-harness/bin/chrono-judge-ci");
         config["gather"]["environment"]["MOCK_CASE"] = json!(case);
         if let PushCase::Reject(fault, ..) = scenario {
@@ -2002,6 +2060,10 @@ mod native {
             "effective_config_sha256":digest(b"{}"),"profile":PROFILE,"profile_sha256":digest(b"{}"),
             "selection":selection,"prepared":null,
             "native_artifacts":{"config_path":PROVIDER,"config_sha256":digest(&config_bytes),"directory":directory}});
+        publish(
+            &root.join("expected-request"),
+            &serde_json::to_vec(&request).unwrap(),
+        );
         let mut stdin = tempfile::tempfile().unwrap();
         stdin.write_all(request.to_string().as_bytes()).unwrap();
         stdin.rewind().unwrap();
@@ -2034,6 +2096,26 @@ mod native {
             .stdin(Stdio::from(stdin))
             .output()
             .unwrap();
+        if let PushCase::Storage(fault) = scenario {
+            let calls = fs::read_to_string(root.join("calls")).unwrap();
+            let steps: Vec<_> = calls.lines().collect();
+            assert_eq!(steps.first(), Some(&"validate-preparation-request"));
+            let expected = if fault == "close" {
+                assert_eq!(steps.last(), Some(&"validate-preparation-result"));
+                "retained-artifacts-v1 exited exit status: 37".to_owned()
+            } else {
+                assert_eq!(steps.last(), Some(&fault), "{calls}");
+                if fault == "verify-composition" {
+                    assert!(steps.ends_with(&["verify-original", "verify-composition"]));
+                }
+                format!("storage refused {fault}")
+            };
+            let diagnostic = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(1), "{fault}: {diagnostic}");
+            assert!(output.stdout.is_empty());
+            assert!(diagnostic.contains(&expected), "{fault}: {diagnostic}");
+            return Err(diagnostic);
+        }
         if let PushCase::Reject(fault, requests, expected) = scenario {
             assert_eq!(
                 output.status.code(),
@@ -2132,6 +2214,7 @@ mod native {
         assert_eq!(prepared["candidate"], CANDIDATE);
         assert_eq!(prepared["initial"], false);
         assert_eq!(prepared["scope"]["kind"], selection["kind"]);
+        verify_preparation(&root, &request, &prepared, collect);
         let context = &prepared["context"];
         let raw: Vec<u8> = serde_json::from_value(context["raw"].clone()).unwrap();
         let round: Value = serde_json::from_slice(&raw).unwrap();
@@ -2197,6 +2280,60 @@ mod native {
                 manifest,
                 json!({"schema":"chrono-full-collection/v1","reports":[]})
             );
+        }
+        if matches!(scenario, PushCase::Unit) {
+            // A matching scope reaches the dispatch check, a wrong scope must fail before it.
+            let runner = ".chrono-harness/bin/chrono-harness";
+            let mut full = json!({
+                "schema":"chrono-github-full-ci/v2","workflow_path":".github/workflows/check.yml",
+                "name":"check","runs_on":"macos-15","timeout_minutes":15,
+                "checkout_action":format!("actions/checkout@{BASE}"),
+                "upload_artifact_action":format!("actions/upload-artifact@{CANDIDATE}"),
+                "bootstrap":["setup"],"runner":runner,"check_config":PROFILE,
+                "context_path":format!("{directory}context.json"),
+                "preparation_path":format!("{directory}full.json"),"artifact_directory":directory,
+            });
+            let argv = |value: &Value| {
+                chrono_ci::full::argv(&serde_json::from_value(value.clone()).unwrap())
+            };
+            assert_eq!(argv(&full), [runner, "check"]);
+            full["scope"] = json!({"kind":"collect","manifest":".chrono-harness/state/wire.json"});
+            assert_eq!(argv(&full), [runner, "check", "--collect"]);
+            for (unit, expected) in [
+                ("second", "full native profile binding mismatch"),
+                ("ci", "full native check requires exact context dispatch"),
+            ] {
+                full["scope"] = json!({"kind":"unit","unit":unit});
+                assert_eq!(argv(&full), [runner, "check", "--unit", unit]);
+                let bytes = serde_json::to_vec(&full).unwrap();
+                publish(&root.join(PROVIDER), &bytes);
+                let mut bound = request.clone();
+                bound["native_artifacts"]["config_sha256"] = json!(digest(&bytes));
+                let input = serde_json::to_vec(&bound).unwrap();
+                publish(&root.join("expected-request"), &input);
+                let mut stdin = tempfile::tempfile().unwrap();
+                stdin.write_all(&input).unwrap();
+                stdin.rewind().unwrap();
+                let response = command("unit_ci")
+                    .args([
+                        "check-inputs",
+                        "--config",
+                        PROVIDER,
+                        "--event-env",
+                        "GITHUB_EVENT_NAME",
+                        "--payload-env",
+                        "GITHUB_EVENT_PATH",
+                        "--revision-env",
+                        "CHRONO_WORKFLOW_REVISION",
+                    ])
+                    .stdin(Stdio::from(stdin))
+                    .output()
+                    .unwrap();
+                assert_eq!(response.status.code(), Some(1));
+                assert!(response.stdout.is_empty());
+                let error = String::from_utf8(response.stderr).unwrap();
+                assert!(error.contains(expected), "{error}");
+            }
         }
         Ok(round)
     }
@@ -2287,8 +2424,57 @@ mod native {
                     }
                 }
                 "retained-artifacts-v1" => {
+                    let fault = fs::read_to_string("storage-fault").unwrap_or_default();
+                    let mut preparing = false;
                     for line in std::io::stdin().lock().lines() {
                         let q: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                        let op = q["operation"].as_str().unwrap();
+                        if op == "validate-preparation-request" {
+                            let expected: Value =
+                                serde_json::from_slice(&fs::read("expected-request").unwrap())
+                                    .unwrap();
+                            assert_eq!(q["request"], expected);
+                            assert_eq!(
+                                expected["host_root"],
+                                env::current_dir().unwrap().to_str().unwrap()
+                            );
+                            if fault == "validate-preparation-request" {
+                                assert_eq!(
+                                    Path::new(&args[1]),
+                                    env::current_dir()
+                                        .unwrap()
+                                        .join(".chrono-harness/bin/alternate")
+                                );
+                            }
+                            preparing = true;
+                        }
+                        if preparing {
+                            let step = match op {
+                                "verify-original" if q["original"]["path"] == RECEIPT => {
+                                    "verify-composition"
+                                }
+                                "retain-original-text" => q["prefix"].as_str().unwrap(),
+                                _ => op,
+                            };
+                            if !fault.is_empty() {
+                                let mut history = fs::OpenOptions::new()
+                                    .create(true)
+                                    .append(true)
+                                    .open("calls")
+                                    .unwrap();
+                                writeln!(history, "{step}").unwrap();
+                            }
+                            if op == "validate-preparation-result" {
+                                publish(
+                                    Path::new("validated-result"),
+                                    &serde_json::to_vec(&q).unwrap(),
+                                );
+                            }
+                            if fault == step {
+                                println!("{}", json!({"Err":format!("storage refused {step}")}));
+                                continue;
+                            }
+                        }
                         let result = match q["operation"].as_str() {
                             Some("retain-original-text") => {
                                 let bytes = q["text"].as_str().unwrap().as_bytes();
@@ -2354,6 +2540,9 @@ mod native {
                         };
                         println!("{}", json!({"Ok":result}));
                     }
+                    if preparing && (fault == "close" || fault == "validate-preparation-result") {
+                        std::process::exit(37);
+                    }
                 }
                 "observed-command-v1" => mock_observed(),
                 other => panic!("unexpected runner operation {other}"),
@@ -2363,6 +2552,17 @@ mod native {
             None => {
                 let unit = check_native_inputs(PushCase::Unit).unwrap();
                 assert_eq!(check_native_inputs(PushCase::Collect).unwrap(), unit);
+                for op in [
+                    "validate-preparation-request",
+                    "native-context",
+                    "identify-original",
+                    "verify-original",
+                    "verify-composition",
+                    "validate-preparation-result",
+                    "close",
+                ] {
+                    check_native_inputs(PushCase::Storage(op)).unwrap_err();
+                }
                 let identity = "artifact missing/ambiguous/expired or run/source binding differs";
                 let job = "latest registered job execution did not uniquely succeed";
                 let parent = "parent run/repository/event/source/attempt mismatch";

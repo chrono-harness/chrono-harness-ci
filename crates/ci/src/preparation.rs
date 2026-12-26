@@ -9,40 +9,70 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 #[cfg(not(verus_keep_ghost))]
 pub const RESPONSE: &str = "chrono-check-inputs/v1";
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+use super::units::{RequestScope, Scope};
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize),
+    serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields))]
 pub enum Selection {
     All,
     Unit { unit: String },
     Collect,
 }
-#[cfg(not(verus_keep_ghost))]
+
 impl Selection {
-    // verus-boundary 50ec4dbfa072346b5f76daefe785fe024f328a1f58313be1601d9d644bad4532 Constructs the exact runner arguments for the deserialized selection.
-    pub fn argv(&self) -> Vec<String> {
+    fn request(&self) -> (request:RequestScope<'_>)
+        ensures match self {
+            Self::All => request is All,
+            Self::Unit{unit} => request matches RequestScope::Unit(name) && name@ == unit@,
+            Self::Collect => request is Collect,
+        },
+    {
         match self {
-            Self::All => vec![],
-            Self::Unit { unit } => vec!["--unit".into(), unit.clone()],
-            Self::Collect => vec!["--collect".into()],
+            Self::All => RequestScope::All,
+            Self::Unit{unit} => RequestScope::Unit(unit.as_str()),
+            Self::Collect => RequestScope::Collect,
         }
     }
-    // verus-boundary 087a00434d3046e2507ca75a5f907d52766e8cf7cbf0b3c4ae82b66e287207f2 Projects the two native scope enums for same_scope.
-    pub fn matches(&self, scope: &Option<crate::units::Scope>) -> bool {
-        same_scope(
-            match self {
-                Self::All => RequestScope::All,
-                Self::Unit { unit } => RequestScope::Unit(unit),
-                Self::Collect => RequestScope::Collect,
-            },
-            match scope {
-                None => RequestScope::All,
-                Some(crate::units::Scope::Unit { unit }) => RequestScope::Unit(unit),
-                Some(crate::units::Scope::Collect { .. }) => RequestScope::Collect,
-            },
-        )
+
+    pub fn argv(&self) -> (args:Vec<String>)
+        ensures match self {
+            Self::All => args@.len() == 0,
+            Self::Unit{unit} => args@.len() == 2 && args@[0]@ == "--unit"@ && args@[1]@ == unit@,
+            Self::Collect => args@.len() == 1 && args@[0]@ == "--collect"@,
+        },
+    {
+        self.request().argv()
+    }
+
+    pub fn matches(&self, scope:&Option<Scope>) -> (ok:bool)
+        ensures ok == match (self,scope) {
+            (Self::All,None) | (Self::Collect,Some(Scope::Collect{..})) => true,
+            (Self::Unit{unit:a},Some(Scope::Unit{unit:b})) => a@ == b@,
+            _ => false,
+        },
+    {
+        let declared = match scope {
+            None => RequestScope::All,
+            Some(scope) => scope.request(),
+        };
+        same_scope(self.request(),declared)
+    }
+
+    pub fn profile<'a>(&self, initial:bool, current:&'a str, alternate:Option<&'a str>)
+        -> (result:Result<&'a str,String>)
+        ensures if initial && alternate.is_some() {
+            if self is All { result == Ok::<&str,String>(alternate.unwrap()) }
+            else { result matches Err(e) && e@ == "initial inventory requires the standalone bare check"@ }
+        } else { result == Ok::<&str,String>(current) },
+    {
+        match selected_profile(initial,matches!(self,Self::All),current,alternate) {
+            Some(path) => Ok(path),
+            None => Err("initial inventory requires the standalone bare check".to_owned()),
+        }
     }
 }
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -163,17 +193,15 @@ impl Originals {
 
 #[cfg(not(verus_keep_ghost))]
 impl InputRequest {
-    // verus-boundary dd62035ad209825b882e2301a843fb59abc713d99bb8027e6477aa28662358fe Supplies borrowed native bindings to selected_profile and formats its error.
+    // verus-boundary bd4771f26a720ac001ac83118af1526c51918d00657e3003ea3f0ac55fdb88e8 Borrows the current and optional initial profile paths for the verified selection.
     pub fn profile_for(&self, initial: bool) -> Result<&str, String> {
-        selected_profile(
+        self.selection.profile(
             initial,
-            self.selection == Selection::All,
             &self.profile,
             self.initial_profile
                 .as_ref()
                 .map(|binding| binding.path.as_str()),
         )
-        .ok_or_else(|| "initial inventory requires the standalone bare check".into())
     }
 }
 
@@ -182,9 +210,7 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 verus! {
-pub enum RequestScope<'a> { All, Unit(&'a str), Collect }
-
-pub fn same_scope(selection:RequestScope,scope:RequestScope) -> (ok:bool)
+pub(crate) fn same_scope(selection:RequestScope,scope:RequestScope) -> (ok:bool)
     ensures ok == match (selection,scope) {
         (RequestScope::All,RequestScope::All) | (RequestScope::Collect,RequestScope::Collect) => true,
         (RequestScope::Unit(a),RequestScope::Unit(b)) => a@ == b@,

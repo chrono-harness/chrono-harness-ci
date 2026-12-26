@@ -164,23 +164,60 @@ use crate::files::file_identity;
 #[cfg(not(verus_keep_ghost))]
 use std::collections::{BTreeMap, BTreeSet};
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize),
+    serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields))]
 pub enum Scope {
     Unit { unit: String },
     Collect { manifest: String },
 }
 
-#[cfg(not(verus_keep_ghost))]
-impl Scope {
-    // verus-boundary f8158e437a0757d502c9ac1fb66e7f216238609d3bb1e2d395b05bc5320a3d9c Formats the runner arguments for the declared unit or collector.
-    pub(crate) fn short_argv(&self) -> Vec<String> {
+/// The manifest belongs to the configured collector, never to the command line.
+pub(crate) enum RequestScope<'a> { All, Unit(&'a str), Collect }
+
+impl RequestScope<'_> {
+    pub(crate) fn argv(self) -> (args:Vec<String>)
+        ensures match self {
+            Self::All => args@.len() == 0,
+            Self::Unit(unit) => args@.len() == 2 && args@[0]@ == "--unit"@ && args@[1]@ == unit@,
+            Self::Collect => args@.len() == 1 && args@[0]@ == "--collect"@,
+        },
+    {
+        let mut args = Vec::new();
         match self {
-            Self::Unit { unit } => vec!["--unit".into(), unit.clone()],
-            Self::Collect { .. } => vec!["--collect".into()],
+            Self::All => {},
+            Self::Unit(unit) => {
+                args.push("--unit".to_owned());
+                args.push(unit.to_owned());
+            },
+            Self::Collect => args.push("--collect".to_owned()),
+        }
+        args
+    }
+}
+
+impl Scope {
+    pub(crate) fn request(&self) -> (request:RequestScope<'_>)
+        ensures match self {
+            Self::Unit{unit} => request matches RequestScope::Unit(name) && name@ == unit@,
+            Self::Collect{..} => request is Collect,
+        },
+    {
+        match self {
+            Self::Unit{unit} => RequestScope::Unit(unit.as_str()),
+            Self::Collect{..} => RequestScope::Collect,
         }
     }
+
+    pub(crate) fn short_argv(&self) -> (args:Vec<String>)
+        ensures match self {
+            Self::Unit{unit} => args@.len() == 2 && args@[0]@ == "--unit"@ && args@[1]@ == unit@,
+            Self::Collect{..} => args@.len() == 1 && args@[0]@ == "--collect"@,
+        },
+    {
+        self.request().argv()
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1270,7 +1307,7 @@ pub(crate) fn prepare_all(
 }
 #[cfg(not(verus_keep_ghost))]
 #[allow(clippy::too_many_arguments)]
-// verus-boundary 32828b081a1da25952ac8a4b0e34e3bab6596ac9121ce07a46b9d6ef4887b584 Reads fixed Git blobs in visit order, compares checkout bytes with equal_bytes and serializes the prepared scope.
+// verus-boundary d108de8778e59d7f8ef38cf1c38c5dcd4093bd86925406b370172c69a2101843 Reads fixed Git blobs in visit order, compares checkout bytes with equal_bytes and serializes the scope and its verified short_argv.
 fn prepare_scope(
     root: &Path,
     path: &str,
@@ -1302,10 +1339,7 @@ fn prepare_scope(
         .as_array_mut()
         .ok_or("missing canonical command")?;
     if let Some(scope) = &scope {
-        match scope {
-            Scope::Unit { unit } => argv.extend([json!("--unit"), json!(unit)]),
-            Scope::Collect { .. } => argv.push(json!("--collect")),
-        }
+        argv.extend(scope.short_argv().into_iter().map(Value::String));
     }
     context["scope"] = serde_json::to_value(scope).map_err(|e| e.to_string())?;
     context["provider_sha256"] = json!(file_identity(&root.join(path))?.0);
