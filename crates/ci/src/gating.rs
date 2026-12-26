@@ -163,6 +163,44 @@ pub fn job_byte(raw:u8) -> (plain:bool)
     48 <= raw && raw <= 57 || 65 <= raw && raw <= 90 || 97 <= raw && raw <= 122 || raw == 45
 }
 
+pub open spec fn job_prefix(bytes: Seq<u8>, count: int) -> Seq<char>
+    decreases count,
+{
+    if count <= 0 { "unit_"@ } else {
+        let b = bytes[count - 1];
+        let previous = job_prefix(bytes, count - 1);
+        if 48 <= b <= 57 || 65 <= b <= 90 || 97 <= b <= 122 || b == 45 {
+            previous.push(b as char)
+        } else {
+            previous.push('_').push((super::files::hex_ascii(b as int / 16) as u8) as char)
+                .push((super::files::hex_ascii(b as int % 16) as u8) as char)
+        }
+    }
+}
+
+/// Escape bytes, including '_' itself, so a literal escape never names another unit.
+pub fn job_id(unit: &str) -> (id: String)
+    ensures id@ == job_prefix(unit.spec_bytes(), unit.spec_bytes().len() as int),
+{
+    let bytes = unit.as_bytes();
+    let mut id = "unit_".to_owned();
+    let mut i = 0usize;
+    while i < bytes.len()
+        invariant i <= bytes.len(), id@ == job_prefix(bytes@, i as int),
+        decreases bytes.len() - i,
+    {
+        let b = bytes[i];
+        if job_byte(b) {
+            id.push(b as char);
+        } else {
+            id.push('_');
+            id.push(super::files::hex_char(b / 16) as char);
+            id.push(super::files::hex_char(b % 16) as char);
+        }
+        i += 1;
+    }
+    id
+}
 
 pub fn detector_succeeded(result: Option<&str>) -> (succeeded: bool)
     ensures succeeded == policy::optional_text_is(result, "success"),
@@ -214,6 +252,83 @@ pub fn unit_evidence_retention(days: Option<u16>, is_unit: bool) -> (retention: 
     if is_unit { days } else { None }
 }
 
+pub(crate) open spec fn day_digits(n: nat) -> Seq<char>
+    decreases n,
+{
+    let prefix = if n < 10 { Seq::empty() } else { day_digits((n / 10) as nat) };
+    prefix.push(((48 + n % 10) as u8) as char)
+}
+
+fn push_days(out: &mut String, days: u16)
+    ensures final(out)@ == old(out)@ + day_digits(days as nat),
+    decreases days,
+{
+    if days >= 10 {
+        push_days(out, days / 10);
+    }
+    out.push((48u8 + (days % 10) as u8) as char);
+    assert(out@ =~= old(out)@ + day_digits(days as nat));
+}
+
+pub(crate) open spec fn retention_yaml(days: u16) -> Seq<char> {
+    ("          retention-days: "@ + day_digits(days as nat)).push('\n')
+}
+
+fn push_retention(out: &mut String, days: u16)
+    ensures final(out)@ == old(out)@ + retention_yaml(days),
+{
+    out.push_str("          retention-days: ");
+    push_days(out, days);
+    out.push('\n');
+    assert(out@ =~= old(out)@ + retention_yaml(days));
+}
+
+pub(crate) fn detector_upload(directory: Option<&str>, days: Option<u16>)
+    -> (result: Option<(&str, String)>)
+    ensures result.is_some() == directory.is_some(),
+        result.is_some() ==> result.unwrap().0 == directory.unwrap(),
+        result.is_some() ==> result.unwrap().1@ == match days {
+            Some(n) => retention_yaml(n), None => Seq::empty(),
+        },
+{
+    let Some(path) = directory else { return None; };
+    let mut line = String::new();
+    if let Some(n) = days {
+        push_retention(&mut line, n);
+    }
+    Some((path, line))
+}
+
+pub(crate) const UPLOAD_END: &str = "          if-no-files-found: error\n";
+
+/// The native split supplies one more fragment than the number of upload anchors.
+/// One extra fragment suffices to reject any excess anchors.
+pub(crate) fn unit_uploads(directory: &str, failure: Option<&str>, days: u16, parts: &[&str])
+    -> (result: Result<String, &'static str>)
+    ensures ({
+        let separate = failure.is_some() && failure.unwrap()@ != directory@;
+        let insert = UPLOAD_END@ + retention_yaml(days);
+        &&& result.is_ok() == (parts.len() == if separate { 3int } else { 2int })
+        &&& result.is_err() ==> result.unwrap_err()@ == "unit evidence upload projection differs from registered artifacts"@
+        &&& result.is_ok() ==> result.unwrap()@ == parts[0]@ + insert + parts[1]@
+            + if separate { insert + parts[2]@ } else { Seq::empty() }
+    }),
+{
+    let separate = failure.is_some() && !policy::text_is(failure, directory);
+    if parts.len() == 0 || !upload_count(separate, parts.len() - 1) {
+        return Err("unit evidence upload projection differs from registered artifacts");
+    }
+    let mut out = parts[0].to_owned();
+    out.push_str(UPLOAD_END);
+    push_retention(&mut out, days);
+    out.push_str(parts[1]);
+    if separate {
+        out.push_str(UPLOAD_END);
+        push_retention(&mut out, days);
+        out.push_str(parts[2]);
+    }
+    Ok(out)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -446,22 +561,6 @@ pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c9687acb205849d26e527fe9b7cbfcddf218351d1f1175c38332cb9d4a987876 Uses job_byte to emit literal or hexadecimal bytes for the workflow job ID.
-pub fn job_id(unit: &str) -> String {
-    let encoded: String = unit
-        .bytes()
-        .map(|b| {
-            if job_byte(b) {
-                (b as char).to_string()
-            } else {
-                format!("_{b:02x}")
-            }
-        })
-        .collect();
-    format!("unit_{encoded}")
-}
-
-#[cfg(not(verus_keep_ghost))]
 // verus-boundary ac5e09b64af4c230e785029bcacecc1a0811e076d7d531776c4cfad1e761496e Projects the registered directory into YAML after installable checks the checkout anchor.
 fn install_components(g: &Config, job: &str, body: String) -> Result<String, String> {
     let action = g.component_actions.get(job);
@@ -485,7 +584,7 @@ fn install_components(g: &Config, job: &str, body: String) -> Result<String, Str
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 756815a326f4fc2b9fb86996e2695ddbaaa1633659e1501c260a743304ec986b Formats the job YAML with aggregate_condition, unit_evidence_retention and upload_count.
+// verus-boundary 3654e4d3a74690cee2937f922fb8a8e4e5fefc9675ebc6591d91e852e5c73098 Supplies the rendered upload fragments to unit_uploads after unit_evidence_retention and formats job dependencies.
 fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, String> {
     let mut w = c.workflow(unit)?;
     if unit.is_none() && c.job_gating.aggregate_name_by_event {
@@ -511,19 +610,13 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
     if let Some(days) =
         unit_evidence_retention(c.job_gating.evidence_retention_days, unit.is_some())
     {
-        const UPLOAD_END: &str = "          if-no-files-found: error\n";
-        if !upload_count(
-            w.failure_artifact_directory
-                .as_ref()
-                .is_some_and(|directory| directory != &w.artifact_directory),
-            body.matches(UPLOAD_END).count(),
-        ) {
-            return Err("unit evidence upload projection differs from registered artifacts".into());
-        }
-        body = body.replace(
-            UPLOAD_END,
-            &format!("{UPLOAD_END}          retention-days: {days}\n"),
-        );
+        let parts: Vec<_> = body.splitn(4, UPLOAD_END).collect();
+        body = unit_uploads(
+            &w.artifact_directory,
+            w.failure_artifact_directory.as_deref(),
+            days,
+            &parts,
+        )?;
     }
     let old_if = "    if: ${{ github.event.deleted != true }}\n";
     let condition = if let Some(unit) = unit {
@@ -656,7 +749,7 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
 const STANDALONE_EVENT: &str = "github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.event.created == true)";
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c07b97d95b6a30359c8ef6ebcafa31886acc55d8edb1856a8f59c16034d92825 Renders registered units and the parent workflow with standalone_push and verified job conditions.
+// verus-boundary ba5826616bb2ca70a0249ad87e1f0b13292ecb539654920746c2dc0aaff7aa41 Formats the detector step from detector_upload and renders registered units with standalone_push and verified job conditions.
 pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, String>, String> {
     let g = &c.job_gating;
     let aggregate_scope = c.scope(None);
@@ -802,11 +895,12 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
         None,
     )?;
     text = install_components(g, "detect", text)?;
-    if let Some(directory) = &g.detector.evidence_directory {
+    if let Some((directory, retention)) = detector_upload(
+        g.detector.evidence_directory.as_deref(),
+        g.evidence_retention_days,
+    ) {
         text.push_str(&format!("      - name: Preserve detector evidence\n        if: ${{{{ always() }}}}\n        uses: {}\n        with:\n          name: chrono-detector-evidence-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}\n          path: {}\n          if-no-files-found: error\n{}", c.collection.upload_artifact_action, scalar(directory), super::artifact_hidden_files(c.collection.include_hidden_files)));
-        if let Some(days) = g.evidence_retention_days {
-            text.push_str(&format!("          retention-days: {days}\n"));
-        }
+        text.push_str(&retention);
     }
     for id in c.units.keys() {
         text.push_str(&job(c, path, Some(id))?);

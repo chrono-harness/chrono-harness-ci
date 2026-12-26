@@ -1,6 +1,8 @@
 #![allow(unexpected_cfgs)]
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -38,6 +40,58 @@ fn required_workflow_action_owners(owner: u64, repository: u64) {
     assert(!(checkout && upload));
 }
 
+fn escaped_dot_is_distinct_from_a_literal_escape() {
+    let dot = super::policy::gating::job_id(".");
+    let literal = super::policy::gating::job_id("_2e");
+    proof {
+        reveal_strlit(".");
+        reveal_strlit("_2e");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii(".") && vstd::string::is_ascii("_2e"));
+        assert(".".spec_bytes() =~= seq![46u8]);
+        assert("_2e".spec_bytes() =~= seq![95u8, 50u8, 101u8]);
+        reveal_with_fuel(super::policy::gating::job_prefix, 4);
+        assert(dot@ == "unit_"@.push('_').push('2').push('e'));
+        assert(literal@ == "unit_"@.push('_').push('5').push('f').push('2').push('e'));
+        assert(dot@ != literal@);
+    }
+}
+
+fn detector_deadline_requires_a_directory(path: &str) {
+    let no_path = super::policy::gating::detector_upload(None, Some(10));
+    let default = super::policy::gating::detector_upload(Some(path), None);
+    let explicit = super::policy::gating::detector_upload(Some(path), Some(10));
+    proof {
+        reveal_with_fuel(super::policy::gating::day_digits, 2);
+        assert(no_path.is_none());
+        assert(default.is_some() && default.unwrap().0 == path && default.unwrap().1@.len() == 0);
+        assert(explicit.is_some() && explicit.unwrap().0 == path);
+        assert(explicit.unwrap().1@ =~= "          retention-days: "@.push('1').push('0').push('\n'));
+    }
+}
+
+fn unit_deadline_preserves_all_fragments(dir: &str, failure: &str, parts: &[&str])
+    requires failure@ != dir@,
+{
+    let pair = super::policy::gating::unit_uploads(dir, Some(failure), 3, parts);
+    let same = super::policy::gating::unit_uploads(dir, Some(dir), 3, parts);
+    let single = super::policy::gating::unit_uploads(dir, None, 3, parts);
+    proof {
+        let line = "          if-no-files-found: error\n"@
+            + "          retention-days: "@.push('3').push('\n');
+        assert(same.is_ok() == single.is_ok());
+        assert(single.is_ok() == (parts.len() == 2));
+        assert(pair.is_ok() == (parts.len() == 3));
+        if parts.len() == 2 {
+            assert(single.unwrap()@ =~= parts[0]@ + line + parts[1]@);
+        }
+        if parts.len() == 3 {
+            assert(pair.unwrap()@ =~= parts[0]@ + line + parts[1]@ + line + parts[2]@);
+        }
+    }
+}
+
+
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -59,6 +113,85 @@ mod projection {
         config.collection.checkout_action = if locked { "" } else { CHECKOUT }.into();
         config.collection.upload_artifact_action = if locked { "" } else { UPLOAD }.into();
         config
+    }
+
+    #[test]
+    fn escaped_job_keys_connect_detection_to_distinct_units_and_aggregate() {
+        use chrono_ci::gating::job_id;
+        assert_eq!(job_id("A0-z._"), "unit_A0-z_2e_5f");
+        assert_eq!(job_id("\0é"), "unit__00_c3_a9");
+        let mut config = host(false);
+        config.job_gating.component_actions.remove("unit_ci");
+        let first = config.units.remove("ci").unwrap();
+        let mut second = first.clone();
+        second.name = "Literal escape".into();
+        second.artifact_directory = ".chrono-harness/state/literal/".into();
+        second.context_path = ".chrono-harness/state/literal/event.json".into();
+        config.units.insert("a.b".into(), first);
+        config.units.insert("a_2eb".into(), second);
+        let generated = render(&config, SOURCE).unwrap();
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated[WORKFLOW]).unwrap();
+        let jobs = &yaml["jobs"];
+        for (key, name) in [
+            ("unit_a_2eb", "CI / proofs and consumers"),
+            ("unit_a_5f2eb", "Literal escape"),
+        ] {
+            assert_eq!(jobs[key]["name"], name);
+            assert_eq!(
+                jobs["detect"]["outputs"][key].as_str().unwrap(),
+                format!("${{{{ steps.detect.outputs.{key} }}}}")
+            );
+            assert_eq!(
+                jobs[key]["if"].as_str().unwrap(),
+                format!("${{{{ needs.detect.outputs.{key} == 'true' }}}}")
+            );
+        }
+        assert_eq!(
+            jobs["aggregate"]["needs"],
+            serde_yaml_ng::to_value(["detect", "unit_a_2eb", "unit_a_5f2eb"]).unwrap()
+        );
+    }
+
+    #[test]
+    fn evidence_days_reach_each_registered_upload_but_not_collection() {
+        let mut config = host(false);
+        config.collection.include_hidden_files = true;
+        config.job_gating.detector.evidence_directory =
+            Some(".chrono-harness/state/detection/".into());
+        config.job_gating.evidence_retention_days = Some(0);
+        assert_eq!(
+            render(&config, SOURCE).unwrap_err(),
+            "CI job evidence retention days must be positive"
+        );
+        for (days, failure, count) in [
+            (Some(3), ".chrono-harness/state/diagnostics/", 2),
+            (Some(u16::MAX), ".chrono-harness/state/diagnostics/", 2),
+            (Some(1), ".chrono-harness/state/ci/", 1),
+            (None, ".chrono-harness/state/diagnostics/", 2),
+        ] {
+            config.job_gating.evidence_retention_days = days;
+            config.collection.failure_artifact_directory = Some(failure.into());
+            let generated = render(&config, SOURCE).unwrap();
+            let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated[WORKFLOW]).unwrap();
+            for (job, expected, window) in [
+                ("detect", 1, days),
+                ("unit_ci", count, days),
+                ("aggregate", 2, None),
+            ] {
+                let uploads: Vec<_> = yaml["jobs"][job]["steps"]
+                    .as_sequence()
+                    .unwrap()
+                    .iter()
+                    .filter(|step| step["uses"] == UPLOAD)
+                    .map(|step| {
+                        step["with"]
+                            .get("retention-days")
+                            .map(|n| n.as_u64().unwrap())
+                    })
+                    .collect();
+                assert_eq!(uploads, vec![window.map(u64::from); expected], "{job}");
+            }
+        }
     }
 
     #[test]
@@ -441,6 +574,7 @@ mod projection {
         });
         let rendered = render(&config, SOURCE).unwrap();
         let (header, standalone) = rendered[WORKFLOW].split_once("  standalone:\n").unwrap();
+        assert!(!standalone.contains("retention-days:"));
         let assert_collect = |gated: &str| {
             assert!(!gated.contains("steps.detect.outputs.promotion"));
             assert!(!gated.contains("steps.detect.outputs.standalone"));

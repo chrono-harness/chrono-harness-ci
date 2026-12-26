@@ -50,7 +50,7 @@ pub fn parent_allowed(link:Option<bool>,missing:bool) -> (ok:bool)
 
 pub open spec fn hex_ascii(n: int) -> int { if n < 10 { 48 + n } else { 87 + n } }
 
-fn hex_char(n: u8) -> (encoded: u8)
+pub(crate) fn hex_char(n: u8) -> (encoded: u8)
     requires n < 16,
     ensures encoded == hex_ascii(n as int), encoded < 128,
 {
