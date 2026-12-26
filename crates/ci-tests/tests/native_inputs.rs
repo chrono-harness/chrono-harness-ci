@@ -1,9 +1,112 @@
 #![allow(unexpected_cfgs)]
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn scoped_invalid_oid_stops_git(candidate:&str) {
+    use super::policy::scoped::endpoints;
+    proof {
+        reveal_strlit("");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("") && "".spec_bytes().len() == 0);
+    }
+    let result = endpoints("",candidate,"7",
+        |_:&str| -> Result<String,String> requires false, { Ok(String::new()) });
+    assert(result matches Err(e) && e@ == "invalid scoped CI endpoint or run"@);
+}
+
+fn scoped_git_first_error(base:&str, candidate:&str)
+    requires super::policy::object_id(base.spec_bytes()), super::policy::object_id(candidate.spec_bytes()),
+        base@ != "HEAD"@,
+{
+    use super::policy::scoped::endpoints;
+    let result = endpoints(base,candidate,"",
+        |rev:&str| -> (r:Result<String,String>)
+            requires rev@ == "HEAD"@ || rev == base,
+            ensures if rev@ == "HEAD"@ { r matches Ok(v) && v@ == candidate@ }
+                else { r matches Err(e) && e@ == "absent"@ },
+        { if rev == "HEAD" { Ok(candidate.to_string()) } else { Err("absent".to_string()) } });
+    assert(result matches Err(e) && e@ == "absent"@);
+}
+
+fn scoped_registration_prefix() {
+    use super::policy::scoped::registration;
+    proof {
+        reveal_strlit("ci"); reveal_strlit("probe"); reveal_strlit("");
+        reveal_strlit(".chrono-harness/state/");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("ci") && vstd::string::is_ascii(""));
+        assert("ci".spec_bytes() =~= seq![99u8,105]);
+        assert forall|i:int| 0 <= i < 2 implies
+            super::policy::identifier_byte(#[trigger] "ci".spec_bytes()[i],false) by {
+            assert(i == 0 || i == 1);
+        }
+        assert(vstd::string::is_ascii(".chrono-harness/state/"));
+        let s = ".chrono-harness/state/".spec_bytes();
+        assert(s.take(s.len() as int) =~= s);
+    }
+    let valid = registration("ci","probe",".chrono-harness/state/");
+    let other = registration("ci","probe","");
+    let no_operation = registration("ci","",".chrono-harness/state/check");
+    assert(valid.is_ok() && other.is_err() && no_operation.is_err());
+}
+
+fn scoped_declared_only(unit:&str, selected:bool, dir:&str, env:std::collections::BTreeMap<String,String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(&env),
+{
+    use super::policy::scoped::plan_inputs;
+    let result = plan_inputs(unit,selected,dir,env,&[],
+        |_:&String| -> Option<String> requires false, { None });
+    assert(result matches Ok(p) && p.environment@ == env@ && p.report_path@ == dir@ + "/check.json"@
+        && (if selected { p.names@ == seq![unit] } else { p.names@.len() == 0 }));
+}
+
+fn scoped_missing_stops_read(keys:&[String], env:std::collections::BTreeMap<String,String>)
+    requires keys.len() > 0, vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(&env),
+{
+    use super::policy::scoped::{plan_inputs,inherited_prefix,inherited_step};
+    let read = |key:&String| -> (r:Option<String>)
+        requires *key == keys[0], ensures r is None, { None };
+    assert forall|j:int,t:Seq<Map<String,String>>| j < keys.len()
+        && #[trigger] inherited_prefix(env@,keys,read,j,t) implies read.requires((&keys[j],)) by {
+        if j > 0 {
+            assert(inherited_prefix(env@,keys,read,j,t));
+            assert(inherited_step(&keys[0],read,t[0],t[1]));
+        }
+    }
+    let result = plan_inputs("ci",true,"dir",env,keys,read);
+    assert(result matches Err(e) && e@ == "missing inherited variable "@ + keys[0]@);
+}
+
+fn scoped_inherited_value(keys:&[String])
+    requires keys.len() == 1, vstd::laws_cmp::obeys_cmp::<String>(),
+{
+    use super::policy::scoped::{plan_inputs,planned,inherited_step};
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::Set::lemma_map_contains;
+    let env = std::collections::BTreeMap::<String,String>::new();
+    let read = |key:&String| -> (r:Option<String>)
+        requires *key == keys[0], ensures r matches Some(s) && s@ == key@, { Some(key.clone()) };
+    let result = plan_inputs("ci",true,"dir",env,keys,read);
+    proof {
+        let (end,trace) = choose|j:int,t:Seq<Map<String,String>>|
+            planned("ci",true,"dir",env@,keys,read,j,t,result);
+        assert(end == 1);
+        assert(inherited_step(&keys[0],read,trace[0],trace[1]));
+        let (k,v) = choose|k:String,v:String| k@ == keys[0]@
+            && #[trigger] read.ensures((&keys[0],),Some(v))
+            && trace[1] == #[trigger] trace[0].insert(k,v);
+        assert(v@ == keys[0]@);
+        assert(trace[1].contains_key(k) && trace[1][k] == v);
+        assert(result matches Ok(p) && exists|key:String|
+            #[trigger] p.environment@.contains_key(key) && key@ == keys[0]@
+                && p.environment@[key]@ == keys[0]@);
+    }
+}
+
 fn scoped_evidence_keeps_bytes(name:&str, value:u64, raw:Vec<u8>, result:Result<(),String>) {
     use super::policy::scoped::write_evidence;
     let ghost bytes = raw;
@@ -3114,7 +3217,23 @@ mod native {
         let different = "scoped process outcome differs from native unit";
         let receipt = "scoped receipt differs from the plan";
         let cardinality = "expected exactly one executed operation";
+        let endpoint = "invalid scoped CI endpoint or run";
+        let invalid = "invalid scoped unit or evidence directory";
         for (case, error) in [
+            ("short-base", endpoint),
+            ("short-candidate", endpoint),
+            ("wrong-head", endpoint),
+            ("wrong-base", endpoint),
+            ("base-error", &format!("absent Git commit {BASE}")),
+            ("empty-run", endpoint),
+            ("bad-unit", invalid),
+            ("empty-operation", invalid),
+            ("outside", invalid),
+            ("selection", "provided string was not `true` or `false`"),
+            ("missing", "missing inherited variable OMITTED"),
+            ("declared", "duplicated environment variable FIRST"),
+            ("repeated", "duplicated environment variable SECOND"),
+            ("environment", ""),
             ("head", "absent Git commit HEAD"),
             ("utf8", "invalid utf-8 sequence of 1 bytes from index 0"),
             ("plan", "prepare-scoped-plan-v1 exited exit status: 37"),
@@ -3149,11 +3268,31 @@ mod native {
             }
             fs::write(root.join("contract"), b"operation").unwrap();
             let dir = ".chrono-harness/state/scoped";
-            let reg = json!({"unit":"ci","operation":"probe","program":"tool","args":["check"],
+            let mut reg = json!({"unit":"ci","operation":"probe","program":"tool","args":["check"],
                 "version_args":["version"],"contract":"contract","evidence":dir,
                 "timeout_seconds":5,"output_limit_bytes":100,"environment":{},"inherit":[]});
+            match case {
+                "bad-unit" => reg["unit"] = json!("with space"),
+                "empty-operation" => reg["operation"] = json!(""),
+                "outside" => reg["evidence"] = json!(".chrono-harness/stateful/scoped"),
+                "missing" => {
+                    reg["environment"] = json!({"OMITTED":"declared"});
+                    reg["inherit"] = json!(["FIRST", "OMITTED", "FIRST"]);
+                }
+                "declared" => {
+                    reg["environment"] = json!({"FIRST":"declared"});
+                    reg["inherit"] = json!(["FIRST", "OMITTED"]);
+                }
+                "repeated" => reg["inherit"] = json!(["FIRST", "SECOND", "SECOND", "OMITTED"]),
+                "environment" => {
+                    reg["environment"] = json!({"FIXED":"原值"});
+                    reg["inherit"] = json!(["SECOND", "FIRST"]);
+                }
+                _ => {}
+            }
             fs::write(root.join("config"), reg.to_string()).unwrap();
             let (selected, status) = match case {
+                "selection" | "outside" | "base-error" => ("TRUE", "success"),
                 "skip-status" => ("false", "success"),
                 _ if case.starts_with("skip") => ("false", "skipped"),
                 "success" | "wrong-unit" | "wrong-status" => ("true", "success"),
@@ -3164,12 +3303,18 @@ mod native {
                 .env_clear()
                 .env("PATH", &root)
                 .env("SCOPED_MOCK", case)
+                .env("FIRST", "a=b")
+                .env("SECOND", "")
                 .args([
                     "compare-scoped-unit",
                     "config",
-                    BASE,
-                    CANDIDATE,
-                    "7",
+                    if case == "short-base" { "a" } else { BASE },
+                    if case == "short-candidate" {
+                        "b"
+                    } else {
+                        CANDIDATE
+                    },
+                    if case == "empty-run" { "" } else { "7" },
                     selected,
                     status,
                     if case == "wrong-unit" { "other" } else { "ci" },
@@ -3203,7 +3348,12 @@ mod native {
                 assert!(out.stdout.is_empty());
             }
             let (steps, count) = match case {
-                "head" | "utf8" => (1, 0),
+                "short-base" | "short-candidate" => (0, 0),
+                "head" | "utf8" | "wrong-head" => (1, 0),
+                "wrong-base" | "base-error" | "empty-run" | "bad-unit" | "empty-operation"
+                | "outside" | "selection" => (2, 0),
+                "missing" | "declared" | "repeated" => (2, 1),
+                "environment" => (6, 5),
                 "plan" | "malformed" => (3, 1),
                 "identity" => (4, 2),
                 _ if case.starts_with("skip") => (4, 3),
@@ -3223,10 +3373,23 @@ mod native {
                 "execute-plan-v1",
                 "check-plan-receipts-v1",
             ];
-            assert_eq!(
-                fs::read_to_string(root.join("calls")).unwrap(),
-                calls[..steps].join("\n") + "\n"
-            );
+            if steps == 0 {
+                assert!(!root.join("calls").exists());
+            } else {
+                assert_eq!(
+                    fs::read_to_string(root.join("calls")).unwrap(),
+                    calls[..steps].join("\n") + "\n",
+                    "{case}"
+                );
+            }
+            if count == 0 {
+                assert!(!root.join(dir).exists());
+            }
+            if steps == 2 && count == 1 {
+                let binding = json!({"base":BASE,"candidate":CANDIDATE,"unit":"ci","run":"7",
+                    "contract_sha256":digest(b"operation")});
+                fs::write(root.join("binding"), binding.to_string()).unwrap();
+            }
             let files = [
                 "binding.json",
                 "plan.json",
@@ -3280,9 +3443,14 @@ mod native {
             if case == "utf8" {
                 std::io::stdout().write_all(&[255]).unwrap();
             } else {
-                println!(" {} ", if head { CANDIDATE } else { BASE });
+                let candidate = if head {
+                    case != "wrong-head"
+                } else {
+                    case == "wrong-base"
+                };
+                println!(" {} ", if candidate { CANDIDATE } else { BASE });
             }
-            if case == "head" {
+            if case == "head" || (case == "base-error" && !head) {
                 std::process::exit(23);
             }
             return;
@@ -3315,20 +3483,31 @@ mod native {
         let receipt = json!({"process":{"exit_code":if success { 0 } else { 19 }}});
         let (stage, mut reply) = match args[0].as_str() {
             "prepare-scoped-plan-v1" => {
-                assert_eq!(request["binding"], binding);
+                let selected = if case.starts_with("skip") {
+                    json!([])
+                } else {
+                    json!(["ci"])
+                };
+                let environment = if case == "environment" {
+                    json!({"FIXED":"原值","FIRST":"a=b","SECOND":""})
+                } else {
+                    json!({})
+                };
+                assert_eq!(
+                    request,
+                    json!({
+                        "binding":binding, "report_path":".chrono-harness/state/scoped/check.json",
+                        "graph":{
+                            "selected":selected, "execute":{"ci":"probe"},
+                            "plans":{"ci":{"operations":["probe"],"timeout_seconds":5,"output_limit_bytes":100}},
+                            "methods":{"probe":[{"owner":"ci","operation":"probe","tool":"tool","argv":["check"]}]}
+                        },
+                        "declarations":[{"id":"tool","program":"tool","version_argv":["version"]}],
+                        "environment":environment, "reused":{}, "scheduling":null
+                    }),
+                    "{case}"
+                );
                 fs::write("binding", binding.to_string()).unwrap();
-                assert_eq!(
-                    request["report_path"],
-                    ".chrono-harness/state/scoped/check.json"
-                );
-                assert_eq!(
-                    request["graph"]["selected"],
-                    if case.starts_with("skip") {
-                        json!([])
-                    } else {
-                        json!(["ci"])
-                    }
-                );
                 ("plan", plan)
             }
             "check-scoped-plan-v1" => {
