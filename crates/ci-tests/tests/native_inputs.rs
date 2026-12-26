@@ -407,6 +407,171 @@ mod native {
         }
     }
 
+    fn trace_replies() {
+        for (case, expected) in [
+            ("gh-exit", "gh exited 23: denied\u{fffd}\n"),
+            ("gh-failure", "read error"),
+            ("gh-short", "incomplete observed command streams"),
+            ("runner-exit", "judge-evidence-v1 exited 23"),
+            ("runner-failure", "read error"),
+            ("runner-short", "incomplete observed command streams"),
+            ("runner-invalid", "expected value at line 1 column 1"),
+            ("runner-shape", "runner rejected process-trace"),
+            ("runner-reject", "runner rejected process-trace"),
+            ("success", ""),
+            ("oversize", "trace request exceeds 64 KiB"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let bin = root.join(".chrono-harness/bin");
+            fs::create_dir_all(&bin).unwrap();
+            symlink(env::current_exe().unwrap(), bin.join("chrono-harness")).unwrap();
+            for name in ["gh", "chrono-harness"] {
+                fs::write(root.join(name), name).unwrap();
+            }
+            let mut child = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
+                .current_dir(&root)
+                .env_clear()
+                .env("PATH", &root)
+                .env("TMPDIR", &root)
+                .env("MOCK_CASE", "trace")
+                .env("TRACE_REPLY", case)
+                .arg("trace-run-v1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut request = serde_json::to_vec(
+                &json!({"repository":"o/r","run_id":7,"attempt":1,"failure_id":"é"}),
+            )
+            .unwrap();
+            request.resize(65536 + usize::from(case == "oversize"), b' ');
+            child.stdin.take().unwrap().write_all(&request).unwrap();
+            let output = child.wait_with_output().unwrap();
+            let calls = root.join("calls");
+            if case == "oversize" {
+                assert_eq!(output.status.code(), Some(1));
+                assert_eq!(output.stderr, format!("E_CI: {expected}\n").as_bytes());
+                assert!(output.stdout.is_empty() && !calls.exists());
+                continue;
+            }
+            assert_eq!(output.status.code(), Some(0), "{case}");
+            assert!(output.stderr.is_empty(), "{case}");
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if case.starts_with("gh-") {
+                assert_eq!(report["status"], "transport", "{case}");
+                assert_eq!(
+                    report["diagnostics"],
+                    json!([{"kind":"transport",
+                    "detail":format!("runs/7/artifacts?per_page=100: {expected}")}]),
+                    "{case}"
+                );
+                assert!(report["collection"].is_null());
+                assert_eq!(fs::read_to_string(calls).unwrap(), "api\n");
+            } else {
+                assert_eq!(report["status"], "missing", "{case}");
+                assert_eq!(
+                    report["diagnostics"],
+                    json!([{"kind":"missing","detail":"gather.json#/result"}])
+                );
+                let op = &report["units"][0]["operations"][0];
+                assert_eq!(op["exit_code"], 9);
+                let process = if case == "success" {
+                    json!({"state":"observed","child_pid":42})
+                } else {
+                    json!({"state":"unknown","gap":expected})
+                };
+                assert_eq!(op["process"], process, "{case}");
+                assert_eq!(
+                    fs::read_to_string(calls).unwrap(),
+                    "api\nrun\nrun\njudge-evidence-v1\n"
+                );
+            }
+        }
+    }
+
+    fn trace_observation(args: &[String], request: &Value, input: &mut impl BufRead) -> Vec<u8> {
+        let command = &request["command"];
+        let root = env::current_dir().unwrap();
+        let project = args[0] == "judge-evidence-v1";
+        let (program, seconds, limit) = if project {
+            ("chrono-harness", 60, 65536)
+        } else {
+            ("gh", 300, 16777216)
+        };
+        assert_eq!(command["program"], json!(root.join(program)));
+        assert_eq!(request["expected_sha256"], digest(program.as_bytes()));
+        assert_eq!(request["timeout"], json!({"secs":seconds,"nanos":0}));
+        assert_eq!(command["timeout_seconds"], seconds);
+        assert_eq!(command["output_limit_bytes"], limit);
+        let mut raw = Vec::new();
+        input.read_to_end(&mut raw).unwrap();
+        if !project {
+            assert!(raw.is_empty());
+        }
+        let mut calls = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("calls")
+            .unwrap();
+        writeln!(calls, "{}", args[0]).unwrap();
+        let collection = "chrono-collection-7-1";
+        let unit = "chrono-unit-ci-7-1";
+        match args[0].as_str() {
+            "api" => {
+                assert_eq!(
+                    args,
+                    [
+                        "api",
+                        "repos/o/r/actions/runs/7/artifacts?per_page=100",
+                        "--paginate",
+                        "--slurp"
+                    ]
+                );
+                serde_json::to_vec(&json!([{"artifacts":[
+                    {"name":collection,"workflow_run":{"id":7},"id":1,"expired":false},
+                    {"name":unit,"workflow_run":{"id":7},"id":2,"expired":false}
+                ]}]))
+                .unwrap()
+            }
+            "run" => {
+                assert_eq!(args.len(), 9);
+                assert_eq!(
+                    args[..6],
+                    ["run", "download", "7", "--repo", "o/r", "--name"]
+                );
+                assert_eq!(args[7], "--dir");
+                let dir = Path::new(&args[8]);
+                assert_eq!(dir.parent(), Some(root.as_path()));
+                if args[6] == collection {
+                    publish(&dir.join("gather.json"), br#"{"schema":"chrono-ci-gather/v1","repository":"o/r","error":"unit ci: unavailable"}"#);
+                } else {
+                    assert_eq!(args[6], unit);
+                    let data = serde_json::to_vec(
+                        &json!({"action":{"operation":"é"},"process":{"exit_code":9}}),
+                    )
+                    .unwrap();
+                    publish(
+                        &dir.join(format!("preparation/acquisition-{}.json", digest(&data))),
+                        &data,
+                    );
+                }
+                vec![]
+            }
+            "judge-evidence-v1" => {
+                assert_eq!(args, ["judge-evidence-v1"]);
+                assert_eq!(raw.last(), Some(&b'\n'));
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&raw).unwrap(),
+                    json!({"operation":"process-trace","process":{"exit_code":9}})
+                );
+                br#"{"Ok":{"state":"observed","child_pid":42}}"#.to_vec()
+            }
+            _ => panic!("unexpected trace command"),
+        }
+    }
+
     fn mock_observed() {
         let mut input = std::io::stdin().lock();
         let mut line = String::new();
@@ -484,6 +649,28 @@ mod native {
         let (mut out_done, mut err_done) = (true, true);
         let response;
         match args[0].as_str() {
+            _ if script == "trace" => {
+                response = trace_observation(&args, &request, &mut input);
+                stdout = &response;
+                match (args[0].as_str(), env["TRACE_REPLY"].as_str().unwrap()) {
+                    ("api", "gh-exit") | ("judge-evidence-v1", "runner-exit") => {
+                        exit = 23;
+                        stderr = b"denied\xff\n";
+                    }
+                    ("api", "gh-failure") | ("judge-evidence-v1", "runner-failure") => {
+                        exit = 23;
+                        failure = Some("read error");
+                        out_done = false;
+                    }
+                    // Consumer-only combinations: current Runner reports a failure too.
+                    ("api", "gh-short") => out_done = false,
+                    ("judge-evidence-v1", "runner-short") => err_done = false,
+                    ("judge-evidence-v1", "runner-invalid") => stdout = b"!",
+                    ("judge-evidence-v1", "runner-shape") => stdout = br#"{"Ok":[]}"#,
+                    ("judge-evidence-v1", "runner-reject") => stdout = br#"{"Err":"denied"}"#,
+                    _ => {}
+                }
+            }
             "requirements-v1" => {
                 assert_eq!(args, ["requirements-v1"]);
                 let mut raw = Vec::new();
@@ -3033,6 +3220,7 @@ mod native {
             None => {
                 check_profile_reply();
                 runner_lookup();
+                trace_replies();
                 let unit = check_native_inputs(PushCase::Unit).unwrap();
                 assert_eq!(check_native_inputs(PushCase::Collect).unwrap(), unit);
                 for op in [
