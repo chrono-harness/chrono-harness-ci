@@ -4,6 +4,7 @@
 use super as policy;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_literals as policy;
+use std::collections::BTreeMap;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -245,6 +246,178 @@ pub fn unit_status<'a>(required: bool, selection: Option<&str>, result: Option<&
     }
 }
 
+/// Reject invalid detection or original evidence before consulting any unit.
+/// Otherwise propagate the first unit failure in registered key order.
+pub(crate) fn checked_aggregate<'a,'data,V,Compare,Original,Read>(
+    state: Option<&str>, input: Option<&'a str>, compare: Compare, original: Original,
+    units: &BTreeMap<String,V>, required: &[String], read: Read,
+) -> (out: Result<(), String>)
+    where Compare: FnOnce(&'a str) -> Result<bool, String>, Original: FnOnce() -> Result<(), String>,
+        Read: Fn(&str) -> (Option<&'data str>, Option<&'data str>),
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(units),
+        policy::optional_text_is(state, "success") && input.is_some() ==>
+            compare.requires((input.unwrap(),)),
+        policy::optional_text_is(state, "success") && input.is_some()
+            && compare.ensures((input.unwrap(),), Ok(true)) ==> original.requires(()),
+        policy::optional_text_is(state, "success") && input.is_some()
+            && compare.ensures((input.unwrap(),), Ok(true))
+            && (exists|b:Result<(),String>| #[trigger] original.ensures((), b) && b.is_ok())
+            ==> forall|key:&str| read.requires((key,)),
+    ensures if !policy::optional_text_is(state, "success") {
+        out matches Err(e) && e@ == "change detection did not succeed"@
+    } else if input.is_none() {
+        out matches Err(e) && e@ == "detector outputs missing"@
+    } else {
+        ||| out matches Err(e) && compare.ensures((input.unwrap(),), Err(e))
+        ||| compare.ensures((input.unwrap(),), Ok(false))
+            && (out matches Err(e) && e@ == "aggregate detector outputs disagree with fixed detection"@)
+        ||| compare.ensures((input.unwrap(),), Ok(true)) && (
+            (out.is_err() && original.ensures((), out)) ||
+            ((exists|b:Result<(),String>| #[trigger] original.ensures((), b) && b.is_ok())
+                && exists|rows: Seq<(&String,&V)>, end: int|
+                #[trigger] checked_units(units@, rows, end, required@, read, out)))
+    },
+{
+    if !detector_succeeded(state) {
+        return Err("change detection did not succeed".to_owned());
+    }
+    let Some(raw) = input else { return Err("detector outputs missing".to_owned()); };
+    match compare(raw) {
+        Err(error) => return Err(error),
+        Ok(false) => return Err("aggregate detector outputs disagree with fixed detection".to_owned()),
+        Ok(true) => {},
+    }
+    let binding = original();
+    assert(original.ensures((), binding));
+    match binding {
+        Err(error) => return Err(error),
+        Ok(()) => {},
+    }
+    assert(binding.is_ok());
+    assert(exists|b:Result<(),String>| #[trigger] original.ensures((), b) && b.is_ok());
+    validate_units(units, required, read)
+}
+
+pub(crate) open spec fn selected_unit(required: Seq<String>, unit: &String) -> bool {
+    exists|i:int| 0 <= i < required.len() && #[trigger] required[i]@ == unit@
+}
+
+pub(crate) open spec fn status_result(unit: &String, required: bool, selected: Option<&str>,
+    result: Option<&str>, out: Result<(), String>) -> bool {
+    if !policy::optional_text_is(selected, if required { "true" } else { "false" }) {
+        out matches Err(e) && e@ == "detector output missing/contradictory for "@ + unit@
+    } else if result.is_none() {
+        out matches Err(e) && e@ == "unit "@ + unit@ + " job result missing"@
+    } else if policy::optional_text_is(result, "success")
+        || (!required && policy::optional_text_is(result, "skipped")) {
+        out.is_ok()
+    } else {
+        out matches Err(e) && e@ == "unit "@ + unit@ + ": required="@
+            + (if required { "true"@ } else { "false"@ }) + ", native_result="@ + result.unwrap()@
+    }
+}
+
+fn check_unit_result(unit: &String, required: bool, selected: Option<&str>, result: Option<&str>)
+    -> (out: Result<(), String>)
+    ensures status_result(unit, required, selected, result, out),
+{
+    match unit_status(required, selected, result) {
+        UnitStatus::Accepted => Ok(()),
+        UnitStatus::ContradictorySelection => {
+            let mut message = "detector output missing/contradictory for ".to_owned();
+            message.push_str(unit.as_str());
+            Err(message)
+        },
+        UnitStatus::MissingResult => {
+            let mut message = "unit ".to_owned();
+            message.push_str(unit.as_str());
+            message.push_str(" job result missing");
+            Err(message)
+        },
+        UnitStatus::RejectedResult(value) => {
+            let mut message = "unit ".to_owned();
+            message.push_str(unit.as_str());
+            message.push_str(": required=");
+            message.push_str(if required { "true" } else { "false" });
+            message.push_str(", native_result=");
+            message.push_str(value);
+            Err(message)
+        },
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn observed_unit<'a, Read: Fn(&str) -> (Option<&'a str>, Option<&'a str>)>(
+    read: Read, unit: &String, required: Seq<String>, out: Result<(), String>,
+) -> bool {
+    exists|name: &str, key: &str, obs: (Option<&'a str>, Option<&'a str>)|
+        #[trigger] read.ensures((key,), obs)
+        && name@ == unit@ && key@ == job_prefix(#[trigger] name.spec_bytes(), name.spec_bytes().len() as int)
+        && status_result(unit, selected_unit(required, unit), obs.0, obs.1, out)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn checked_units<'a,V,Read: Fn(&str) -> (Option<&'a str>, Option<&'a str>)>(
+    units: Map<String,V>, rows: Seq<(&String,&V)>, end: int, required: Seq<String>,
+    read: Read, out: Result<(), String>,
+) -> bool {
+    &&& super::selected_jobs::declared_entries(units, rows)
+    &&& 0 <= end <= rows.len()
+    &&& forall|i:int| 0 <= i < end ==> #[trigger] observed_unit(read, rows[i].0, required, Ok(()))
+    &&& if out.is_ok() { end == rows.len() }
+        else { end < rows.len() && observed_unit(read, rows[end].0, required, out) }
+}
+
+/// Only the provider reads JSON. Visit the registered table in key order,
+/// including jobs that will not supply an artifact to collection.
+pub(crate) fn validate_units<'a,V,Read: Fn(&str) -> (Option<&'a str>, Option<&'a str>)>(
+    units: &BTreeMap<String,V>, required: &[String], read: Read,
+) -> (out: Result<(), String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(units),
+        forall|key:&str| read.requires((key,)),
+    ensures exists|rows: Seq<(&String,&V)>, end: int|
+        #[trigger] checked_units(units@, rows, end, required@, read, out),
+{
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    let mut entries = units.iter();
+    let ghost rows = entries.remaining();
+    let ghost mut end = 0int;
+    loop
+        invariant
+            forall|key:&str| read.requires((key,)),
+            super::selected_jobs::declared_entries(units@, rows),
+            0 <= end <= rows.len(), entries.remaining() == rows.skip(end),
+            forall|i:int| 0 <= i < end ==> #[trigger] observed_unit(read, rows[i].0, required@, Ok(())),
+        decreases entries.remaining().len(),
+    {
+        let (unit, _) = match entries.next() {
+            Some(entry) => entry,
+            None => {
+                assert(checked_units(units@, rows, end, required@, read, Ok(())));
+                return Ok(());
+            },
+        };
+        assert(rows[end].0 == unit);
+        let name = unit.as_str();
+        let needed = super::allocation::names_batch(required, name);
+        let encoded = job_id(name);
+        let key = encoded.as_str();
+        let obs = read(key);
+        assert(read.ensures((key,), obs));
+        let result = check_unit_result(unit, needed, obs.0, obs.1);
+        assert(observed_unit(read, unit, required@, result));
+        if result.is_err() {
+            assert(checked_units(units@, rows, end, required@, read, result));
+            return result;
+        }
+        proof {
+            end = end + 1;
+            assert(entries.remaining() =~= rows.skip(end));
+        }
+    }
+}
+
 /// 这项期限属于单元生产者。汇总有独立的证据保存合同。
 pub fn unit_evidence_retention(days: Option<u16>, is_unit: bool) -> (retention: Option<u16>)
     ensures retention == if is_unit { days } else { None },
@@ -336,7 +509,7 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::files::{file_identity, sha256};
 #[cfg(not(verus_keep_ghost))]
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[cfg(not(verus_keep_ghost))]
 pub const SCHEMA: &str = "chrono-job-gating/v1";
@@ -1516,44 +1689,17 @@ pub(crate) fn native_run(unit: Option<&str>) -> Result<NativeRun, String> {
 
 /// Native status is a necessary transport gate. The final check still judges originals.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2b7b26dabeda368914500c588a8a4325f86e67cc089ddd67e63780cef0ad471a Decodes needs and visits every registered job with detector_succeeded and unit_status.
+// verus-boundary d99d845d36a4ffd014098d9cf6e7f7ff74ae81e08b850e7469db0f399f34e413 Supplies JSON fields, decoded detection equality and the original binding to checked_aggregate using the fixed detection and registered unit table.
 pub fn validate_statuses(c: &units::Config, d: &Detection, needs: &Value) -> Result<(), String> {
-    if !detector_succeeded(needs["detect"]["result"].as_str()) {
-        return Err("change detection did not succeed".into());
-    }
-    let observed: Detection = decode(
-        needs["detect"]["outputs"]["detection"]
-            .as_str()
-            .ok_or("detector outputs missing")?
-            .as_bytes(),
-    )?;
-    if observed != *d {
-        return Err("aggregate detector outputs disagree with fixed detection".into());
-    }
-    detector_input_original(c, d)?;
-    crate::verified_literals::visit(c.units.keys(), c.units.len(), |mut keys, _| {
-        let unit = keys.next().ok_or("unit missing in registered job set")?;
-        let required = d.required_units.contains(unit);
-        let job = job_id(unit);
-        match unit_status(
-            required,
-            needs["detect"]["outputs"][&job].as_str(),
-            needs[&job]["result"].as_str(),
-        ) {
-            UnitStatus::ContradictorySelection => {
-                return Err(format!("detector output missing/contradictory for {unit}"));
-            }
-            UnitStatus::MissingResult => {
-                return Err(format!("unit {unit} job result missing"));
-            }
-            UnitStatus::RejectedResult(result) => {
-                return Err(format!(
-                    "unit {unit}: required={required}, native_result={result}"
-                ));
-            }
-            UnitStatus::Accepted => {}
-        }
-        Ok(keys)
-    })?;
-    Ok(())
+    let detect = &needs["detect"];
+    let outputs = &detect["outputs"];
+    checked_aggregate(
+        detect["result"].as_str(),
+        outputs["detection"].as_str(),
+        |raw| Ok(decode::<Detection>(raw.as_bytes())? == *d),
+        || detector_input_original(c, d).map(|_| ()),
+        &c.units,
+        &d.required_units,
+        |job| (outputs[job].as_str(), needs[job]["result"].as_str()),
+    )
 }
