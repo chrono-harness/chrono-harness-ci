@@ -263,6 +263,186 @@ pub(crate) struct Prerequisite {
     pub(crate) outputs: BTreeMap<String,String>,
 }
 
+pub(crate) open spec fn required_entries(required: Set<String>, keys: Seq<&String>) -> bool {
+    &&& keys.unref().to_set() == required
+    &&& keys.len() == required.len() && keys.no_duplicates()
+    &&& increasing_seq(keys)
+}
+
+pub(crate) open spec fn allowed_required(
+    name: &String, detector: &str, excluded: Set<Seq<char>>, dependencies: Set<Seq<char>>,
+) -> bool {
+    name@ != ""@ && name@ != detector@ && !excluded.contains(name@) && !dependencies.contains(name@)
+}
+
+/// Reject the first invalid mandatory name before interpreting the provider's jobs.
+pub(crate) fn invalid_required<'a>(
+    required: &'a BTreeSet<String>, detector: &str, excluded: &BTreeSet<String>,
+    dependencies: &BTreeMap<String,Prerequisite>,
+) -> (bad: Option<&'a String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_set_inv(required), btree_set_inv(excluded),
+        btree_map_inv(dependencies),
+    ensures exists|keys:Seq<&'a String>,end:int|
+        #[trigger] required_validation(required@,keys,end,detector,excluded.deep_view(),key_texts(dependencies@),bad),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::Set::lemma_map_contains;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    }
+    let mut iter = required.iter();
+    let ghost keys = iter.remaining();
+    let ghost mut end = 0int;
+    loop
+        invariant vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            btree_set_inv(excluded), btree_map_inv(dependencies), required_entries(required@,keys),
+            0 <= end <= keys.len(), iter.remaining() == keys.skip(end),
+            forall|i:int| 0 <= i < end ==>
+                #[trigger] allowed_required(keys[i],detector,excluded.deep_view(),key_texts(dependencies@)),
+        decreases iter.remaining().len(),
+    {
+        let name = match iter.next() {
+            Some(name) => name,
+            None => {
+                assert(required_validation(required@,keys,end,detector,excluded.deep_view(),key_texts(dependencies@),None));
+                return None;
+            },
+        };
+        assert(keys[end] == name);
+        let nested = dependencies.contains_key(name);
+        assert(nested == key_texts(dependencies@).contains(name@));
+        if !admitted_job(name.as_str(),detector,excluded.contains(name),nested) {
+            assert(required_validation(required@,keys,end,detector,excluded.deep_view(),key_texts(dependencies@),Some(name)));
+            return Some(name);
+        }
+        proof {
+            assert(allowed_required(name,detector,excluded.deep_view(),key_texts(dependencies@)));
+            end = end + 1;
+            assert(iter.remaining() =~= keys.skip(end));
+        }
+    }
+}
+
+pub(crate) open spec fn required_validation(
+    required: Set<String>, keys: Seq<&String>, end: int, detector: &str, excluded: Set<Seq<char>>,
+    dependencies: Set<Seq<char>>, bad: Option<&String>,
+) -> bool {
+    &&& required_entries(required,keys)
+    &&& 0 <= end <= keys.len()
+    &&& forall|i:int| 0 <= i < end ==> #[trigger] allowed_required(keys[i],detector,excluded,dependencies)
+    &&& match bad {
+        Some(name) => end < keys.len() && name == keys[end] && !allowed_required(name,detector,excluded,dependencies),
+        None => end == keys.len(),
+    }
+}
+
+pub(crate) open spec fn mandatory_result<T>(
+    name: &String, before: Map<String,Job<T>>, after: Map<String,Job<T>>, row: Row,
+) -> bool {
+    &&& row.0 == Some(true) && row.2
+    &&& if key_texts(before).contains(name@) {
+        exists|k:String| #[trigger] before.contains_key(k) && k@ == name@
+            && after == before.remove(k) && row.1 == before[k].result
+    } else {
+        after == before && row.1 == 0
+    }
+}
+
+fn take_required<T>(name: &String, jobs: &mut BTreeMap<String,Job<T>>) -> (row: Row)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(old(jobs)),
+    ensures btree_map_inv(final(jobs)), mandatory_result(name,old(jobs)@,final(jobs)@,row),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::Set::lemma_map_contains;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    }
+    let result = match jobs.remove(name) {
+        None => 0,
+        Some(job) => job.result,
+    };
+    (Some(true), result, true)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn required_prefix<'a,T,Format: Fn(&'a String,Row) -> String>(
+    required: Set<String>, keys: Seq<&'a String>, end: int, hits: Map<String,bool>, format: Format,
+    initial: Map<String,Job<T>>, current: Map<String,Job<T>>, rows: Seq<Row>, output: Seq<char>,
+    trace: Seq<(Map<String,Job<T>>,Seq<char>)>,
+) -> bool {
+    &&& required_entries(required,keys)
+    &&& 0 <= end <= keys.len() && rows.len() == end
+    &&& trace.len() == end + 1 && trace[0] == (initial,Seq::empty()) && trace[end] == (current,output)
+    &&& forall|i:int| 0 <= i < end ==> {
+        let name = #[trigger] keys[i];
+        &&& !key_texts(hits).contains(name@)
+        &&& mandatory_result(name,trace[i].0,trace[i+1].0,rows[i])
+        &&& reported(format,name,rows[i],trace[i].1,trace[i+1].1)
+    }
+}
+
+/// A selectable job cannot also be mandatory. Check conflicts before taking each job.
+pub(crate) fn required_rows<'a,T,Format: Fn(&'a String,Row) -> String>(
+    required: &'a BTreeSet<String>, jobs: &mut BTreeMap<String,Job<T>>,
+    hits: &BTreeMap<String,bool>, format: &Format,
+) -> (out: (Vec<Row>,String,Option<&'a String>))
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(old(jobs)), btree_map_inv(hits),
+        btree_set_inv(required), forall|name:&'a String,r:Row| format.requires((name,r)),
+    ensures btree_map_inv(final(jobs)),
+        exists|keys:Seq<&'a String>,trace:Seq<(Map<String,Job<T>>,Seq<char>)>|
+            #[trigger] required_entries(required@,keys) && #[trigger] trace[0] == (old(jobs)@,Seq::empty())
+            && required_prefix(required@,keys,out.0@.len() as int,hits@,*format,
+                old(jobs)@,final(jobs)@,out.0@,out.1@,trace)
+            && match out.2 {
+                None => out.0@.len() == keys.len(),
+                Some(bad) => out.0@.len() < keys.len() && bad == keys[out.0@.len() as int]
+                    && key_texts(hits@).contains(bad@),
+            },
+{
+    let mut rows = Vec::new();
+    let mut output = String::new();
+    let mut iter = required.iter();
+    let ghost keys = iter.remaining();
+    let ghost mut trace = seq![(jobs@,output@)];
+    let ghost mut end = 0int;
+    loop
+        invariant vstd::laws_cmp::obeys_cmp::<String>(), btree_map_inv(jobs), btree_map_inv(hits),
+            forall|name:&'a String,r:Row| format.requires((name,r)),
+            required_prefix(required@,keys,end,hits@,*format,old(jobs)@,jobs@,rows@,output@,trace),
+            iter.remaining() == keys.skip(end),
+        decreases iter.remaining().len(),
+    {
+        let name = match iter.next() {
+            Some(name) => name,
+            None => {
+                assert(end == keys.len());
+                return (rows, output, None);
+            },
+        };
+        assert(keys[end] == name);
+        if selection(hits,name).is_some() {
+            assert(key_texts(hits@).contains(name@));
+            return (rows, output, Some(name));
+        }
+        let row = take_required(name,jobs);
+        let line = format(name,row);
+        output.push_str(line.as_str());
+        rows.push(row);
+        proof {
+            assert(mandatory_result(name,trace[end].0,jobs@,row));
+            assert(format.ensures((name,row),line));
+            assert(reported(*format,name,row,trace[end].1,output@));
+            trace = trace.push((jobs@,output@));
+            end = end + 1;
+            assert(iter.remaining() =~= keys.skip(end));
+        }
+    }
+}
+
 pub(crate) open spec fn selection_for(hits: Map<String,bool>, unit: &String, hit: Option<bool>) -> bool {
     match hit {
         Some(value) => exists|k:String| #[trigger] hits.contains_key(k) && k@ == unit@ && hits[k] == value,
@@ -627,8 +807,9 @@ pub use native::{check, evaluate};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::{
-        Job, Prerequisite, Row, admitted_dependency, admitted_job, after_detection, finish_jobs,
-        job_label, observed_result, record_prerequisites, selected_job_passes,
+        Job, Prerequisite, Row, admitted_dependency, after_detection, finish_jobs,
+        invalid_required, job_label, observed_result, record_prerequisites, required_rows,
+        selected_job_passes,
     };
     use crate::codec;
     use crate::verified_literals::{require_all, visit};
@@ -673,7 +854,7 @@ mod native {
         )
     }
 
-    // verus-boundary 622928633720b67905d50580d50293aa080e23e0648d5782857386098580da29 Decode and validate policy and NEEDS, prepare mandatory jobs, supply the configured identity key and format diagnostics.
+    // verus-boundary 484e7a7ffaaee4d4d1acc72adb3456d38b1c0eb0862857f2dd86f449fa3d998e Decode policy and NEEDS, prepare the detector and dependency declarations, supply identity fields and format diagnostics.
     pub fn evaluate(
         policy: &str,
         needs: &str,
@@ -689,20 +870,14 @@ mod native {
             ],
             "invalid detector or identity output in job policy",
         )?;
-        let required: Vec<_> = policy.required.iter().collect();
-        visit((), required.len(), |(), i| {
-            let name = required[i];
-            require_all(
-                &[admitted_job(
-                    name,
-                    &policy.detector,
-                    policy.excluded.contains(name),
-                    policy.prerequisites.contains_key(name),
-                )],
-                "invalid unconditional job",
-            )
-            .map_err(|e| format!("{e} {name}"))
-        })?;
+        if let Some(name) = invalid_required(
+            &policy.required,
+            &policy.detector,
+            &policy.excluded,
+            &policy.prerequisites,
+        ) {
+            return Err(format!("invalid unconditional job {name}"));
+        }
         let prerequisites: Vec<_> = policy.prerequisites.iter().collect();
         visit((), prerequisites.len(), |(), i| {
             let (name, prerequisite) = prerequisites[i];
@@ -747,8 +922,6 @@ mod native {
                 )?;
                 require_all(&[!hits.is_empty()], "empty unit selection")?;
 
-                let mut rows = Vec::new();
-                let mut output = String::new();
                 let render = |name: &String, (hit, result, outputs_match): Row| {
                     let accepted = selected_job_passes(hit, result, outputs_match);
                     let (label, selection) = job_label(accepted, hit);
@@ -760,20 +933,13 @@ mod native {
                         "{label} unit={name} hit={selection} result={status} outputs_match={outputs_match}\n"
                     )
                 };
-                visit(
-                    (&mut jobs, &mut rows, &mut output),
-                    required.len(),
-                    |(jobs, rows, output), i| {
-                        let name = required[i];
-                        require_all(&[!hits.contains_key(name)], "unconditional job")
-                            .map_err(|e| format!("{e} {name} is also a selectable unit"))?;
-                        let result = jobs.remove(name).map_or(0, |job| job.result);
-                        let row = (Some(true), result, true);
-                        output.push_str(&render(name, row));
-                        rows.push(row);
-                        Ok::<_, String>((jobs, rows, output))
-                    },
-                )?;
+                let (mut rows, mut output, conflict) =
+                    required_rows(&policy.required, &mut jobs, &hits, &render);
+                if let Some(name) = conflict {
+                    return Err(format!(
+                        "unconditional job {name} is also a selectable unit"
+                    ));
+                }
                 record_prerequisites(
                     &policy.prerequisites,
                     &mut jobs,

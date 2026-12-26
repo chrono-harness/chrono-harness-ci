@@ -587,6 +587,73 @@ fn skipped_selected_job_rejects_the_aggregate(rows: &[(Option<bool>, u8, bool)],
 }
 
 #[cfg(verus_keep_ghost)]
+fn required_detector_is_always_invalid(
+    required: &std::collections::BTreeSet<String>, detector: &String,
+    excluded: &std::collections::BTreeSet<String>,
+    dependencies: &std::collections::BTreeMap<String,policy::selected_jobs::Prerequisite>,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),
+        vstd::std_specs::btree::btree_set_inv(required), required@.contains(*detector),
+        vstd::std_specs::btree::btree_set_inv(excluded), vstd::std_specs::btree::btree_map_inv(dependencies),
+{
+    use policy::selected_jobs::{invalid_required, required_validation, key_texts, allowed_required};
+    let id = detector.as_str();
+    let bad = invalid_required(required,id,excluded,dependencies);
+    let ghost (keys,end) = choose|keys:Seq<&String>,end:int|
+        #[trigger] required_validation(required@,keys,end,id,excluded.deep_view(),key_texts(dependencies@),bad);
+    if bad.is_none() {
+        assert(keys.unref().to_set().contains(*detector));
+        let ghost i = choose|i:int| 0 <= i < keys.len() && keys.unref()[i] == *detector;
+        assert(allowed_required(keys[i],id,excluded.deep_view(),key_texts(dependencies@)));
+        assert(false);
+    }
+    assert(bad.is_some());
+}
+
+#[cfg(verus_keep_ghost)]
+fn one_job_cannot_fulfill_two_mandatory_declarations<T>(
+    required: &std::collections::BTreeSet<String>, jobs: &mut std::collections::BTreeMap<String,policy::selected_jobs::Job<T>>,
+    hits: &std::collections::BTreeMap<String,bool>,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_set_inv(required),
+        vstd::std_specs::btree::btree_map_inv(old(jobs)), vstd::std_specs::btree::btree_map_inv(hits),
+        required@.len() == 2, old(jobs)@.dom().len() == 1,
+        forall|k:String| #[trigger] required@.contains(k) ==> !policy::selected_jobs::key_texts(hits@).contains(k@),
+{
+    use policy::selected_jobs::{Job,required_rows,required_entries,required_prefix,mandatory_result,key_texts};
+    let render = |name:&String,_:(Option<bool>,u8,bool)| -> (line:String) { name.clone() };
+    let (rows, text, conflict) = required_rows(required,jobs,hits,&render);
+    let ghost (keys,trace) = choose|keys:Seq<&String>,trace:Seq<(Map<String,Job<T>>,Seq<char>)>|
+        #[trigger] required_entries(required@,keys) && #[trigger] trace[0] == (old(jobs)@,Seq::empty())
+        && required_prefix(required@,keys,rows@.len() as int,hits@,render,
+            old(jobs)@,jobs@,rows@,text@,trace)
+        && match conflict {
+            None => rows@.len() == keys.len(),
+            Some(bad) => rows@.len() < keys.len() && bad == keys[rows@.len() as int]
+                && key_texts(hits@).contains(bad@),
+        };
+    if let Some(bad) = conflict {
+        assert(keys.unref()[rows@.len() as int] == *bad);
+        assert(required@.contains(*bad));
+        assert(false);
+    }
+    assert(rows.len() == 2);
+    assert(mandatory_result(keys[0],trace[0].0,trace[1].0,rows@[0]));
+    assert(mandatory_result(keys[1],trace[1].0,trace[2].0,rows@[1]));
+    proof {
+        if key_texts(trace[0].0).contains(keys[0]@) {
+            let ghost k = choose|k:String| trace[0].0.contains_key(k) && k@ == keys[0]@
+                && trace[1].0 == trace[0].0.remove(k) && rows@[0].1 == trace[0].0[k].result;
+            assert(trace[1].0.dom().len() == 0);
+            assert(!key_texts(trace[1].0).contains(keys[1]@));
+            assert(rows@[1].1 == 0);
+        }
+    }
+    let code = policy::selected_jobs::selected_jobs_exit(rows.as_slice());
+    assert(code == 1);
+}
+
+#[cfg(verus_keep_ghost)]
 fn missing_prerequisite_uses_the_constrained_selection<'a,T: Fn(&'a String) -> Option<&'a str>>(
     name: &String, rule: &'a policy::selected_jobs::Prerequisite,
     jobs: &mut std::collections::BTreeMap<String,policy::selected_jobs::Job<T>>,
@@ -4755,5 +4822,53 @@ fn each_prerequisite_uses_its_own_unit_and_precedes_all_selectable_rows() {
         &needs,
         1,
         "CI_REQUIRED_RED unit=pack hit=true result=success outputs_match=false",
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn every_required_job_must_succeed_even_if_no_units_are_selected() {
+    use serde_json::json;
+    let policy =
+        json!({"detector":"route", "identity_output":"unit", "required":["verify","alpha"]})
+            .to_string();
+    let mut needs = json!({"route":{"result":"success"}, "alpha":{"result":"success"},
+        "docs":{"result":"skipped"}});
+    let run = |jobs: &serde_json::Value, selection: &str| {
+        chrono_ci::selected_jobs::evaluate(&policy, &jobs.to_string(), Some(selection))
+    };
+    let skipped = r#"{"docs":false}"#;
+    let (code, output) = run(&needs, skipped).unwrap();
+    assert_eq!(code, 1, "{output}");
+    assert_eq!(
+        output,
+        concat!(
+            "CI_REQUIRED unit=alpha hit=true result=success outputs_match=true\n",
+            "CI_REQUIRED_RED unit=verify hit=true result=missing outputs_match=true\n",
+            "CI_REQUIRED unit=docs hit=false result=skipped outputs_match=false\n",
+        )
+    );
+    needs["verify"] = json!({"result":"success"});
+    assert_eq!(run(&needs, skipped).unwrap().0, 0);
+    needs["alpha"]["result"] = json!("failure");
+    assert_eq!(
+        run(&needs, skipped).unwrap(),
+        (
+            1,
+            concat!(
+                "CI_REQUIRED_RED unit=alpha hit=true result=failure outputs_match=true\n",
+                "CI_REQUIRED unit=verify hit=true result=success outputs_match=true\n",
+                "CI_REQUIRED unit=docs hit=false result=skipped outputs_match=false\n",
+            )
+            .to_string()
+        )
+    );
+    assert_eq!(
+        run(&needs, r#"{"docs":false,"verify":false}"#).unwrap_err(),
+        "unconditional job verify is also a selectable unit"
+    );
+    assert_eq!(
+        run(&needs, r#"{"verify":true,"docs":false,"alpha":false}"#).unwrap_err(),
+        "unconditional job alpha is also a selectable unit"
     );
 }
