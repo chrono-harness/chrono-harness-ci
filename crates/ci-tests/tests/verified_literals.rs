@@ -1302,6 +1302,74 @@ fn required_receipt_rejections(plan: &[Vec<u8>], receipts: &[(Vec<u8>, i32)], i:
 }
 
 #[cfg(verus_keep_ghost)]
+fn original_error_precedes_a_missing_job(
+    units:&std::collections::BTreeMap<String,bool>, raw:&str, original:&str,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(units),
+{
+    use policy::gating::checked_aggregate;
+    let result = checked_aggregate(Some("success"), Some(raw),
+        |s:&str| -> (r:Result<bool,String>) requires s == raw, ensures r == Ok::<bool,String>(true), { Ok(true) },
+        || -> (r:Result<(),String>) ensures r matches Err(e) && e@ == original@, { Err(original.to_owned()) },
+        units, &[], |_:&str| -> (Option<&str>,Option<&str>) requires false, { (None,None) });
+    assert(result matches Err(e) && e@ == original@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn a_required_job_cannot_be_skipped(
+    units:&std::collections::BTreeMap<String,bool>, required:&[String], name:&String,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(units),
+        units@.contains_key(*name), required.len() > 0, required@[0]@ == name@,
+{
+    use policy::gating::{checked_units,observed_unit,selected_unit,validate_units};
+    let read = |_:&str| -> (row:(Option<&str>,Option<&str>))
+        ensures row.1 matches Some(s) && s@ == "skipped"@,
+    { (Some("true"),Some("skipped")) };
+    let out = validate_units(units, required, read);
+    proof {
+        reveal_strlit("skipped");
+        reveal_strlit("success");
+        assert("skipped"@ != "success"@) by { assert("skipped"@[1] != "success"@[1]); }
+        let (rows, end) = choose|rows:Seq<(&String,&bool)>,end:int|
+            #[trigger] checked_units(units@,rows,end,required@,read,out);
+        if out.is_ok() {
+            assert(rows.contains((name,&units@[*name])));
+            let i = rows.index_of((name,&units@[*name]));
+            assert(0 <= i < end && rows[i].0 == name);
+            assert(selected_unit(required@, name));
+            assert(observed_unit(read, rows[i].0, required@, Ok(())));
+            assert(false);
+        }
+    }
+    assert(out.is_err());
+}
+
+#[cfg(verus_keep_ghost)]
+fn first_missing_selection_names_the_first_unit(
+    units:&std::collections::BTreeMap<String,bool>, required:&[String],
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(units),
+        units@.dom().len() > 0,
+{
+    use policy::gating::{checked_units,observed_unit,validate_units};
+    let read = |_:&str| -> (row:(Option<&str>,Option<&str>))
+        ensures row.0.is_none() && row.1.is_none(),
+    { (None,None) };
+    let out = validate_units(units, required, read);
+    proof {
+        let (rows, end) = choose|rows:Seq<(&String,&bool)>,end:int|
+            #[trigger] checked_units(units@,rows,end,required@,read,out);
+        if end > 0 {
+            assert(observed_unit(read, rows[0].0, required@, Ok(())));
+            assert(false);
+        }
+        assert(end == 0 && out.is_err());
+        assert(out matches Err(e) && e@ == "detector output missing/contradictory for "@ + rows[0].0@);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
 fn native_status_keeps_selection_errors_before_job_results() {
     let skipped = policy::scoped::scoped_comparison(false, true, false, false, false, None);
     let passed = policy::scoped::scoped_comparison(true, false, true, false, true, Some(0));
@@ -1776,6 +1844,54 @@ fn aggregate_reads_detector_output_and_unit_results_in_order() {
     );
     needs["unit_ci"]["result"] = json!("success");
     assert!(validate_statuses(&config, &detection, &needs).is_ok());
+
+    // The collector checks *all* jobs, even though only required jobs supply reports.
+    let mut two = config.clone();
+    let mut last = two.units["ci"].clone();
+    last.name = "Diagnostics".into();
+    last.artifact_directory = ".chrono-harness/state/z/".into();
+    last.context_path = ".chrono-harness/state/z/event.json".into();
+    two.units.insert("z.x".into(), last);
+    chrono_ci::units::validate(&two).unwrap();
+    let mut both = detection.clone();
+    both.required_units.push("z.x".into());
+    let mut jobs = needs.clone();
+    jobs["detect"]["outputs"]["detection"] = json!(serde_json::to_string(&both).unwrap());
+    jobs["detect"]["outputs"]["unit_z_2ex"] = json!("true");
+    jobs["unit_z_2ex"] = json!({ "result": "skipped" });
+    assert_eq!(
+        validate_statuses(&two, &both, &jobs).unwrap_err(),
+        "unit z.x: required=true, native_result=skipped"
+    );
+    jobs["unit_z_2ex"]["result"] = json!("success");
+    assert!(validate_statuses(&two, &both, &jobs).is_ok());
+    jobs["unit_z_2ex"] = json!(null);
+    assert_eq!(
+        validate_statuses(&two, &both, &jobs).unwrap_err(),
+        "unit z.x job result missing"
+    );
+    jobs["detect"]["outputs"]["unit_z_2ex"] = json!("false");
+    jobs["unit_ci"]["result"] = json!("failure");
+    assert_eq!(
+        validate_statuses(&two, &both, &jobs).unwrap_err(),
+        "unit ci: required=true, native_result=failure"
+    );
+    jobs["unit_ci"]["result"] = json!("success");
+    assert_eq!(
+        validate_statuses(&two, &both, &jobs).unwrap_err(),
+        "detector output missing/contradictory for z.x"
+    );
+    jobs["detect"]["outputs"]["detection"] = json!(serde_json::to_string(&detection).unwrap());
+    for result in ["skipped", "success"] {
+        jobs["unit_z_2ex"] = json!({"result":result});
+        assert!(validate_statuses(&two, &detection, &jobs).is_ok());
+    }
+    jobs["unit_z_2ex"]["result"] = json!("cancelled");
+    assert_eq!(
+        validate_statuses(&two, &detection, &jobs).unwrap_err(),
+        "unit z.x: required=false, native_result=cancelled"
+    );
+
     detection.required_units.clear();
     assert_eq!(
         validate_statuses(&config, &detection, &needs).unwrap_err(),
