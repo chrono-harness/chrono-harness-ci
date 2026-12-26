@@ -41,6 +41,57 @@ fn only_coherent_rate_fields_can_extend_the_delay() {
     assert(overflowing==Some(u64::MAX) && invalid is None);
 }
 
+fn only_an_explicit_limit_can_use_a_reset() {
+    use policy::active_publisher::transport::{retry_after, retry_policy};
+    let number = |s: &str| -> (n: Option<u64>)
+        requires s@ == "8"@, ensures n == Some(8u64), { Some(8u64) };
+    let skip_date = |_: &str| -> Option<(u64,bool)> requires false, { panic!() };
+    let seconds = retry_after(Some("8"), number, skip_date);
+    assert(seconds == Some(8u64));
+    let missing = retry_after(None, number, skip_date);
+    assert(missing is None);
+    let not_decimal = |_: &str| -> (n: Option<u64>) ensures n is None, { None };
+    let date = |s: &str| -> (d: Option<(u64,bool)>)
+        requires s@ == "date"@, ensures d == Some((1u64,true)), { Some((1u64,true)) };
+    let rounded = retry_after(Some("date"), not_decimal, date);
+    assert(rounded == Some(2u64));
+
+    proof { reveal_strlit("00"); reveal_strlit("0"); }
+    assert("00"@.len() != "0"@.len());
+    let skip = |_: &'static str| -> (Option<u64>,u64) requires false, { panic!() };
+    let denied = retry_policy(Some(403), Some("00"), missing, false, true, 2, skip);
+    let temporary = retry_policy(None, Some("0"), seconds, false, true, 2, skip);
+    assert(denied is None && temporary == Some((2u64,false)));
+    let reset = |key: &'static str| -> (r: (Option<u64>,u64))
+        requires key@ == "x-ratelimit-reset"@,
+        ensures r == (Some(110u64),100u64), { (Some(110u64),100u64) };
+    let exhausted = retry_policy(Some(403), Some("0"), seconds, false, false, 2, reset);
+    let secondary = retry_policy(Some(429), None, rounded, false, false, 2, reset);
+    assert(exhausted == Some((11u64,true)) && secondary == Some((2u64,true)));
+}
+
+fn a_stopped_retry_never_reads_the_clock_or_replaces_the_last_error() {
+    use policy::active_publisher::transport::wait_for_retry;
+    let no_clock = || -> u128 requires false, { panic!() };
+    let no_expiry = |_: u8| -> u8 requires false, { panic!() };
+    let quiet = |_: u64, _: u8| requires false, {};
+    let no_sleep = |_: u64| requires false, {};
+    let final_error = wait_for_retry(3, Some((1u64,true)), 37u8, no_clock, no_expiry, quiet, no_sleep);
+    let denied = wait_for_retry(0, None, 9u8, no_clock, no_expiry, quiet, no_sleep);
+    assert(final_error == Err::<(),u8>(37) && denied == Err::<(),u8>(9));
+
+    let exact = || -> (n:u128) ensures n == 1_000_000_000, { 1_000_000_000u128 };
+    let expire = |e:u8| -> (d:u8) requires e == 37, ensures d == 41, { 41u8 };
+    let failed = wait_for_retry(0, Some((1u64,true)), 37u8, exact, expire, quiet, no_sleep);
+    assert(failed == Err::<(),u8>(41));
+    let spare = || -> (n:u128) ensures n == 1_000_000_001, { 1_000_000_001u128 };
+    let warn = |n:u64,e:u8| requires n == 1 && e == 37, {};
+    let sleep = |n:u64| requires n == 1, {};
+    let limited = wait_for_retry(2, Some((1u64,true)), 37u8, spare, no_expiry, warn, sleep);
+    let ordinary = wait_for_retry(2, Some((1u64,false)), 9u8, spare, no_expiry, quiet, sleep);
+    assert(limited is Ok && ordinary is Ok);
+}
+
 fn only_unambiguous_dispatch_responses_name_a_run() {
     use policy::active_publisher::dispatch_id;
     use policy::active_publisher::transport::status_tokens;
@@ -189,6 +240,17 @@ mod native {
                 );
                 let actual = classify(false, 1, &wire, "");
                 assert_eq!(actual["action"], "observe", "{wire:?} {actual}");
+            }
+        }
+        // Quota exhaustion uses the exact header text, even when a reset is present.
+        for (remaining, action) in [("0", "retry"), ("00", "reject"), ("+0", "reject")] {
+            let wire = format!(
+                "HTTP/2 403 Forbidden\nX-RateLimit-Remaining: {remaining}\nX-RateLimit-Reset: 200\n\n"
+            );
+            let answer = classify(false, 1, &wire, "");
+            assert_eq!(answer["action"], action, "{wire:?}");
+            if action == "retry" {
+                assert_eq!(answer["seconds"], 101);
             }
         }
         for after in ["", "bogus", "-1"] {
@@ -465,6 +527,55 @@ mod native {
         }
         fs::remove_file(replay.root.path().join("gh")).unwrap();
         expect(replay.verify(), 2, "read GitHub run");
+    }
+
+    #[test]
+    fn last_nanosecond_allows_one_more_get_but_the_last_attempt_never_sleeps() {
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let deadline = start + Duration::new(1, 1);
+        let mut reads = 0;
+        let body = transport::read_with_recovery(
+            "fixture",
+            deadline,
+            || clock.get(),
+            |delay| {
+                assert_eq!(delay, Duration::from_secs(1));
+                clock.set(clock.get() + delay);
+            },
+            |until| {
+                assert_eq!(until, deadline);
+                reads += 1;
+                match reads {
+                    1 => response(1, "HTTP/2 429\nRetry-After: 1\n\n", ""),
+                    2 => {
+                        assert_eq!(until - clock.get(), Duration::from_nanos(1));
+                        response(0, "HTTP/2 200\n\nready", "")
+                    }
+                    _ => panic!("read again after success"),
+                }
+            },
+        );
+        assert_eq!(body, Ok(b"ready".to_vec()));
+        assert_eq!(reads, 2);
+
+        let mut reads = 0;
+        let sleeps = Cell::new(0);
+        let error = transport::read_with_recovery(
+            "fixture",
+            start + Duration::from_secs(120),
+            || start,
+            |delay| {
+                assert_eq!(delay, Duration::from_secs(3));
+                sleeps.set(sleeps.get() + 1);
+            },
+            |_| {
+                reads += 1;
+                response(1, "HTTP/2 403\nRetry-After: 3\n\n", &format!("try {reads}"))
+            },
+        );
+        assert_eq!(error, Err("HTTP 403: Retry-After: 3: try 4".to_string()));
+        assert_eq!((reads, sleeps.get()), (4, 3));
     }
 
     fn response(code: i32, stdout: &str, stderr: &str) -> io::Result<Output> {

@@ -91,18 +91,21 @@ pub(crate) fn round_up(seconds:u64, fractional:bool) -> (out:u64)
 
 /// A reset applies only to an exhausted primary quota. A secondary limit
 /// can specify a longer wait, so neither bound may shorten the other.
+pub(crate) open spec fn rate_seconds(backoff:u64, after:Option<u64>, exhausted:bool,
+    reset:Option<u64>, now:u64) -> int {
+    let base = match after {
+        Some(n) => if n == 0 { 1int } else { n as int },
+        None => if backoff * 60 > u64::MAX { u64::MAX as int } else { backoff * 60 },
+    };
+    let deadline = if exhausted && reset is Some {
+        if reset.unwrap() == u64::MAX { u64::MAX as int } else { reset.unwrap() + 1 }
+    } else { 0int };
+    if deadline - now > base { deadline - now } else { base }
+}
+
 pub(crate) fn rate_delay(backoff:u64, after:Option<u64>, exhausted:bool, reset:Option<u64>, now:u64)
     -> (out:u64)
-    ensures ({
-        let base = match after {
-            Some(n) => if n == 0 { 1int } else { n as int },
-            None => if backoff * 60 > u64::MAX { u64::MAX as int } else { backoff * 60 },
-        };
-        let deadline = if exhausted && reset is Some {
-            if reset.unwrap() == u64::MAX { u64::MAX as int } else { reset.unwrap() + 1 }
-        } else { 0int };
-        out == if deadline - now > base { deadline - now } else { base }
-    }),
+    ensures out == rate_seconds(backoff, after, exhausted, reset, now),
 {
     let delay = match after {
         Some(0) => 1,
@@ -119,14 +122,23 @@ pub(crate) fn rate_delay(backoff:u64, after:Option<u64>, exhausted:bool, reset:O
 }
 
 pub enum Recovery { Limited, Temporary, Stop }
+
+pub open spec fn limited(status:Option<u16>, exhausted:bool, after:bool, rate_message:bool) -> bool {
+    status == Some(429u16) || status == Some(403u16) && (exhausted || after || rate_message)
+}
+
+pub open spec fn temporary(status:Option<u16>, network:bool) -> bool {
+    match status {
+        Some(s) => s == 404 || s == 408 || s == 500 || s == 502 || s == 503 || s == 504,
+        None => network,
+    }
+}
+
 pub fn recovery(status:Option<u16>,exhausted:bool,after:bool,rate_message:bool,network:bool)
     -> (choice:Recovery)
     ensures
-        choice is Limited <==> status == Some(429u16) || status == Some(403u16) && (exhausted || after || rate_message),
-        choice is Temporary <==> match status {
-            Some(s) => s == 404 || s == 408 || s == 500 || s == 502 || s == 503 || s == 504,
-            None => network,
-        },
+        choice is Limited <==> limited(status, exhausted, after, rate_message),
+        choice is Temporary <==> temporary(status, network),
 {
     match status {
         Some(429) => Recovery::Limited,
@@ -134,6 +146,59 @@ pub fn recovery(status:Option<u16>,exhausted:bool,after:bool,rate_message:bool,n
         Some(404 | 408 | 500 | 502 | 503 | 504) => Recovery::Temporary,
         None if network => Recovery::Temporary,
         _ => Recovery::Stop,
+    }
+}
+
+/// A valid interval (including saturation on overflow) takes precedence over a date.
+pub(crate) fn retry_after<'a,N,D>(value: Option<&'a str>, number: N, date: D)
+    -> (out: Option<u64>)
+    where N: FnOnce(&'a str) -> Option<u64>, D: FnOnce(&'a str) -> Option<(u64,bool)>,
+    requires value is Some ==> number.requires((value.unwrap(),)),
+        value is Some && number.ensures((value.unwrap(),),None) ==> date.requires((value.unwrap(),)),
+    ensures match value {
+        None => out is None,
+        Some(text) => (out is Some && number.ensures((text,),out)) ||
+            (number.ensures((text,),None) && exists|delta:Option<(u64,bool)>|
+                #[trigger] date.ensures((text,),delta) && match delta {
+                    None => out is None,
+                    Some((secs,frac)) => out is Some && out.unwrap() ==
+                        if frac && secs < u64::MAX { secs+1 } else { secs as int },
+                }),
+    },
+{
+    let text = match value { Some(v) => v, None => return None };
+    if let Some(n) = number(text) { return Some(n); }
+    let delta = date(text);
+    assert(date.ensures((text,),delta));
+    match delta { Some((secs,frac)) => Some(round_up(secs,frac)), None => None }
+}
+
+/// Only an exact zero exhausts the primary quota. Read reset time only for a rate limit.
+pub(crate) fn retry_policy<R: FnOnce(&'static str) -> (Option<u64>, u64)>(
+    status: Option<u16>, remaining: Option<&str>, after: Option<u64>,
+    rate_message: bool, network: bool, backoff: u64, reset: R,
+) -> (out: Option<(u64, bool)>)
+    requires limited(status, remaining is Some && remaining.unwrap()@ == "0"@, after is Some,
+        rate_message) ==> reset.requires(("x-ratelimit-reset",)),
+    ensures ({
+        let exhausted = remaining is Some && remaining.unwrap()@ == "0"@;
+        if limited(status, exhausted, after is Some, rate_message) {
+            exists|r: (Option<u64>, u64)| #[trigger] reset.ensures(("x-ratelimit-reset",), r)
+                && out is Some && out.unwrap().1
+                && out.unwrap().0 == rate_seconds(backoff, after, exhausted, r.0, r.1)
+        } else if temporary(status, network) { out == Some((backoff, false)) }
+        else { out is None }
+    }),
+{
+    let exhausted = match remaining { Some(text) => str::eq(text, "0"), None => false };
+    match recovery(status, exhausted, after.is_some(), rate_message, network) {
+        Recovery::Temporary => Some((backoff, false)),
+        Recovery::Stop => None,
+        Recovery::Limited => {
+            let observed = reset("x-ratelimit-reset");
+            assert(reset.ensures(("x-ratelimit-reset",), observed));
+            Some((rate_delay(backoff, after, exhausted, observed.0, observed.1), true))
+        }
     }
 }
 
@@ -169,6 +234,40 @@ pub(crate) fn retry_delay_fits(delay_ns: u128, remaining_ns: u128) -> (fits: boo
     ensures fits == (delay_ns < remaining_ns),
 {
     delay_ns < remaining_ns
+}
+
+/// Preserve the failed request's diagnostic. A new GET must have time left after sleeping.
+pub(crate) fn wait_for_retry<E,C,D,W,S>(attempt: u32, retry: Option<(u64,bool)>, diagnostic: E,
+    remaining: C, expired: D, warn: W, sleep: S) -> (out: Result<(),E>)
+    where C: FnOnce() -> u128, D: FnOnce(E) -> E, W: FnOnce(u64,E), S: FnOnce(u64),
+    requires
+        attempt < 3 && retry is Some ==> remaining.requires(()),
+        forall|ns:u128| attempt < 3 && retry is Some && #[trigger] remaining.ensures((),ns)
+            ==> if retry.unwrap().0 * 1_000_000_000 < ns {
+                sleep.requires((retry.unwrap().0,)) &&
+                (retry.unwrap().1 ==> warn.requires((retry.unwrap().0,diagnostic)))
+            } else { expired.requires((diagnostic,)) },
+    ensures if attempt >= 3 || retry is None { out == Err::<(),E>(diagnostic) } else {
+        let (seconds, rate) = retry.unwrap();
+        exists|ns:u128| #[trigger] remaining.ensures((),ns) &&
+            if seconds * 1_000_000_000 < ns {
+                out is Ok && sleep.ensures((seconds,),())
+                    && (rate ==> warn.ensures((seconds,diagnostic),()))
+            } else { out is Err && expired.ensures((diagnostic,),out->Err_0) }
+    },
+{
+    let (seconds, rate) = match retry_slot(attempt, retry) {
+        Some(slot) => slot,
+        None => return Err(diagnostic),
+    };
+    let ns = remaining();
+    assert(remaining.ensures((),ns));
+    if !retry_delay_fits((seconds as u128) * 1_000_000_000, ns) {
+        return Err(expired(diagnostic));
+    }
+    if rate { warn(seconds, diagnostic); }
+    sleep(seconds);
+    Ok(())
 }
 
 }
@@ -247,7 +346,7 @@ pub(super) fn request(command: &mut Command, until: Instant) -> io::Result<Outpu
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1c50cb79e973afd88dd454d549681c8bdc84e2ffbc01fae91dd4985f96a0fa61 Samples time, invokes the GET and delays according to classify, retry_slot and retry_delay_fits.
+// verus-boundary 3e5c8423eaa96816f0acabfffbcd5081e008e6224bb377ab42cc2e6e6546565e Supply GET results to classify and the remaining monotonic time, diagnostics and sleep to wait_for_retry.
 pub(super) fn read_with_recovery(
     endpoint: &str,
     deadline: Instant,
@@ -315,22 +414,17 @@ pub(super) fn read_with_recovery(
                 )
             }
         };
-        let Some((seconds, limited)) = retry_slot(attempt, retry) else {
-            return Err(diagnostic);
-        };
-        let delay = Duration::from_secs(seconds);
-        if !retry_delay_fits(
-            delay.as_nanos(),
-            deadline.saturating_duration_since(now()).as_nanos(),
-        ) {
-            return Err(format!(
-                "retry would reach the GitHub parent check deadline: {diagnostic}"
-            ));
-        }
-        if limited {
-            eprintln!("GitHub rate limit for {endpoint}; retry in {seconds}s ({diagnostic})");
-        }
-        sleep(delay);
+        wait_for_retry(
+            attempt,
+            retry,
+            diagnostic,
+            || deadline.saturating_duration_since(now()).as_nanos(),
+            |message| format!("retry would reach the GitHub parent check deadline: {message}"),
+            |seconds, message| {
+                eprintln!("GitHub rate limit for {endpoint}; retry in {seconds}s ({message})")
+            },
+            |seconds| sleep(Duration::from_secs(seconds)),
+        )?;
     }
     unreachable!("last attempt returns its result")
 }
@@ -378,7 +472,7 @@ pub(super) fn split_response(stdout: &[u8]) -> Result<(Option<u16>, Headers, &[u
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c034c95600c93f665a61a066723793f67c570177c78987096d0cef7fb4e5f903 Pass native dates, reset values and message observations to recovery, round_up and rate_delay.
+// verus-boundary 10e3bcbc36ed7bf96d0a6c8bf5e2fc0dc1ba51095cdc11aacf232fc7fb72fde7 Project normalized header values, native dates and message observations into retry_after and retry_policy.
 pub(super) fn retry_delay(
     status: Option<u16>,
     headers: &Headers,
@@ -387,18 +481,18 @@ pub(super) fn retry_delay(
     now: SystemTime,
 ) -> Option<(u64, bool)> {
     let message = message.to_ascii_lowercase();
-    let exhausted = headers
-        .get("x-ratelimit-remaining")
-        .is_some_and(|value| value == "0");
-    let after = headers.get("retry-after").and_then(|text| {
-        decimal_seconds(text).or_else(|| {
+    let remaining = headers.get("x-ratelimit-remaining").map(String::as_str);
+    let after = retry_after(
+        headers.get("retry-after").map(String::as_str),
+        decimal_seconds,
+        |text| {
             let delta = httpdate::parse_http_date(text)
                 .ok()?
                 .duration_since(now)
                 .unwrap_or_default();
-            Some(round_up(delta.as_secs(), delta.subsec_nanos() != 0))
-        })
-    });
+            Some((delta.as_secs(), delta.subsec_nanos() != 0))
+        },
+    );
     let network = status.is_none()
         && [
             "timed out",
@@ -409,26 +503,19 @@ pub(super) fn retry_delay(
         ]
         .into_iter()
         .any(|reason| message.contains(reason));
-    match recovery(
+    retry_policy(
         status,
-        exhausted,
-        after.is_some(),
+        remaining,
+        after,
         message.contains("rate limit"),
         network,
-    ) {
-        Recovery::Temporary => Some((backoff, false)),
-        Recovery::Stop => None,
-        Recovery::Limited => {
-            let reset = headers
-                .get("x-ratelimit-reset")
-                .and_then(|value| decimal_seconds(value));
+        backoff,
+        |key| {
+            let reset = headers.get(key).and_then(|value| decimal_seconds(value));
             let epoch_seconds = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-            Some((
-                rate_delay(backoff, after, exhausted, reset, epoch_seconds),
-                true,
-            ))
-        }
-    }
+            (reset, epoch_seconds)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
