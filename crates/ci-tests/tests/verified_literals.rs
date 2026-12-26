@@ -6307,3 +6307,219 @@ fn receipt_wrong_arity(args:&[String])
     assert(result matches Err(e) && e@ == "invalid incremental CI receipt arguments"@);
 }
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn sibling_files_walk_each_pattern_and_keep_alias_spelling() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().join("work");
+    for dir in ["lib", "lib/child/deep", "lib/.private"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        for file in ["lock.json", "unit.proj", ".second.proj", "unit.proj.bak"] {
+            fs::write(root.join(dir).join(file), "").unwrap();
+        }
+    }
+    let select = |patterns: &[&str], expected: &[&str]| {
+        let out = run_stdin_command(
+            &root,
+            &["sibling-files", ".proj"],
+            &serde_json::to_string(patterns).unwrap(),
+        );
+        assert_eq!(out.status.code(), Some(0), "{patterns:?} {out:?}");
+        assert!(out.stderr.is_empty());
+        assert_eq!(
+            out.stdout,
+            serde_json::to_vec(expected).unwrap(),
+            "{patterns:?}"
+        );
+    };
+    // A second glob agreeing on these files would hide a missing recursive descent.
+    select(
+        &["lib/**/lock.json"],
+        &[
+            "lib/.second.proj",
+            "lib/child/deep/.second.proj",
+            "lib/child/deep/unit.proj",
+            "lib/unit.proj",
+        ],
+    );
+    select(&["", "lib/missing/lock.json"], &[]);
+    select(&["lib/*/lock.json"], &[]);
+    select(
+        &["lib/.*/lock.json"],
+        &["lib/.private/.second.proj", "lib/.private/unit.proj"],
+    );
+
+    symlink("lib/child/deep", root.join("alias")).unwrap();
+    select(
+        &["alias/lock.json", "./alias/lock.json"],
+        &["alias/.second.proj", "alias/unit.proj"],
+    );
+    symlink(".", root.join("lib/child/deep/self")).unwrap();
+    // Try the remaining segment even at a repeated directory, then stop descending.
+    select(
+        &["alias/**/lock.json"],
+        &[
+            "alias/.second.proj",
+            "alias/self/.second.proj",
+            "alias/self/unit.proj",
+            "alias/unit.proj",
+        ],
+    );
+
+    let outside = sandbox.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("lock.json"), "").unwrap();
+    symlink(&outside, root.join("jump")).unwrap();
+    let reject = |suffix: &str, expected: &str| {
+        let out = run_stdin_command(
+            &root,
+            &["sibling-files", suffix],
+            r#"["lib/lock.json","jump/lock.json"]"#,
+        );
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, format!("E_CI: {expected}\n").as_bytes());
+    };
+    reject("", "expected a filename suffix");
+    reject("bad/name", "expected a filename suffix");
+    reject(".proj", "input pattern leaves its working directory");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn sibling_files_repair_pattern_offsets_as_characters() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["文[", "文a", "文b"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+        for file in ["lock", "app.proj"] {
+            fs::write(dir.path().join(name).join(file), "").unwrap();
+        }
+    }
+    for (pattern, expected) in [
+        ("文[/lock", "文[/app.proj"),
+        ("文**a/lock", "文a/app.proj"),
+        ("文[b]/lock", "文b/app.proj"),
+    ] {
+        let out = run_stdin_command(
+            dir.path(),
+            &["sibling-files", ".proj"],
+            &serde_json::to_string(&[pattern]).unwrap(),
+        );
+        assert_eq!(out.status.code(), Some(0), "{pattern} {out:?}");
+        assert!(out.stderr.is_empty());
+        assert_eq!(out.stdout, serde_json::to_vec(&[expected]).unwrap());
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn sibling_repair_prioritizes_brackets_then_the_first_star_pair() {
+    use policy::input_siblings::{repair,double_star};
+    let mut chars = vec!['文','*','*','['];
+    let bracket = repair(&mut chars,usize::MAX);
+    assert(bracket && chars@ =~= seq!['文','*','*','[','[',']']);
+    let ghost escaped = chars@;
+    let star = repair(&mut chars,0);
+    assert(double_star(escaped,1));
+    assert(star);
+    proof {
+        let i = choose|i:int| double_star(escaped,i) && chars@ == escaped.remove(i)
+            && forall|j:int| 0 <= j < i ==> !double_star(escaped,j);
+        assert(i == 1);
+    }
+    assert(chars@ =~= seq!['文','*','[','[',']']);
+    let unchanged = repair(&mut chars,0);
+    assert(!unchanged);
+}
+
+fn sibling_cycle_checks_the_tail_and_propagates_its_error() {
+    use policy::input_siblings::{step,child,Step,Child};
+    let tail = ["lock"];
+    let seen = || -> (yes:bool) ensures yes { true };
+    let fail = |rest:&[&str]| -> (r:Result<(),String>)
+        requires rest@ == tail@,
+        ensures r matches Err(e) && e@ == "tail"@,
+    { Err("tail".to_string()) };
+    let rejected = step("**",&tail,true,true,seen,fail);
+    assert(rejected matches Err(e) && e@ == "tail"@);
+    let repeated = step("**",&tail,true,true,seen,
+        |_:&[&str]| -> (r:Result<(),String>) ensures r.is_ok() { Ok(()) });
+    assert(repeated matches Ok(Step::Stop));
+    let descend = step("**",&[],true,true,|| -> (yes:bool) ensures !yes { false },
+        |_:&[&str]| -> Result<(),String> requires false { Ok(()) });
+    assert(descend matches Ok(Step::Descend));
+    let hidden = child(&[46u8,120],&[],|| -> Option<u8> requires false { None });
+    let file = || -> (path:Option<u8>) ensures path.is_none() { None };
+    let parent = child(&[120u8],&[],file);
+    let skip = child(&[120u8],&tail,file);
+    assert(hidden is Skip && parent is Parent && skip is Skip);
+}
+
+fn sibling_parent_keeps_the_spelling_and_rejects_escape(alias:u8) {
+    use policy::input_siblings::checked_parent;
+    let inside = checked_parent(alias,|p:u8| -> (ok:Option<bool>)
+        requires p == alias, ensures ok == Some(true), { Some(true) });
+    let outside = checked_parent(alias,|_:u8| -> (ok:Option<bool>)
+        ensures ok == Some(false), { Some(false) });
+    let missing = checked_parent(alias,|_:u8| -> (ok:Option<bool>)
+        ensures ok.is_none(), { None });
+    assert(inside == Ok::<_,&str>(Some(alias)));
+    assert(outside == Err::<Option<u8>,_>("input pattern leaves its working directory"));
+    assert(missing == Ok::<Option<u8>,&str>(None));
+}
+
+fn sibling_patterns_try_directories_in_order_and_keep_the_first_error() {
+    use policy::input_siblings::{parents,expanded,suffix_ok};
+    let nul = suffix_ok(&[1u8,0,1]);
+    assert(!nul);
+    let patterns = ["".to_string(), "x/".to_string(), "y".to_string(), "z".to_string()];
+    let patterns:&[String] = &patterns;
+    let init = || -> (r:Result<bool,String>) ensures r == Ok::<bool,String>(false) { Ok(false) };
+    let expand = |prior:bool,p:&String,dir:bool| -> (r:Result<bool,String>)
+        ensures if !prior && p@ == "x/"@ && dir { r == Ok::<bool,String>(true) }
+            else if prior && p@ == "y"@ && !dir { r matches Err(e) && e@ == "first"@ }
+            else { r matches Err(e) && e@ == "other"@ },
+    {
+        if !prior && p.as_str() == "x/" && dir { Ok(true) }
+        else if prior && p.as_str() == "y" && !dir { Err("first".to_string()) }
+        else { Err("other".to_string()) }
+    };
+    let out = parents("x",patterns,init,expand);
+    proof {
+        reveal_strlit("x"); reveal_strlit(""); reveal_strlit("x/");
+        reveal_strlit("y"); reveal_strlit("z");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("x") && vstd::string::is_ascii("")
+            && vstd::string::is_ascii("x/") && vstd::string::is_ascii("y"));
+        assert("x".spec_bytes() =~= seq![120u8]);
+        assert("".spec_bytes() =~= seq![]);
+        assert("x/".spec_bytes() =~= seq![120u8,47]);
+        assert("y".spec_bytes() =~= seq![121u8]);
+        assert(policy::input_siblings::valid_suffix("x".spec_bytes()));
+        let (end,trace) = choose|end:int,trace:Seq<bool>| 0 <= end <= patterns.len()
+            && trace.len() == end+1 && init.ensures((),Ok(trace[0]))
+            && (forall|i:int| 0 <= i < end ==>
+                #[trigger] expanded(expand,trace[i],&patterns[i],Ok(trace[i+1])))
+            && match out {
+                Ok(state) => end == patterns.len() && state == #[trigger] trace[end],
+                Err(e) => end < patterns.len() && expanded(expand,trace[end],&patterns[end],Err(e)),
+            };
+        assert(forall|i:int| 0 <= i < end ==>
+            #[trigger] expanded(expand,trace[i],&patterns[i],Ok(trace[i+1])));
+        assert(end > 0);
+        assert(expanded(expand,trace[0],&patterns[0],Ok(trace[1])));
+        assert(end > 1);
+        assert(expanded(expand,trace[1],&patterns[1],Ok(trace[2])));
+        if end > 2 {
+            let i = 2int;
+            assert(expanded(expand,trace[i],&patterns[i],Ok(trace[i+1])));
+        }
+        assert(end == 2);
+        assert(out matches Err(e) && e@ == "first"@);
+    }
+}
+}
