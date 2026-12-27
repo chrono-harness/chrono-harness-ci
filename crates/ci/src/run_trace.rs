@@ -116,7 +116,7 @@ pub(crate) fn scoped_binding(
 ) -> (ok:bool)
     ensures ok == (schema@ == "chrono-check-report/v1"@ &&
         request@ == "chrono-ci-judge/v2"@ && response@ == request@ &&
-        id@.len() > 0 && id@ == echoed@ && head && base && scope),
+        id@ != ""@ && id@ == echoed@ && head && base && scope),
 {
     str::eq(schema,"chrono-check-report/v1") &&
         str::eq(request,"chrono-ci-judge/v2") && str::eq(response,request) &&
