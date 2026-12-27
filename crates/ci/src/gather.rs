@@ -501,6 +501,172 @@ pub(crate) fn deliver<T,S,
     }
 }
 
+pub(crate) open spec fn tree_args(args:Seq<&str>, commit:&str) -> bool {
+    args.len() == 3 && args[0]@ == "rev-parse"@ && args[1]@ == "--verify"@
+        && args[2]@ == commit@ + "^{tree}"@
+}
+
+pub(crate) open spec fn fetch_args(args:Seq<&str>, source:&str, commit:&str) -> bool {
+    args.len() == 7 && args[0]@ == "fetch"@ && args[1]@ == "--no-write-fetch-head"@
+        && args[2]@ == "--no-tags"@ && args[3]@ == "--no-recurse-submodules"@
+        && args[4]@ == "--depth=1"@ && args[5]@ == "https://github.com/"@ + source@ + ".git"@
+        && args[6]@ == commit@
+}
+
+// The native reader projects Git's UTF-8 stdout to its trimmed tree ID.
+#[verifier::prophetic]
+pub(crate) open spec fn tree_reply<G:Fn(&[&str])->Result<String,String>>(
+    git:&G, commit:&str, out:Result<String,String>) -> bool {
+    exists|args:&[&str]| tree_args(args@,commit) && #[trigger] (*git).ensures((args,),out)
+}
+
+fn read_tree<G:Fn(&[&str])->Result<String,String>>(git:&G, commit:&str) -> (out:Result<String,String>)
+    requires forall|a:&[&str]| tree_args(a@,commit) ==> #[trigger] (*git).requires((a,)),
+    ensures tree_reply(git,commit,out),
+{
+    let mut revision = commit.to_string();
+    revision.push_str("^{tree}");
+    let args = ["rev-parse","--verify",revision.as_str()];
+    let query = args.as_slice();
+    assert(tree_args(query@,commit));
+    let out = git(query);
+    assert((*git).ensures((query,),out));
+    out
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn source_available<A:FnOnce(&str)->Result<bool,String>,
+    F:FnOnce(&[&str])->Result<String,String>>(base:&str, source:&str, available:A, fetch:F,
+    out:Result<(),String>) -> bool {
+    exists|seen:Result<bool,String>| #[trigger] available.ensures((base,),seen) && match seen {
+        Err(e) => out == Err::<(),String>(e),
+        Ok(true) => out == Ok::<(),String>(()),
+        Ok(false) => exists|a:&[&str],r:Result<String,String>| fetch_args(a@,source,base)
+            && #[trigger] fetch.ensures((a,),r) && match r {
+                Err(e) => out == Err::<(),String>(e), Ok(_) => out == Ok::<(),String>(()),
+            },
+    }
+}
+
+fn fetch_template<A:FnOnce(&str)->Result<bool,String>,F:FnOnce(&[&str])->Result<String,String>>(
+    base:&str, source:&str, available:A, fetch:F) -> (out:Result<(),String>)
+    requires available.requires((base,)),
+        forall|a:&[&str]| fetch_args(a@,source,base) ==> #[trigger] fetch.requires((a,)),
+    ensures source_available(base,source,available,fetch,out),
+{
+    let seen = available(base);
+    assert(available.ensures((base,),seen));
+    if !seen? {
+        let mut url = "https://github.com/".to_string();
+        url.push_str(source);
+        url.push_str(".git");
+        let args = ["fetch","--no-write-fetch-head","--no-tags","--no-recurse-submodules",
+            "--depth=1",url.as_str(),base];
+        let query = args.as_slice();
+        assert(fetch_args(query@,source,base));
+        let r = fetch(query);
+        assert(fetch.ensures((query,),r));
+        r?;
+    }
+    Ok(())
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn template_checked<G:Fn(&[&str])->Result<String,String>,
+    A:FnOnce(&str)->Result<bool,String>,F:FnOnce(&[&str])->Result<String,String>,
+    R:FnOnce(&str)->Result<(),String>>(tree:&str, fields:(Option<&str>,Option<&str>),
+    git:&G, available:A, fetch:F, require:R, out:Result<(),String>) -> bool {
+    match fields {
+        (None,_) => out matches Err(e) && e@ == "missing template commit"@,
+        (_,None) => out matches Err(e) && e@ == "missing template repository"@,
+        (Some(base),Some(source)) =>
+            exists|r:Result<(),String>| #[trigger] source_available(base,source,available,fetch,r)
+                && match r {
+                    Err(e) => out == Err::<(),String>(e),
+                    Ok(()) => exists|check:Result<(),String>| #[trigger] require.ensures((base,),check) && match check {
+                        Err(e) => out == Err::<(),String>(e),
+                        Ok(()) => exists|reply:Result<String,String>| #[trigger] tree_reply(git,base,reply) && match reply {
+                            Err(e) => out == Err::<(),String>(e),
+                            Ok(id) => if id@ == tree@ { out == Ok::<(),String>(()) }
+                                else { out matches Err(e) && e@ == "fetched template tree differs from the generated root"@ },
+                        },
+                    },
+                },
+    }
+}
+
+fn check_template<G:Fn(&[&str])->Result<String,String>,
+    A:FnOnce(&str)->Result<bool,String>,F:FnOnce(&[&str])->Result<String,String>,
+    R:FnOnce(&str)->Result<(),String>>(tree:&str, fields:(Option<&str>,Option<&str>),
+    git:&G, available:A, fetch:F, require:R) -> (out:Result<(),String>)
+    requires forall|a:&[&str],b:&str| #[trigger] tree_args(a@,b) ==> (*git).requires((a,)),
+        forall|a:&[&str],s:&str,b:&str| #[trigger] fetch_args(a@,s,b) ==> fetch.requires((a,)),
+        forall|b:&str| available.requires((b,)), forall|b:&str| require.requires((b,)),
+    ensures template_checked(tree,fields,git,available,fetch,require,out),
+{
+    let Some(base) = fields.0 else { return Err("missing template commit".to_string()); };
+    let Some(source) = fields.1 else { return Err("missing template repository".to_string()); };
+    let r = fetch_template(base,source,available,fetch);
+    assert(source_available(base,source,available,fetch,r));
+    r?;
+    let check = require(base);
+    assert(require.ensures((base,),check));
+    check?;
+    let reply = read_tree(git,base);
+    assert(tree_reply(git,base,reply));
+    let id = reply?;
+    if id.as_str() != tree {
+        return Err("fetched template tree differs from the generated root".to_string());
+    }
+    Ok(())
+}
+
+// Keep the transport from the source query, including its failed observations.
+// Only the original proof whose commit resolved to the candidate tree can pass.
+pub(crate) fn template_observation<S,V,G:Fn(&[&str])->Result<String,String>,
+    Q:FnOnce(S,&str,&V,&str,&str)->(S,Result<Option<V>,String>),
+    P:FnOnce(&V)->(Option<&str>,Option<&str>), A:FnOnce(&str)->Result<bool,String>,
+    F:FnOnce(&[&str])->Result<String,String>,R:FnOnce(&str)->Result<(),String>>(
+    initial:S, repo:&str, event:&V, candidate:&str, git:G, source:Q, project:P,
+    available:A, fetch:F, require:R) -> (out:(S,Result<Option<V>,String>))
+    requires forall|a:&[&str],b:&str| #[trigger] tree_args(a@,b) ==> git.requires((a,)),
+        forall|a:&[&str],s:&str,b:&str| #[trigger] fetch_args(a@,s,b) ==> fetch.requires((a,)),
+        forall|tree:&str| source.requires((initial,repo,event,candidate,tree)),
+        forall|proof:&V| project.requires((proof,)),
+        forall|b:&str| available.requires((b,)), forall|b:&str| require.requires((b,)),
+    ensures exists|first:Result<String,String>| #[trigger] tree_reply(&git,candidate,first)
+        && match first {
+            Err(e) => out == (initial,Err::<Option<V>,String>(e)),
+            Ok(tree) => exists|t:&str,s:S,r:Result<Option<V>,String>|
+                t@ == tree@ && #[trigger] source.ensures((initial,repo,event,candidate,t),(s,r)) &&
+                match r {
+                    Ok(Some(proof)) => exists|fields:(Option<&str>,Option<&str>),check:Result<(),String>|
+                        #[trigger] project.ensures((&proof,),fields) &&
+                        #[trigger] template_checked(t,fields,&git,available,fetch,require,check) &&
+                        match check {
+                            Err(e) => out == (s,Err::<Option<V>,String>(e)),
+                            Ok(()) => out == (s,r),
+                        },
+                    _ => out == (s,r),
+                },
+        },
+{
+    let first = read_tree(&git,candidate);
+    assert(tree_reply(&git,candidate,first));
+    let tree = match first { Ok(t) => t, Err(e) => return (initial,Err(e)) };
+    let t = tree.as_str();
+    let (state,r) = source(initial,repo,event,candidate,t);
+    assert(source.ensures((initial,repo,event,candidate,t),(state,r)));
+    if let Ok(Some(proof)) = &r {
+        let fields = project(proof);
+        assert(project.ensures((proof,),fields));
+        let check = check_template(t,fields,&git,available,fetch,require);
+        assert(template_checked(t,fields,&git,available,fetch,require,check));
+        if let Err(e) = check { return (state,Err(e)); }
+    }
+    (state,r)
+}
+
 // The same transport accumulates the history and source requests. Even on
 // failure the caller needs that state to publish the original observations.
 pub(crate) fn promotion_observation<S,V,T,
@@ -1868,7 +2034,7 @@ pub(crate) fn first_publication(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0c495917d12b56ac3fa903429805ed56697e5dfed08c0f39dc980562ff03c588 Supplies native template lookup, fetch and tree comparison and JSON I/O to deliver.
+// verus-boundary 5f090a253bd0a13072d52bafa762cb4403d4ea4582f5fbd8b722000c21e077e3 Supplies trimmed Git output, source metadata, JSON fields and Git facts to template_observation, and transport and report I/O to deliver.
 pub(crate) fn generated_template(
     root: &Path,
     config: &units::Config,
@@ -1881,53 +2047,30 @@ pub(crate) fn generated_template(
     deliver(
         Evidence::Template(&config.collection.artifact_directory),
         access,
-        |mut access| {
-            let result = (|| {
-                let tree = crate::event_git::git_text(
-                    root,
-                    &["rev-parse", "--verify", &format!("{candidate}^{{tree}}")],
-                )?;
-                let Some(proof) = config.generated_template_source(
-                    repo,
-                    event,
-                    candidate,
-                    tree.trim(),
-                    |args| access.run(args),
-                )?
-                else {
-                    return Ok(None);
-                };
-                let base = proof["source_commit"]
-                    .as_str()
-                    .ok_or("missing template commit")?;
-                let source = proof["source_repository"]
-                    .as_str()
-                    .ok_or("missing template repository")?;
-                if !facts.available(base)? {
-                    crate::event_git::git_text(
-                        root,
-                        &[
-                            "fetch",
-                            "--no-write-fetch-head",
-                            "--no-tags",
-                            "--no-recurse-submodules",
-                            "--depth=1",
-                            &format!("https://github.com/{source}.git"),
-                            base,
-                        ],
-                    )?;
-                }
-                facts.require_commit(base)?;
-                let fetched = crate::event_git::git_text(
-                    root,
-                    &["rev-parse", "--verify", &format!("{base}^{{tree}}")],
-                )?;
-                if fetched.trim() != tree.trim() {
-                    return Err("fetched template tree differs from the generated root".into());
-                }
-                Ok(Some(proof))
-            })();
-            (access, result)
+        |access| {
+            template_observation(
+                access,
+                repo,
+                event,
+                candidate,
+                |args| crate::event_git::git_text(root, args).map(|s| s.trim().to_owned()),
+                |mut access, repo, event, candidate, tree| {
+                    let result =
+                        config.generated_template_source(repo, event, candidate, tree, |args| {
+                            access.run(args)
+                        });
+                    (access, result)
+                },
+                |proof| {
+                    (
+                        proof["source_commit"].as_str(),
+                        proof["source_repository"].as_str(),
+                    )
+                },
+                |base| facts.available(base),
+                |args| crate::event_git::git_text(root, args),
+                |base| facts.require_commit(base),
+            )
         },
         |access, value, error| {
             let report = json!({"repository":repo, "candidate":candidate, "source":value,

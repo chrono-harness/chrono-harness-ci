@@ -936,6 +936,163 @@ mod native {
     const HEAD: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     const START: &str = "2026-12-03T08:25:00Z";
 
+    const TEMPLATE_PROFILE: &str = ".chrono-harness/ci/template.json";
+    const COLLECTION: &str = ".chrono-harness/state/collection/";
+
+    fn template_step(step: &str) {
+        let mut log = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open("template-steps")
+            .unwrap();
+        writeln!(log, "{step}").unwrap();
+    }
+
+    fn template_git(args: &[String]) {
+        assert_eq!(env::var("GIT_OPTIONAL_LOCKS").unwrap(), "0");
+        assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+        let case = fs::read_to_string("template-case").unwrap();
+        let fail = |reason: &str| -> ! {
+            eprintln!("{reason}");
+            std::process::exit(9);
+        };
+        if args[0] == "fetch" {
+            assert_eq!(
+                args,
+                [
+                    "fetch",
+                    "--no-write-fetch-head",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--depth=1",
+                    "https://github.com/books/template.git",
+                    BASE
+                ]
+            );
+            template_step("fetch");
+            if case == "fetch-error" {
+                fail("fetch refused");
+            }
+            fs::write("template-fetched", BASE).unwrap();
+        } else if args == ["rev-parse", "--verify", &format!("{CANDIDATE}^{{tree}}")] {
+            template_step("candidate");
+            if case == "candidate-error" {
+                fail("candidate unavailable");
+            }
+            println!("  {HEAD}\r");
+        } else {
+            assert_eq!(args, ["rev-parse", "--verify", &format!("{BASE}^{{tree}}")]);
+            template_step("tree");
+            if case == "tree-error" {
+                fail("source unreadable");
+            }
+            println!("{}\t", if case == "mismatch" { FORK } else { HEAD });
+        }
+    }
+
+    fn template_reply(args: &[String], case: &str) -> Vec<u8> {
+        let response = match args[1].as_str() {
+            "repositories/1" => {
+                assert_eq!(args.len(), 2);
+                template_step("repository");
+                let mut dest = json!({"id":1,"full_name":REPOSITORY,"default_branch":"dev",
+                    "created_at":"2026-12-06T16:59:47Z"});
+                if case != "absent" {
+                    dest["template_repository"] =
+                        json!({"id":2,"full_name":"books/template","default_branch":"main"});
+                }
+                dest
+            }
+            "--method" if args[3] == "repos/example/project/activity" => {
+                template_step("birth");
+                assert_eq!(
+                    args,
+                    [
+                        "api",
+                        "--method",
+                        "GET",
+                        "repos/example/project/activity",
+                        "-f",
+                        "ref=refs/heads/dev",
+                        "-f",
+                        "direction=desc",
+                        "-f",
+                        "activity_type=branch_creation",
+                        "-f",
+                        "per_page=2"
+                    ]
+                );
+                json!([{"id":10,"ref":"refs/heads/dev","timestamp":"2026-12-06T16:59:53Z",
+                    "activity_type":"branch_creation","before":"0".repeat(40),"after":CANDIDATE}])
+            }
+            "--method" if args[3] == "repos/books/template/activity" => {
+                template_step("history");
+                assert_eq!(
+                    args,
+                    [
+                        "api",
+                        "--method",
+                        "GET",
+                        "repos/books/template/activity",
+                        "-f",
+                        "ref=refs/heads/main",
+                        "-f",
+                        "direction=desc",
+                        "-f",
+                        "per_page=100",
+                        "--include"
+                    ]
+                );
+                let time = if case == "changed" {
+                    "2026-12-06T16:59:49Z"
+                } else {
+                    "2026-12-06T16:29:25Z"
+                };
+                let rows = json!([{"id":9,"ref":"refs/heads/main","timestamp":time,"after":BASE}]);
+                return format!("HTTP/2.0 200 OK\r\n\r\n{rows}").into_bytes();
+            }
+            "--method" => {
+                template_step("run");
+                assert_eq!(
+                    args,
+                    [
+                        "api",
+                        "--method",
+                        "GET",
+                        "repositories/2/actions/workflows/check.yml/runs",
+                        "-f",
+                        "event=push",
+                        "-f",
+                        "branch=main",
+                        "-f",
+                        &format!("head_sha={BASE}"),
+                        "-f",
+                        "per_page=1"
+                    ]
+                );
+                json!({"workflow_runs":[{"id":12,"run_attempt":1,"repository":{"id":2},"head_repository":{"id":2},
+                    "event":"push","head_branch":"main","path":WORKFLOW,"status":"completed","conclusion":"success",
+                    "head_sha":BASE,"head_commit":{"id":BASE,"tree_id":HEAD}}]})
+            }
+            _ => {
+                template_step("jobs");
+                assert_eq!(
+                    args,
+                    [
+                        "api",
+                        "repositories/2/actions/runs/12/attempts/1/jobs?per_page=100",
+                        "--paginate",
+                        "--slurp"
+                    ]
+                );
+                json!([{"jobs":[{"id":14,"run_id":12,"run_attempt":1,"head_sha":BASE,"name":"check",
+                    "status":"completed","conclusion":"success",
+                    "steps":[{"name":"Canonical harness check","status":"completed","conclusion":"success"}]}]}])
+            }
+        };
+        serde_json::to_vec(&response).unwrap()
+    }
+
     fn pull_reply(args: &[String], rewritten: bool) -> Vec<u8> {
         let row = match args[1].as_str() {
             "repos/example/project/actions/runs/41/attempts/1" => {
@@ -1165,6 +1322,12 @@ mod native {
                 response = serde_json::to_vec(&json!({"required_units":selected,
                     "global_selected":selected,"changed_paths":["src/lib.rs"]}))
                 .unwrap();
+                stdout = &response;
+            }
+            "api" if env.contains_key("TEMPLATE") => {
+                assert!(command["program"].as_str().unwrap().ends_with("/gh"));
+                assert_eq!(input.read(&mut [0]).unwrap(), 0);
+                response = template_reply(&args, env["TEMPLATE"].as_str().unwrap());
                 stdout = &response;
             }
             "api" if env.contains_key("PROMOTION_HISTORY") => {
@@ -3308,6 +3471,7 @@ mod native {
 
     #[derive(Clone, Copy)]
     enum PushCase {
+        Template(&'static str),
         Promotion(bool),
         PullWrite(bool),
         PullHistory(bool),
@@ -3365,6 +3529,136 @@ mod native {
         assert_eq!(originals, &expected);
     }
 
+    fn check_template(case: &str, root: &Path, config: &[u8], mut command: Command) -> Value {
+        let request = json!({"schema":"chrono-check-input-request/v1","source":"ci","host_root":root,
+            "host_config":FACTS,"effective_config":FACTS,"host_config_sha256":digest(b"{}"),
+            "effective_config_sha256":digest(b"{}"),"profile":TEMPLATE_PROFILE,"profile_sha256":digest(b"{}"),
+            "selection":{"kind":"all"},"prepared":null,
+            "native_artifacts":{"config_path":PROVIDER,"config_sha256":digest(config),"directory":COLLECTION}});
+        let raw = serde_json::to_vec(&request).unwrap();
+        publish(&root.join("expected-request"), &raw);
+        let mut stdin = tempfile::tempfile().unwrap();
+        stdin.write_all(&raw).unwrap();
+        stdin.rewind().unwrap();
+        let output = command
+            .args([
+                "check-inputs",
+                "--config",
+                PROVIDER,
+                "--event-env",
+                "GITHUB_EVENT_NAME",
+                "--payload-env",
+                "GITHUB_EVENT_PATH",
+                "--revision-env",
+                "CHRONO_WORKFLOW_REVISION",
+                "--repository-env",
+                "GITHUB_REPOSITORY",
+            ])
+            .stdin(Stdio::from(stdin))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let read = |file: &Path| {
+            fs::read(file).unwrap_or_else(|e| panic!("{case} {file:?}: {e} {stderr}"))
+        };
+        let parse = |file: &Path| serde_json::from_slice::<Value>(&read(file)).unwrap();
+        let dir = root.join(COLLECTION);
+        let evidence = parse(&dir.join("generated-template.json"));
+        assert_eq!(evidence["candidate"], CANDIDATE);
+        assert_eq!(evidence["repository"], REPOSITORY);
+        let (calls, tail, err) = match case {
+            "candidate-error" => (0, "", Some("git rev-parse: candidate unavailable")),
+            "absent" => (1, "", None),
+            "changed" => (3, "", Some("target branch update time is ambiguous")),
+            "fetch-error" => (5, "available fetch", Some("git fetch: fetch refused")),
+            "identity" => (
+                5,
+                "available fetch available resolve",
+                Some("commit identity mismatch"),
+            ),
+            "cached" => (5, "available available resolve tree", None),
+            "mismatch" => (
+                5,
+                "available fetch available resolve tree",
+                Some("fetched template tree differs from the generated root"),
+            ),
+            "tree-error" => (
+                5,
+                "available fetch available resolve tree",
+                Some("git rev-parse: source unreadable"),
+            ),
+            "fetch" => (5, "available fetch available resolve tree", None),
+            _ => unreachable!(),
+        };
+        let mut expected = vec!["candidate"];
+        expected.extend_from_slice(&["repository", "birth", "history", "run", "jobs"][..calls]);
+        expected.extend(tail.split_whitespace());
+        let steps = fs::read_to_string(root.join("template-steps")).unwrap();
+        assert_eq!(
+            steps.lines().collect::<Vec<_>>(),
+            expected,
+            "{case} {stderr} {evidence}"
+        );
+        assert_eq!(evidence["commands"].as_array().unwrap().len(), calls);
+        let event = dir.join("event.json");
+        let validated = root.join("validated-result");
+        if let Some(error) = err {
+            assert_eq!(output.status.code(), Some(1), "{case} {stderr}");
+            assert_eq!(stderr, format!("E_CI: {error}\n"));
+            assert!(output.stdout.is_empty() && !validated.exists() && !event.exists());
+            assert_eq!(evidence["error"], error);
+            assert!(evidence["source"].is_null());
+            return evidence;
+        }
+        assert!(
+            output.status.success() && stderr.is_empty(),
+            "{case} {stderr}"
+        );
+        assert!(evidence["error"].is_null());
+        let prepared: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(parse(&validated)["result"], prepared);
+        let initial = case == "absent";
+        assert_eq!(prepared["initial"], initial);
+        assert_eq!(prepared["profile"], TEMPLATE_PROFILE);
+        let context = parse(&event);
+        let report = root.join(prepared["evidence"]["report_path"].as_str().unwrap());
+        assert_eq!(
+            prepared["evidence"]["report_sha256"],
+            digest(&read(&report))
+        );
+        let saved = parse(&report);
+        assert_eq!(
+            read(&root.join(saved["context_original"]["path"].as_str().unwrap())),
+            read(&event)
+        );
+        assert_eq!(
+            saved["canonical_argv"],
+            json!([".chrono-harness/bin/chrono-harness", "check"])
+        );
+        for doc in [&context, &saved] {
+            assert_eq!(doc["initial"], initial);
+            assert_eq!(doc["base"], prepared["base"]);
+            assert_eq!(doc["candidate"], CANDIDATE);
+            if initial {
+                assert!(evidence["source"].is_null() && doc.get("generated_template").is_none());
+                assert!(doc["base"].is_null());
+                assert_eq!(doc["mode"], "initial-inventory");
+                assert_eq!(doc["source"], "baseline-creation-initial-inventory");
+            } else {
+                assert_eq!(doc["base"], BASE);
+                assert_eq!(doc["mode"], "delta");
+                assert_eq!(doc["source"], "github-generated-template");
+                let mut proof = json!({"repository_id":1,"created_at":"2026-12-06T16:59:47Z","source_repository_id":2,
+                    "source_repository":"books/template","source_branch":"main","source_commit":BASE,"tree":HEAD,
+                    "workflow":WORKFLOW,"run":12,"attempt":1,"job":14,"publication":10,"source_activity":9});
+                assert_eq!(evidence["source"], proof);
+                proof["git_facts"] = json!({"source":"mock-git"});
+                assert_eq!(doc["generated_template"], proof);
+            }
+        }
+        evidence
+    }
+
     fn check_native_inputs(scenario: PushCase) -> Result<Value, String> {
         let collect = matches!(
             scenario,
@@ -3378,6 +3672,10 @@ mod native {
         fs::create_dir_all(&bin).unwrap();
         symlink(env::current_exe().unwrap(), bin.join("chrono-harness")).unwrap();
         for tool in ["git", "gh", "chrono-inputs", "chrono-judge-ci"] {
+            if tool == "git" && matches!(scenario, PushCase::Template(_)) {
+                symlink(env::current_exe().unwrap(), bin.join(tool)).unwrap();
+                continue;
+            }
             fs::write(bin.join(tool), b"only observed by the mock runner").unwrap();
         }
         let wrong_base = matches!(scenario, PushCase::WrongBase);
@@ -3408,6 +3706,13 @@ mod native {
             "units":{"ci":".chrono-harness/state/ci/full.json"}
         });
         let promotion = matches!(scenario, PushCase::Promotion(_));
+        if let PushCase::Template(case) = scenario {
+            config["standalone_profile"] = json!(TEMPLATE_PROFILE);
+            config["generated_template_baseline"] = json!(true);
+            config["gather"]["environment"]["TEMPLATE"] = json!(case);
+            publish(&root.join(TEMPLATE_PROFILE), b"{}");
+            publish(&root.join("template-case"), case.as_bytes());
+        }
         if let PushCase::Promotion(unrelated) = scenario {
             config["standalone_profile"] = json!(".chrono-harness/ci/promotion.json");
             config["full_contexts"]["worktree_origin"]["promotions"] = json!({"dev":"main"});
@@ -3469,7 +3774,10 @@ mod native {
                 .to_string()
                 .as_bytes(),
         );
-        let payload = if pull {
+        let payload = if matches!(scenario, PushCase::Template(_)) {
+            json!({"repository":{"id":1,"full_name":REPOSITORY,"default_branch":"dev"},
+                "ref":"refs/heads/dev","created":true,"deleted":false,"after":CANDIDATE,"before":"0".repeat(40)})
+        } else if pull {
             json!({"repository":{"full_name":REPOSITORY},"pull_request":{"number":11,
                 "created_at":"2026-12-03T08:24:00Z","head":{"sha":HEAD,"ref":"feat/x","repo":{"full_name":REPOSITORY}},
                 "base":{"ref":"dev","repo":{"full_name":REPOSITORY}}}})
@@ -3505,6 +3813,14 @@ mod native {
                 .env("GITHUB_JOB", job);
             command
         };
+        if let PushCase::Template(case) = scenario {
+            return Ok(check_template(
+                case,
+                &root,
+                &config_bytes,
+                command("standalone"),
+            ));
+        }
         let origin_path = root.join(DETECTOR).join("origin-transport.json");
         if matches!(scenario, PushCase::PullWrite(_)) {
             fs::create_dir_all(root.join(DETECTOR)).unwrap();
@@ -4008,6 +4324,14 @@ mod native {
                     json!({"effective_path":PROFILE,"values":{(PROFILE):configuration(true)}})
                 }
                 Some("head") => json!(CANDIDATE),
+                Some("check-reference") if Path::new("template-case").is_file() => {
+                    assert_eq!(query["reference"], "refs/heads/dev");
+                    Value::Null
+                }
+                Some("parents") if Path::new("template-case").is_file() => {
+                    assert_eq!(query["commit"], CANDIDATE);
+                    json!([])
+                }
                 Some("parents") if Path::new("target.json").is_file() => {
                     assert_eq!(query["commit"], CANDIDATE);
                     fs::write("read-parents", CANDIDATE).unwrap();
@@ -4017,9 +4341,30 @@ mod native {
                     assert_eq!(query["commit"], CANDIDATE);
                     json!([BASE, HEAD])
                 }
+                Some("commit-available")
+                    if query["commit"] == BASE && Path::new("template-case").is_file() =>
+                {
+                    template_step("available");
+                    json!(
+                        fs::read_to_string("template-case").unwrap() == "cached"
+                            || Path::new("template-fetched").is_file()
+                    )
+                }
                 Some("commit-available") => {
                     assert!(matches!(query["commit"].as_str(), Some(BASE | CANDIDATE)));
                     json!(true)
+                }
+                Some("resolve-commit")
+                    if query["commit"] == BASE && Path::new("template-case").is_file() =>
+                {
+                    template_step("resolve");
+                    json!(
+                        if fs::read_to_string("template-case").unwrap() == "identity" {
+                            FORK
+                        } else {
+                            BASE
+                        }
+                    )
                 }
                 Some("resolve-commit") => {
                     assert!(matches!(query["commit"].as_str(), Some(BASE | CANDIDATE)));
@@ -4034,7 +4379,11 @@ mod native {
                     let path = query["path"].as_str().unwrap();
                     assert!(matches!(
                         path,
-                        PROVIDER | PROFILE | WORKFLOW | ".github/workflows/actions.lock"
+                        PROVIDER
+                            | PROFILE
+                            | WORKFLOW
+                            | TEMPLATE_PROFILE
+                            | ".github/workflows/actions.lock"
                     ));
                     let raw = fs::read(path).unwrap();
                     if query["op"] == "show-text" {
@@ -4544,6 +4893,9 @@ mod native {
             return scoped_mock(&args, &case);
         }
         match args.first().map(String::as_str) {
+            Some("rev-parse" | "fetch") if Path::new("template-case").is_file() => {
+                template_git(&args)
+            }
             Some("exec-with-descriptors-v1") => match args[2].as_str() {
                 "git-facts-v1" => mock_event_git(),
                 "selected-host-config-v1" => selected_config(),
@@ -4685,6 +5037,12 @@ mod native {
                                 publish(Path::new(&path), bytes);
                                 json!({"path":path,"sha256":sha})
                             }
+                            Some("scoped-check-profile")
+                                if Path::new("template-case").is_file() =>
+                            {
+                                assert_eq!(q["path"], TEMPLATE_PROFILE);
+                                scoped_check_profile()
+                            }
                             Some("scoped-check-profile") if Path::new("target.json").is_file() => {
                                 assert_eq!(
                                     q,
@@ -4707,7 +5065,14 @@ mod native {
                                 ))
                             }
                             Some("validate-preparation-result") => {
-                                assert_eq!(q["result"]["base"], BASE);
+                                if matches!(
+                                    fs::read_to_string("template-case").as_deref(),
+                                    Ok("absent")
+                                ) {
+                                    assert!(q["result"]["base"].is_null());
+                                } else {
+                                    assert_eq!(q["result"]["base"], BASE);
+                                }
                                 assert_eq!(q["result"]["candidate"], CANDIDATE);
                                 Value::Null
                             }
@@ -4827,6 +5192,19 @@ mod native {
                 protected_registration_qualifies_only_its_declared_default_baseline();
                 check_native_inputs(PushCase::PullHistory(false)).unwrap();
                 check_native_inputs(PushCase::PullHistory(true)).unwrap();
+                for case in [
+                    "mismatch",
+                    "identity",
+                    "candidate-error",
+                    "fetch-error",
+                    "tree-error",
+                    "absent",
+                    "changed",
+                    "cached",
+                    "fetch",
+                ] {
+                    check_native_inputs(PushCase::Template(case)).unwrap();
+                }
                 for fail in [false, true] {
                     check_native_inputs(PushCase::PullWrite(fail)).unwrap();
                     check_native_inputs(PushCase::Promotion(fail)).unwrap();

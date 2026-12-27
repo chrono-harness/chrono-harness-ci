@@ -50,7 +50,7 @@ pub use self::gather::{
 #[cfg(verus_keep_ghost)]
 pub(crate) use self::gather::{
     DevelopmentRun, Evidence, checked_development, checked_page, deliver, promotion_observation,
-    successful_job, transport_error, transport_observation,
+    successful_job, template_observation, transport_error, transport_observation,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::gather::{

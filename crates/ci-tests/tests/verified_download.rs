@@ -22,6 +22,118 @@ mod run_trace;
 verus! {
 
 #[cfg(verus_keep_ghost)]
+proof fn tree_names()
+    ensures "head"@ + "^{tree}"@ == "head^{tree}"@,
+        "base"@ + "^{tree}"@ == "base^{tree}"@,
+        "base^{tree}"@ != "head^{tree}"@,
+{
+    reveal_strlit("head"); reveal_strlit("base"); reveal_strlit("^{tree}");
+    reveal_strlit("head^{tree}"); reveal_strlit("base^{tree}");
+    assert("head"@ + "^{tree}"@ =~= "head^{tree}"@);
+    assert("base"@ + "^{tree}"@ =~= "base^{tree}"@);
+    assert("base^{tree}"@[0] != "head^{tree}"@[0]);
+}
+
+#[cfg(verus_keep_ghost)]
+fn template_requires_the_original_source_commit(cached:bool, equal:bool) {
+    use policy::template_observation;
+    proof {
+        tree_names();
+        reveal_strlit("root"); reveal_strlit("different");
+        assert("root"@[0] != "different"@[0]);
+        reveal_strlit("https://github.com/"); reveal_strlit("org/template"); reveal_strlit(".git");
+        reveal_strlit("https://github.com/org/template.git");
+        assert("https://github.com/"@ + "org/template"@ + ".git"@ =~= "https://github.com/org/template.git"@);
+    }
+    let git = |a:&[&str]| -> (r:Result<String,String>)
+        ensures a@.len() == 3 && a@[0]@ == "rev-parse"@ && a@[1]@ == "--verify"@ ==>
+            (r matches Ok(t) && t@ == if a@[2]@ == "head^{tree}"@ { "root"@ }
+                else if a@[2]@ == "base^{tree}"@ && equal { "root"@ } else { "different"@ }),
+    {
+        if a.len() == 3 && (a[2] == "head^{tree}" || (equal && a[2] == "base^{tree}")) {
+            Ok("root".to_string())
+        } else { Ok("different".to_string()) }
+    };
+    let query = |s:u8,repo:&str,event:&u8,head:&str,tree:&str| -> (r:(u8,Result<Option<u8>,String>))
+        ensures s == 0 && repo@ == "owner/repo"@ && *event == 3 && head@ == "head"@ && tree@ == "root"@
+            ==> r == (1u8,Ok::<_,String>(Some(7u8))),
+        { (1,Ok(Some(7))) };
+    let present = |base:&str| -> (r:Result<bool,String>)
+        ensures base@ == "base"@ ==> r == Ok::<_,String>(cached), { Ok(cached) };
+    let fetch = |a:&[&str]| -> (r:Result<String,String>)
+        ensures !cached && a@.len() == 7 && a@[0]@ == "fetch"@ && a@[1]@ == "--no-write-fetch-head"@
+            && a@[2]@ == "--no-tags"@ && a@[3]@ == "--no-recurse-submodules"@ && a@[4]@ == "--depth=1"@
+            && a@[5]@ == "https://github.com/org/template.git"@ && a@[6]@ == "base"@ ==> r is Ok,
+        { Ok(String::new()) };
+    let require = |base:&str| -> (r:Result<(),String>)
+        ensures base@ == "base"@ ==> r is Ok, { Ok(()) };
+    let out = template_observation(0u8,"owner/repo",&3u8,"head",git,query,
+        |proof:&u8| -> (f:(Option<&str>,Option<&str>))
+            ensures *proof == 7 ==> f == (Some("base"),Some("org/template")),
+            { (Some("base"),Some("org/template")) },present,fetch,require);
+    assert(out.0 == 1);
+    if equal { assert(out.1 == Ok::<_,String>(Some(7u8))); }
+    else { assert(out.1 matches Err(e) && e@ == "fetched template tree differs from the generated root"@); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn template_missing_fields(commit:bool) {
+    let out = policy::template_observation((),"repo",&(),"head",
+        |_:&[&str]| -> (r:Result<String,String>) ensures r is Ok, { Ok(String::new()) },
+        |_:(),_:&str,_:&(),_:&str,_:&str| -> (r:((),Result<Option<()>,String>))
+            ensures r.1 == Ok::<_,String>(Some(())), { ((),Ok(Some(()))) },
+        |_:&()| -> (f:(Option<&str>,Option<&str>))
+            ensures (f.0 is Some) == commit && f.1 is None, { (if commit {Some("base")} else {None},None) },
+        |_:&str| -> Result<bool,String> { Ok(false) },
+        |_:&[&str]| -> Result<String,String> { Ok(String::new()) },
+        |_:&str| -> Result<(),String> { Ok(()) });
+    assert(out.1 matches Err(e) && e@ == if commit { "missing template repository"@ } else { "missing template commit"@ });
+}
+
+#[cfg(verus_keep_ghost)]
+fn template_source_error_or_absence(failed:bool, why:String) {
+    let out = policy::template_observation(0u8,"repo",&(),"head",
+        |_:&[&str]| -> (r:Result<String,String>) ensures r is Ok, { Ok(String::new()) },
+        |_:u8,_:&str,_:&(),_:&str,_:&str| -> (r:(u8,Result<Option<()>,String>))
+            ensures r.0 == 1 && r.1 == if failed { Err::<Option<()>,_>(why) } else { Ok::<_,String>(None) },
+            { (1,if failed {Err(why)} else {Ok(None)}) },
+        |_:&()| -> (Option<&str>,Option<&str>) { (None,None) },
+        |_:&str| -> Result<bool,String> { Ok(false) },
+        |_:&[&str]| -> Result<String,String> { Ok(String::new()) },
+        |_:&str| -> Result<(),String> { Ok(()) });
+    assert(out.0 == 1);
+    if failed { assert(out.1 == Err::<Option<()>,_>(why)); }
+    else { assert(out.1 == Ok::<_,String>(None)); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn template_first_git_error(stage:u8, why:&str) {
+    proof { tree_names(); }
+    let out = policy::template_observation(0u8,"repo",&(),"head",
+        |a:&[&str]| -> (r:Result<String,String>)
+            ensures a@.len() == 3 ==> if stage == 0 || a@[2]@ == "base^{tree}"@ {
+                r matches Err(e) && e@ == why@
+            } else { r is Ok },
+            { if stage == 0 || (a.len() == 3 && a[2] == "base^{tree}") { Err(why.to_string()) }
+              else { Ok("root".to_string()) } },
+        |_:u8,_:&str,_:&(),_:&str,_:&str| -> (r:(u8,Result<Option<()>,String>))
+            ensures r == (1u8,Ok::<_,String>(Some(()))), { (1,Ok(Some(()))) },
+        |_:&()| -> (f:(Option<&str>,Option<&str>))
+            ensures f == (Some("base"),Some("repo")), { (Some("base"),Some("repo")) },
+        |_:&str| -> (r:Result<bool,String>)
+            ensures if stage == 1 { r matches Err(e) && e@ == why@ } else { r == Ok::<_,String>(false) },
+            { if stage == 1 { Err(why.to_string()) } else { Ok(false) } },
+        |_:&[&str]| -> (r:Result<String,String>)
+            ensures if stage == 2 { r matches Err(e) && e@ == why@ } else { r is Ok },
+            { if stage == 2 { Err(why.to_string()) } else { Ok(String::new()) } },
+        |_:&str| -> (r:Result<(),String>)
+            ensures if stage == 3 { r matches Err(e) && e@ == why@ } else { r is Ok },
+            { if stage == 3 { Err(why.to_string()) } else { Ok(()) } });
+    assert(out.0 == if stage == 0 { 0u8 } else { 1u8 });
+    assert(out.1 matches Err(e) && e@ == why@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn promotion_requires_history_then_candidate_parents(repo:&str, base:&str, head:&str, why:String) {
     use policy::promotion_observation;
     let refused = promotion_observation(0u8,"push",&7u8,repo,base,head,
