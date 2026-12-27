@@ -465,6 +465,110 @@ fn two_ended_git_records() {
     assert(renamed == 2 && copied == 2 && removed == 1 && !truncated && !malformed && !linked);
 }
 
+fn digest_error_keeps_bound_head(o:policy::full_profile::WorktreeOrigin)
+    requires o.publication is Some, policy::full_profile::fixed_source(o,true,"base","head"),
+        o.publication.unwrap().source_ref@ == "topic"@,
+{
+    use policy::full_profile::*;
+    proof {
+        reveal_strlit("refs/heads/"); reveal_strlit("topic"); reveal_strlit("refs/heads/topic");
+        assert("refs/heads/topic"@ =~= "refs/heads/"@ + "topic"@);
+        reveal_strlit("2000-02-29T23:59:59Z");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("2000-02-29T23:59:59Z"));
+        assert("2000-02-29T23:59:59Z".spec_bytes() =~=
+            seq![50u8,48,48,48,45,48,50,45,50,57,84,50,51,58,53,57,58,53,57,90]);
+        assert(valid_time(Some("2000-02-29T23:59:59Z")));
+    }
+    let mut origin = o;
+    let out = bind_history(&mut origin,true,"base","head","now",true,
+        |_:&GithubBranchPublication,_:&str,_:&str,force:bool| -> (r:Result<Vec<u8>,String>)
+            requires !force,
+            ensures r matches Ok(v) && v.len() == 1,
+            { Ok(vec![1u8]) },
+        |_:&u8| -> (r:PushFields)
+            ensures r.kind == Some("push"), r.id == Some(7u64), r.name == Some("refs/heads/topic"),
+                r.time == Some("2000-02-29T23:59:59Z"),
+            { PushFields {kind:Some("push"),id:Some(7),name:Some("refs/heads/topic"),time:Some("2000-02-29T23:59:59Z")} },
+        |_:&u8| { None },
+        |_:&GithubBranchPublication| -> (r:Result<String,String>)
+            ensures r matches Err(e) && e@ == "digest unavailable"@,
+            { Err("digest unavailable".to_string()) });
+    assert(out matches Err(e) && e@ == "digest unavailable"@);
+    assert(origin.source_context_sha256 == o.source_context_sha256);
+    assert(origin.publication is Some && origin.publication.unwrap().head_publication is Some);
+    assert(origin.publication.unwrap().head_publication.unwrap().activity == 7);
+}
+
+fn cutoff_includes_equal_but_not_proper_extensions() {
+    use policy::full_profile::later;
+    proof {
+        reveal_strlit("2"); reveal_strlit("20");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("2") && vstd::string::is_ascii("20"));
+        assert("2".spec_bytes() =~= seq![50u8]);
+        assert("20".spec_bytes() =~= seq![50u8,48]);
+    }
+    let same = later("20","20");
+    let longer = later("20","2");
+    let shorter = later("2","20");
+    assert(!same && longer && !shorter);
+}
+
+fn tail_field(_row:&u8) -> (s:Option<&str>) ensures s == Some("head"), { Some("head") }
+
+fn tail_match_precedes_missing_id(branch:&str) {
+    use policy::full_profile::*;
+    let rows = vec![1u8,2u8];
+    let tail = tail_field;
+    let result = fixed_push(&rows,branch,"head",|_:&u8| -> (r:PushFields)
+        ensures r.kind == Some("push"), r.id is None,
+        { PushFields {kind:Some("push"),id:None,name:None,time:None} },
+        tail);
+    assert(!different_head(&rows[1],"head",tail));
+    assert(result matches Err(e) && e@ == "missing or ambiguous fixed head push"@);
+}
+
+fn lone_push_requires_id_first(branch:&str, head:&str) {
+    use policy::full_profile::*;
+    let rows = vec![1u8];
+    let result = fixed_push(&rows,branch,head,|_:&u8| -> (r:PushFields)
+        ensures r.kind == Some("force_push"), r.id is None,
+        { PushFields {kind:Some("force_push"),id:None,name:None,time:None} },
+        |_:&u8| { None });
+    assert(result matches Err(e) && e@ == "missing fixed head activity ID"@);
+}
+
+fn history_error_preserves_origin(start:policy::full_profile::WorktreeOrigin,head:&str,observed:&str)
+    requires start.publication is Some, start.publication.unwrap().head_publication is None,
+{
+    use policy::full_profile::*;
+    let mut origin = start;
+    let out = bind_history(&mut origin,false,"base",head,observed,false,
+        |_:&GithubBranchPublication,h:&str,t:&str,force:bool| -> (r:Result<Vec<u8>,String>)
+            requires h == head, t == observed, force,
+            ensures r matches Err(e) && e@ == "unavailable"@,
+            { Err("unavailable".to_string()) },
+        |_:&u8| { PushFields {kind:None,id:None,name:None,time:None} },
+        |_:&u8| { None }, |_:&GithubBranchPublication| { Ok(String::new()) });
+    assert(out matches Err(e) && e@ == "unavailable"@);
+    assert(origin == start);
+}
+
+fn stale_receipt_precedes_rewrite_lookup(o:policy::full_profile::WorktreeOrigin)
+    requires o.publication is Some, o.publication.unwrap().head_publication is Some,
+{
+    use policy::full_profile::*;
+    let mut origin = o;
+    let out = bind_history(&mut origin,false,"base","head","now",false,
+        |_:&GithubBranchPublication,_:&str,_:&str,_:bool| -> (r:Result<Vec<u8>,String>)
+            ensures r matches Ok(v) && v.len() == 0, { Ok(Vec::new()) },
+        |_:&u8| { PushFields {kind:None,id:None,name:None,time:None} },
+        |_:&u8| { None }, |_:&GithubBranchPublication| { Ok(String::new()) });
+    assert(out matches Err(e) && e@ == "unexpected fixed head publication"@);
+    assert(origin == o);
+}
+
 fn second_sixty_is_rejected() {
     use policy::full_profile::timestamp;
     proof {
@@ -6052,6 +6156,109 @@ fn fixed_head_publication_uses_native_push_for_pr_admission() {
         origin.source_context_sha256,
         initial.origin.source_context_sha256
     );
+    assert_eq!(
+        origin.source_context_sha256,
+        chrono_ci::value_digest(&publication).unwrap()
+    );
+    let mut at_limit = pushed.clone();
+    at_limit["timestamp"] = json!(observed);
+    let mut same = birth.clone();
+    same["timestamp"] = json!(submitted);
+    let (edge, rows) = resolve(json!([[], [at_limit], [birth, null], null])).unwrap();
+    assert_eq!(rows, vec![at_limit.clone(), birth.clone()]);
+    assert_eq!(
+        edge.origin
+            .publication
+            .unwrap()
+            .head_publication
+            .unwrap()
+            .published_at,
+        observed
+    );
+    assert_eq!(
+        resolve(json!([[pushed], [same]])).unwrap_err(),
+        "source activity does not end at its recorded creation"
+    );
+    for kind in ["pr_merge", "merge_queue_merge"] {
+        let mut other = pushed.clone();
+        other["activity_type"] = json!(kind);
+        assert_eq!(
+            resolve(json!([[other], [birth]])).unwrap_err(),
+            "missing or ambiguous fixed head push"
+        );
+        assert_eq!(
+            resolve(json!([[other], null])).unwrap_err(),
+            "invalid branch activity page"
+        );
+    }
+    let mut forced = pushed.clone();
+    forced["activity_type"] = json!("force_push");
+    let mut retry = initial.clone();
+    let check = |round: &mut OriginObservation, pages: Value| {
+        let mut calls = 0;
+        let out = round.bind_source_history(source, &oid("a"), &oid("2"), false, |args| {
+            calls += 1;
+            assert_eq!(
+                args,
+                [
+                    "api",
+                    "--method",
+                    "GET",
+                    "repos/org/repo/activity",
+                    "-f",
+                    "ref=refs/heads/feat/proof",
+                    "-f",
+                    "direction=desc",
+                    "-f",
+                    "per_page=100",
+                    "--paginate",
+                    "--slurp"
+                ]
+            );
+            Ok(serde_json::to_vec(&pages).unwrap())
+        });
+        assert_eq!(calls, 1);
+        out
+    };
+    assert_eq!(
+        check(&mut retry, json!([[pushed, birth]])).unwrap_err(),
+        "source activity does not end at its recorded creation"
+    );
+    assert_eq!(retry, initial);
+    assert_eq!(
+        check(&mut retry, json!([[forced], [], [birth]])).unwrap(),
+        vec![forced.clone(), birth.clone()]
+    );
+    assert_eq!(retry, round);
+    assert_eq!(
+        retry
+            .bind_source_history(None, &oid("a"), &oid("2"), true, |_| panic!(
+                "stale publication queried"
+            ))
+            .unwrap_err(),
+        "unexpected fixed head publication"
+    );
+    assert_eq!(retry, round);
+    let mut missing = initial.clone();
+    missing.origin.publication = None;
+    assert_eq!(
+        missing
+            .bind_source_history(source, &oid("a"), &oid("2"), false, |_| panic!(
+                "missing publication queried"
+            ))
+            .unwrap_err(),
+        "missing PR publication"
+    );
+    let mut denied = initial.clone();
+    assert_eq!(
+        denied
+            .bind_source_history(source, &oid("a"), &oid("2"), true, |_| Err(
+                "activity unavailable".to_string()
+            ))
+            .unwrap_err(),
+        "activity unavailable"
+    );
+    assert_eq!(denied, initial);
     for (mode, repo, base, head) in [
         (
             Some(BranchSource::GithubBranchPublication),
@@ -6108,6 +6315,10 @@ fn fixed_head_publication_uses_native_push_for_pr_admission() {
     let mut repeat = pushed.clone();
     repeat["id"] = json!(13);
     assert!(resolve(json!([[repeat, back, pushed, birth]])).is_err());
+    assert_eq!(
+        resolve(json!([[repeat, back], [pushed, birth]])).unwrap_err(),
+        "missing or ambiguous fixed head push"
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -6137,6 +6348,64 @@ fn rewritten_branch_requires_native_creation_and_every_intervening_source_update
         vec![pushed.clone(), rewrite.clone(), created.clone()]
     );
     assert_eq!(accept(json!([receipt])).unwrap(), receipt);
+    let mut same = rewrite.clone();
+    same["timestamp"] = pushed["timestamp"].clone();
+    let mut extra = pushed.clone();
+    extra["unused"] = json!("external");
+    let keep = accept(json!([[], [extra], [], [same], [created], false])).unwrap();
+    assert_eq!(keep, vec![pushed.clone(), same.clone(), created.clone()]);
+    let mut repeated = pushed.clone();
+    repeated["timestamp"] = later["timestamp"].clone();
+    assert_eq!(
+        accept(json!([[repeated], [pushed, rewrite, created]])).unwrap(),
+        receipt
+    );
+    assert_eq!(
+        accept(json!([[pushed], [later], null])).unwrap_err(),
+        "source activity is not in descending time order"
+    );
+    let mut invalid = later.clone();
+    invalid["id"] = json!(0);
+    assert_eq!(
+        accept(json!([[pushed], [invalid], null])).unwrap_err(),
+        "GitHub branch activity identity mismatch"
+    );
+    let mut gap = rewrite.clone();
+    gap["before"] = Value::Null;
+    assert_eq!(
+        accept(json!([[pushed], [gap], null])).unwrap_err(),
+        "missing source update before commit"
+    );
+    gap["id"] = pushed["id"].clone();
+    assert_eq!(
+        accept(json!([[pushed], [gap], null])).unwrap_err(),
+        "source activity chain is ambiguous or discontinuous"
+    );
+    assert_eq!(
+        accept(json!([[pushed], [rewrite], []])).unwrap_err(),
+        "source activity does not reach its recorded creation"
+    );
+    assert_eq!(
+        accept(json!(null)).unwrap_err(),
+        "invalid branch activity pages"
+    );
+    assert_eq!(
+        accept(json!([[pushed], [], null])).unwrap_err(),
+        "invalid branch activity page"
+    );
+    let mut ordinary = rewrite.clone();
+    ordinary["activity_type"] = json!("merge_queue_merge");
+    assert_eq!(
+        publication_updates(
+            &birth,
+            &oid("3"),
+            "2026-12-11T12:02:00Z",
+            &json!([[pushed], [ordinary, created]]),
+            false
+        )
+        .unwrap(),
+        vec![pushed.clone(), ordinary, created.clone()]
+    );
     let mut wrong_ref = rewrite.clone();
     wrong_ref["ref"] = json!("refs/heads/other");
     for bad in [
