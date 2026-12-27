@@ -465,6 +465,77 @@ fn two_ended_git_records() {
     assert(renamed == 2 && copied == 2 && removed == 1 && !truncated && !malformed && !linked);
 }
 
+fn second_sixty_is_rejected() {
+    use policy::full_profile::timestamp;
+    proof {
+        reveal_strlit("2026-12-03T08:23:60Z");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("2026-12-03T08:23:60Z"));
+        assert("2026-12-03T08:23:60Z".spec_bytes() =~=
+            seq![50u8,48,50,54,45,49,50,45,48,51,84,48,56,58,50,51,58,54,48,90]);
+    }
+    let result = timestamp("2026-12-03T08:23:60Z");
+    assert(result is None);
+}
+
+fn last_second_of_leap_day() {
+    use policy::full_profile::timestamp;
+    proof {
+        reveal_strlit("2000-02-29T23:59:59Z");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("2000-02-29T23:59:59Z"));
+        assert("2000-02-29T23:59:59Z".spec_bytes() =~=
+            seq![50u8,48,48,48,45,48,50,45,50,57,84,50,51,58,53,57,58,53,57,90]);
+    }
+    let result = timestamp("2000-02-29T23:59:59Z");
+    assert(result == Some("2000-02-29T23:59:59Z"));
+}
+
+fn zero_activity_first(branch:&str, name:&str) {
+    let r = policy::full_profile::checked_activity(branch,Some(name),Some(0),None);
+    assert(r matches Err(e) && e@ == "GitHub branch activity identity mismatch"@);
+}
+
+fn divergent_head_before_missing_dates(source:&str, target:&str, branch:&str, repo:&str, head:&str)
+    requires policy::full_profile::portable(source),policy::full_profile::portable(target),
+        branch@ != source@,policy::object_id(head.spec_bytes()),policy::full_profile::repository_name(repo.spec_bytes()),
+{
+    use policy::full_profile::*;
+    let f = PullFields {
+        source_ref:Some(source),target_ref:Some(target),repository:Some(repo),
+        target_repository:Some(repo),run_repository:Some(repo),head_repository:Some(repo),
+        head_branch:Some(branch),head:Some(head),run_head:Some(head),opened:None,observed:None,
+    };
+    let r = publication_input(repo,f);
+    assert(r matches Err(e) && e@ == "published PR repository, branch or head differs from the native run"@);
+}
+
+fn ambiguous_creation_before_row_errors() {
+    let mut pages = Vec::new();
+    pages.push(0u8);
+    pages.push(0u8);
+    let r = policy::full_profile::one_creation(Some(&pages));
+    assert(r matches Err(e) && e@ == "missing or ambiguous GitHub branch creation"@);
+}
+
+fn target_and_comparison_errors() {
+    use policy::full_profile::*;
+    let absent = publication_target::<u8>(None);
+    let missing = publication_target(Some((0u8,None)));
+    let mismatch = publication_fork("expected",Some("wrong"),None);
+    assert(absent matches Err(e) && e@ == "no target branch update before publication"@);
+    assert(missing matches Err(e) && e@ == "target branch was absent or invalid at publication"@);
+    assert(mismatch matches Err(e) && e@ == "publication comparison base mismatch"@);
+}
+
+fn publication_keeps_original_digest_error(p:policy::full_profile::GithubBranchPublication) {
+    use policy::full_profile::*;
+    let out = publication_origin(p,"fork",|_:&GithubBranchPublication| -> (r:Result<String,String>)
+        ensures r matches Err(e) && e@ == "digest unavailable"@,
+        { Err("digest unavailable".to_string()) });
+    assert(out matches Err(e) && e@ == "digest unavailable"@);
+}
+
 fn explicit_context_rejects_push() {
     use policy::full_profile::*;
     let doc = ContextFields {v2:true,kind:Some("push"),base:None,candidate:None,tip:None,branch:None};
@@ -4559,6 +4630,132 @@ fn publication_transport_checks_native_identity_and_cursor_boundaries() {
         (origin.source_head.as_str(), origin.fork_point.as_str()),
         (oid("1").as_str(), oid("3").as_str())
     );
+    // A rejected PR must stop before the first request. Check the first
+    // diagnostic even when a later field would also reject the publication.
+    let identity = "published PR repository, branch or head differs from the native run";
+    let mut other = run.clone();
+    other["head_branch"] = json!("other");
+    assert_eq!(resolve(&pr, &other, vec![]).unwrap_err(), identity);
+    for invalid in [
+        "2026-12-03T08:23:60Z",
+        "2026-12-03T07:60:00Z",
+        "2026-12-02T24:00:00Z",
+        "1900-02-29T00:00:00Z",
+        "2026-04-31T23:59:59Z",
+        "2026-12-03 08:23:23Z",
+        "2026-12-03T08:23:23z",
+        "2026-12-03T08:23:23.0Z",
+        "2026-12-03T08:23:éZ",
+    ] {
+        let mut bad = pr.clone();
+        bad["created_at"] = json!(invalid);
+        assert_eq!(
+            resolve(&bad, &run, vec![]).unwrap_err(),
+            "invalid PR creation time"
+        );
+        assert_eq!(resolve(&bad, &other, vec![]).unwrap_err(), identity);
+    }
+    let mut empty = pr.clone();
+    empty["base"]["ref"] = json!("dev\u{85}");
+    empty["head"]["repo"] = Value::Null;
+    assert_eq!(
+        resolve(&empty, &run, vec![]).unwrap_err(),
+        "missing published branch"
+    );
+    empty["base"]["ref"] = json!("main");
+    assert_eq!(
+        resolve(&empty, &run, vec![]).unwrap_err(),
+        "missing publication repository"
+    );
+    for name in ["a", "/b", "a/", "a/..", "./b", "a/b/c", "a/b é"] {
+        let mut bad = pr.clone();
+        let mut matching = run.clone();
+        bad["head"]["repo"]["full_name"] = json!(name);
+        matching["head_repository"]["full_name"] = json!(name);
+        assert_eq!(resolve(&bad, &matching, vec![]).unwrap_err(), identity);
+    }
+    let mut invalid_run = run.clone();
+    invalid_run["run_started_at"] = json!("2026-12-03T24:00:00Z");
+    assert_eq!(
+        resolve(&pr, &invalid_run, vec![]).unwrap_err(),
+        "invalid native observation time"
+    );
+    invalid_run["run_started_at"] = json!("2026-12-03T08:23:59Z");
+    assert_eq!(
+        resolve(&pr, &invalid_run, vec![]).unwrap_err(),
+        "PR creation follows the native observation"
+    );
+
+    let mut damaged = birth.clone();
+    damaged["timestamp"] = json!("2026-02-29T12:00:00Z");
+    damaged["id"] = json!(0);
+    assert_eq!(
+        resolve(&pr, &run, vec![raw(json!([damaged]))]).unwrap_err(),
+        "GitHub branch activity identity mismatch"
+    );
+    damaged["id"] = json!(1);
+    assert_eq!(
+        resolve(&pr, &run, vec![raw(json!([damaged]))]).unwrap_err(),
+        "invalid branch activity timestamp"
+    );
+    assert_eq!(
+        resolve(&pr, &run, vec![raw(json!({}))]).unwrap_err(),
+        "missing source branch activity"
+    );
+    assert_eq!(
+        resolve(&pr, &run, vec![raw(json!([damaged, birth]))]).unwrap_err(),
+        "missing or ambiguous GitHub branch creation"
+    );
+    damaged["timestamp"] = json!("2026-12-03T08:24:01Z");
+    assert_eq!(
+        resolve(&pr, &run, vec![raw(json!([damaged]))]).unwrap_err(),
+        "invalid GitHub branch creation or publication after PR creation"
+    );
+    for (base, expected) in [
+        ("7", "publication comparison base mismatch"),
+        ("2", "missing common ancestor at branch publication"),
+    ] {
+        assert_eq!(
+            resolve(
+                &pr,
+                &run,
+                vec![
+                    births(),
+                    first(),
+                    second(),
+                    raw(json!({"base":oid(base),"fork":oid("0")}))
+                ]
+            )
+            .unwrap_err(),
+            expected
+        );
+    }
+
+    // The two equality boundaries and the leap century are all valid.
+    let stamp = "2000-02-29T23:59:59Z";
+    let mut opened = pr.clone();
+    let mut started = run.clone();
+    let mut boundary = birth.clone();
+    opened["created_at"] = json!(stamp);
+    started["run_started_at"] = json!(stamp);
+    boundary["timestamp"] = json!(stamp);
+    let equal = resolve(
+        &opened,
+        &started,
+        vec![
+            raw(json!([boundary])),
+            page(true, json!([target(10, "2000-02-29T23:59:58Z")])),
+            page(false, json!([])),
+            raw(json!({"base":oid("2"),"fork":oid("3")})),
+        ],
+    );
+    let mut expected = origin.clone();
+    expected.branch_started_at = stamp.into();
+    let equal_publication = expected.publication.as_mut().unwrap();
+    equal_publication.published_at = stamp.into();
+    expected.source_context_sha256 =
+        chrono_ci::value_digest(&serde_json::to_value(equal_publication).unwrap()).unwrap();
+    assert_eq!(equal.unwrap(), expected);
     // Bind the actual mocked publication to the context which both jobs read.
     let observed = chrono_ci::full::OriginObservation {
         origin: origin.clone(),
