@@ -22,6 +22,106 @@ mod run_trace;
 verus! {
 
 #[cfg(verus_keep_ghost)]
+fn promotion_requires_history_then_candidate_parents(repo:&str, base:&str, head:&str, why:String) {
+    use policy::promotion_observation;
+    let refused = promotion_observation(0u8,"push",&7u8,repo,base,head,
+        |_:u8,_:&str,_:&str,_:&str| -> (r:(u8,Result<(),String>))
+            ensures r == (1u8,Err::<(),String>(why)), { (1,Err(why)) },
+        |_:&str| -> Result<Vec<String>,String> { Ok(Vec::new()) },
+        |_:u8,_:&str,_:&u8,_:&str,_:&str,_:&str,_:&Vec<String>| -> (u8,Result<u8,String>) { (2,Ok(3)) });
+    assert(refused == (1u8,Err::<u8,String>(why)));
+
+    let check = |s:u8,a:&str,b:&str,c:&str| -> (r:(u8,Result<(),String>))
+        ensures s == 0 && a@ == repo@ && b@ == base@ && c@ == head@ ==> r == (1u8,Ok::<(),String>(())),
+        { (1,Ok(())) };
+    let parents = |c:&str| -> (r:Result<Vec<String>,String>)
+        ensures c@ == head@ ==> (r matches Ok(p) && p@.len() == 1 && p@[0]@ == base@),
+        { let mut p = Vec::new(); p.push(base.to_string()); Ok(p) };
+    let source = |s:u8,event:&str,payload:&u8,a:&str,b:&str,c:&str,p:&Vec<String>| -> (r:(u8,Result<u8,String>))
+        ensures s == 1 && event@ == "push"@ && *payload == 7 && a@ == repo@ && b@ == base@ && c@ == head@
+            && p@.len() == 1 && p@[0]@ == base@ ==> r == (2u8,Ok::<u8,String>(9u8)),
+        { (2,Ok(9)) };
+    let accepted = promotion_observation(0u8,"push",&7u8,repo,base,head,check,parents,source);
+    assert(accepted == (2u8,Ok::<u8,String>(9u8)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn original_observation_and_bytes_reach_the_writer(dir:&str) {
+    use policy::{Evidence,deliver};
+    let observe = |s:u8| -> (r:(u8,Result<u8,String>))
+        ensures s == 1 ==> r == (2u8,Ok::<u8,String>(3u8)), { (2,Ok(3)) };
+    let encode = |s:&u8,v:Option<&u8>,e:Option<&String>| -> (r:Result<Vec<u8>,String>)
+        ensures *s == 2 && v == Some(&3u8) && e is None ==> (r matches Ok(b) && b@ == seq![42u8]),
+        { let mut bytes = Vec::new(); bytes.push(42u8); Ok(bytes) };
+    let write = |path:String,bytes:Vec<u8>| -> (r:Result<(),String>)
+        ensures path@ == dir@ + "promotion.json"@ && bytes@ == seq![42u8] ==> r == Ok::<(),String>(()),
+        { Ok(()) };
+    let close = |s:u8| -> (r:Result<(),String>) ensures s == 2 ==> r == Ok::<(),String>(()), { Ok(()) };
+    let out = deliver(Evidence::Promotion(Some(dir)),1u8,observe,encode,write,close);
+    assert(out == Ok::<u8,String>(3u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn observation_and_both_retention_failures(why:String, save:String, close:String) {
+    use policy::{Evidence,deliver};
+    let expected = why.as_str().to_string();
+    let observe = |_:()| -> (r:((),Result<(),String>))
+        ensures r == ((),Err::<(),String>(why)), { ((),Err(why)) };
+    let encode = |_:&(),v:Option<&()>,e:Option<&String>| -> (r:Result<Vec<u8>,String>)
+        ensures v is None && e is Some && e.unwrap()@ == expected@ ==> r is Ok, { Ok(Vec::new()) };
+    let write = |_:String,_:Vec<u8>| -> (r:Result<(),String>)
+        ensures r == Err::<(),String>(save), { Err(save) };
+    let end = |_:()| -> (r:Result<(),String>)
+        ensures r == Err::<(),String>(close), { Err(close) };
+    let out = deliver(Evidence::Origin("logs/"),(),observe,encode,write,end);
+    assert(out matches Err(e) && e@ == why@ + "; origin evidence: "@ + save@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn promotion_parent_failure_is_original(head:&str, why:String) {
+    use policy::promotion_observation;
+    let checked = |_:(),_:&str,_:&str,_:&str| -> (r:((),Result<(),String>))
+        ensures r == ((),Ok::<(),String>(())), { ((),Ok(())) };
+    let parents = |tip:&str| -> (r:Result<Vec<String>,String>)
+        ensures tip@ == head@ ==> r == Err::<Vec<String>,String>(why), { Err(why) };
+    let out = promotion_observation((),"push",&(),"repo","base",head,checked,parents,
+        |_:(),_:&str,_:&(),_:&str,_:&str,_:&str,_:&Vec<String>| -> ((),Result<(),String>) { ((),Ok(())) });
+    assert(out == ((),Err::<(),String>(why)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn first_publication_requires_directory_before_encoding(encoding:String) {
+    use policy::{Evidence,deliver};
+    let absent = deliver(Evidence::First(None),(),
+        |_:()| -> ((),Result<(),String>) { ((),Ok(())) },
+        |_:&(),_:Option<&()>,_:Option<&String>| -> Result<Vec<u8>,String> { Ok(Vec::new()) },
+        |_:String,_:Vec<u8>| -> Result<(),String> { Ok(()) },
+        |_:()| -> Result<(),String> { Ok(()) });
+    assert(absent matches Err(e) && e@ == "missing detector evidence directory"@);
+    let failed = deliver(Evidence::First(Some("logs/")),(),
+        |_:()| -> ((),Result<(),String>) { ((),Ok(())) },
+        |_:&(),_:Option<&()>,_:Option<&String>| -> (r:Result<Vec<u8>,String>)
+            ensures r == Err::<Vec<u8>,String>(encoding), { Err(encoding) },
+        |_:String,_:Vec<u8>| -> Result<(),String> { Ok(()) },
+        |_:()| -> Result<(),String> { Ok(()) });
+    assert(failed == Err::<(),String>(encoding));
+}
+
+#[cfg(verus_keep_ghost)]
+fn baseline_close_failure_after_save(dir:&str, unit:&str, why:String, close:String) {
+    use policy::{Evidence,deliver};
+    let observe = |_:()| -> (r:((),Result<(),String>))
+        ensures r == ((),Err::<(),String>(why)), { ((),Err(why)) };
+    let encode = |_:&(),_:Option<&()>,_:Option<&String>| -> (r:Result<Vec<u8>,String>)
+        ensures r is Ok, { Ok(Vec::new()) };
+    let write = |path:String,_:Vec<u8>| -> (r:Result<(),String>)
+        ensures path@ == dir@ + "baseline-"@ + unit@ + ".json"@ ==> r == Ok::<(),String>(()), { Ok(()) };
+    let end = |_:()| -> (r:Result<(),String>) ensures r == Err::<(),String>(close), { Err(close) };
+    let out = deliver(Evidence::Baseline(dir,unit),(),observe,encode,write,end);
+    assert(out matches Err(e) && e@ == why@ + "; protected baseline evidence: "@ + close@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn promotion_checks_original_run_and_job(name:&str, head:&str) {
     use policy::{DevelopmentRun,checked_development,checked_page};
     let changed = checked_page(3,Some(4),u64::MAX,1);
