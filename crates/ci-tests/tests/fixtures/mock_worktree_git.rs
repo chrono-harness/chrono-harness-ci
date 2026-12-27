@@ -14,6 +14,33 @@ fn main() -> ExitCode {
     if Path::new(&env::args_os().next().unwrap()).ends_with("bash") {
         return patterns(&argv);
     }
+    if Path::new(&env::args_os().next().unwrap()).ends_with("gh") {
+        let base = "a".repeat(40);
+        let first = "b".repeat(40);
+        let head = "c".repeat(40);
+        let endpoint = format!("repos/example/test/compare/{base}...{head}");
+        assert_eq!(
+            argv,
+            [
+                "api",
+                "--method",
+                "GET",
+                &endpoint,
+                "-F",
+                "per_page=100",
+                "-F",
+                "page=1",
+                "--jq",
+                "{base: .merge_base_commit.sha, total: .total_commits, commits: [.commits[].sha]}"
+            ]
+        );
+        fs::write(".git/compared", endpoint).unwrap();
+        let response = fs::read_to_string(".git/comparison").unwrap_or_else(|_| {
+            serde_json::json!({"base":base,"total":2,"commits":[first,head]}).to_string()
+        });
+        println!("{response}");
+        return ExitCode::SUCCESS;
+    }
     assert_eq!(io::stdin().read(&mut [0]).unwrap(), 0);
     if !matches!(argv.as_slice(), ["cat-file", "commit", _]) {
         assert_eq!(env::var("GIT_OPTIONAL_LOCKS").as_deref(), Ok("0"));
@@ -138,6 +165,16 @@ fn checkout(args: &[&str]) -> ExitCode {
             "tree {}\nparent {base}\nparent {tip}\n\nsubject",
             "c".repeat(40)
         ),
+        ["cat-file", "commit", oid] if *oid == tip => {
+            assert_eq!(fs::read_to_string(".git/fetched").unwrap(), tip);
+            println!("tree {head}\nparent {base}\n\nfirst");
+        }
+        ["cat-file", "-e", commit] if *commit == format!("{tip}^{{commit}}") => {
+            return ExitCode::from(128);
+        }
+        ["fetch", "--quiet", "--no-tags", "--depth=1", "origin", oid] if *oid == tip => {
+            fs::write(".git/fetched", oid).unwrap();
+        }
         ["cat-file", "-e", commit] if *commit == format!("{missing}^{{commit}}") => {
             return ExitCode::from(128);
         }

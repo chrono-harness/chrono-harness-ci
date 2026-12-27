@@ -96,7 +96,7 @@ pub fn optional_hit(observation: Option<bool>) -> (hit: bool)
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{dispatch, source_tool};
+pub(crate) use native::{dispatch, fetch_base, source_tool};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use std::fs;
@@ -194,8 +194,8 @@ done
         },
     }
 
-    // verus-boundary baaa80676ac2704c44f7d2aea21bca05937010954741e2673b88447fde211faf Fetches a missing comparison commit through the registered Git executable.
-    fn fetch_base(root: &Path, base: &str) -> Result<(), String> {
+    // verus-boundary 39678a2e78ea9e3e228d242584dd3f62b295fa71d1d0659cab4377a02ca262f6 Fetches a missing comparison commit through the registered Git executable.
+    pub(crate) fn fetch_base(root: &Path, base: &str) -> Result<(), String> {
         if git(root, &["cat-file", "-e", &format!("{base}^{{commit}}")]).is_err() {
             git(
                 root,

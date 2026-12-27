@@ -294,6 +294,23 @@ fn comparison_and_failed_producer() {
     assert(!missing && !partial && failed is Err);
 }
 
+fn creation_links_only_identify_an_authenticated_inventory(count: usize, branch: bool, short: bool,
+    span: bool, id: &str, abbreviated: &str, advertised: Option<u64>)
+{
+    use policy::branch_creation::{abbreviation, bound_inventory, created_range, Comparison};
+    let existing = created_range(true, true, false, false, 0);
+    let introduced = created_range(true, false, true, false, 1);
+    let range = created_range(true, false, false, true, 2);
+    let no_tip = bound_inventory(true, false, true, true, true, count, advertised);
+    let unbound = created_range(no_tip, branch, short, span, count);
+    let conflict = bound_inventory(true, true, true, true, true, 0, Some(1));
+    let alias = abbreviation(abbreviated, id);
+    assert(existing.unwrap() is Head && introduced.unwrap() is Parent && range.unwrap() is Remote);
+    assert(unbound is Err && !conflict);
+    assert(alias ==> abbreviated.spec_bytes().len() == 12 && id.spec_bytes().len() == 40
+        && abbreviated.spec_bytes() == id.spec_bytes().subrange(0, 12));
+}
+
 fn path_group_names_and_local_duplicates()
     requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp::<&str>(),
 {
@@ -3824,36 +3841,168 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         assert_eq!(result.stdout, format!("hit=true\nbase={base}\n").as_bytes());
         assert_eq!(fs::read(&manifest).unwrap(), b"a\nb\0");
     }
+    use serde_json::{Value, json};
+
     let payload = manifest_dir.path().join("payload.json");
-    let required = |revision: &str| {
+    let zero = "0".repeat(40);
+    let reference = "refs/heads/topic/test";
+    let required = |event: &Value, revision: &str| {
+        fs::write(&payload, event.to_string()).unwrap();
+        fs::write(&manifest, "stale").unwrap();
+        fs::write(meta.join("remote"), "origin").unwrap();
+        fs::write(meta.join("orphan"), &base).unwrap();
         checkout()
             .args(["isolate-required-job", "push", &head, revision])
             .arg(&manifest)
             .env("GITHUB_EVENT_PATH", &payload)
-            .env("GITHUB_REF", "refs/heads/test")
+            .env("GITHUB_REF", reference)
             .env("GITHUB_SERVER_URL", "https://github.com")
             .env("GITHUB_REPOSITORY", "example/test")
             .output()
             .unwrap()
     };
-    let zero = "0".repeat(40);
-    let mut event = serde_json::json!({"created":true,"deleted":false,"ref":"refs/heads/test","before":zero,
-        "after":head,"compare":format!("https://github.com/example/test/commit/{head}"),"commits":[{"id":head}]});
-    fs::write(&payload, event.to_string()).unwrap();
-    let result = required(&zero);
-    assert_eq!(result.stdout, format!("hit=true\nbase={base}\n").as_bytes());
-    assert_eq!(fs::read(&manifest).unwrap(), b"a\nb\0");
-    event["commits"] = serde_json::json!([]);
-    fs::write(&payload, event.to_string()).unwrap();
-    let empty = required(&zero);
-    assert_eq!(empty.stdout, format!("hit=false\nbase={head}\n").as_bytes());
-    assert!(fs::read(&manifest).unwrap().is_empty());
-    event["size"] = serde_json::json!(1);
-    fs::write(&payload, event.to_string()).unwrap();
-    let rejected = required(&zero);
-    assert_eq!(rejected.status.code(), Some(2));
-    assert!(rejected.stdout.is_empty());
-    assert!(!manifest.exists());
+    let accept = |event: &Value, revision: &str, expected: &str, paths: &[u8]| {
+        let result = required(event, revision);
+        assert!(
+            result.status.success(),
+            "{event}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            result.stdout,
+            format!("hit={}\nbase={expected}\n", !paths.is_empty()).as_bytes()
+        );
+        assert_eq!(fs::read(&manifest).unwrap(), paths);
+        assert!(!meta.join("remote").exists() && !meta.join("orphan").exists());
+    };
+    let reject = |event: &Value| {
+        let result = required(event, &zero);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{event}: {error}");
+        assert!(result.stdout.is_empty());
+        // A missing gh executable must not stand in for rejecting a malformed comparison.
+        assert!(
+            error.starts_with("E_CI: ")
+                && !error.contains("os error")
+                && !error.contains("cannot read the introduced commit"),
+            "{event}: {error}"
+        );
+        assert!(!manifest.exists());
+        untouched();
+    };
+    let url = "https://github.com/example/test";
+    let mut full = json!({"created":true,"deleted":false,"ref":reference,"before":zero,
+        "after":head,"compare":format!("{url}/commit/{head}"),"commits":[{"id":head}]});
+    accept(&full, &zero, &base, b"a\nb\0");
+    full["commits"] = json!([]);
+    accept(&full, &zero, &head, b"");
+    full["size"] = json!(1);
+    reject(&full);
+
+    // Branch creation payloads omit both counts. An existing tip can still be distinct.
+    let existing = json!({"created":true,"deleted":false,"forced":false,"ref":reference,
+        "before":zero,"after":head,"compare":format!("{url}/compare/topic/test"),
+        "commits":[],"head_commit":{"id":head,"distinct":true}});
+    accept(&existing, &zero, &head, b"");
+    let mut missing_tip = existing.clone();
+    missing_tip.as_object_mut().unwrap().remove("head_commit");
+    reject(&missing_tip);
+    let forged = format!("{}d", &head[..39]);
+    for (key, value) in [
+        ("compare", json!(format!("{url}/compare/test"))),
+        ("compare", json!(format!("{url}/compare/topic/test-extra"))),
+        ("ref", json!("refs/heads/other")),
+        ("after", json!(forged)),
+        (
+            "compare",
+            json!("https://github.com/other/test/compare/topic/test"),
+        ),
+        ("head_commit", json!({"id":forged,"distinct":true})),
+        ("commits", json!([{"id":head,"distinct":true}])),
+        ("size", json!(1)),
+        ("distinct_size", json!(1)),
+        ("size", json!(null)),
+        ("forced", json!(true)),
+        ("head_commit", json!({"id":head,"distinct":false})),
+    ] {
+        let mut bad = existing.clone();
+        bad[key] = value;
+        reject(&bad);
+    }
+
+    let short = &head[..12];
+    let mut single = existing.clone();
+    single["compare"] = json!(format!("{url}/commit/{short}"));
+    single["commits"] = json!([single["head_commit"]]);
+    accept(&single, &zero, &base, b"a\nb\0");
+    for (key, value) in [
+        ("compare", json!(format!("{url}/commit/{}d", &head[..11]))),
+        ("compare", json!(format!("{url}/commit/{}", &head[..11]))),
+        ("compare", json!(format!("{url}/commit/{}", &head[..13]))),
+        ("commits", json!([{"id":forged,"distinct":true}])),
+        ("head_commit", json!({"id":forged,"distinct":true})),
+        ("size", json!(0)),
+    ] {
+        let mut bad = single.clone();
+        bad[key] = value;
+        reject(&bad);
+    }
+
+    let mut range = single.clone();
+    single["commits"][0]["distinct"] = json!(false);
+    reject(&single);
+    single["commits"][0]["distinct"] = json!(true);
+    single["distinct_size"] = json!(0);
+    reject(&single);
+    range["commits"] = json!([{"id":tip,"distinct":true}, single["head_commit"]]);
+    reject(&range);
+    let first = &tip[..12];
+    for target in [
+        format!("{}d^...{short}", &tip[..11]),
+        format!("{first}^...{}d", &head[..11]),
+        format!("{first}...{short}"),
+    ] {
+        range["compare"] = json!(format!("{url}/compare/{target}"));
+        reject(&range);
+    }
+    assert!(!meta.join("fetched").exists());
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_mock-worktree-git"),
+        bin.path().join("gh"),
+    )
+    .unwrap();
+    range["compare"] = json!(format!("{url}/compare/{first}^...{short}"));
+    for response in [
+        // Git accepts a self-diff. A wrong merge base must fail before it can hide every change.
+        json!({"base":head,"total":2,"commits":[tip,head]}),
+        json!({"base":tip,"total":2,"commits":[tip,head]}),
+        json!({"base":base,"total":1,"commits":[head]}),
+        json!({"base":base,"total":2,"commits":[head]}),
+        json!({"base":base,"total":2,"commits":[tip,tip]}),
+        json!({"base":base,"total":2,"commits":[base,head]}),
+    ] {
+        fs::write(meta.join("comparison"), response.to_string()).unwrap();
+        reject(&range);
+        fs::remove_file(meta.join("comparison")).unwrap();
+        fs::remove_file(meta.join("compared")).unwrap();
+    }
+    accept(&range, &zero, &base, b"a\nb\0");
+    assert_eq!(
+        fs::read_to_string(meta.join("compared")).unwrap(),
+        format!("repos/example/test/compare/{base}...{head}")
+    );
+    fs::remove_file(meta.join("fetched")).unwrap();
+    fs::remove_file(meta.join("compared")).unwrap();
+
+    // A non-creation push already supplies its full base, even when compare uses short IDs.
+    range["created"] = json!(false);
+    range["before"] = json!(base);
+    range["compare"] = json!(format!("{url}/compare/{}...{short}", &base[..12]));
+    range["commits"][0]["distinct"] = json!(false);
+    range["commits"][1]["distinct"] = json!(false);
+    range["head_commit"]["distinct"] = json!(false);
+    accept(&range, &base, &base, b"a\nb\0");
+    assert!(!meta.join("compared").exists());
     for (before, rules, hit, expected_base) in [
         (base.as_str(), "# notes\n a* ", true, base.as_str()),
         (base.as_str(), "*\n!a*", false, base.as_str()),

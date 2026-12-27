@@ -24,7 +24,71 @@ pub fn push_tip(empty:bool, contains_head:bool, present:bool, matching:bool, dis
     !present || matching && (!empty || !distinct)
 }
 
+/// Abbreviations in push links only corroborate full object IDs from the event.
+pub fn abbreviation(short: &str, full: &str) -> (ok: bool)
+    ensures ok == (short.spec_bytes().len() == 12 && full.spec_bytes().len() == 40
+        && object_id(full.spec_bytes())
+        && short.spec_bytes() == full.spec_bytes().subrange(0, 12)),
+{
+    if short.as_bytes().len() != 12 || !github_oid(full) { return false; }
+    let mut i = 0usize;
+    while i < 12
+        invariant
+            0 <= i <= 12, short.spec_bytes().len() == 12, full.spec_bytes().len() == 40,
+            forall|j: int| 0 <= j < i ==> short.spec_bytes()[j] == full.spec_bytes()[j],
+        decreases 12 - i,
+    {
+        if short.as_bytes()[i] != full.as_bytes()[i] {
+            assert(short.spec_bytes()[i as int] != full.spec_bytes().subrange(0, 12)[i as int]);
+            return false;
+        }
+        i += 1;
+    }
+    assert(short.spec_bytes() =~= full.spec_bytes().subrange(0, 12));
+    true
+}
+
+pub fn bound_inventory(forced_off: bool, matching: bool, distinct: bool, tip_last: bool,
+    introduced: bool, count: usize, advertised: Option<u64>) -> (ok: bool)
+    ensures ok == (forced_off && matching && distinct && tip_last && introduced
+        && (advertised is Some ==> advertised.unwrap() as int == count)),
+{
+    forced_off && matching && distinct && tip_last && introduced
+        && match advertised { Some(n) => n == count as u64, None => true }
+}
+
+/// For the native URL shapes the event must bind a non-forced creation to
+/// the exact tip. Only a matching branch link with no commits means no diff.
+pub fn created_range(bound: bool, branch: bool, single: bool, span: bool, count: usize)
+    -> (out: Result<Comparison, &'static str>)
+    ensures
+        (out == Ok::<Comparison,&str>(Comparison::Head)) == (bound && branch && count == 0),
+        (out == Ok::<Comparison,&str>(Comparison::Parent)) == (bound && single && count == 1),
+        (out == Ok::<Comparison,&str>(Comparison::Remote)) == (bound && span && count >= 2),
+        (out is Err) == (!bound || !(branch && count == 0 || single && count == 1 || span && count >= 2)),
+{
+    if bound {
+        if branch && count == 0 { return Ok(Comparison::Head); }
+        if single && count == 1 { return Ok(Comparison::Parent); }
+        if span && count >= 2 { return Ok(Comparison::Remote); }
+    }
+    Err("comparison does not match the branch creation inventory")
+}
+
 pub enum Comparison { Head, Parent, Remote }
+
+/// The reported merge base must be the first introduced commit's parent.
+pub fn parent_comparison(parent: &str, base: String) -> (result: Result<String, &'static str>)
+    ensures
+        (result is Ok) == (parent@ == base@),
+        result is Ok ==> result.unwrap()@ == parent@,
+{
+    if parent == base.as_str() {
+        Ok(base)
+    } else {
+        Err("comparison does not start at the first parent")
+    }
+}
 
 pub fn comparison(single:bool, same:bool, count:usize) -> (result:Result<Comparison,&'static str>)
     ensures
@@ -159,7 +223,7 @@ mod native {
             .transpose()
     }
 
-    // verus-boundary 463e1d2cc48fbf131f779536e49f8b892e907fc19092ab3c8055df5d8c22f7ab Reads push payload and environment for complete_push_count, push_tip and comparison before requesting native history.
+    // verus-boundary d9281a71f16a8452834a10add27025dd92043b1367c49b354230cdffc709ecfa Reads the event and feeds its inventory, link and full Git identities to the verified comparison decisions.
     pub(crate) fn new_branch_base(root: &Path, head: &str) -> Result<String, String> {
         const ZERO: &str = "0000000000000000000000000000000000000000";
         let read_env =
@@ -170,6 +234,7 @@ mod native {
         require_all(
             &[
                 reference.starts_with("refs/heads/"),
+                github_oid(head),
                 event["ref"] == reference,
                 event["before"] == ZERO,
                 event["after"] == head,
@@ -179,11 +244,8 @@ mod native {
             "push payload does not identify the triggering branch creation",
         )?;
         let entries = event["commits"].as_array().ok_or("missing push commits")?;
-        if !super::complete_push_count(
-            entries.len(),
-            count_field(&event, "size")?,
-            count_field(&event, "distinct_size")?,
-        ) {
+        let distinct_size = count_field(&event, "distinct_size")?;
+        if !super::complete_push_count(entries.len(), count_field(&event, "size")?, distinct_size) {
             return Err("incomplete push commit inventory".into());
         }
         let commits = visit(HashSet::new(), entries.len(), |mut commits, i| {
@@ -196,15 +258,6 @@ mod native {
             Ok::<_, String>(commits)
         })?;
         let tip = &event["head_commit"];
-        if !super::push_tip(
-            commits.is_empty(),
-            commits.contains(head),
-            !tip.is_null(),
-            tip["id"] == head,
-            tip["distinct"] == true,
-        ) {
-            return Err("push inventory disagrees with the triggering tip".into());
-        }
         let server = read_env("GITHUB_SERVER_URL")?;
         let repository = read_env("GITHUB_REPOSITORY")?;
         let valid_part = |s: &str| identifier(s.as_bytes(), false);
@@ -220,6 +273,60 @@ mod native {
             .as_str()
             .and_then(|s| s.strip_prefix(&prefix))
             .ok_or("missing immutable comparison for this repository")?;
+        // A branch link is evidence about the event, never a revision to resolve.
+        let branch = reference
+            .strip_prefix("refs/heads/")
+            .filter(|b| !b.is_empty() && !b.contains(".."));
+        let by_ref = target
+            .strip_prefix("compare/")
+            .is_some_and(|name| Some(name) == branch);
+        let short = target.strip_prefix("commit/").filter(|id| *id != head);
+        let range = target
+            .strip_prefix("compare/")
+            .and_then(|s| s.split_once("^..."));
+        if by_ref || short.is_some() || range.is_some() {
+            let first = entries
+                .first()
+                .and_then(|row| row["id"].as_str())
+                .unwrap_or_default();
+            let bound = super::bound_inventory(
+                event["forced"] == false,
+                tip["id"] == head,
+                tip["distinct"] == true,
+                entries.last().is_none_or(|e| e["id"] == head),
+                entries.iter().all(|e| e["distinct"] == true),
+                entries.len(),
+                distinct_size,
+            );
+            let decision = super::created_range(
+                bound,
+                by_ref,
+                short.is_some_and(|id| super::abbreviation(id, head)),
+                range.is_some_and(|(from, to)| {
+                    super::abbreviation(from, first) && super::abbreviation(to, head)
+                }),
+                commits.len(),
+            )?;
+            return match decision {
+                Comparison::Head => Ok(head.to_owned()),
+                Comparison::Parent => first_parent(root, head),
+                Comparison::Remote => {
+                    crate::selected_checkout::fetch_base(root, first)?;
+                    let parent = first_parent(root, first)?;
+                    let base = compare(&repository, &parent, head, &commits)?;
+                    Ok(super::parent_comparison(&parent, base)?)
+                }
+            };
+        }
+        if !super::push_tip(
+            commits.is_empty(),
+            commits.contains(head),
+            !tip.is_null(),
+            tip["id"] == head,
+            tip["distinct"] == true,
+        ) {
+            return Err("push inventory disagrees with the triggering tip".into());
+        }
         let single = target == format!("commit/{head}");
         let before = if single {
             head
