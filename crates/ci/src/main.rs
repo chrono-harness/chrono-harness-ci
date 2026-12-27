@@ -131,7 +131,7 @@ fn work(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b3c3c8f91ee7ad4ded767e776db9382502037d12f26f11d302b9123d02a5c943 Opens the optional diagnostics subprocess through needs_log and checks its handshake and exit via complete_line and diagnostic_exit.
+// verus-boundary b503b581e34ce686d499c2ee54e84ef595e7e784760fea33edf93d92f563ae8c Opens the optional diagnostics subprocess through needs_log and checks its handshake and exit via complete_line and diagnostic_exit.
 fn logged(root: &Path, arguments: &[OsString]) -> Result<u8, String> {
     let operation = arguments.get(1).and_then(|a| a.to_str()).unwrap_or("");
     let invalid = arguments.iter().any(|a| a.to_str().is_none());
@@ -152,6 +152,7 @@ fn logged(root: &Path, arguments: &[OsString]) -> Result<u8, String> {
         Path::new("chrono-diagnostics")
     };
     let mut child = Command::new(diagnostics)
+        .env_remove(chrono_bulk::ENV)
         .arg("cli-events-v1")
         .arg(root)
         .args(["chrono-ci", operation])

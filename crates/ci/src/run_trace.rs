@@ -965,7 +965,7 @@ mod native {
         .map_err(str::to_owned)
     }
 
-    // verus-boundary 55c7de6973c24e4a9f94b565600aaa97fc24669079bb61c072816755f20d735f Supplies the observed runner result, exit formatter and JSON field projection to trace_output and process_reply.
+    // verus-boundary 9e40f6feeb03607dbfc1d3fc5b6089c4efaaf372cad1affe05f0b0f64fc9a2e3 Supplies the observed runner result, exit formatter and JSON field projection to trace_output and process_reply.
     fn process_trace(process: &Value) -> std::result::Result<Value, String> {
         let root = Path::new(".");
         let runner = observed::installed(root)?;
@@ -974,7 +974,15 @@ mod native {
         let mut input = serde_json::to_vec(&json!({"operation":"process-trace","process":process}))
             .map_err(|e| e.to_string())?;
         input.push(b'\n');
-        let spec = observed::CommandSpec {
+        let exchange = chrono_bulk::Exchange::new(
+            "judge-evidence-v1",
+            &input,
+            67_108_864,
+            65536,
+            128 * 1024 * 1024,
+            chrono_bulk::MAX_BYTES,
+        )?;
+        let mut spec = observed::CommandSpec {
             program: executable
                 .to_str()
                 .ok_or("non-UTF8 runner path")?
@@ -984,18 +992,19 @@ mod native {
             timeout_seconds: 60,
             output_limit_bytes: 65536,
         };
+        exchange.configure(&mut spec.env);
         let output = super::trace_output(
             observed::run(
                 root,
                 &runner,
                 &spec,
-                &input,
+                exchange.input(&input),
                 &digest,
                 Duration::from_secs(60),
             ),
             |code, _| format!("judge-evidence-v1 exited {code}"),
         );
-        super::process_reply(output, |bytes| {
+        super::process_reply(output.and_then(|wire| exchange.finish(wire)), |bytes| {
             let mut value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             Ok(value.get_mut("Ok").map(|v| {
                 let object = v.is_object();
@@ -1004,15 +1013,21 @@ mod native {
         })
     }
 
-    // verus-boundary 1ffa7ad4a021a23aaf9a86d6eda6642afd50bd982acdcd5e375e02afe7edb542 Supplies the bounded stdin reader, query, observed gh command and exit formatter to trace_request and trace_output.
+    // verus-boundary aa905e85efc777681c7804afb5f6481be64afff41fa37a97f1d59a1e64e6d361 Supplies the bounded stdin reader, query, observed gh command and exit formatter to trace_request and trace_output.
     pub(crate) fn dispatch() -> std::result::Result<String, String> {
+        let peer = chrono_bulk::Receiver::from_env("trace-run-v1", 65536, chrono_bulk::MAX_BYTES)?;
         let mut buffer = String::new();
-        super::trace_request(
+        let response = super::trace_request(
             |limit| {
-                std::io::stdin()
-                    .take(limit)
-                    .read_to_string(&mut buffer)
-                    .map_err(|e| e.to_string())?;
+                if let Some(peer) = &peer {
+                    buffer = String::from_utf8(peer.read(std::io::stdin().lock())?)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    std::io::stdin()
+                        .take(limit)
+                        .read_to_string(&mut buffer)
+                        .map_err(|e| e.to_string())?;
+                }
                 Ok(buffer.as_str())
             },
             |input| {
@@ -1030,7 +1045,9 @@ mod native {
                         let spec = observed::CommandSpec {
                             program: exe.to_str().ok_or("non-UTF8 gh path")?.to_string(),
                             args: args.to_vec(),
-                            env: std::env::vars().collect(),
+                            env: std::env::vars()
+                                .filter(|(name, _)| name != chrono_bulk::ENV)
+                                .collect(),
                             timeout_seconds: 300,
                             output_limit_bytes: 16 * 1024 * 1024,
                         };
@@ -1052,6 +1069,12 @@ mod native {
                 )
                 .map(|v| v.to_string())
             },
-        )
+        )?;
+        let Some(peer) = peer else {
+            return Ok(response);
+        };
+        let mut wire = Vec::new();
+        peer.write(&mut wire, response.as_bytes())?;
+        String::from_utf8(wire).map_err(|e| e.to_string())
     }
 }

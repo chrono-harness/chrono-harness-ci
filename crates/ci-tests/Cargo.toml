@@ -6,6 +6,7 @@ publish = false
 autotests = false
 
 [dependencies]
+chrono-bulk = { git = "https://github.com/chrono-harness/chrono-harness-runner", rev = "6987f8bd72036b7e46fa0acec9380b03c667067d" }
 chrono-ci = { path = "../ci" }
 verus_builtin_macros = "=0.0.0-2026-12-06-0432"
 serde_json = "1"
