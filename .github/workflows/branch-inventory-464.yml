@@ -1,0 +1,20 @@
+name: Inspect branch creation inputs for CI issue 464
+on:
+  push:
+    branches:
+      - integration/branch-inventory-464
+      - integration/branch-inventory-464-existing
+      - integration/branch-inventory-464-range
+permissions: {}
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Record only public comparison fields
+        shell: bash
+        run: |
+          jq -c '{ref,before,after,created,deleted,forced,compare,
+            size,has_size:has("size"),distinct_size,has_distinct_size:has("distinct_size"),
+            commits:[.commits[]|{id,distinct}],
+            head_commit:(.head_commit|if .==null then null else {id,distinct} end)}' "$GITHUB_EVENT_PATH"
