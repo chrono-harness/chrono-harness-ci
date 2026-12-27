@@ -14,7 +14,7 @@ jobs:
       - name: Record only public comparison fields
         shell: bash
         run: |
-          jq -c '{ref,before,after,created,deleted,forced,compare,
+          jq -c '{ref,before,after,created,deleted,forced,compare,has_commits:has("commits"),has_head_commit:has("head_commit"),
             size,has_size:has("size"),distinct_size,has_distinct_size:has("distinct_size"),
             commits:[.commits[]|{id,distinct}],
             head_commit:(.head_commit|if .==null then null else {id,distinct} end)}' "$GITHUB_EVENT_PATH"
