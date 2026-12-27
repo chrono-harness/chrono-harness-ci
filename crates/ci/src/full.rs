@@ -452,7 +452,7 @@ impl WorktreeOrigin {
 /// Return the native source updates from creation through the fixed PR head. Pages and rows
 /// follow GitHub's descending order. Updates strictly after this observation are irrelevant.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ae53cc0e34441410cfad1f2e85eb68521fe978088c8a646c619a7f1fd48c3a50 Projects GitHub pages and OIDs into source_activity, retaining original rows until the verified creation event.
+// verus-boundary 7df300945caab259875e48e17df0e7b014d5d6e77419762c5dbf36a54b4d47b1 Projects original GitHub activity fields, arrays and receipt JSON for source_pages.
 pub fn publication_updates(
     birth: &GithubBranchPublication,
     head: &str,
@@ -460,51 +460,26 @@ pub fn publication_updates(
     pages: &Value,
     require_force: bool,
 ) -> Result<Vec<Value>, String> {
-    let mut updates = Vec::new();
-    let mut expected = head;
-    let mut previous = None;
-    let mut ids = std::collections::BTreeSet::new();
-    let mut forced = false;
-    for page in pages.as_array().ok_or("invalid branch activity pages")? {
-        for row in page.as_array().ok_or("invalid branch activity page")? {
-            let time = activity_time(row, &birth.source_ref)?;
-            if previous.is_some_and(|newer| time > newer) {
-                return Err("source activity is not in descending time order".into());
-            }
-            previous = Some(time);
-            if time > observed {
-                continue;
-            }
-            let id = row["id"].as_u64().unwrap();
-            let end = source_activity(
-                ids.insert(id),
-                row["after"].as_str() == Some(expected),
-                id == birth.publication_activity,
-                require_force,
-                forced,
-                time == birth.published_at,
-                row["activity_type"] == "branch_creation",
-                row["before"] == "0000000000000000000000000000000000000000",
-                expected == birth.first_remote_commit,
-                matches!(
-                    row["activity_type"].as_str(),
-                    Some("force_push" | "push" | "pr_merge" | "merge_queue_merge")
-                ),
-                time >= birth.published_at.as_str(),
-            )?;
-            updates.push(json!({"id":id,"ref":row["ref"],"timestamp":time,
-                "activity_type":row["activity_type"],"before":row["before"],"after":row["after"]}));
-            if end {
-                return Ok(updates);
-            }
-            forced |= row["activity_type"] == "force_push";
-            expected = row["before"]
-                .as_str()
-                .filter(|oid| full_oid(oid))
-                .ok_or("missing source update before commit")?;
-        }
-    }
-    Err("source activity does not reach its recorded creation".into())
+    Ok(source_pages(
+        birth,
+        observed,
+        require_force,
+        head,
+        pages.as_array(),
+        |row| Activity {
+            name: row["ref"].as_str(),
+            id: row["id"].as_u64(),
+            time: row["timestamp"].as_str(),
+            kind: row["activity_type"].as_str(),
+            before: row["before"].as_str(),
+            after: row["after"].as_str(),
+        },
+        |row| {
+            json!({"id":row["id"],"ref":row["ref"],"timestamp":row["timestamp"],
+            "activity_type":row["activity_type"],"before":row["before"],"after":row["after"]})
+        },
+        Value::as_array,
+    )?)
 }
 
 /// Resolve an ordinary PR from its native run and the repository activity API.
@@ -706,7 +681,7 @@ pub(crate) fn activity_time<'a>(row: &'a Value, branch: &str) -> Result<&'a str,
 #[cfg(not(verus_keep_ghost))]
 impl OriginObservation {
     /// Verify the native PR head against the source branch's published history.
-    // verus-boundary afc0f6439a8631dd8f218e9722578270625496758223e7d9b11112e52cc005a2 Fetches the history selected by history and serializes the unique fixed push into the origin digest.
+    // verus-boundary 128b540a017007366a23637ed059fef82b8f969acf1b32a0eb10253a27f7f98e Supplies source mode, paginated GitHub activity, JSON projections and digest to bind_history.
     pub fn bind_source_history(
         &mut self,
         source: Option<units::BranchSource>,
@@ -715,51 +690,33 @@ impl OriginObservation {
         descendant: bool,
         mut request: impl FnMut(&[String]) -> Result<Vec<u8>, String>,
     ) -> Result<Vec<Value>, String> {
-        let birth = self
-            .origin
-            .publication
-            .as_ref()
-            .ok_or("missing PR publication")?;
-        let fixed = source == Some(units::BranchSource::GithubFixedHeadPublication)
-            && crate::verified_literals::fixed_publication_candidate(
-                birth.repository == birth.target_repository,
-                base,
-                &birth.target_commit,
-                &self.origin.fork_point,
-                head,
-                &birth.first_remote_commit,
-            );
-        if !history(fixed, birth.head_publication.is_some(), descendant)? {
-            return Ok(Vec::new());
-        }
-        let mut args = activity(&birth.repository, &birth.source_ref, None);
-        args.extend([
-            "-f".into(),
-            "per_page=100".into(),
-            "--paginate".into(),
-            "--slurp".into(),
-        ]);
-        let pages = crate::codec::json(&request(&args)?)?;
-        let updates = publication_updates(birth, head, &self.observed_at, &pages, !descendant)?;
-        if fixed {
-            let push = updates.first().ok_or("missing fixed head activity")?;
-            if !matches!(push["activity_type"].as_str(), Some("push" | "force_push"))
-                || updates.iter().skip(1).any(|row| row["after"] == head)
-            {
-                return Err("missing or ambiguous fixed head push".into());
-            }
-            let publication = HeadPublication {
-                head: head.into(),
-                activity: push["id"]
-                    .as_u64()
-                    .ok_or("missing fixed head activity ID")?,
-                published_at: activity_time(push, &birth.source_ref)?.into(),
-            };
-            let birth = self.origin.publication.as_mut().unwrap();
-            birth.head_publication = Some(publication);
-            self.origin.source_context_sha256 = crate::codec::digest(birth)?;
-        }
-        Ok(updates)
+        bind_history(
+            &mut self.origin,
+            source == Some(units::BranchSource::GithubFixedHeadPublication),
+            base,
+            head,
+            &self.observed_at,
+            descendant,
+            |birth, head, observed, require_force| {
+                let mut args = activity(&birth.repository, &birth.source_ref, None);
+                args.extend([
+                    "-f".into(),
+                    "per_page=100".into(),
+                    "--paginate".into(),
+                    "--slurp".into(),
+                ]);
+                let pages = crate::codec::json(&request(&args)?)?;
+                publication_updates(birth, head, observed, &pages, require_force)
+            },
+            |row| PushFields {
+                kind: row["activity_type"].as_str(),
+                id: row["id"].as_u64(),
+                name: row["ref"].as_str(),
+                time: row["timestamp"].as_str(),
+            },
+            |row| row["after"].as_str(),
+            crate::codec::digest,
+        )
     }
 
     // verus-boundary 0185ba7300fb6aa5e93829fb84aa0f323367e06f9a9f9aeaaf0f4b4c397011f5 Projects registered inputs and serializes the publication admitted by checked_publication.
@@ -1106,13 +1063,16 @@ pub fn prepare(
 
 #[cfg(verus_keep_ghost)]
 use super::{
-    codec, full_oid, hex_digit, identifier, identifier_byte, initial_profile as initial, object_id,
-    optional_text_is, published_branch_ids, pull_source_matches, text_is,
+    codec, fixed_publication_candidate, full_oid, hex_digit, identifier, identifier_byte,
+    initial_profile as initial, object_id, optional_text_is, published_branch_ids,
+    pull_source_matches, text_is,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     codec, initial,
-    verified_literals::{identifier, published_branch_ids, pull_source_matches, text_is},
+    verified_literals::{
+        fixed_publication_candidate, identifier, published_branch_ids, pull_source_matches, text_is,
+    },
 };
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(verus_keep_ghost)]
@@ -2472,6 +2432,400 @@ pub fn target_activity(out_of_order:bool,window:bool,tied:bool,found:bool,older:
     if older { Tip::Nearest } else { Tip::Newer }
 }
 
+struct Activity<'a> {
+    name:Option<&'a str>,
+    id:Option<u64>,
+    time:Option<&'a str>,
+    kind:Option<&'a str>,
+    before:Option<&'a str>,
+    after:Option<&'a str>,
+}
+
+struct SourceChain<'a,T> {
+    previous:Option<&'a str>,
+    expected:&'a str,
+    forced:bool,
+    ids:BTreeSet<u64>,
+    rows:Vec<T>,
+}
+
+struct Window<'a> {
+    branch:&'a str,
+    published:&'a str,
+    first:&'a str,
+    creation:u64,
+    observed:&'a str,
+    require_force:bool,
+}
+
+spec fn newer(a:&str,b:&str) -> bool {
+    after_time(a.spec_bytes(),b.spec_bytes())
+}
+
+pub(crate) open spec fn pushes(kind:Option<&str>) -> bool {
+    optional_text_is(kind,"push") || optional_text_is(kind,"force_push")
+}
+
+// None skips a future row. A true result records and stops at creation.
+spec fn source_decision<T>(w:Window, state:SourceChain<T>, r:Activity,
+    out:Result<Option<bool>,&str>) -> bool {
+    let t = r.time.unwrap();
+    let id = r.id.unwrap();
+    if !valid_activity(w.branch,r.name,r.id) {
+        out matches Err(e) && e@ == "GitHub branch activity identity mismatch"@
+    } else if !valid_time(r.time) {
+        out matches Err(e) && e@ == "invalid branch activity timestamp"@
+    } else if state.previous matches Some(last) && newer(t,last) {
+        out matches Err(e) && e@ == "source activity is not in descending time order"@
+    } else if newer(t,w.observed) {
+        out == Ok::<_,&str>(None)
+    } else if state.ids@.contains(id) || !optional_text_is(r.after,state.expected) {
+        out matches Err(e) && e@ == "source activity chain is ambiguous or discontinuous"@
+    } else if id == w.creation {
+        if (!w.require_force || state.forced) && t@ == w.published@
+            && optional_text_is(r.kind,"branch_creation")
+            && optional_text_is(r.before,"0000000000000000000000000000000000000000")
+            && state.expected@ == w.first@ {
+            out == Ok::<_,&str>(Some(true))
+        } else {
+            out matches Err(e) && e@ == "source activity does not end at its recorded creation"@
+        }
+    } else if !(pushes(r.kind) || optional_text_is(r.kind,"pr_merge")
+        || optional_text_is(r.kind,"merge_queue_merge")) || newer(w.published,t) {
+        out matches Err(e) && e@ == "invalid source update in published branch history"@
+    } else if !full_endpoint(r.before) {
+        out matches Err(e) && e@ == "missing source update before commit"@
+    } else { out == Ok::<_,&str>(Some(false)) }
+}
+
+fn is_push(kind:Option<&str>) -> (ok:bool)
+    ensures ok == pushes(kind),
+{
+    text_is(kind,"push") || text_is(kind,"force_push")
+}
+
+fn source_row<'a,T>(w:&Window, state:&mut SourceChain<'a,T>, r:&Activity<'a>)
+    -> (out:Result<Option<bool>,&'static str>)
+    requires btree_set_inv(&old(state).ids),
+    ensures source_decision(*w,*old(state),*r,out),
+        btree_set_inv(&final(state).ids),
+        final(state).rows == old(state).rows,
+        out is Ok ==> {
+            &&& final(state).previous == r.time
+            &&& final(state).ids@ == if out.unwrap() is None {old(state).ids@}
+                else {old(state).ids@.insert(r.id.unwrap())}
+            &&& final(state).expected == if out.unwrap() == Some(false) {r.before.unwrap()} else {old(state).expected}
+            &&& final(state).forced == (old(state).forced || (out.unwrap() == Some(false)
+                && optional_text_is(r.kind,"force_push")))
+        },
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    let time = checked_activity(w.branch,r.name,r.id,r.time)?;
+    if let Some(prev) = state.previous {
+        if later(time,prev) { return Err("source activity is not in descending time order"); }
+    }
+    state.previous = Some(time);
+    if later(time,w.observed) { return Ok(None); }
+    let id = r.id.unwrap();
+    let unique = state.ids.insert(id);
+    let end = source_activity(
+        unique, text_is(r.after,state.expected), id == w.creation,
+        w.require_force, state.forced, time == w.published,
+        text_is(r.kind,"branch_creation"), text_is(r.before,"0000000000000000000000000000000000000000"),
+        state.expected == w.first,
+        is_push(r.kind) || text_is(r.kind,"pr_merge") || text_is(r.kind,"merge_queue_merge"),
+        !later(w.published,time),
+    )?;
+    if !end {
+        state.forced = state.forced || text_is(r.kind,"force_push");
+        state.expected = match r.before {
+            Some(oid) if full_oid(oid) => oid,
+            _ => return Err("missing source update before commit"),
+        };
+    }
+    Ok(Some(end))
+}
+
+// Each prefix is a chain of successful, non-terminal transitions on
+// consecutive original rows. A terminal row belongs to the returned receipt.
+#[verifier::prophetic]
+spec fn transition<'a,T,R:Fn(&'a T)->Activity<'a>,P:Fn(&'a T)->T>(
+    w:Window, raw:&'a T, read:R, pack:P, s:SourceChain<T>, out:Result<(SourceChain<T>,bool),&str>,
+) -> bool {
+    exists|r:Activity<'a>| #[trigger] read.ensures((raw,),r) && match out {
+        Err(e) => source_decision(w,s,r,Err(e)),
+        Ok((n,stop)) => {
+            &&& n.previous == r.time
+            &&& if source_decision(w,s,r,Ok(None)) {
+                !stop && n.ids@ == s.ids@ && n.expected == s.expected && n.forced == s.forced && n.rows@ == s.rows@
+            } else {
+                &&& source_decision(w,s,r,Ok(Some(stop)))
+                &&& n.ids@ == s.ids@.insert(r.id.unwrap())
+                &&& n.expected == if stop {s.expected} else {r.before.unwrap()}
+                &&& n.forced == (s.forced || (!stop && optional_text_is(r.kind,"force_push")))
+                &&& exists|v:T| #[trigger] pack.ensures((raw,),v) && n.rows@ == s.rows@.push(v)
+            }
+        },
+    }
+}
+
+fn advance<'a,T,R:Fn(&'a T)->Activity<'a>,P:Fn(&'a T)->T>(
+    w:&Window, raw:&'a T, read:&R, pack:&P, state:SourceChain<'a,T>
+) -> (out:Result<(SourceChain<'a,T>,bool),&'static str>)
+    requires btree_set_inv(&state.ids), (*read).requires((raw,)), (*pack).requires((raw,)),
+    ensures transition(*w,raw,*read,*pack,state,out),
+        out matches Ok((n,_)) ==> btree_set_inv(&n.ids),
+{
+    let mut state = state;
+    let r = read(raw);
+    assert((*read).ensures((raw,),r));
+    let step = source_row(w,&mut state,&r)?;
+    match step {
+        None => Ok((state,false)),
+        Some(stop) => {
+            let item = pack(raw);
+            assert((*pack).ensures((raw,),item));
+            state.rows.push(item);
+            Ok((state,stop))
+        },
+    }
+}
+
+#[verifier::prophetic]
+spec fn row_prefix<'a,T,R:Fn(&'a T)->Activity<'a>,P:Fn(&'a T)->T>(
+    w:Window, rows:&'a Vec<T>, read:R, pack:P, start:SourceChain<T>, trace:Seq<SourceChain<T>>,
+) -> bool {
+    &&& 1 <= trace.len() <= rows.len()+1 && trace[0] == start
+    &&& forall|j:int| 0 <= j < trace.len()-1 ==>
+        #[trigger] transition(w,&rows[j],read,pack,trace[j],Ok((trace[j+1],false)))
+}
+
+#[verifier::prophetic]
+spec fn page_result<'a,T,R:Fn(&'a T)->Activity<'a>,P:Fn(&'a T)->T>(
+    w:Window, rows:&'a Vec<T>, read:R, pack:P, start:SourceChain<T>, out:Result<(SourceChain<T>,bool),&str>,
+) -> bool {
+    exists|trace:Seq<SourceChain<T>>| #[trigger] row_prefix(w,rows,read,pack,start,trace) &&
+        if trace.len() == rows.len()+1 { out == Ok::<_,&str>((trace.last(),false)) }
+        else { !(out matches Ok((_,false))) &&
+            transition(w,&rows[trace.len()-1],read,pack,trace.last(),out) }
+}
+
+fn scan_page<'a,T,R:Fn(&'a T)->Activity<'a>,P:Fn(&'a T)->T>(
+    w:&Window, rows:&'a Vec<T>, read:&R, pack:&P, start:SourceChain<'a,T>
+) -> (out:Result<(SourceChain<'a,T>,bool),&'static str>)
+    requires btree_set_inv(&start.ids),
+        forall|r:&'a T| (*read).requires((r,)), forall|r:&'a T| (*pack).requires((r,)),
+    ensures page_result(*w,rows,*read,*pack,start,out),
+        out matches Ok((n,_)) ==> btree_set_inv(&n.ids),
+{
+    let mut state = start;
+    let ghost mut trace = seq![start];
+    let mut i = 0;
+    while i < rows.len()
+        invariant i <= rows.len(), trace.len() == i+1, state == trace.last(), btree_set_inv(&state.ids),
+            row_prefix(*w,rows,*read,*pack,start,trace),
+            forall|r:&'a T| (*read).requires((r,)), forall|r:&'a T| (*pack).requires((r,)),
+        decreases rows.len()-i,
+    {
+        let step = advance(w,&rows[i],read,pack,state);
+        match step {
+            Ok((next,false)) => {
+                proof {
+                    let t = trace.push(next);
+                    assert forall|j:int| 0 <= j < t.len()-1 implies
+                        #[trigger] transition(*w,&rows[j],*read,*pack,t[j],Ok((t[j+1],false))) by {
+                        if j < i { assert(transition(*w,&rows[j],*read,*pack,trace[j],Ok((trace[j+1],false)))); }
+                    }
+                    assert(t[0] == start);
+                    trace = t;
+                }
+                state = next;
+            },
+            _ => {
+                assert(row_prefix(*w,rows,*read,*pack,start,trace));
+                return step;
+            },
+        }
+        i += 1;
+    }
+    assert(row_prefix(*w,rows,*read,*pack,start,trace));
+    Ok((state,false))
+}
+
+#[verifier::prophetic]
+spec fn page_step<'a,T,R:Fn(&'a T)->Activity<'a>,P:Fn(&'a T)->T,A:Fn(&'a T)->Option<&'a Vec<T>>>(
+    w:Window, page:&'a T, read:R, pack:P, array:A, start:SourceChain<T>, out:Result<(SourceChain<T>,bool),&str>,
+) -> bool {
+    (array.ensures((page,),None) && (out matches Err(e) && e@ == "invalid branch activity page"@))
+    || exists|rows:&'a Vec<T>| #[trigger] array.ensures((page,),Some(rows)) &&
+        page_result(w,rows,read,pack,start,out)
+}
+
+#[verifier::prophetic]
+spec fn page_prefix<'a,T,R:Fn(&'a T)->Activity<'a>,P:Fn(&'a T)->T,A:Fn(&'a T)->Option<&'a Vec<T>>>(
+    w:Window, head:&str, pages:&'a Vec<T>, read:R, pack:P, array:A, trace:Seq<SourceChain<T>>,
+) -> bool {
+    &&& 1 <= trace.len() <= pages.len()+1
+    &&& trace[0].expected == head && trace[0].previous is None && !trace[0].forced
+    &&& trace[0].ids@ == Set::<u64>::empty() && trace[0].rows@.len() == 0
+    &&& forall|j:int| 0 <= j < trace.len()-1 ==>
+        #[trigger] page_step(w,&pages[j],read,pack,array,trace[j],Ok((trace[j+1],false)))
+}
+
+#[verifier::prophetic]
+spec fn pages_finish<'a,T,R:Fn(&'a T)->Activity<'a>,P:Fn(&'a T)->T,A:Fn(&'a T)->Option<&'a Vec<T>>>(
+    w:Window, v:&'a Vec<T>, read:R, pack:P, array:A, trace:Seq<SourceChain<T>>, out:Result<Vec<T>,&str>,
+) -> bool {
+    if trace.len() == v.len()+1 {
+        out matches Err(e) && e@ == "source activity does not reach its recorded creation"@
+    } else {
+        let page = &v[trace.len()-1];
+        match out {
+            Err(e) => page_step(w,page,read,pack,array,trace.last(),Err(e)),
+            Ok(rows) => exists|end:SourceChain<T>|
+                #[trigger] page_step(w,page,read,pack,array,trace.last(),Ok((end,true))) && rows == end.rows,
+        }
+    }
+}
+
+fn source_pages<'a,T,R:Fn(&'a T)->Activity<'a>,P:Fn(&'a T)->T,A:Fn(&'a T)->Option<&'a Vec<T>>>(
+    birth:&'a GithubBranchPublication, observed:&'a str, require_force:bool, head:&'a str, pages:Option<&'a Vec<T>>, read:R, pack:P, array:A,
+) -> (out:Result<Vec<T>,&'static str>)
+    requires forall|r:&'a T| read.requires((r,)), forall|r:&'a T| pack.requires((r,)),
+        forall|r:&'a T| array.requires((r,)),
+    ensures pages is None ==> (out matches Err(e) && e@ == "invalid branch activity pages"@),
+        pages is Some ==> (exists|w:Window,v:&'a Vec<T>, trace:Seq<SourceChain<T>>| pages == Some(v) &&
+            w.branch@ == birth.source_ref@ && w.published@ == birth.published_at@ && w.first@ == birth.first_remote_commit@ &&
+            w.creation == birth.publication_activity && w.observed == observed && w.require_force == require_force &&
+            #[trigger] page_prefix(w,head,v,read,pack,array,trace) && pages_finish(w,v,read,pack,array,trace,out)),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    let Some(v) = pages else { return Err("invalid branch activity pages"); };
+    let w = Window { branch:birth.source_ref.as_str(),published:birth.published_at.as_str(),
+        first:birth.first_remote_commit.as_str(),creation:birth.publication_activity, observed,require_force };
+    let mut state = SourceChain {
+        previous:None, expected:head, forced:false, ids:BTreeSet::new(), rows:Vec::new(),
+    };
+    let ghost mut trace = seq![state];
+    let mut i = 0;
+    while i < v.len()
+        invariant w.branch@ == birth.source_ref@, w.published@ == birth.published_at@, w.first@ == birth.first_remote_commit@,
+            w.creation == birth.publication_activity, w.observed == observed, w.require_force == require_force,
+            pages == Some(v), i <= v.len(), trace.len() == i+1, state == trace.last(),
+            btree_set_inv(&state.ids), page_prefix(w,head,v,read,pack,array,trace),
+            forall|r:&'a T| read.requires((r,)), forall|r:&'a T| pack.requires((r,)),
+            forall|r:&'a T| array.requires((r,)),
+        decreases v.len()-i,
+    {
+        let rows = array(&v[i]);
+        assert(array.ensures((&v[i as int],),rows));
+        let result = match rows {
+            Some(items) => scan_page(&w,items,&read,&pack,state),
+            None => Err("invalid branch activity page"),
+        };
+        assert(page_step(w,&v[i as int],read,pack,array,trace.last(),result));
+        match result {
+            Err(e) => {
+                return Err(e);
+            },
+            Ok((next,true)) => {
+                return Ok(next.rows);
+            },
+            Ok((next,false)) => {
+                proof {
+                    let t = trace.push(next);
+                    assert forall|j:int| 0 <= j < t.len()-1 implies
+                        #[trigger] page_step(w,&v[j],read,pack,array,t[j],Ok((t[j+1],false))) by {
+                        if j < i { assert(page_step(w,&v[j],read,pack,array,trace[j],Ok((trace[j+1],false)))); }
+                    }
+                    assert(t[0] == trace[0]);
+                    trace = t;
+                }
+                state = next;
+            },
+        }
+        i += 1;
+    }
+    assert(page_prefix(w,head,v,read,pack,array,trace));
+    assert(pages_finish(w,v,read,pack,array,trace,Err("source activity does not reach its recorded creation")));
+    Err("source activity does not reach its recorded creation")
+}
+
+// Fixed-head admission runs only after a complete source history. The
+// creation row is part of the tail checked for a second occurrence.
+pub(crate) struct PushFields<'a> {
+    pub kind:Option<&'a str>,
+    pub id:Option<u64>,
+    pub name:Option<&'a str>,
+    pub time:Option<&'a str>,
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn different_head<T,A:Fn(&T)->Option<&str>>(row:&T, head:&str, after:A) -> bool {
+    exists|s:Option<&str>| #[trigger] after.ensures((row,),s) && !optional_text_is(s,head)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn different_heads<T,A:Fn(&T)->Option<&str>>(rows:&Vec<T>, head:&str, after:A, n:int) -> bool {
+    forall|i:int| 1 <= i < n ==> #[trigger] different_head(&rows[i],head,after)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn fixed_result<T,R:Fn(&T)->PushFields<'_>,A:Fn(&T)->Option<&str>>(
+    rows:&Vec<T>, branch:&str, head:&str, read:R, after:A, out:Result<HeadPublication,&str>,
+) -> bool {
+    if rows.len() == 0 {
+        out matches Err(e) && e@ == "missing fixed head activity"@
+    } else {
+        exists|first:PushFields| #[trigger] read.ensures((&rows[0],),first) && {
+            let ambiguous = out matches Err(e) && e@ == "missing or ambiguous fixed head push"@;
+            if !pushes(first.kind) { ambiguous }
+            else {
+                (ambiguous && exists|i:int, s:Option<&str>| 1 <= i < rows.len() &&
+                    #[trigger] after.ensures((&rows[i],),s) && optional_text_is(s,head)
+                    && different_heads(rows,head,after,i))
+                || (different_heads(rows,head,after,rows.len() as int) && if first.id is None {
+                    out matches Err(e) && e@ == "missing fixed head activity ID"@
+                } else if !valid_activity(branch,first.name,first.id) {
+                    out matches Err(e) && e@ == "GitHub branch activity identity mismatch"@
+                } else if !valid_time(first.time) {
+                    out matches Err(e) && e@ == "invalid branch activity timestamp"@
+                } else {
+                    out matches Ok(p) && p.head@ == head@ && p.activity == first.id.unwrap()
+                        && p.published_at@ == first.time.unwrap()@
+                })
+            }
+        }
+    }
+}
+
+pub(crate) fn fixed_push<T,R:Fn(&T)->PushFields<'_>,A:Fn(&T)->Option<&str>>(
+    rows:&Vec<T>, branch:&str, head:&str, read:R, after:A,
+) -> (out:Result<HeadPublication,&'static str>)
+    requires forall|r:&T| read.requires((r,)), forall|r:&T| after.requires((r,)),
+    ensures fixed_result(rows,branch,head,read,after,out),
+{
+    if rows.len() == 0 { return Err("missing fixed head activity"); }
+    let first = read(&rows[0]);
+    assert(read.ensures((&rows[0],),first));
+    if !is_push(first.kind) { return Err("missing or ambiguous fixed head push"); }
+    let mut i = 1;
+    while i < rows.len()
+        invariant 1 <= i <= rows.len(), read.ensures((&rows[0],),first), pushes(first.kind),
+            forall|r:&T| after.requires((r,)), different_heads(rows,head,after,i as int),
+        decreases rows.len()-i,
+    {
+        let oid = after(&rows[i]);
+        assert(after.ensures((&rows[i as int],),oid));
+        if text_is(oid,head) { return Err("missing or ambiguous fixed head push"); }
+        assert(different_head(&rows[i as int],head,after));
+        i += 1;
+    }
+    let Some(activity) = first.id else { return Err("missing fixed head activity ID"); };
+    let time = checked_activity(branch,first.name,first.id,first.time)?;
+    Ok(HeadPublication { head:head.to_string(), activity, published_at:time.to_string() })
+}
+
 pub fn history(fixed:bool,published:bool,descendant:bool) -> (lookup:Result<bool,&'static str>)
     ensures (lookup is Ok) == (fixed || !published),
         lookup is Ok ==> lookup.unwrap() == (fixed || !descendant),
@@ -2479,6 +2833,97 @@ pub fn history(fixed:bool,published:bool,descendant:bool) -> (lookup:Result<bool
 {
     if published && !fixed { return Err("unexpected fixed head publication"); }
     Ok(fixed || !descendant)
+}
+
+pub(crate) open spec fn fixed_source(o:WorktreeOrigin, configured:bool, base:&str, head:&str) -> bool {
+    let b = o.publication.unwrap();
+    configured && b.repository@ == b.target_repository@ && base@ == b.target_commit@
+        && base@ == o.fork_point@ && head@ != b.first_remote_commit@
+}
+
+// The digest is over the changed publication. On a digest error the
+// publication has already changed but the previously stored digest remains.
+#[verifier::prophetic]
+pub(crate) open spec fn head_delivery<T,R:Fn(&T)->PushFields<'_>,A:Fn(&T)->Option<&str>,H:FnOnce(&GithubBranchPublication)->Result<String,String>>(
+    o:WorktreeOrigin, next:WorktreeOrigin, head:&str, read:R, after:A, hash:H,
+    rows:Vec<T>, out:Result<Vec<T>,String>,
+) -> bool {
+    let b = o.publication.unwrap();
+    exists|branch:&str, selected:Result<HeadPublication,&str>|
+        branch@ == b.source_ref@ && #[trigger] fixed_result(&rows,branch,head,read,after,selected) &&
+        match selected {
+            Err(message) => next == o && (out matches Err(e) && e@ == message@),
+            Ok(item) => {
+                let bound = GithubBranchPublication { head_publication:Some(item), ..b };
+                let updated = WorktreeOrigin { publication:Some(bound), ..o };
+                match out {
+                    Err(e) => next == updated && hash.ensures((&bound,),Err(e)),
+                    Ok(sent) => sent == rows && hash.ensures((&bound,),Ok(next.source_context_sha256))
+                        && next == (WorktreeOrigin { source_context_sha256:next.source_context_sha256, ..updated }),
+                }
+            },
+        }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn history_result<T,F:FnOnce(&GithubBranchPublication,&str,&str,bool)->Result<Vec<T>,String>,
+    R:Fn(&T)->PushFields<'_>,A:Fn(&T)->Option<&str>,H:FnOnce(&GithubBranchPublication)->Result<String,String>>(
+    o:WorktreeOrigin, next:WorktreeOrigin, configured:bool, base:&str, head:&str, observed:&str, descendant:bool,
+    fetch:F, read:R, after:A, hash:H, out:Result<Vec<T>,String>,
+) -> bool {
+    let b = o.publication.unwrap();
+    let fixed = fixed_source(o,configured,base,head);
+    if o.publication is None {
+        next == o && (out matches Err(e) && e@ == "missing PR publication"@)
+    } else if !fixed && b.head_publication is Some {
+        next == o && (out matches Err(e) && e@ == "unexpected fixed head publication"@)
+    } else if !fixed && descendant {
+        next == o && (out matches Ok(rows) && rows.len() == 0)
+    } else if !fixed {
+        next == o && fetch.ensures((&b,head,observed,!descendant),out)
+    } else {
+        (next == o && out is Err && fetch.ensures((&b,head,observed,!descendant),out))
+        || exists|rows:Vec<T>, need:bool| need == !descendant &&
+            #[trigger] fetch.ensures((&b,head,observed,need),Ok(rows))
+            && head_delivery(o,next,head,read,after,hash,rows,out)
+    }
+}
+
+pub(crate) fn bind_history<T,F:FnOnce(&GithubBranchPublication,&str,&str,bool)->Result<Vec<T>,String>,
+    R:Fn(&T)->PushFields<'_>,A:Fn(&T)->Option<&str>,H:FnOnce(&GithubBranchPublication)->Result<String,String>>(
+    o:&mut WorktreeOrigin, configured:bool, base:&str, head:&str, observed:&str, descendant:bool,
+    fetch:F, read:R, after:A, hash:H,
+) -> (out:Result<Vec<T>,String>)
+    requires old(o).publication is Some && (fixed_source(*old(o),configured,base,head)
+            || (!descendant && old(o).publication.unwrap().head_publication is None)) ==>
+        fetch.requires((&old(o).publication.unwrap(),head,observed,!descendant)),
+        forall|r:&T| read.requires((r,)), forall|r:&T| after.requires((r,)),
+        forall|p:&GithubBranchPublication| hash.requires((p,)),
+    ensures history_result(*old(o),*final(o),configured,base,head,observed,descendant,fetch,read,after,hash,out),
+{
+    let Some(birth) = &mut o.publication else { return Err("missing PR publication".to_string()); };
+    let fixed = configured && fixed_publication_candidate(
+        birth.repository.as_str() == birth.target_repository.as_str(),base,birth.target_commit.as_str(),
+        o.fork_point.as_str(),head,birth.first_remote_commit.as_str());
+    match history(fixed,birth.head_publication.is_some(),descendant) {
+        Err(e) => return Err(e.to_string()),
+        Ok(false) => return Ok(Vec::new()),
+        Ok(true) => {},
+    }
+    let rows = fetch(birth,head,observed,!descendant)?;
+    assert(fetch.ensures((&*birth,head,observed,!descendant),Ok(rows)));
+    if fixed {
+        let branch = birth.source_ref.as_str();
+        let selected = fixed_push(&rows,branch,head,read,after);
+        assert(fixed_result(&rows,branch,head,read,after,selected));
+        let item = match selected {
+            Err(e) => return Err(e.to_string()),
+            Ok(p) => p,
+        };
+        birth.head_publication = Some(item);
+        o.source_context_sha256 = hash(birth)?;
+    }
+    Ok(rows)
 }
 
 pub fn source_activity(unique:bool,continuous:bool,creation:bool,force_required:bool,forced:bool,
@@ -2642,32 +3087,32 @@ pub(crate) fn checked_activity<'a>(branch:&str, name:Option<&str>, id:Option<u64
     Err("invalid branch activity timestamp")
 }
 
-// Fixed-width UTC timestamps sort by their first differing byte.
+// GitHub timestamps have a fixed width. The public history API also accepts
+// caller-supplied cutoffs, so retain str ordering for a proper prefix.
 pub(crate) open spec fn after_time(a:Seq<u8>, b:Seq<u8>) -> bool {
-    exists|i:int| 0 <= i < a.len() && a[i] > b[i] &&
+    exists|i:int| 0 <= i < a.len() && i <= b.len() && (i == b.len() || a[i] > b[i]) &&
         forall|j:int| 0 <= j < i ==> a[j] == b[j]
 }
 
-fn later(left:&str, right:&str) -> (late:bool)
-    requires left.spec_bytes().len() == right.spec_bytes().len(),
+pub(crate) fn later(left:&str, right:&str) -> (late:bool)
     ensures late == after_time(left.spec_bytes(),right.spec_bytes()),
 {
     let a = left.as_bytes();
     let b = right.as_bytes();
     let mut i = 0;
     while i < a.len()
-        invariant a@ == left.spec_bytes(), b@ == right.spec_bytes(), i <= a.len(), a.len() == b.len(),
+        invariant a@ == left.spec_bytes(), b@ == right.spec_bytes(), i <= a.len(), i <= b.len(),
             forall|j:int| 0 <= j < i ==> a@[j] == b@[j],
         decreases a.len()-i,
     {
-        if a[i] > b[i] {
+        if i == b.len() || a[i] > b[i] {
             assert(after_time(a@,b@)) by {
-                assert(a@[i as int] > b@[i as int]);
+                assert(i == b.len() || a@[i as int] > b@[i as int]);
             }
             return true;
         }
         if a[i] < b[i] {
-            assert forall|k:int| 0 <= k < a.len() && a@[k] > b@[k] implies
+            assert forall|k:int| 0 <= k < a.len() && k <= b.len() && (k == b.len() || a@[k] > b@[k]) implies
                 !(forall|j:int| 0 <= j < k ==> a@[j] == b@[j]) by {
                 if k > i { assert(a@[i as int] != b@[i as int]); }
             }
