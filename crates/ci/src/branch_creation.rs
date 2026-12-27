@@ -77,6 +77,19 @@ pub fn created_range(bound: bool, branch: bool, single: bool, span: bool, count:
 
 pub enum Comparison { Head, Parent, Remote }
 
+/// The reported merge base must be the first introduced commit's parent.
+pub fn parent_comparison(parent: &str, base: String) -> (result: Result<String, &'static str>)
+    ensures
+        (result is Ok) == (parent@ == base@),
+        result is Ok ==> result.unwrap()@ == parent@,
+{
+    if parent == base.as_str() {
+        Ok(base)
+    } else {
+        Err("comparison does not start at the first parent")
+    }
+}
+
 pub fn comparison(single:bool, same:bool, count:usize) -> (result:Result<Comparison,&'static str>)
     ensures
         (result == Ok::<Comparison,&str>(Comparison::Head)) == ((single || same) && count == 0),
@@ -210,7 +223,7 @@ mod native {
             .transpose()
     }
 
-    // verus-boundary 6a03a238981f820ef7bf1e9da471fd66e82724ea1869a7e471f174dfda2e31f2 Reads the event and feeds its inventory, link and full Git identities to the verified comparison decisions.
+    // verus-boundary d9281a71f16a8452834a10add27025dd92043b1367c49b354230cdffc709ecfa Reads the event and feeds its inventory, link and full Git identities to the verified comparison decisions.
     pub(crate) fn new_branch_base(root: &Path, head: &str) -> Result<String, String> {
         const ZERO: &str = "0000000000000000000000000000000000000000";
         let read_env =
@@ -301,11 +314,7 @@ mod native {
                     crate::selected_checkout::fetch_base(root, first)?;
                     let parent = first_parent(root, first)?;
                     let base = compare(&repository, &parent, head, &commits)?;
-                    require_all(
-                        &[base == parent],
-                        "comparison does not start at the first parent",
-                    )?;
-                    Ok(base)
+                    Ok(super::parent_comparison(&parent, base)?)
                 }
             };
         }
