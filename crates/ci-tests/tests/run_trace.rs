@@ -162,6 +162,64 @@ fn manifest_and_judge_use_their_own_rows() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn only_the_last_completion_supplies_the_digest() {
+    use super::policy::run_trace::{completion_digest,last_completion};
+    let judges = [1u8,0,2,0];
+    let first = &judges[0];
+    let last = &judges[2];
+    let read = |r:&u8| -> (v:Option<&u8>)
+        ensures if *r == 0 { v is None } else { v == Some(if *r == 2 { last } else { first }) },
+        { if *r == 0 { None } else { Some(if *r == 2 { last } else { first }) } };
+    let source = |r:&u8| -> (v:Option<Option<&str>>)
+        ensures v matches Some(Some(s)) && s@ == (if *r == 2 { "ok"@ } else { "old"@ }),
+        { Some(Some(if *r == 2 { "ok" } else { "old" })) };
+    let selected = last_completion(judges.as_slice(),"ok",read,source);
+    assert(selected matches Ok(Some((i,row))) && i == 2 && *row == 2);
+    let bad = last_completion(judges.as_slice(),"old",read,source);
+    assert(bad matches Err((kind,detail)) && kind@=="conflict"@ && detail@=="judgment manifest digest"@);
+    let absent = [0u8,0];
+    let empty = last_completion(absent.as_slice(),"ok",read,source);
+    assert(empty matches Ok(None));
+    let optional = completion_digest(false,None,"ok");
+    let required = completion_digest(true,None,"ok");
+    let null = completion_digest(false,Some(None),"ok");
+    assert(optional is Ok && required is Err && null is Err);
+}
+
+#[cfg(verus_keep_ghost)]
+fn judgment_or_operation_then_requested_unit() {
+    use super::policy::run_trace::{FailureFields,pending_failure,after_operation,trace_result};
+    let findings = [1u8,2];
+    let results = [3u8,4];
+    let read = |r:&u8| -> (v:FailureFields)
+        ensures v.0 matches Some(id) && id@ == (if *r == 4 { "collect"@ } else { "build"@ }),
+            v.1 matches Some(code) && code@ == (if *r == 2 { "error"@ } else { "other"@ }),
+            v.2 matches Some(s) && s@ == (if *r == 4 { "failed"@ } else { "passed"@ }),
+        { (Some(if *r == 4 { "collect" } else { "build" }),
+            Some(if *r == 2 { "error" } else { "other" }),
+            Some(if *r == 4 { "failed" } else { "passed" })) };
+    let full = pending_failure(Some("error"),false,findings.as_slice(),results.as_slice(),read);
+    let scoped = pending_failure(Some("collect"),true,findings.as_slice(),results.as_slice(),read);
+    let left = pending_failure(Some("build"),true,findings.as_slice(),results.as_slice(),read);
+    assert(full is None && scoped is None);
+    assert(left matches Some(s) && s@=="build"@);
+    let passed = after_operation(left,Some("build"),Some("passed"));
+    let miss = after_operation(passed,Some("test"),Some("failed"));
+    let hit = after_operation(miss,Some("build"),Some("blocked"));
+    let final_key = after_operation(hit,Some("test"),Some("passed"));
+    assert(miss matches Some(s) && s@=="build"@);
+    assert(final_key is None);
+    let units = [7u8];
+    let absent:[u8;0] = [];
+    let result = trace_result(None,Some(1),units.as_slice(),final_key);
+    let failed = trace_result(Some("ui"),None,units.as_slice(),miss);
+    let both = trace_result(None,Some(9),absent.as_slice(),miss);
+    assert(result is Ok);
+    assert(failed matches Err((k,d)) && k@=="missing"@ && d@=="failure_id"@);
+    assert(both matches Err((k,d)) && k@=="missing"@ && d@=="requested unit or job"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn page_order_and_pagination() {
     use super::policy::run_trace::{api_args,required_pages};
     let list = api_args("org/host","jobs",true);
@@ -337,13 +395,19 @@ mod native {
     let mut reports=Vec::new();
     for unit in ["ui","db"] {
        let path=format!("{unit}.json");
-       let digest=write(root,&path,json!({"candidate":head,"status":"pass","execution_scope":{"kind":"unit","unit":unit},"tests":{"executed":[{"operation":"compile","status":"passed","receipt":{"digest":"d"}}]}}));
+       let mut executed=json!([{"operation":"compile","status":"passed","receipt":{"digest":"d"}}]);
+       if change=="failure-search" {
+           if unit=="ui" {executed[0]["status"]=json!("failed");}
+           else {executed.as_array_mut().unwrap().push(json!({"operation":"late","status":"blocked"}));}
+           executed.as_array_mut().unwrap().push(json!({"operation":"test","status":"passed"}));
+       }
+       let digest=write(root,&path,json!({"candidate":head,"status":"pass","execution_scope":{"kind":"unit","unit":unit},"tests":{"executed":executed}}));
        reports.push(json!({"unit":unit,"path":format!("state/{path}"),"sha256":digest}));
     }
     let digest=write(root,"manifest.json",json!({"reports":reports}));
     write(root,"gather.json",json!({"schema":"chrono-ci-gather/v1","repository":"org/host","result":{"status":"gathered-unjudged","candidate":head,"manifest_path":"state/manifest.json","manifest_sha256":digest,"units":[{"unit":"ui","run":92,"attempt":1,"job_id":231,"conclusion":"success"},{"unit":"db","run":92,"attempt":3,"latest_job_attempt":3,"job_id":232,"conclusion":"success"}]}}));
     if change!="missing" {
-      write(root,"check.json",json!({"base":null,"candidate":head,"execution_scope":{"kind":"collect","manifest":"state/manifest.json"},"status":"fail","judges":[{"id":"ci","response":{"status":"fail"}}],"findings":[{"level":"error","code":"E_RECEIPT","message":"wrong receipt"}]}));
+      write(root,"check.json",json!({"base":null,"candidate":head,"execution_scope":{"kind":"collect","manifest":"state/manifest.json"},"status":"fail","judges":[{"id":"ci","response":{"status":"fail"}}],"findings":[{"level":"error","code":"E_RECEIPT","message":"wrong receipt"},{"id":"by-id"}]}));
     }
     if change=="conflict" { write(root,"ui.json",json!({})); }
     Ok(vec![])
@@ -487,6 +551,48 @@ mod native {
     }
 
     #[test]
+    fn failures_use_the_requested_rows_and_preserve_the_units() {
+        for (filter, detail, count) in [
+            (json!({"failure_id":"by-id"}), "", 2),
+            (json!({"failure_id":"E_RECEIPT"}), "", 2),
+            (json!({"failure_id":"compile"}), "", 2),
+            (json!({"failure_id":"late"}), "", 2),
+            (json!({"failure_id":"compile","unit":"db"}), "failure_id", 1),
+            (json!({"failure_id":"late","job_id":231}), "failure_id", 1),
+            (json!({"failure_id":"test"}), "failure_id", 2),
+            (
+                json!({"failure_id":"absent","job_id":999}),
+                "requested unit or job",
+                0,
+            ),
+            (
+                json!({"failure_id":"absent","unit":"missing"}),
+                "requested unit or job",
+                0,
+            ),
+            (
+                json!({"failure_id":"by-id","unit":"db","job_id":231}),
+                "requested unit or job",
+                0,
+            ),
+        ] {
+            let out = answer(filter.clone(), "failure-search");
+            assert_eq!(out["units"].as_array().unwrap().len(), count, "{filter}");
+            assert_eq!(out["judgment"]["status"], "fail");
+            if detail.is_empty() {
+                assert_eq!(out["status"], "resolved", "{filter}");
+                assert_eq!(out["diagnostics"], json!([]));
+            } else {
+                assert_eq!(out["status"], "missing", "{filter}");
+                assert_eq!(
+                    out["diagnostics"],
+                    json!([{"kind":"missing","detail":detail}])
+                );
+            }
+        }
+    }
+
+    #[test]
     fn reject_invalid_trace_identity_before_reading() {
         for (key, invalid) in [
             ("repository", json!("owner")),
@@ -582,6 +688,8 @@ mod native {
     fn scoped_trace_uses_the_reported_verdict_and_rejects_conflicts() {
         for (change, status, downloads) in [
             ("", "resolved", 2),
+            ("result-hit", "resolved", 2),
+            ("result-miss", "missing", 2),
             ("failed", "resolved", 2),
             ("middle", "resolved", 2),
             ("wrong-request", "conflict", 1),
@@ -594,6 +702,7 @@ mod native {
             ("scope", "conflict", 1),
             ("base", "conflict", 1),
             ("digest", "conflict", 1),
+            ("missing-digest", "conflict", 1),
             ("admission", "conflict", 1),
             ("operation", "conflict", 1),
             ("duplicate", "conflict", 1),
@@ -609,6 +718,9 @@ mod native {
             let rejected = matches!(change, "failed" | "middle");
             if rejected {
                 req["failure_id"] = json!("build");
+            }
+            if matches!(change, "result-hit" | "result-miss") {
+                req["failure_id"] = json!("collect");
             }
             let verdict = if rejected { "failed" } else { "passed" };
             let exit = if rejected { 7 } else { 0 };
@@ -686,6 +798,10 @@ mod native {
                     "manifest_path":"state/manifest.json","manifest_sha256":manifest,
                     "units":[{"unit":"ui","run":92,"attempt":1,"latest_job_attempt":2,"job_id":231,"report_sha256":hash}]}}));
                 let mut check = envelope(json!({"kind":"collect","manifest":"state/manifest.json"}));
+                if matches!(change, "result-hit" | "result-miss") {
+                    check["response"]["results"] = json!([{"id":"other","status":"failed"},
+                        {"id":"collect","status":if change=="result-hit" {"failed"} else {"passed"}}]);
+                }
                 let evidence = &mut check["response"]["evidence"];
                 evidence["manifest_sha256"] = json!(manifest);
                 evidence["reports"] = json!([row]);
@@ -695,6 +811,7 @@ mod native {
                     "wrong-protocol" => check["response"]["protocol"] = json!("other"),
                     "base" => check["request"]["base"] = json!("different"),
                     "digest" => evidence["manifest_sha256"] = json!("wrong"),
+                    "missing-digest" => { evidence.as_object_mut().unwrap().remove("manifest_sha256"); },
                     "admission" => evidence["reports"][0]["path"] = json!("state/other.json"),
                     "layout" => check = json!({"candidate":"c","base":"b","execution_scope":{"kind":"collect","manifest":"state/manifest.json"},"status":"passed"}),
                     _ => {}
@@ -707,11 +824,19 @@ mod native {
             }).unwrap();
             assert_eq!(answer["status"], status, "{change} {answer}");
             assert_eq!(calls, 1 + downloads, "{change}");
+            if change == "result-miss" {
+                assert_eq!(answer["units"][0]["unit"], "ui");
+                assert_eq!(
+                    answer["diagnostics"],
+                    json!([{"kind":"missing","detail":"failure_id"}])
+                );
+            }
             let detail = match change {
                 "wrong-request" | "schema" | "unsupported" | "wrong-protocol" | "unit-protocol"
                 | "empty-id" | "scope" | "wrong-candidate" | "base" | "layout" => {
                     "scoped report identity"
                 }
+                "digest" | "missing-digest" => "judgment manifest digest",
                 "operation" | "duplicate" | "late-duplicate" => "operation identity",
                 "missing" | "missing-and-wrong" | "malformed-results" => "build",
                 _ => "",
@@ -755,6 +880,9 @@ mod native {
     #[test]
     fn full_collection_keeps_manifest_and_admission_indices_distinct() {
         for (case, status, detail, projections) in [
+            ("bad-source", "conflict", "judgment manifest digest", 0),
+            ("null-source", "conflict", "judgment manifest digest", 0),
+            ("absent-source", "resolved", "", 1),
             ("reordered", "resolved", "", 1),
             ("not-admitted", "resolved", "", 1),
             ("missing", "missing", "ui", 0),
@@ -813,10 +941,22 @@ mod native {
                     "manifest_path":"state/manifest.json","manifest_sha256":digest,"units":[
                         {"unit":"ui","run":92,"attempt":1,"latest_job_attempt":2,"job_id":231,"report_sha256":hash},
                         {"unit":"api","run":92,"job_id":232},{"unit":"db","run":92,"job_id":233}]}}));
-                write(root,"check.json",json!({"candidate":"c","base":"b","status":"warn",
+                let mut check = json!({"candidate":"c","base":"b","status":"warn",
                     "execution_scope":{"kind":"collect","manifest":"state/manifest.json"},
                     "judges":[{"id":"routes"},{"id":"projects","response":{"outputs":{"collected_completion":{
-                        "status":"passed","source_sha256":digest,"reports":used}}}},{"id":"workflow"}]}));
+                        "status":"passed","source_sha256":digest,"reports":used}}}},{"id":"workflow"}]});
+                if matches!(case,"bad-source"|"null-source"|"absent-source") {
+                    check["judges"][0]["response"]["outputs"]["collected_completion"]=json!({"status":"superseded","source_sha256":if case=="bad-source" {digest.as_str()} else {"wrong"}});
+                    check["judges"][2]["response"]["outputs"]["collected_completion"]=Value::Null;
+                }
+                let last=&mut check["judges"][1]["response"]["outputs"]["collected_completion"];
+                match case {
+                    "bad-source" => last["source_sha256"] = json!("wrong"),
+                    "null-source" => last["source_sha256"] = Value::Null,
+                    "absent-source" => {last.as_object_mut().unwrap().remove("source_sha256");},
+                    _ => {}
+                }
+                write(root,"check.json",check);
                 Ok(vec![])
             }, |p| {
                 projected += 1;
@@ -824,6 +964,15 @@ mod native {
             }).unwrap();
             assert_eq!(result["status"], status, "{case}: {result}");
             assert_eq!(projected, projections, "{case}");
+            if detail == "judgment manifest digest" {
+                assert_eq!(calls, 2);
+                assert_eq!(result["judgment"], Value::Null);
+                assert_eq!(
+                    result["diagnostics"],
+                    json!([{"kind":"conflict","detail":detail}])
+                );
+                continue;
+            }
             assert_eq!(result["judgment"]["completion"], "passed");
             if !detail.is_empty() {
                 assert_eq!(calls, 2);
