@@ -82,6 +82,52 @@ fn attempts(producer:u64, latest:u64, collection:u64) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn scope_returns_only_the_bound_evidence<T>(evidence:&T, head:bool, base:bool, scope:bool) {
+    use super::policy::run_trace::scoped_binding;
+    let schema = "chrono-check-report/v1";
+    let protocol = "chrono-ci-judge/v2";
+    let result = scoped_binding(schema,protocol,protocol,"a","a",head,base,scope,evidence);
+    if !scope || !base || !head {
+        assert(result matches Err((k,d)) && k@=="conflict"@ && d@=="scoped report identity"@);
+    } else {
+        assert(result == Ok::<_,(&str,String)>(evidence));
+    }
+    let other = scoped_binding(schema,protocol,"wrong","a","a",true,true,true,evidence);
+    assert(other matches Err((k,d)) && k@=="conflict"@ && d@=="scoped report identity"@);
+    let unsupported = scoped_binding(schema,"wrong","wrong","a","a",true,true,true,evidence);
+    assert(unsupported is Err);
+    let layout = scoped_binding("other",protocol,protocol,"a","a",true,true,true,evidence);
+    assert(layout is Err);
+    let empty = scoped_binding(schema,protocol,protocol,"","",true,true,true,evidence);
+    assert(empty is Err);
+    let wrong = scoped_binding(schema,protocol,protocol,"a","b",true,true,true,evidence);
+    assert(wrong is Err);
+}
+
+#[cfg(verus_keep_ghost)]
+fn original_operation_or_first_error() {
+    use super::policy::run_trace::unique_operation;
+    let read = |row:&u8| -> (id:Option<&str>)
+        ensures if *row == 0 { id is None }
+            else if *row == 7 || *row == 9 { id matches Some(s) && s@=="build"@ }
+            else { id matches Some(s) && s@=="test"@ },
+        { if *row == 0 { None }
+          else if *row == 7 || *row == 9 { Some("build") }
+          else { Some("test") } };
+    let missing = [1u8];
+    let rows = [1u8,7,0];
+    let repeated = [1u8,7,0,9];
+    let absent = unique_operation(missing.as_slice(),"build",Some("other"),read);
+    assert(absent matches Err((k,d)) && k@=="missing"@ && d@=="build"@);
+    let hit = unique_operation(rows.as_slice(),"build",Some("build"),read);
+    assert(hit matches Ok(r) && *r == 7);
+    let conflict = unique_operation(rows.as_slice(),"build",None,read);
+    assert(conflict matches Err((k,d)) && k@=="conflict"@ && d@=="operation identity"@);
+    let duplicate = unique_operation(repeated.as_slice(),"build",Some("build"),read);
+    assert(duplicate matches Err((k,d)) && k@=="conflict"@ && d@=="operation identity"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn page_order_and_pagination() {
     use super::policy::run_trace::{api_args,required_pages};
     let list = api_args("org/host","jobs",true);
@@ -319,6 +365,7 @@ mod native {
         for (attempt, tail, expected) in [
             (2, "empty", "missing"),
             (3, "empty", "resolved"),
+            (3, "second-result", "resolved"),
             (3, "duplicate", "conflict"),
             (3, "missing", "conflict"),
             (3, "malformed", "conflict"),
@@ -345,7 +392,18 @@ mod native {
                 json!([{"jobs":[row]}, end])
             }else if endpoint=="download"{
                 downloads+=1;
-                write(Path::new(args.last().unwrap()),"check.json",json!({"schema":"chrono-check-report/v1","request":{"request_id":"r","candidate":sha},"response":{"request_id":"r","status":"failed","results":[{"id":"x","status":"failed","exit_code":2}],"evidence":{"candidate":sha,"executed":[{"operation":"x","receipt":{"operation":"x","process":{"exit_code":2}}}]}}}));
+                let results = if tail == "second-result" {
+                    json!([{"id":"y","status":"passed","exit_code":0},
+                           {"id":"x","status":"failed","exit_code":2,"cause":"compile"}])
+                } else {
+                    json!([{"id":"x","status":"failed","exit_code":2}])
+                };
+                write(Path::new(args.last().unwrap()), "check.json", json!({
+                    "schema":"chrono-check-report/v1","request":{"request_id":"r","candidate":sha},
+                    "response":{"request_id":"r","status":"failed","results":results,
+                        "evidence":{"candidate":sha,"executed":[{"operation":"x",
+                            "receipt":{"operation":"x","process":{"exit_code":2}}}]}}
+                }));
                 return Ok(vec![])
             }else{
                 assert_eq!(args, ["api","repos/org/host/actions/runs/92/attempts/3"]);
@@ -359,6 +417,11 @@ mod native {
             );
             assert_eq!(downloads, usize::from(expected == "resolved"));
             if expected == "resolved" {
+                assert_eq!(response["operations"][0]["status"], "failed");
+                if tail == "second-result" {
+                    assert_eq!(response["operations"][0]["cause"], "compile");
+                }
+                assert_eq!(response["operations"][0]["exit_code"], 2);
                 assert_eq!(
                     response["operations"][0]["process"]["exit_code"], 2,
                     "{response}"
@@ -486,20 +549,30 @@ mod native {
         for (change, status, downloads) in [
             ("", "resolved", 2),
             ("failed", "resolved", 2),
+            ("middle", "resolved", 2),
             ("wrong-request", "conflict", 1),
+            ("schema", "conflict", 1),
+            ("unsupported", "conflict", 1),
+            ("wrong-protocol", "conflict", 1),
+            ("unit-protocol", "conflict", 1),
+            ("empty-id", "conflict", 1),
+            ("wrong-candidate", "conflict", 1),
             ("scope", "conflict", 1),
             ("base", "conflict", 1),
             ("digest", "conflict", 1),
             ("admission", "conflict", 1),
             ("operation", "conflict", 1),
             ("duplicate", "conflict", 1),
+            ("late-duplicate", "conflict", 1),
             ("missing", "missing", 1),
+            ("missing-and-wrong", "missing", 1),
+            ("malformed-results", "missing", 1),
             ("layout", "conflict", 1),
             ("producer", "conflict", 2),
         ] {
             let mut req = request();
             req["verify_originals"] = json!(true);
-            let rejected = change == "failed";
+            let rejected = matches!(change, "failed" | "middle");
             if rejected {
                 req["failure_id"] = json!("build");
             }
@@ -516,10 +589,18 @@ mod native {
                 })
             };
             let mut unit = envelope(json!({"kind":"unit","unit":"ui"}));
-            let operation = json!({"id":"build","status":verdict,"exit_code":exit});
+            let mut operation = json!({"id":"build","status":verdict,"exit_code":exit});
+            if change == "middle" {
+                operation["cause"] = json!("original");
+            }
+            let other = json!({"id":"test","status":"passed","exit_code":0});
             unit["response"]["results"] = match change {
+                "middle" => json!([other, operation, {"id":null}, other]),
                 "duplicate" => json!([operation, operation]),
+                "late-duplicate" => json!([operation, other, {"id":"build","status":"failed"}]),
                 "missing" => json!([]),
+                "missing-and-wrong" => json!([other]),
+                "malformed-results" => json!({"id":"build"}),
                 _ => json!([operation]),
             };
             unit["response"]["evidence"]["executed"] = json!([{
@@ -527,13 +608,25 @@ mod native {
             }]);
             match change {
                 "scope" => unit["request"]["scope"]["unit"] = json!("other"),
-                "operation" => {
+                "schema" => unit["schema"] = json!("other"),
+                "unsupported" => {
+                    unit["request"]["protocol"] = json!("other");
+                    unit["response"]["protocol"] = json!("other");
+                }
+                "unit-protocol" => unit["response"]["protocol"] = json!("other"),
+                "wrong-candidate" => unit["request"]["candidate"] = json!("other"),
+                "empty-id" => {
+                    unit["request"]["request_id"] = json!("");
+                    unit["response"]["request_id"] = json!("");
+                }
+                "operation" | "missing-and-wrong" => {
                     unit["response"]["evidence"]["executed"][0]["receipt"]["operation"] =
                         json!("other")
                 }
                 _ => {}
             }
             let mut calls = 0;
+            let mut projections = 0;
             let answer = query(&req.to_string(), |args| {
                 calls += 1;
                 if calls == 1 {
@@ -565,6 +658,7 @@ mod native {
                 evidence["reports"][0]["status"] = json!("verified");
                 match change {
                     "wrong-request" => check["response"]["request_id"] = json!("other"),
+                    "wrong-protocol" => check["response"]["protocol"] = json!("other"),
                     "base" => check["request"]["base"] = json!("different"),
                     "digest" => evidence["manifest_sha256"] = json!("wrong"),
                     "admission" => evidence["reports"][0]["path"] = json!("state/other.json"),
@@ -573,10 +667,32 @@ mod native {
                 }
                 write(root,"check.json",check);
                 Ok(vec![])
-            }, |p|Ok(p.clone())).unwrap();
+            }, |p| {
+                projections += 1;
+                Ok(p.clone())
+            }).unwrap();
             assert_eq!(answer["status"], status, "{change} {answer}");
             assert_eq!(calls, 1 + downloads, "{change}");
+            let detail = match change {
+                "wrong-request" | "schema" | "unsupported" | "wrong-protocol" | "unit-protocol"
+                | "empty-id" | "scope" | "wrong-candidate" | "base" | "layout" => {
+                    "scoped report identity"
+                }
+                "operation" | "duplicate" | "late-duplicate" => "operation identity",
+                "missing" | "missing-and-wrong" | "malformed-results" => "build",
+                _ => "",
+            };
+            if !detail.is_empty() {
+                assert_eq!(projections, 0, "{change}");
+                assert_eq!(answer["units"], json!([]), "{change}");
+                assert_eq!(
+                    answer["diagnostics"],
+                    json!([{"kind":status,"detail":detail}]),
+                    "{change}"
+                );
+            }
             if status == "resolved" {
+                assert_eq!(projections, 1);
                 assert_eq!(answer["judgment"]["status"], verdict);
                 let found = &answer["units"][0];
                 assert_eq!(found["attempt"], 1);
@@ -584,6 +700,11 @@ mod native {
                 assert_eq!(found["report_bytes_equal"], true);
                 assert_eq!(found["admission"]["status"], "verified");
                 assert_eq!(found["operations"][0]["status"], verdict);
+                if change == "middle" {
+                    assert_eq!(found["operations"][0]["cause"], "original");
+                } else {
+                    assert!(found["operations"][0]["cause"].is_null());
+                }
                 assert_eq!(found["operations"][0]["exit_code"], exit);
                 assert_eq!(
                     found["operations"][0]["source"],

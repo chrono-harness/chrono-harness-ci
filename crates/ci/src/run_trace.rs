@@ -110,23 +110,89 @@ pub fn bound_report(format_or_digest:bool, request_or_digest:bool, identity:bool
 }
 
 /// A scoped response can supply execution evidence only for its own request.
-pub(crate) fn scoped_binding(
+pub(crate) fn scoped_binding<V>(
     schema:&str, request:&str, response:&str, id:&str, echoed:&str,
-    head:bool, base:bool, scope:bool,
-) -> (ok:bool)
-    ensures ok == (schema@ == "chrono-check-report/v1"@ &&
+    head:bool, base:bool, scope:bool, evidence:V,
+) -> (out:Result<V,(&'static str,String)>)
+    ensures if schema@ == "chrono-check-report/v1"@ &&
         request@ == "chrono-ci-judge/v2"@ && response@ == request@ &&
-        id@ != ""@ && id@ == echoed@ && head && base && scope),
+        id@ != ""@ && id@ == echoed@ && head && base && scope {
+        out == Ok::<_,(&str,String)>(evidence)
+    } else {
+        out matches Err((kind,detail)) && kind@ == "conflict"@ && detail@ == "scoped report identity"@
+    },
 {
-    str::eq(schema,"chrono-check-report/v1") &&
+    if str::eq(schema,"chrono-check-report/v1") &&
         str::eq(request,"chrono-ci-judge/v2") && str::eq(response,request) &&
-        !str::eq(id,"") && str::eq(id,echoed) && head && base && scope
+        !str::eq(id,"") && str::eq(id,echoed) && head && base && scope {
+        Ok(evidence)
+    } else {
+        Err(("conflict","scoped report identity".to_string()))
+    }
 }
 
-pub(crate) fn unique_operation(another:bool, receipt_matches:bool) -> (ok:bool)
-    ensures ok == (!another && receipt_matches),
+#[verifier::prophetic]
+pub(crate) open spec fn operation_id<'a,T,F:Fn(&'a T)->Option<&'a str>>(
+    row:&'a T, read:F, op:&str, hit:bool,
+) -> bool {
+    exists|id:Option<&str>| #[trigger] read.ensures((row,),id)
+        && hit == (id matches Some(s) && s@ == op@)
+}
+
+/// Each inspected row agrees with its projected ID. Only the saved row may match.
+#[verifier::prophetic]
+pub(crate) open spec fn operation_prefix<'a,T,F:Fn(&'a T)->Option<&'a str>>(
+    rows:&'a [T], read:F, op:&str, end:int, found:Option<usize>,
+) -> bool {
+    &&& 0 <= end <= rows.len()
+    &&& found is Some ==> found.unwrap() < end
+    &&& forall|j:int| 0 <= j < end ==>
+        operation_id(&(#[trigger] rows[j]),read,op,found == Some(j as usize))
+}
+
+/// Scan to the second hit or the end. A bad receipt cannot hide a missing result.
+pub(crate) fn unique_operation<'a,T,F:Fn(&'a T)->Option<&'a str>>(
+    rows:&'a [T], op:&str, receipt:Option<&str>, read:F,
+) -> (out:Result<&'a T,(&'static str,String)>)
+    requires forall|r:&'a T| read.requires((r,)),
+    ensures match out {
+        Ok(row) => (receipt matches Some(s) && s@ == op@) && exists|k:usize|
+            #[trigger] operation_prefix(rows,read,op,rows.len() as int,Some(k)) && row == &rows[k as int],
+        Err((kind,detail)) =>
+            (kind@ == "missing"@ && detail@ == op@ && operation_prefix(rows,read,op,rows.len() as int,None))
+            || (kind@ == "conflict"@ && detail@ == "operation identity"@ && exists|k:usize,end:int|
+                #[trigger] operation_prefix(rows,read,op,end,Some(k)) &&
+                if end == rows.len() { !(receipt matches Some(s) && s@ == op@) }
+                else { operation_id(&rows[end],read,op,true) }),
+    },
 {
-    !another && receipt_matches
+    let mut found:Option<usize> = None;
+    let mut i = 0;
+    while i < rows.len()
+        invariant operation_prefix(rows,read,op,i as int,found),
+            forall|r:&'a T| read.requires((r,)),
+        decreases rows.len()-i,
+    {
+        let id = read(&rows[i]);
+        assert(read.ensures((&rows[i as int],),id));
+        if matches!(id,Some(s) if str::eq(s,op)) {
+            assert(operation_id(&rows[i as int],read,op,true));
+            if found.is_some() {
+                assert(operation_prefix(rows,read,op,i as int,Some(found.unwrap())));
+                return Err(("conflict","operation identity".to_string()));
+            }
+            found = Some(i);
+        } else {
+            assert(operation_id(&rows[i as int],read,op,false));
+        }
+        i += 1;
+    }
+    let Some(k) = found else { return Err(("missing",op.to_string())); };
+    assert(operation_prefix(rows,read,op,rows.len() as int,Some(k)));
+    if !matches!(receipt,Some(s) if str::eq(s,op)) {
+        return Err(("conflict","operation identity".to_string()));
+    }
+    Ok(&rows[k])
 }
 
 pub fn replace_status(resolved:bool, conflict:bool) -> (replace:bool)
@@ -633,30 +699,29 @@ mod native {
         Ok(())
     }
 
-    // verus-boundary 817a0d2c5fe021e62fe5c8bba6a4e3a53218912f5590d88a079c9e12f4bb9aba Project matching result rows and the receipt's operation into unique_operation.
+    // verus-boundary ecd2d0f3045ee7541f701d0622e2a0442d41bbe05672881a98018eedc266b0ee Borrow the unfiltered JSON results, each optional ID and the receipt operation for unique_operation.
     fn operation_result<'a>(
         response: &'a Value,
         operation: &str,
         receipt: &Value,
     ) -> Result<&'a Value> {
-        let mut rows = response["results"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|r| r["id"] == operation);
-        let row = rows.next().ok_or_else(|| missing(operation))?;
-        if !super::unique_operation(rows.next().is_some(), receipt["operation"] == operation) {
-            return Err(conflict("operation identity"));
-        }
-        Ok(row)
+        super::unique_operation(
+            response["results"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            operation,
+            receipt["operation"].as_str(),
+            |row| row["id"].as_str(),
+        )
     }
 
-    // verus-boundary 128f295858ae41c3c4c14567b2999d24aa0024c2ab9b35aa18ba590c1d83307c Borrow the JSON protocol and identity fields for scoped_binding before exposing response evidence.
+    // verus-boundary c09f75a7b37a4162c98dbe58917b75d936b81102968bba90821527c71c88bf6b Borrow the JSON protocol and identity fields for scoped_binding before exposing response evidence.
     fn scoped_evidence(doc: &Value) -> Result<&Value> {
         let req = &doc["request"];
         let resp = &doc["response"];
         let evidence = &resp["evidence"];
-        if !super::scoped_binding(
+        super::scoped_binding(
             doc["schema"].as_str().unwrap_or_default(),
             req["protocol"].as_str().unwrap_or_default(),
             resp["protocol"].as_str().unwrap_or_default(),
@@ -665,10 +730,8 @@ mod native {
             req["candidate"] == evidence["candidate"],
             req["base"] == evidence["base"],
             req["scope"] == evidence["execution_scope"],
-        ) {
-            return Err(conflict("scoped report identity"));
-        }
-        Ok(evidence)
+            evidence,
+        )
     }
 
     // verus-boundary 549015a4447126fffdffa6a1ee4d49300eb05fb4b62dbb8dab02628578ab4100 Projects gathered JSON into required_pages, artifact_match, scoped_binding, from_gather and observe_original, keeping the verdict separate.
