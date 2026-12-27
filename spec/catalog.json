@@ -253,10 +253,12 @@
       "requirement": "ci/bulk-queries",
       "tag": "v0.2.3",
       "change": "added",
-      "state": "planned",
+      "state": "ready",
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-ci/issues/508",
-        "https://github.com/chrono-harness/chrono-harness-ci/pull/512"
+        "https://github.com/chrono-harness/chrono-harness-ci/pull/512",
+        "https://github.com/chrono-harness/chrono-harness-ci/pull/513",
+        "https://github.com/chrono-harness/chrono-harness-ci/actions/runs/52099489333"
       ]
     },
     {
