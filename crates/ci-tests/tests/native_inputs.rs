@@ -6,6 +6,74 @@ use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn tool_fields_must_coincide() {
+    use super::policy::full_profile::has_tool;
+    let split = [(Some("git"),Some("other")), (Some("other"),Some("program"))];
+    let joined = [(None,None), (Some("git"),Some("program"))];
+    let bad = has_tool(&split,"git","program");
+    let good = has_tool(&joined,"git","program");
+    assert(!bad);
+    assert(good);
+}
+
+fn bad_configuration_before_decode(path:&str) {
+    use super::policy::full_profile::fixed_config;
+    let read = |_:&str| -> (r:Result<Vec<u8>,String>)
+        ensures r matches Ok(v) && v.len() == 0, { Ok(Vec::new()) };
+    let hash = |v:&Vec<u8>| -> (h:String)
+        ensures v.len() == 0 ==> h@ == "actual"@, { "actual".to_string() };
+    let decode = |_:&Vec<u8>| -> (r:Result<(),String>)
+        ensures r matches Err(e) && e@ == "parse"@, { Err("parse".to_string()) };
+    let r = fixed_config(path,Some("declared"),read,hash,decode);
+    assert(r matches Err(e) && e@ == "native unit configuration digest differs from its fixed candidate"@);
+}
+
+fn duplicate_platform_path(entry:&str,platform:&str) {
+    use super::policy::full_profile::*;
+    let rows = vec![Some("cfg"),None,Some("cfg")];
+    let s = Selection { fields:Some(4),schema:Some("chrono-registry-selection/v1"),
+        path:Some(entry),platform:Some(platform),config:Some("cfg") };
+    let valid = |_:&str| -> (r:Result<(),String>) ensures r is Ok, { Ok(()) };
+    let out = select_policy(true,entry,platform,Some("cfg"),Some("chrono-git-configs/v3"),
+        false,None,Some(&rows),s,true,true,Some("cfg"),valid);
+    proof { reveal_with_fuel(path_count,4); }
+    assert(out matches Err(e) && e@ == "native base input selector differs from its platform"@);
+}
+
+fn original_pair_stops_on_base_error(sha:&str)
+    requires super::policy::full_profile::identity_digest(Some(sha)),
+{
+    use super::policy::full_profile::*;
+    let check = |s:u8,base:bool,oid:&str,entry:&str,platform:&str,snapshot:&u8|
+        -> (r:Result<u8,String>)
+        ensures if s == 0 && base && oid@ == "before"@ && entry@ == "root"@
+            && platform@ == "linux"@ && *snapshot == 1 {
+            r matches Err(e) && e@ == "base read"@
+        } else { r matches Err(e) && e@ == "wrong endpoint"@ },
+        {
+            if s == 0 && base && oid == "before" && entry == "root" && platform == "linux" && *snapshot == 1 {
+                Err("base read".to_string())
+            } else { Err("wrong endpoint".to_string()) }
+        };
+    let a = Endpoint {oid:"before",snapshot:&1u8,commit:Some("before"),entry:Some("root")};
+    let b = Endpoint {oid:"after",snapshot:&2u8,commit:None,entry:None};
+    let out = check_pair(Some("linux"),Some(sha),"root",a,b,0u8,check);
+    assert(out matches Err(e) && e@ == "base read"@);
+}
+
+fn candidate_policy_uses_its_own_commit() {
+    use super::policy::full_profile::policy_digest;
+    let read = |oid:&str,path:&str| -> (r:Result<u8,String>)
+        ensures r == Ok::<u8,String>(if oid@ == "tip"@ && path@ == "selected"@ { 5u8 } else { 2u8 }),
+        { Ok(if oid == "tip" && path == "selected" { 5u8 } else { 2u8 }) };
+    let version = |p:&u8| -> (ok:bool) ensures ok == (*p == 5), { *p == 5 };
+    let hash = |p:&u8| -> (r:Result<String,String>)
+        ensures r matches Ok(s) && s@ == if *p == 5 { "five"@ } else { "other"@ },
+        { Ok(if *p == 5 { "five" } else { "other" }.to_string()) };
+    let out = policy_digest(false,"tip",2u8,Some("selected"),Some("five"),read,version,hash);
+    assert(out is Ok);
+}
+
 fn full_judge_shape_before_set_and_fields<'a>(rows:&Vec<super::policy::full_profile::Judge<'a,u8>>)
     requires vstd::laws_cmp::obeys_cmp::<&str>(), rows.len() == 2,
         rows[0].version, rows[1].id is None,
@@ -2236,6 +2304,140 @@ mod native {
             })
         };
         check(&ctx, &mac, CONFIG, &bindings).unwrap();
+        // A matching ID and program must belong to one row. Preserve the
+        // original order of reads even when a later input is also invalid.
+        let inspect = |config: &Value,
+                       registry: &Value,
+                       context: &Value,
+                       result: Result<(), &str>,
+                       expected_paths: &[&str]| {
+            let mut calls = Vec::new();
+            let actual = verify_unit_judges(CONFIG, ROOT, context, &mac, |path| {
+                calls.push(path.to_owned());
+                match path {
+                    ROOT => Ok(bytes(&selector)),
+                    CONFIG => Ok(bytes(config)),
+                    JUDGES => Ok(bytes(&json!({"schema_version":2,"judges":registry}))),
+                    _ => Err(format!("unexpected candidate blob {path}")),
+                }
+            });
+            assert_eq!(calls, expected_paths);
+            assert_eq!(actual, result.map_err(str::to_owned));
+        };
+        let paths = [ROOT, CONFIG, JUDGES];
+        let mut tools = cfg.clone();
+        tools["tools"] = json!([{"id":"git","program":"/other"},
+                                {"id":"other","program":"/usr/bin/git"}]);
+        let mut observed = ctx.clone();
+        observed["git_facts"]["config_sha256"] = json!(digest(&bytes(&tools)));
+        let mismatch = "unit observations differ from the fixed platform configuration";
+        inspect(&tools, &bindings, &observed, Err(mismatch), &paths);
+        tools["tools"][1]["id"] = json!("git");
+        observed["git_facts"]["config_sha256"] = json!(digest(&bytes(&tools)));
+        inspect(&tools, &bindings, &observed, Ok(()), &paths);
+        tools["facts_git"]["tool"] = Value::Null;
+        inspect(
+            &tools,
+            &Value::Null,
+            &observed,
+            Err("native unit configuration digest differs from its fixed candidate"),
+            &paths[..2],
+        );
+        observed["git_facts"]["config_sha256"] = json!(digest(&bytes(&tools)));
+        inspect(
+            &tools,
+            &Value::Null,
+            &observed,
+            Err("full judge bindings must be an array"),
+            &paths,
+        );
+        inspect(
+            &tools,
+            &bindings,
+            &observed,
+            Err("missing Git tool"),
+            &paths,
+        );
+        let mut stale = ctx.clone();
+        stale["executables"]["judges"][6]["sha256"] = Value::Null;
+        stale["executables"]["judge_sha256"] = json!(git);
+        inspect(
+            &cfg,
+            &bindings,
+            &stale,
+            Err("full judge observation lacks digest"),
+            &paths,
+        );
+        stale["git_facts"]["selection"]["path"] = json!(CONFIG);
+        inspect(
+            &cfg,
+            &bindings,
+            &stale,
+            Err("native unit selection differs from its registered judge_config"),
+            &paths[..1],
+        );
+        stale["git_facts"]["binding"]["sha256"] = Value::Null;
+        inspect(
+            &cfg,
+            &bindings,
+            &stale,
+            Err("unit Git executable digest missing"),
+            &paths[..1],
+        );
+        stale["git_facts"]["selection"]["platform"] = Value::Null;
+        inspect(
+            &cfg,
+            &bindings,
+            &stale,
+            Err("unit selection lacks platform"),
+            &paths[..1],
+        );
+        for (path, error) in [
+            (Value::Null, "unit judges registry"),
+            (json!("../outside"), "invalid relative path: \"../outside\""),
+        ] {
+            let mut invalid = cfg.clone();
+            invalid["registries"]["judges"] = path;
+            let mut unit = ctx.clone();
+            unit["git_facts"]["config_sha256"] = json!(digest(&bytes(&invalid)));
+            inspect(&invalid, &bindings, &unit, Err(error), &paths[..2]);
+        }
+        // The selector and concrete configuration use file bytes, not the
+        // normalized JSON that the pair and the judge array use.
+        let mut exact = ctx.clone();
+        let line = |v: &Value| [bytes(v), vec![b'\n']].concat();
+        exact["git_facts"]["selection"]["sha256"] = json!(digest(&line(&selector)));
+        exact["git_facts"]["config_sha256"] = json!(digest(&line(&cfg)));
+        verify_unit_judges(CONFIG, ROOT, &exact, &mac, |path| match path {
+            ROOT => Ok(line(&selector)),
+            CONFIG => Ok(line(&cfg)),
+            JUDGES => Ok(line(&json!({"schema_version":2,"judges":bindings}))),
+            _ => Err(format!("unexpected candidate blob {path}")),
+        })
+        .unwrap();
+        inspect(
+            &cfg,
+            &bindings,
+            &exact,
+            Err("native unit selection differs from its registered judge_config"),
+            &paths[..1],
+        );
+
+        let mut short = Vec::new();
+        assert_eq!(
+            verify_unit_judges(CONFIG, ROOT, &ctx, &mac, |path| {
+                short.push(path.to_owned());
+                if path == ROOT {
+                    Ok(bytes(&selector))
+                } else {
+                    Err("original config read".into())
+                }
+            })
+            .unwrap_err(),
+            "original config read"
+        );
+        assert_eq!(short, paths[..2]);
+
         let mut collection = mac.clone();
         collection.as_array_mut().unwrap().reverse();
         collection[6]["version"] = Value::Null;
@@ -2419,6 +2621,157 @@ mod native {
                 assert!(validate(&bad).is_err());
             }
         }
+        // Identical relative paths at two different commits must not alias.
+        let mut originals = migrated.clone();
+        originals["base"]["config_digest"] = json!(digest(&bytes(&old)));
+        let probe = |inputs: &Value,
+                     baseline: &Value,
+                     tip: &Value,
+                     result: Result<(), &str>,
+                     reads: &[(&str, &str)]| {
+            let mut log = Vec::new();
+            let actual = chrono_ci::full::verify_native_pair(
+                inputs,
+                ROOT,
+                &ctx["git_facts"],
+                BASE,
+                CANDIDATE,
+                |oid, path| {
+                    log.push((oid.to_owned(), path.to_owned()));
+                    match (oid, path) {
+                        (BASE, ROOT) => Ok(bytes(baseline)),
+                        (BASE, CONFIG) => Ok(bytes(&old)),
+                        (CANDIDATE, ROOT) => Ok(bytes(tip)),
+                        (CANDIDATE, CONFIG) => Ok(bytes(&cfg)),
+                        _ => Err(format!("unexpected {oid} {path}")),
+                    }
+                },
+            );
+            assert_eq!(
+                log.iter()
+                    .map(|(o, p)| (o.as_str(), p.as_str()))
+                    .collect::<Vec<_>>(),
+                reads
+            );
+            assert_eq!(actual, result.map_err(str::to_owned));
+        };
+        let reads = [
+            (BASE, ROOT),
+            (BASE, CONFIG),
+            (CANDIDATE, ROOT),
+            (CANDIDATE, CONFIG),
+        ];
+        let mut list = historical.clone();
+        list["schema"] = json!("chrono-git-configs/v3");
+        list["platforms"]["linux-x86_64"]["configurations"] =
+            json!([{"path":ROOT}, {"path":CONFIG}, {"path":CONFIG}]);
+        probe(
+            &originals,
+            &list,
+            &platform,
+            Err("native base input selector differs from its platform"),
+            &reads[..1],
+        );
+        list["platforms"]["linux-x86_64"]["configurations"] =
+            json!([{"path":ROOT}, {"path":CONFIG}]);
+        probe(&originals, &list, &platform, Ok(()), &reads);
+        probe(
+            &originals,
+            &platform,
+            &list,
+            Err("native candidate input selector differs from its platform"),
+            &reads[..3],
+        );
+        let mut wrong = originals.clone();
+        wrong["candidate"]["commit"] = json!(BASE);
+        wrong["base"]["config_digest"] = json!(git);
+        probe(
+            &wrong,
+            &list,
+            &platform,
+            Err("native base input digest differs from its registered policy"),
+            &reads[..2],
+        );
+        wrong["base"]["config_digest"] = originals["base"]["config_digest"].clone();
+        probe(
+            &wrong,
+            &list,
+            &platform,
+            Err("native candidate input pair differs from its fixed endpoint"),
+            &reads[..2],
+        );
+        wrong = originals.clone();
+        wrong["base"]["selection"]["extra"] = json!(true);
+        probe(
+            &wrong,
+            &list,
+            &platform,
+            Err("native base input selector differs from its platform"),
+            &reads[..1],
+        );
+        wrong["base"]["effective_config_path"] = json!("../escape");
+        probe(
+            &wrong,
+            &list,
+            &platform,
+            Err("invalid relative path: \"../escape\""),
+            &reads[..1],
+        );
+        let mut direct = pair.clone();
+        direct["base"]["selection"] = Value::Null;
+        probe(
+            &direct,
+            &old,
+            &platform,
+            Err("unregistered native base input policy"),
+            &reads[..1],
+        );
+        let mut wrong_tip = pair.clone();
+        wrong_tip["candidate"] = json!({"commit": CANDIDATE, "config_path": ROOT,
+                                       "config_digest": digest(&bytes(&old))});
+        probe(
+            &wrong_tip,
+            &old,
+            &old,
+            Err("native candidate input digest differs from its registered policy"),
+            &[(BASE, ROOT), (CANDIDATE, ROOT)],
+        );
+        let mut no_policies = list.clone();
+        no_policies["platforms"]["linux-x86_64"]["configurations"] = Value::Null;
+        probe(
+            &originals,
+            &no_policies,
+            &platform,
+            Err("native platform policies missing"),
+            &reads[..1],
+        );
+        let mut calls = Vec::new();
+        assert_eq!(
+            chrono_ci::full::verify_native_pair(
+                &originals,
+                ROOT,
+                &ctx["git_facts"],
+                BASE,
+                CANDIDATE,
+                |oid, path| {
+                    calls.push((oid.to_owned(), path.to_owned()));
+                    if path == ROOT {
+                        Ok(bytes(&list))
+                    } else {
+                        Err("original base read".into())
+                    }
+                },
+            )
+            .unwrap_err(),
+            "original base read"
+        );
+        assert_eq!(
+            calls,
+            [
+                (BASE.to_owned(), ROOT.to_owned()),
+                (BASE.to_owned(), CONFIG.to_owned())
+            ]
+        );
     }
 
     // Exercise the public reader and its subprocess protocol with this Rust test
