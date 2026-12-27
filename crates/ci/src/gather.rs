@@ -803,6 +803,29 @@ pub fn original_field(observed: Option<&str>, expected: &str) -> (matches: bool)
     }
 }
 
+/// The caller gets the exact payload and digest from one observation, or
+/// the original read failure. A missing or conflicting receipt binds nothing.
+pub fn downloaded_original<T,F:FnOnce()->Result<(T,String),String>>(expected:Option<&str>, read:F)
+    -> (out:Result<Option<(T,String)>,String>)
+    requires read.requires(()),
+    ensures match out {
+        Err(e) => read.ensures((),Err(e)),
+        Ok(Some((value,digest))) => read.ensures((),Ok((value,digest))) &&
+            expected is Some && expected.unwrap()@ == digest@,
+        Ok(None) => exists|value:T,digest:String| #[trigger] read.ensures((),Ok((value,digest))) &&
+            (expected is None || expected.unwrap()@ != digest@),
+    },
+{
+    let observed = read();
+    assert(read.ensures((),observed));
+    let (value,digest) = observed?;
+    if !original_field(expected,digest.as_str()) {
+        assert(read.ensures((),Ok((value,digest))));
+        return Ok(None);
+    }
+    Ok(Some((value,digest)))
+}
+
 pub struct AcquisitionBudget<D> {
     pub deadline: D,
     pub stdout_remaining: usize,
@@ -2654,7 +2677,7 @@ pub fn gathered_unit(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 766e395e3de6e4488fe99e3a186368debd4a87e38b5485c2ccad2ce8c1f1345c Reads scoped context and downloads through visit, with cached workflow reads, check_context, job_matches and composition governing retained evidence.
+// verus-boundary 542178d943a9f10fa318d4e0c4e10f8549e3a6c5437a629b7da21baafd707d80 Supply the context bytes and report path with their streamed digests to downloaded_original. Forward only bound observations through check_context, job_matches and composition.
 fn inner(
     root: &Path,
     path: &str,
@@ -2797,21 +2820,23 @@ fn inner(
                 relative_path(relative)?;
                 Ok(format!("{destination}/{relative}"))
             };
-            if !original_field(
-                run["production"]["context_sha256"].as_str(),
-                &file_identity(&no_symlink_parents(root, &downloaded(&w.context_path)?)?)?.0,
-            ) || !original_field(
-                run["production"]["report_sha256"].as_str(),
-                &file_identity(&no_symlink_parents(
-                    root,
-                    &downloaded(&registered[&unit].report_path)?,
-                )?)?
-                .0,
-            ) {
-                return Err(format!(
-                    "unit {unit} artifact differs from original production output"
-                ));
-            }
+            let mismatch =
+                || format!("unit {unit} artifact differs from original production output");
+            let (context_bytes, _) =
+                downloaded_original(run["production"]["context_sha256"].as_str(), || {
+                    let path = no_symlink_parents(root, &downloaded(&w.context_path)?)?;
+                    let mut bytes = Vec::new();
+                    let (digest, _) = crate::files::read_hashed_file(&path, &mut bytes)?;
+                    Ok((bytes, digest))
+                })?
+                .ok_or_else(mismatch)?;
+            let (report_path, report_sha256) =
+                downloaded_original(run["production"]["report_sha256"].as_str(), || {
+                    let path = downloaded(&registered[&unit].report_path)?;
+                    let (digest, _) = file_identity(&no_symlink_parents(root, &path)?)?;
+                    Ok((path, digest))
+                })?
+                .ok_or_else(mismatch)?;
             if retained_streams {
                 let budget = transport
                     .acquisition
@@ -2828,10 +2853,8 @@ fn inner(
                 }
                 budget.remaining()?;
             }
-            let unit_context: Value = decode(
-                &fs::read(no_symlink_parents(root, &downloaded(&w.context_path)?)?)
-                    .map_err(|e| e.to_string())?,
-            )?;
+            let unit_context: Value = decode(&context_bytes)?;
+            drop(context_bytes);
             let scope = c.scope(Some(&unit));
             let expected = vec![
                 c.collection.runner.clone(),
@@ -2893,8 +2916,6 @@ fn inner(
                 .then_some(source)
                 .ok_or_else(|| format!("unit {unit} executed a different workflow source"))
             })?;
-            let report_path = downloaded(&registered[&unit].report_path)?;
-            let report_sha256 = file_identity(&no_symlink_parents(root, &report_path)?)?.0;
             let identity = gathered_unit(&unit, &run, revision, &source, &report_sha256)?;
             downloads.workflow = Some(source);
             let mut input = json!({"unit":unit,"path":report_path,"sha256":report_sha256,

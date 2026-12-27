@@ -384,6 +384,37 @@ fn requirements_only_decode_complete_success<'a>(original: &'a str, exit: i32,
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn original_is_read_once_and_only_the_bound_observation_survives() {
+    let mut reads = 0;
+    for (expected, bound) in [
+        (Some("original"), true),
+        (Some("other"), false),
+        (None, false),
+    ] {
+        let before = reads;
+        let bytes = b"unit event".to_vec();
+        let result = policy::downloaded_original(expected, || {
+            reads += 1;
+            Ok((bytes, "original".to_owned()))
+        })
+        .unwrap();
+        assert_eq!(reads, before + 1);
+        assert_eq!(result.is_some(), bound);
+        if let Some((payload, digest)) = result {
+            assert_eq!(payload, b"unit event");
+            assert_eq!(digest, "original");
+        }
+    }
+    let failure = policy::downloaded_original::<String, _>(Some("original"), || {
+        reads += 1;
+        Err("report read failed".into())
+    });
+    assert_eq!(failure.unwrap_err(), "report read failed");
+    assert_eq!(reads, 4);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn gathered_unit_keeps_the_producer_and_latest_job_distinct() {
     use serde_json::json;
 
