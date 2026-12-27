@@ -976,7 +976,7 @@ pub fn automatic_context(
 
 /// Read a cross-platform unit's judge observations against the same fixed candidate as its native run.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ea554e58ef71ef130f58db0f7659c13b2e2ead881877f1c004786614d37933ee Reads candidate blobs and projects platform selection, declarations and observations into unit_policy, scheduled_judges, judge_ids and same_order.
+// verus-boundary dfbc2623159138e082bc191681597cd4815122502ec70b3fbc5d6c7c0adeef7c Reads selector and registry blobs, projects Serde observations and delegates source, configuration, scheduling and pin checks.
 pub fn verify_unit_judges(
     config_path: &str,
     selector_path: &str,
@@ -986,137 +986,130 @@ pub fn verify_unit_judges(
 ) -> Result<(), String> {
     let facts = &unit_context["git_facts"];
     let selection = &facts["selection"];
+    let binding = &facts["binding"];
     let selector_bytes = read(selector_path)?;
     let selector: Value = decode(&selector_bytes)?;
-    let platform = selection["platform"]
-        .as_str()
-        .ok_or("unit selection lacks platform")?;
-    let platform_row = &selector["platforms"][platform];
-    let binding = &facts["binding"];
-    binding["sha256"]
-        .as_str()
-        .filter(|v| crate::codec::is_digest(v))
-        .ok_or("unit Git executable digest missing")?;
-    let selected = unit_policy(selector["schema"].as_str(), platform_row == config_path);
-    if !selected
-        || selection["schema"] != "chrono-git-config-selection/v1"
-        || selection["path"] != selector_path
-        || selection["sha256"] != sha256(&selector_bytes)
-        || selection["config_path"] != config_path
-        || facts["config_path"] != config_path
-        || binding["program"].as_str().is_none_or(str::is_empty)
-    {
-        return Err("native unit selection differs from its registered judge_config".into());
-    }
-    let config_bytes = read(config_path)?;
-    if facts["config_sha256"] != sha256(&config_bytes) {
-        return Err("native unit configuration digest differs from its fixed candidate".into());
-    }
-    let config: Value = decode(&config_bytes)?;
-    let judges_path = config["registries"]["judges"]
-        .as_str()
-        .ok_or("unit judges registry")?;
-    relative_path(judges_path)?;
-    let registry: Value = decode(&read(judges_path)?)?;
-    if registry["schema_version"] != 2 {
-        return Err("unit judges registry must use schema_version 2".into());
-    }
+    let program = unit_source(
+        UnitSource {
+            platform: selection["platform"].as_str(),
+            binding: binding["sha256"].as_str(),
+            schema: selection["schema"].as_str(),
+            path: selection["path"].as_str(),
+            selection_sha: selection["sha256"].as_str(),
+            selected: selection["config_path"].as_str(),
+            config: facts["config_path"].as_str(),
+            program: binding["program"].as_str(),
+        },
+        selector_path,
+        config_path,
+        selector["schema"].as_str(),
+        |platform| selector["platforms"][platform].as_str(),
+        &selector_bytes,
+        sha256,
+    )?;
+    let config: Value = fixed_config(
+        config_path,
+        facts["config_sha256"].as_str(),
+        &mut read,
+        |v| sha256(v),
+        |v| decode(v),
+    )?;
+    let registry: Value = registry_at(
+        config["registries"]["judges"].as_str(),
+        relative_path,
+        |path| decode(&read(path)?),
+    )?;
     let observed = &unit_context["executables"];
-    let bindings = &registry["judges"];
-    let pins = &observed["judges"];
-    let scheduled = scheduled_judges(judge_table(bindings).as_ref(), Value::as_str)?;
-    let git = config["facts_git"]["tool"]
-        .as_str()
-        .ok_or("missing Git tool")?;
-    if config["schema_version"] != 5
-        || !config["tools"].as_array().is_some_and(|tools| {
-            tools
-                .iter()
-                .any(|row| row["id"] == git && row["program"] == binding["program"])
-        })
-        || !same_order(&judge_ids(judge_table(pins).as_ref(), true)?, &scheduled)
-        || observed["judge_sha256"] != crate::codec::digest(pins)?
-    {
-        return Err("unit observations differ from the fixed platform configuration".into());
-    }
-    judge_ids(judge_table(collection).as_ref(), true)?;
-    Ok(())
+    let tools: Vec<_> = config["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| (row["id"].as_str(), row["program"].as_str()))
+        .collect();
+    unit_observations(
+        registry["schema_version"] == 2,
+        judge_table(&registry["judges"]).as_ref(),
+        Value::as_str,
+        config["facts_git"]["tool"].as_str(),
+        config["schema_version"] == 5,
+        &tools,
+        program,
+        &observed["judges"],
+        observed["judge_sha256"].as_str(),
+        collection,
+        judge_table,
+        codec::digest,
+    )
 }
 
 /// Verify transported inputs against each producing platform's fixed endpoint declarations.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c1683db4a18405a0229a8866f1f54aa2bea57e7ccfd44a50a848895dabe96318 Reads base and candidate policy bytes for role_policy and compares each endpoint digest.
+// verus-boundary 14e2efc2286caef4a50c4b9b2ec770fe5f906eea7858bb1c38a2fab5f52eed69 Projects snapshots and platform rows, supplies Git reads, JSON decoding and hashing to check_pair, select_policy and policy_digest.
 pub fn verify_native_pair(
     pair: &Value,
     entry: &str,
     native_facts: &Value,
     base: &str,
     candidate: &str,
-    mut blob: impl FnMut(&str, &str) -> Result<Vec<u8>, String>,
+    blob: impl FnMut(&str, &str) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
-    let platform = native_facts["selection"]["platform"]
-        .as_str()
-        .ok_or("native platform missing")?;
-    native_facts["binding"]["sha256"]
-        .as_str()
-        .filter(|sha| crate::codec::is_digest(sha))
-        .ok_or("native Git identity missing")?;
-    for (role, oid) in [("base", base), ("candidate", candidate)] {
+    let endpoint = |oid, role: &str| {
         let snapshot = &pair[role];
-        if snapshot["commit"] != oid || snapshot["config_path"] != entry {
-            return Err(format!(
-                "native {role} input pair differs from its fixed endpoint"
-            ));
+        Endpoint {
+            oid,
+            snapshot,
+            commit: snapshot["commit"].as_str(),
+            entry: snapshot["config_path"].as_str(),
         }
-        let config: Value = decode(&blob(oid, entry)?)?;
-        let policy = if matches!(
-            config["schema"].as_str(),
-            Some("chrono-git-configs/v1" | "chrono-git-configs/v2" | "chrono-git-configs/v3")
-        ) {
-            let selected = snapshot["effective_config_path"]
-                .as_str()
-                .ok_or("native input policy path missing")?;
-            relative_path(selected)?;
-            let selection = json!({"schema":"chrono-registry-selection/v1","path":entry,"platform":platform,"config_path":selected});
-            let platform_row = &config["platforms"][platform];
-            let admitted = if config["schema"] == "chrono-git-configs/v1" {
-                platform_row == selected
-            } else {
-                let rows = platform_row["configurations"]
-                    .as_array()
-                    .ok_or("native platform policies missing")?;
-                role_policy(
-                    role == "base",
-                    selected == native_facts["config_path"],
-                    rows.iter().filter(|row| row["path"] == selected).count(),
-                )
-            };
-            if snapshot["selection"] != selection
-                || !admitted
-                || (role == "candidate" && native_facts["config_path"] != selected)
-            {
-                return Err(format!(
-                    "native {role} input selector differs from its platform"
-                ));
-            }
-            decode(&blob(oid, selected)?)?
-        } else if config.get("schema_version").is_some()
-            && snapshot.get("selection").is_none()
-            && snapshot.get("effective_config_path").is_none()
-        {
-            config
-        } else {
-            return Err(format!("unregistered native {role} input policy"));
-        };
-        if (role == "candidate" && policy["schema_version"] != 5)
-            || snapshot["config_digest"] != crate::codec::digest(&policy)?
-        {
-            return Err(format!(
-                "native {role} input digest differs from its registered policy"
-            ));
-        }
-    }
-    Ok(())
+    };
+    check_pair(
+        native_facts["selection"]["platform"].as_str(),
+        native_facts["binding"]["sha256"].as_str(),
+        entry,
+        endpoint(base, "base"),
+        endpoint(candidate, "candidate"),
+        blob,
+        |mut blob, base, oid, entry, platform, snapshot| {
+            let config: Value = decode(&blob(oid, entry)?)?;
+            let row = &config["platforms"][platform];
+            let rows: Option<Vec<_>> = row["configurations"]
+                .as_array()
+                .map(|items| items.iter().map(|item| item["path"].as_str()).collect());
+            let s = &snapshot["selection"];
+            let selected = select_policy(
+                base,
+                entry,
+                platform,
+                native_facts["config_path"].as_str(),
+                config["schema"].as_str(),
+                config.get("schema_version").is_some(),
+                row.as_str(),
+                rows.as_ref(),
+                Selection {
+                    fields: s.as_object().map(|fields| fields.len()),
+                    schema: s["schema"].as_str(),
+                    path: s["path"].as_str(),
+                    platform: s["platform"].as_str(),
+                    config: s["config_path"].as_str(),
+                },
+                snapshot.get("selection").is_some(),
+                snapshot.get("effective_config_path").is_some(),
+                snapshot["effective_config_path"].as_str(),
+                relative_path,
+            )?;
+            policy_digest(
+                base,
+                oid,
+                config,
+                selected,
+                snapshot["config_digest"].as_str(),
+                |commit, path| decode(&blob(commit, path)?),
+                |policy| policy["schema_version"] == 5,
+                codec::digest,
+            )?;
+            Ok(blob)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1273,9 +1266,9 @@ pub fn prepare(
 }
 
 #[cfg(verus_keep_ghost)]
-use super::{codec, hex_digit, initial_profile as initial};
+use super::{codec, hex_digit, initial_profile as initial, optional_text_is, text_is};
 #[cfg(not(verus_keep_ghost))]
-use crate::{codec, initial};
+use crate::{codec, initial, verified_literals::text_is};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(verus_keep_ghost)]
 use vstd::{
@@ -1895,6 +1888,435 @@ fn collect_pins<'a,T,S,V:FnOnce(&'a T)->Result<S,String>,P:FnOnce(&'a T)->Option
     assert(scheduled(projection(table),read,scheduled_rows));
     let rows = scheduled_rows?;
     bind_pins(session,&rows,bind,close)
+}
+
+/// Strings borrowed from the unit's own selection and Git observation.
+pub(crate) struct UnitSource<'a> {
+    pub platform: Option<&'a str>,
+    pub binding: Option<&'a str>,
+    pub schema: Option<&'a str>,
+    pub path: Option<&'a str>,
+    pub selection_sha: Option<&'a str>,
+    pub selected: Option<&'a str>,
+    pub config: Option<&'a str>,
+    pub program: Option<&'a str>,
+}
+
+pub(crate) open spec fn identity_digest(s:Option<&str>) -> bool {
+    s matches Some(d) && d.spec_bytes().len() == 64 &&
+        forall|i:int| 0 <= i < 64 ==> hex_digit(#[trigger] d.spec_bytes()[i])
+}
+
+fn git_identity(s:Option<&str>) -> (ok:bool)
+    ensures ok == identity_digest(s),
+{
+    match s { Some(d) => codec::is_digest(d), None => false }
+}
+
+/// Use the recorded platform as the key. The selector hash is over its
+/// original bytes, before any configuration is read.
+pub(crate) fn unit_source<'a,'s,F:FnOnce(&'a str)->Option<&'s str>,H:FnOnce(&[u8])->String>(
+    facts:UnitSource<'a>, entry:&str, config:&str, schema:Option<&str>, lookup:F,
+    selector:&[u8], hash:H,
+) -> (out:Result<&'a str,String>)
+    requires facts.platform is Some ==> lookup.requires((facts.platform.unwrap(),)),
+        hash.requires((selector,)),
+    ensures if facts.platform is None {
+        out matches Err(e) && e@ == "unit selection lacks platform"@
+    } else if !identity_digest(facts.binding) {
+        out matches Err(e) && e@ == "unit Git executable digest missing"@
+    } else {
+        let mismatch = out matches Err(e) && e@ == "native unit selection differs from its registered judge_config"@;
+        exists|registered:Option<&'s str>| #[trigger] lookup.ensures((facts.platform.unwrap(),),registered)
+            && if optional_text_is(schema,"chrono-git-configs/v1")
+                && optional_text_is(registered,config)
+                && optional_text_is(facts.schema,"chrono-git-config-selection/v1")
+                && optional_text_is(facts.path,entry) {
+                exists|actual:String| #[trigger] hash.ensures((selector,),actual)
+                    && if (facts.selection_sha matches Some(s) && s@ == actual@)
+                        && optional_text_is(facts.selected,config) && optional_text_is(facts.config,config)
+                        && facts.program is Some && facts.program.unwrap()@.len() != 0 {
+                        out == Ok::<_,String>(facts.program.unwrap())
+                    } else { mismatch }
+            } else { mismatch }
+    },
+{
+    let platform = match facts.platform {
+        None => return Err("unit selection lacks platform".to_string()),
+        Some(p) => p,
+    };
+    if !git_identity(facts.binding) { return Err("unit Git executable digest missing".to_string()); }
+    let registered = lookup(platform);
+    assert(lookup.ensures((platform,),registered));
+    if !unit_policy(schema,text_is(registered,config))
+        || !text_is(facts.schema,"chrono-git-config-selection/v1") || !text_is(facts.path,entry) {
+        return Err("native unit selection differs from its registered judge_config".to_string());
+    }
+    let actual = hash(selector);
+    assert(hash.ensures((selector,),actual));
+    if text_is(facts.selection_sha,actual.as_str()) && text_is(facts.selected,config)
+        && text_is(facts.config,config) {
+        if let Some(program) = facts.program {
+            if !program.is_empty() { return Ok(program); }
+        }
+    }
+    Err("native unit selection differs from its registered judge_config".to_string())
+}
+
+
+pub(crate) fn fixed_config<T,R,H,D>(path:&str, expected:Option<&str>, read:R, hash:H, decode:D)
+    -> (out:Result<T,String>)
+    where R:FnOnce(&str)->Result<Vec<u8>,String>, H:FnOnce(&Vec<u8>)->String,
+        D:FnOnce(&Vec<u8>)->Result<T,String>,
+    requires read.requires((path,)), forall|bytes:&Vec<u8>| hash.requires((bytes,)) && decode.requires((bytes,)),
+    ensures (out matches Err(e) && read.ensures((path,),Err(e))) ||
+        exists|bytes:Vec<u8>,actual:String| #[trigger] read.ensures((path,),Ok(bytes))
+            && #[trigger] hash.ensures((&bytes,),actual)
+            && if (expected matches Some(x) && x@ == actual@) { decode.ensures((&bytes,),out) }
+            else { out matches Err(e) && e@ == "native unit configuration digest differs from its fixed candidate"@ },
+{
+    let bytes = read(path)?;
+    let actual = hash(&bytes);
+    assert(read.ensures((path,),Ok(bytes)));
+    assert(hash.ensures((&bytes,),actual));
+    if !text_is(expected,actual.as_str()) {
+        return Err("native unit configuration digest differs from its fixed candidate".to_string());
+    }
+    decode(&bytes)
+}
+
+type ToolRow<'a> = (Option<&'a str>,Option<&'a str>);
+
+pub(crate) open spec fn tool_match(row:ToolRow, git:&str, program:&str) -> bool {
+    optional_text_is(row.0,git) && optional_text_is(row.1,program)
+}
+
+pub(crate) fn has_tool(rows:&[ToolRow], git:&str, program:&str) -> (found:bool)
+    ensures found == exists|i:int| 0 <= i < rows.len() && tool_match(#[trigger] rows[i],git,program),
+{
+    let mut i = 0;
+    while i < rows.len()
+        invariant i <= rows.len(), forall|j:int| 0 <= j < i ==> !tool_match(#[trigger] rows[j],git,program),
+        decreases rows.len()-i,
+    {
+        if text_is(rows[i].0,git) && text_is(rows[i].1,program) {
+            assert(tool_match(rows[i as int],git,program));
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn registry_at<'a,T,V:FnOnce(&'a str)->Result<(),String>,R:FnOnce(&'a str)->Result<T,String>>(
+    path:Option<&'a str>, validate:V, read:R,
+) -> (out:Result<T,String>)
+    requires path is Some ==> validate.requires((path.unwrap(),)) && read.requires((path.unwrap(),)),
+    ensures match path {
+        None => out matches Err(e) && e@ == "unit judges registry"@,
+        Some(p) => (out matches Err(e) && validate.ensures((p,),Err(e)))
+            || ((exists|u:()| #[trigger] validate.ensures((p,),Ok(u))) && read.ensures((p,),out)),
+    },
+{
+    let path = match path { None => return Err("unit judges registry".to_string()), Some(p) => p };
+    let _valid = validate(path)?;
+    assert(validate.ensures((path,),Ok(_valid)));
+    read(path)
+}
+
+/// Unit observations are ordered. The collector can have a different
+/// platform order, so only membership and individual digests apply there.
+#[verifier::prophetic]
+spec fn received<'a,T,F:FnOnce(&'a T)->Result<String,String>,P:Fn(&'a T)->Option<Vec<Judge<'a,T>>>>(
+    ordered:Seq<Pin<'a,T>>, table:Option<&Vec<Judge<'a,T>>>, raw:&'a T, sha:Option<&str>,
+    digest:F, collector:&'a T, project:P, out:Result<(),String>,
+) -> bool {
+    exists|checked:Result<Vec<Pin<'a,T>>,String>| #[trigger] pin_result(table,true,checked) &&
+        match checked {
+            Err(e) => out == Err::<(),String>(e),
+            Ok(actual) => if actual.len() != ordered.len() || exists|i:int| 0 <= i < ordered.len()
+                && #[trigger] actual[i].0@ != ordered[i].0@ {
+                out matches Err(e) && e@ == "unit observations differ from the fixed platform configuration"@
+            } else {
+                (out matches Err(e) && digest.ensures((raw,),Err(e))) ||
+                exists|sum:String| #[trigger] digest.ensures((raw,),Ok(sum)) &&
+                    if (sha matches Some(x) && x@ == sum@) {
+                        exists|rows:Result<Vec<Pin<'a,T>>,String>,other:Option<Vec<Judge<'a,T>>>|
+                            #[trigger] project.ensures((collector,),other) && #[trigger] pin_result(projection(other),true,rows)
+                            && match rows { Err(e) => out == Err::<(),String>(e), Ok(_) => out is Ok }
+                    } else { out matches Err(e) && e@ == "unit observations differ from the fixed platform configuration"@ }
+            },
+        }
+}
+
+fn check_received<'a,T,F:FnOnce(&'a T)->Result<String,String>,P:Fn(&'a T)->Option<Vec<Judge<'a,T>>>>(
+    ordered:&[Pin<'a,T>], table:Option<&Vec<Judge<'a,T>>>, raw:&'a T, sha:Option<&str>,
+    digest:F, collector:&'a T, project:P,
+) -> (out:Result<(),String>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), digest.requires((raw,)), project.requires((collector,)),
+    ensures received(ordered@,table,raw,sha,digest,collector,project,out),
+{
+    let observed = judge_ids(table,true);
+    assert(pin_result(table,true,observed));
+    let actual = observed?;
+    if !same_order(&actual,ordered) {
+        return Err("unit observations differ from the fixed platform configuration".to_string());
+    }
+    let sum = digest(raw)?;
+    assert(digest.ensures((raw,),Ok(sum)));
+    if !text_is(sha,sum.as_str()) {
+        return Err("unit observations differ from the fixed platform configuration".to_string());
+    }
+    let other = project(collector);
+    assert(project.ensures((collector,),other));
+    let rows = judge_ids(other.as_ref(),true);
+    assert(pin_result(projection(other),true,rows));
+    rows?;
+    Ok(())
+}
+
+fn unit_observations<'a,T,R,P,F>(
+    v2:bool, bindings:Option<&Vec<Judge<'a,T>>>, read:R, git:Option<&str>, v5:bool,
+    tools:&[ToolRow], program:&str, raw:&'a T, sha:Option<&str>, collector:&'a T, project:P, digest:F,
+) -> (out:Result<(),String>)
+    where R:Fn(&'a T)->Option<&'a str>, P:Fn(&'a T)->Option<Vec<Judge<'a,T>>>,
+        F:FnOnce(&'a T)->Result<String,String>,
+    requires vstd::laws_cmp::obeys_cmp::<&str>(),vstd::laws_cmp::obeys_cmp::<&String>(),
+        forall|r:&'a T| read.requires((r,)), project.requires((raw,)), project.requires((collector,)),
+        digest.requires((raw,)),
+    ensures if !v2 { out matches Err(e) && e@ == "unit judges registry must use schema_version 2"@ }
+        else { exists|plan:Result<Vec<Pin<'a,T>>,String>| #[trigger] scheduled(bindings,read,plan) &&
+            match plan {
+                Err(e) => out == Err::<(),String>(e),
+                Ok(ordered) => match git {
+                    None => out matches Err(e) && e@ == "missing Git tool"@,
+                    Some(id) => if !v5 || !(exists|i:int| 0 <= i < tools.len()
+                            && tool_match(#[trigger] tools[i],id,program)) {
+                        out matches Err(e) && e@ == "unit observations differ from the fixed platform configuration"@
+                    } else {
+                        exists|pins:Option<Vec<Judge<'a,T>>>|
+                            #[trigger] project.ensures((raw,),pins)
+                            && received(ordered@,projection(pins),raw,sha,digest,collector,project,out)
+                    }
+                },
+            }
+        },
+{
+    if !v2 { return Err("unit judges registry must use schema_version 2".to_string()); }
+    let plan = scheduled_judges(bindings,read);
+    assert(scheduled(bindings,read,plan));
+    let ordered = plan?;
+    let id = match git { Some(id) => id, None => return Err("missing Git tool".to_string()) };
+    if !v5 || !has_tool(tools,id,program) {
+        return Err("unit observations differ from the fixed platform configuration".to_string());
+    }
+    let pins = project(raw);
+    assert(project.ensures((raw,),pins));
+    check_received(&ordered,pins.as_ref(),raw,sha,digest,collector,project)
+}
+
+/// Each endpoint carries its own snapshot and the caller's immutable Git
+/// revision. Keep the reader state from the base for the candidate.
+pub(crate) struct Endpoint<'a,T> {
+    pub oid:&'a str,
+    pub snapshot:&'a T,
+    pub commit:Option<&'a str>,
+    pub entry:Option<&'a str>,
+}
+
+pub(crate) open spec fn fixed<T>(e:Endpoint<T>, path:&str) -> bool {
+    optional_text_is(e.commit,e.oid) && optional_text_is(e.entry,path)
+}
+
+pub(crate) fn check_pair<'a,T,S,F>(
+    platform:Option<&'a str>, binding:Option<&str>, entry:&'a str,
+    base:Endpoint<'a,T>, candidate:Endpoint<'a,T>, state:S, check:F,
+) -> (out:Result<(),String>)
+    where F:Fn(S,bool,&'a str,&'a str,&'a str,&'a T)->Result<S,String>,
+    requires platform is Some ==> check.requires((state,true,base.oid,entry,platform.unwrap(),base.snapshot)),
+        forall|s:S| platform is Some ==> #[trigger] check.requires((s,false,candidate.oid,entry,platform.unwrap(),candidate.snapshot)),
+    ensures if platform is None { out matches Err(e) && e@ == "native platform missing"@ }
+        else if !identity_digest(binding) { out matches Err(e) && e@ == "native Git identity missing"@ }
+        else if !fixed(base,entry) { out matches Err(e) && e@ == "native base input pair differs from its fixed endpoint"@ }
+        else {
+            let args = (state,true,base.oid,entry,platform.unwrap(),base.snapshot);
+            (out matches Err(e) && check.ensures(args,Err(e))) ||
+            exists|s:S| #[trigger] check.ensures(args,Ok(s)) && if !fixed(candidate,entry) {
+                out matches Err(e) && e@ == "native candidate input pair differs from its fixed endpoint"@
+            } else {
+                let next = (s,false,candidate.oid,entry,platform.unwrap(),candidate.snapshot);
+                match out {
+                    Err(e) => check.ensures(next,Err(e)),
+                    Ok(_) => exists|done:S| #[trigger] check.ensures(next,Ok(done)),
+                }
+            }
+        },
+{
+    let platform = match platform {
+        None => return Err("native platform missing".to_string()),
+        Some(p) => p,
+    };
+    if !git_identity(binding) { return Err("native Git identity missing".to_string()); }
+    if !text_is(base.commit,base.oid) || !text_is(base.entry,entry) {
+        return Err("native base input pair differs from its fixed endpoint".to_string());
+    }
+    let next = check(state,true,base.oid,entry,platform,base.snapshot)?;
+    assert(check.ensures((state,true,base.oid,entry,platform,base.snapshot),Ok(next)));
+    if !text_is(candidate.commit,candidate.oid) || !text_is(candidate.entry,entry) {
+        return Err("native candidate input pair differs from its fixed endpoint".to_string());
+    }
+    let _done = check(next,false,candidate.oid,entry,platform,candidate.snapshot)?;
+    assert(check.ensures((next,false,candidate.oid,entry,platform,candidate.snapshot),Ok(_done)));
+    Ok(())
+}
+
+/// A count of matching paths is local to one platform and one selector.
+pub(crate) open spec fn path_count(rows:Seq<Option<&str>>, path:&str, n:int) -> int
+    recommends 0 <= n <= rows.len()
+    decreases n,
+{
+    if n <= 0 { 0 }
+    else { path_count(rows,path,n-1) + if optional_text_is(rows[n-1],path) { 1int } else { 0int } }
+}
+
+pub(crate) fn occurrences(rows:&[Option<&str>], path:&str) -> (n:usize)
+    ensures n == path_count(rows@,path,rows.len() as int),
+{
+    let mut i = 0;
+    let mut n = 0usize;
+    while i < rows.len()
+        invariant n <= i <= rows.len(), n == path_count(rows@,path,i as int),
+        decreases rows.len()-i,
+    {
+        if text_is(rows[i],path) { n += 1; }
+        assert(n == path_count(rows@,path,i+1));
+        i += 1;
+    }
+    n
+}
+
+pub(crate) struct Selection<'a> {
+    pub fields:Option<usize>,
+    pub schema:Option<&'a str>,
+    pub path:Option<&'a str>,
+    pub platform:Option<&'a str>,
+    pub config:Option<&'a str>,
+}
+
+pub(crate) open spec fn exact_selection(s:Selection,entry:&str,platform:&str,path:&str) -> bool {
+    s.fields == Some(4usize) && optional_text_is(s.schema,"chrono-registry-selection/v1")
+        && optional_text_is(s.path,entry) && optional_text_is(s.platform,platform)
+        && optional_text_is(s.config,path)
+}
+
+pub(crate) open spec fn multiple(schema:Option<&str>) -> bool {
+    optional_text_is(schema,"chrono-git-configs/v2") || optional_text_is(schema,"chrono-git-configs/v3")
+}
+
+pub(crate) open spec fn admitted(base:bool,schema:Option<&str>,declared:Option<&str>,
+    direct:Option<&str>,rows:Option<&Vec<Option<&str>>>,path:&str) -> bool {
+    if optional_text_is(schema,"chrono-git-configs/v1") {
+        optional_text_is(direct,path) && (base || optional_text_is(declared,path))
+    } else {
+        base && optional_text_is(declared,path) && rows is Some
+            && path_count(rows.unwrap()@,path,rows.unwrap().len() as int) == 1
+    }
+}
+
+/// Missing and present-null are distinct for the direct-policy fallback.
+pub(crate) fn select_policy<'a,V:FnOnce(&'a str)->Result<(),String>>(
+    base:bool, entry:&str, platform:&str, declared:Option<&str>,
+    schema:Option<&str>, versioned:bool, direct:Option<&str>, rows:Option<&Vec<Option<&str>>>,
+    s:Selection, has_selection:bool, has_effective:bool, path:Option<&'a str>, validate:V,
+) -> (out:Result<Option<&'a str>,String>)
+    requires path is Some ==> validate.requires((path.unwrap(),)),
+    ensures if !optional_text_is(schema,"chrono-git-configs/v1") && !multiple(schema) {
+        if versioned && !has_selection && !has_effective { out == Ok::<_,String>(None) }
+        else { out matches Err(e) && e@ == if base { "unregistered native base input policy"@ }
+                else { "unregistered native candidate input policy"@ } }
+    } else if path is None { out matches Err(e) && e@ == "native input policy path missing"@ }
+    else {
+        let p = path.unwrap();
+        (out matches Err(e) && validate.ensures((p,),Err(e))) ||
+        (exists|u:()| #[trigger] validate.ensures((p,),Ok(u))) &&
+            if multiple(schema) && rows is None { out matches Err(e) && e@ == "native platform policies missing"@ }
+            else if exact_selection(s,entry,platform,p) && admitted(base,schema,declared,direct,rows,p) {
+                out == Ok::<_,String>(Some(p))
+            } else { out matches Err(e) && e@ == if base { "native base input selector differs from its platform"@ }
+                    else { "native candidate input selector differs from its platform"@ } }
+    },
+{
+    let v1 = text_is(schema,"chrono-git-configs/v1");
+    if !v1 && !text_is(schema,"chrono-git-configs/v2") && !text_is(schema,"chrono-git-configs/v3") {
+        if versioned && !has_selection && !has_effective { return Ok(None); }
+        return Err(if base { "unregistered native base input policy" }
+            else { "unregistered native candidate input policy" }.to_string());
+    }
+    let path = match path { Some(p) => p, None => return Err("native input policy path missing".to_string()) };
+    let _valid = validate(path)?;
+    assert(validate.ensures((path,),Ok(_valid)));
+    let same = text_is(declared,path);
+    let allowed = if v1 {
+        text_is(direct,path) && (base || same)
+    } else {
+        let items = match rows { Some(t) => t, None => return Err("native platform policies missing".to_string()) };
+        role_policy(base,same,occurrences(items,path))
+    };
+    if allowed && s.fields == Some(4usize) && text_is(s.schema,"chrono-registry-selection/v1")
+        && text_is(s.path,entry) && text_is(s.platform,platform) && text_is(s.config,path) {
+        Ok(Some(path))
+    } else {
+        Err(if base { "native base input selector differs from its platform" }
+            else { "native candidate input selector differs from its platform" }.to_string())
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn policy_result<T,V:FnOnce(&T)->bool,H:FnOnce(&T)->Result<String,String>>(
+    base:bool, policy:T, expected:Option<&str>, version:V, hash:H, out:Result<(),String>,
+) -> bool {
+    let mismatch = if base { "native base input digest differs from its registered policy"@ }
+        else { "native candidate input digest differs from its registered policy"@ };
+    (!base && version.ensures((&policy,),false) && (out matches Err(e) && e@ == mismatch)) ||
+    (base || version.ensures((&policy,),true)) && (
+        (out matches Err(e) && hash.ensures((&policy,),Err(e))) ||
+        exists|actual:String| #[trigger] hash.ensures((&policy,),Ok(actual)) &&
+            if expected matches Some(text) && text@ == actual@ { out is Ok }
+            else { out matches Err(e) && e@ == mismatch })
+}
+
+pub(crate) fn policy_digest<T,R,V,H>(
+    base:bool, oid:&str, config:T, selected:Option<&str>, expected:Option<&str>,
+    read:R, version:V, hash:H,
+) -> (out:Result<(),String>)
+    where R:FnOnce(&str,&str)->Result<T,String>, V:FnOnce(&T)->bool, H:FnOnce(&T)->Result<String,String>,
+    requires selected is Some ==> read.requires((oid,selected.unwrap())),
+        forall|p:&T| version.requires((p,)) && hash.requires((p,)),
+    ensures match selected {
+        None => policy_result(base,config,expected,version,hash,out),
+        Some(p) => (out matches Err(e) && read.ensures((oid,p),Err(e))) ||
+            exists|policy:T| #[trigger] read.ensures((oid,p),Ok(policy))
+                && policy_result(base,policy,expected,version,hash,out),
+    },
+{
+    let policy = match selected {
+        None => config,
+        Some(path) => {
+            let p = read(oid,path)?;
+            assert(read.ensures((oid,path),Ok(p)));
+            p
+        },
+    };
+    if !base && !version(&policy) {
+        return Err("native candidate input digest differs from its registered policy".to_string());
+    }
+    let actual = hash(&policy)?;
+    assert(hash.ensures((&policy,),Ok(actual)));
+    if !text_is(expected,actual.as_str()) {
+        return Err(if base { "native base input digest differs from its registered policy" }
+            else { "native candidate input digest differs from its registered policy" }.to_string());
+    }
+    Ok(())
 }
 
 pub enum Tip { Newer, Nearest, Done, Unordered, Ambiguous }
