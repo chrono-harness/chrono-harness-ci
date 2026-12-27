@@ -6,6 +6,8 @@
 
 CI 的 requirements 查询、进程投影和追踪结果支持管道和文件。保留 1 MiB 调度请求与 64 KiB 追踪请求限制。 请求和响应各自按编码后的长度选择通道。达到 64 MiB 或超出更小的管道预算时，使用调用方通过 `CHRONO_BULK_V1` 指定的私有目录。解码前核对操作、长度、文件身份与 SHA-256。进程成功后才接受响应文件，保留业务检查，失败时不重跑命令。
 
+CI 在进程成功后核验 capture、capture-delta、pair 和 compose 的完整回显。进程记录保留实际标准输出，文件模式下保留回执。快照仍写到指定路径。
+
 ## 首次使用
 
 按[安装说明](.chrono-harness/USAGE.zh-CN.md)准备环境。运行 `mise exec -- chrono-ci --version` 查看已装版本。使用本仓源码构建的程序时，运行 `chrono-ci --help zh-CN` 查看中文帮助。遇到 `E_HISTORY_MISSING` 时补取缺失的固定提交并重试原检查。

@@ -5,7 +5,7 @@
     {
       "id": "ci/bulk-queries",
       "title": "按调用核验批量查询的请求和响应",
-      "behavior": "CI 的 requirements 查询、进程投影和追踪结果支持管道和文件。保留 1 MiB 调度请求与 64 KiB 追踪请求限制。 请求和响应各自按编码后的长度选择通道。达到 64 MiB 或超出更小的管道预算时，使用调用方通过 CHRONO_BULK_V1 指定的私有目录。解码前核对操作、长度、文件身份与 SHA-256。进程成功后才接受响应文件，保留业务检查，失败时不重跑命令。",
+      "behavior": "CI 的 requirements 查询、进程投影和追踪结果支持管道和文件。保留 1 MiB 调度请求与 64 KiB 追踪请求限制。 请求和响应各自按编码后的长度选择通道。达到 64 MiB 或超出更小的管道预算时，使用调用方通过 CHRONO_BULK_V1 指定的私有目录。解码前核对操作、长度、文件身份与 SHA-256。进程成功后才接受响应文件，保留业务检查，失败时不重跑命令。 CI 在进程成功后核验 capture、capture-delta、pair 和 compose 的完整回显。进程记录保留实际标准输出，文件模式下保留回执。快照仍写到指定路径。",
       "acceptance": [
         "同一原件经管道和文件得到相同内容和判定。",
         "拒绝错误的回执或多余字节，保留进程原始失败。"
@@ -249,6 +249,16 @@
     }
   ],
   "deliveries": [
+    {
+      "requirement": "ci/bulk-queries",
+      "tag": "v0.2.3",
+      "change": "added",
+      "state": "planned",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/508",
+        "https://github.com/chrono-harness/chrono-harness-ci/pull/512"
+      ]
+    },
     {
       "requirement": "ci/collect-original-reports",
       "tag": "v0.1.34",

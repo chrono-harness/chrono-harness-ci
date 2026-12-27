@@ -6,6 +6,8 @@
 
 CI exchanges requirements, process projections and trace results over pipes or files. The 1 MiB requirements request and 64 KiB trace request limits still apply. Both directions select the file channel independently at 64 MiB or above a smaller pipe budget. The caller supplies a private directory in `CHRONO_BULK_V1`. Check the operation, length, file identity and SHA-256 before decoding. Only a successful process can return a file. Keep existing validation and never rerun a failed command to switch channels.
 
+CI verifies the complete export from capture, capture-delta, pair and compose after the process succeeds. The process receipt keeps the actual stdout bytes, including any file receipt. The snapshot remains at the requested output path.
+
 ## Get started
 
 Follow the [setup guide](.chrono-harness/USAGE.md). Run `mise exec -- chrono-ci --version` to identify the installed release. In a build from this source, use `chrono-ci --help` for English and `chrono-ci --help zh-CN` for Chinese. For `E_HISTORY_MISSING`, fetch the missing fixed commit and repeat the original check.
