@@ -3,6 +3,19 @@
   "repository": "chrono-harness/chrono-harness-ci",
   "requirements": [
     {
+      "id": "ci/bulk-queries",
+      "title": "按调用核验批量查询的请求和响应",
+      "behavior": "CI 的 requirements 查询、进程投影和追踪结果支持管道和文件。保留 1 MiB 调度请求与 64 KiB 追踪请求限制。 请求和响应各自按编码后的长度选择通道。达到 64 MiB 或超出更小的管道预算时，使用调用方通过 CHRONO_BULK_V1 指定的私有目录。解码前核对操作、长度、文件身份与 SHA-256。进程成功后才接受响应文件，保留业务检查，失败时不重跑命令。",
+      "acceptance": [
+        "同一原件经管道和文件得到相同内容和判定。",
+        "拒绝错误的回执或多余字节，保留进程原始失败。"
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/508"
+      ]
+    },
+    {
       "id": "ci/worktree-inventory",
       "title": "读取 Git 索引及工作树的逐路径状态",
       "behavior": "worktree-inventory 从当前工作树根读取阶段零索引及普通未忽略的未跟踪路径，按路径 UTF-16 码元序输出 JSON。索引模式和磁盘上的类型、有效模式及链接目标分别记录。",

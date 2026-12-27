@@ -121,7 +121,7 @@ impl Storage {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a792eb45dd9a199afdd7299a954c2ed83afc18a562b6d625b6f97f5188a43fdc Forwards OS ownership descriptors to the child exec wrapper with process-local close-on-exec semantics.
+// verus-boundary 9dee6a69756c7f6330fe6ccc608907e6bf20341f036491e5339b3a0a21f8b069 Forwards OS ownership descriptors to the child exec wrapper with process-local close-on-exec semantics.
 pub(crate) fn command(program: &Path) -> Result<Command, String> {
     let mut descriptors = Vec::new();
     active(|all| -> Result<(), String> {
@@ -131,6 +131,7 @@ pub(crate) fn command(program: &Path) -> Result<Command, String> {
         Ok(())
     })?;
     let mut command = Command::new(program);
+    command.env_remove(chrono_bulk::ENV);
     command.arg("exec-with-descriptors-v1").arg(program);
     if !descriptors.is_empty() {
         use std::os::unix::process::CommandExt;

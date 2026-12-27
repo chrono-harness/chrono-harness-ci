@@ -749,6 +749,7 @@ mod native {
             ("runner-shape", "runner rejected process-trace"),
             ("runner-reject", "runner rejected process-trace"),
             ("success", ""),
+            ("file", ""),
             ("oversize", "trace request exceeds 64 KiB"),
         ] {
             let tmp = tempfile::tempdir().unwrap();
@@ -759,9 +760,23 @@ mod native {
             for name in ["gh", "chrono-harness"] {
                 fs::write(root.join(name), name).unwrap();
             }
+            let mut request = serde_json::to_vec(
+                &json!({"repository":"o/r","run_id":7,"attempt":1,"failure_id":"é"}),
+            )
+            .unwrap();
+            request.resize(65536 + usize::from(case == "oversize"), b' ');
+            let mut environment = std::collections::BTreeMap::new();
+            let link = (case == "file").then(|| {
+                let call =
+                    chrono_bulk::Exchange::new("trace-run-v1", &request, 80, 80, 65536, 65536)
+                        .unwrap();
+                call.configure(&mut environment);
+                call
+            });
             let mut child = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
                 .current_dir(&root)
                 .env_clear()
+                .envs(environment)
                 .env("PATH", &root)
                 .env("TMPDIR", &root)
                 .env("MOCK_CASE", "trace")
@@ -772,12 +787,10 @@ mod native {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let mut request = serde_json::to_vec(
-                &json!({"repository":"o/r","run_id":7,"attempt":1,"failure_id":"é"}),
-            )
-            .unwrap();
-            request.resize(65536 + usize::from(case == "oversize"), b' ');
-            child.stdin.take().unwrap().write_all(&request).unwrap();
+            let wire = link
+                .as_ref()
+                .map_or(request.as_slice(), |call| call.input(&request));
+            child.stdin.take().unwrap().write_all(wire).unwrap();
             let output = child.wait_with_output().unwrap();
             let calls = root.join("calls");
             if case == "oversize" {
@@ -788,7 +801,13 @@ mod native {
             }
             assert_eq!(output.status.code(), Some(0), "{case}");
             assert!(output.stderr.is_empty(), "{case}");
-            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let body = if let Some(call) = link {
+                assert_eq!(output.stdout.len(), 80);
+                call.finish(output.stdout).unwrap()
+            } else {
+                output.stdout
+            };
+            let report: Value = serde_json::from_slice(&body).unwrap();
             if case.starts_with("gh-") {
                 assert_eq!(report["status"], "transport", "{case}");
                 assert_eq!(
@@ -807,7 +826,7 @@ mod native {
                 );
                 let op = &report["units"][0]["operations"][0];
                 assert_eq!(op["exit_code"], 9);
-                let process = if case == "success" {
+                let process = if matches!(case, "success" | "file") {
                     json!({"state":"observed","child_pid":42})
                 } else {
                     json!({"state":"unknown","gap":expected})
@@ -838,7 +857,17 @@ mod native {
         let mut raw = Vec::new();
         input.read_to_end(&mut raw).unwrap();
         if !project {
+            assert!(command["env"].get(chrono_bulk::ENV).is_none());
             assert!(raw.is_empty());
+        } else {
+            let peer = chrono_bulk::Receiver::parse(
+                "judge-evidence-v1",
+                command["env"][chrono_bulk::ENV].as_str().unwrap(),
+                128 * 1024 * 1024,
+                chrono_bulk::MAX_BYTES,
+            )
+            .unwrap();
+            raw = peer.read(raw.as_slice()).unwrap();
         }
         let mut calls = fs::OpenOptions::new()
             .create(true)
@@ -1114,8 +1143,14 @@ mod native {
             }
             "requirements-v1" => {
                 assert_eq!(args, ["requirements-v1"]);
-                let mut raw = Vec::new();
-                input.read_to_end(&mut raw).unwrap();
+                let peer = chrono_bulk::Receiver::parse(
+                    "requirements-v1",
+                    env[chrono_bulk::ENV].as_str().unwrap(),
+                    1_048_576,
+                    chrono_bulk::MAX_BYTES,
+                )
+                .unwrap();
+                let raw = peer.read(&mut input).unwrap();
                 let query: Value = serde_json::from_slice(&raw).unwrap();
                 assert_eq!(
                     query,

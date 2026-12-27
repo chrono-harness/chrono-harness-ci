@@ -46,7 +46,7 @@ use crate::{
 use std::time::Duration;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 99682c5b89f232a9309c18531086e352281842c949d583dba9e07c41aec705e6 Serializes the profile for the selected adjudicator and decodes only query_reply output from observed IO.
+// verus-boundary a75ca18592146af63193a0fb4455f5551926524892c045a9dc2b03593afa33aa Serializes the profile for the selected adjudicator and decodes only query_reply output from observed IO.
 pub(crate) fn request(
     root: &Path,
     config: &units::Config,
@@ -76,7 +76,7 @@ pub(crate) fn request(
     };
     let executable = resolve_program(root, program, path)?;
     let timeout = Duration::from_secs(u64::from(config.collection.timeout_minutes) * 60);
-    let command = CommandSpec {
+    let mut command = CommandSpec {
         program: executable
             .to_str()
             .ok_or("requirements executable path is not UTF-8")?
@@ -92,11 +92,20 @@ pub(crate) fn request(
     };
     query["profile"] = json!(config.collection.check_config);
     let input = serde_json::to_vec(&query).map_err(|e| e.to_string())?;
+    let exchange = chrono_bulk::Exchange::new(
+        "requirements-v1",
+        &input,
+        1_048_576,
+        command.output_limit_bytes as u64,
+        1_048_576,
+        chrono_bulk::MAX_BYTES,
+    )?;
+    exchange.configure(&mut command.env);
     let result = crate::observed::run(
         root,
         &root.join(&config.collection.runner),
         &command,
-        &input,
+        exchange.input(&input),
         &file_identity(&executable)?.0,
         remaining.unwrap_or(timeout).min(timeout),
     )?;
@@ -111,6 +120,6 @@ pub(crate) fn request(
             "requirements-v1 exited {code}: {}",
             String::from_utf8_lossy(diagnostic).trim_end()
         )),
-        Reply::Output(bytes) => decode(bytes),
+        Reply::Output(_) => decode(&exchange.finish(result.stdout_bytes)?),
     }
 }
