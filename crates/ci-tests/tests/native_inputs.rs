@@ -902,6 +902,78 @@ mod native {
         }
     }
 
+    const FIRST: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const FORK: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const HEAD: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const START: &str = "2026-12-03T08:25:00Z";
+
+    fn pull_reply(args: &[String], rewritten: bool) -> Vec<u8> {
+        let row = match args[1].as_str() {
+            "repos/example/project/actions/runs/41/attempts/1" => {
+                assert_eq!(args.len(), 2);
+                json!({"id":41,"run_attempt":1,"head_sha":HEAD,"event":"pull_request","path":WORKFLOW,
+                    "repository":{"full_name":REPOSITORY},"head_repository":{"full_name":REPOSITORY},
+                    "head_branch":"feat/x","run_started_at":START})
+            }
+            "--method" => {
+                assert_eq!(&args[2..5], ["GET", "repos/example/project/activity", "-f"]);
+                if args[5] == "ref=refs/heads/dev" {
+                    assert_eq!(
+                        &args[6..],
+                        ["-f", "direction=desc", "-f", "per_page=100", "--include"]
+                    );
+                    let prior = json!([{"id":8,"ref":"refs/heads/dev","after":BASE,"timestamp":"2026-12-03T08:00:00Z"}]);
+                    return format!("HTTP/2.0 200 OK\r\n\r\n{prior}").into_bytes();
+                }
+                assert_eq!(
+                    &args[5..],
+                    [
+                        "ref=refs/heads/feat/x",
+                        "-f",
+                        "direction=desc",
+                        "-f",
+                        "activity_type=branch_creation",
+                        "-f",
+                        "per_page=2"
+                    ]
+                );
+                json!([{"id":9,"activity_type":"branch_creation","ref":"refs/heads/feat/x",
+                    "timestamp":"2026-12-03T08:23:23Z","before":"0".repeat(40),"after":FIRST}])
+            }
+            path => {
+                assert_eq!(args.len(), 4);
+                assert_eq!(args[2], "--jq");
+                let endpoint = |a, b| format!("repos/example/project/compare/{a}...{b}?per_page=1");
+                if path == endpoint(BASE, FIRST) {
+                    assert_eq!(
+                        args[3],
+                        "{base:.base_commit.sha,fork:.merge_base_commit.sha}"
+                    );
+                    json!({"base":BASE,"fork":FORK})
+                } else {
+                    assert_eq!(
+                        args[3],
+                        "{base:.base_commit.sha,merge_base:.merge_base_commit.sha,status}"
+                    );
+                    if path == endpoint(FIRST, HEAD) {
+                        if rewritten {
+                            json!({"base":FIRST,"merge_base":FORK,"status":"diverged"})
+                        } else {
+                            json!({"base":FIRST,"merge_base":FIRST,"status":"ahead"})
+                        }
+                    } else if rewritten {
+                        assert_eq!(path, endpoint(FORK, HEAD));
+                        json!({"base":FORK,"merge_base":BASE,"status":"behind"})
+                    } else {
+                        assert!(path == endpoint(FORK, FIRST) || path == endpoint(FORK, BASE));
+                        json!({"base":FORK,"merge_base":FORK,"status":"ahead"})
+                    }
+                }
+            }
+        };
+        serde_json::to_vec(&row).unwrap()
+    }
+
     fn mock_observed() {
         let mut input = std::io::stdin().lock();
         let mut line = String::new();
@@ -1019,6 +1091,12 @@ mod native {
                 response = serde_json::to_vec(&json!({"required_units":selected,
                     "global_selected":selected,"changed_paths":["src/lib.rs"]}))
                 .unwrap();
+                stdout = &response;
+            }
+            "api" if env.contains_key("PULL_HISTORY") => {
+                assert!(command["program"].as_str().unwrap().ends_with("/gh"));
+                assert_eq!(input.read(&mut [0]).unwrap(), 0);
+                response = pull_reply(&args, env["PULL_HISTORY"] == "rewritten");
                 stdout = &response;
             }
             "api" => {
@@ -3064,6 +3142,10 @@ mod native {
         });
         for case in [
             "accepted",
+            "same-tip",
+            "wrong-base",
+            "bad-merge-base",
+            "compare-error",
             "wrong-default",
             "foreign-repository",
             "unprotected",
@@ -3081,14 +3163,23 @@ mod native {
                         "default_branch": if case == "wrong-default" { "other" } else { "main" },
                     }),
                     "repos/org/project/branches/dev" => json!({
-                        "name":"dev", "protected":case != "unprotected", "commit":{"sha":BASE},
+                        "name":"dev", "protected":case != "unprotected",
+                        "commit":{"sha":if case == "same-tip" { CANDIDATE } else { BASE }},
                     }),
                     path if path.starts_with("repos/org/project/compare/") => {
-                        assert_eq!(path, format!("repos/org/project/compare/{CANDIDATE}...{BASE}?per_page=1"));
-                        if case == "detached" {
-                            json!({"base":CANDIDATE,"merge_base":BASE,"status":"diverged"})
-                        } else {
-                            json!({"base":CANDIDATE,"merge_base":CANDIDATE,"status":"ahead"})
+                        assert_ne!(case, "same-tip");
+                        assert_eq!(args, [
+                            "api",
+                            &format!("repos/org/project/compare/{CANDIDATE}...{BASE}?per_page=1"),
+                            "--jq",
+                            "{base:.base_commit.sha,merge_base:.merge_base_commit.sha,status}",
+                        ]);
+                        match case {
+                            "compare-error" => return Err("original comparison failed".into()),
+                            "wrong-base" => json!({"base":BASE,"merge_base":CANDIDATE,"status":"ahead"}),
+                            "bad-merge-base" => json!({"base":CANDIDATE,"merge_base":"0","status":"behind"}),
+                            "detached" => json!({"base":CANDIDATE,"merge_base":BASE,"status":"diverged"}),
+                            _ => json!({"base":CANDIDATE,"merge_base":CANDIDATE,"status":"ahead"}),
                         }
                     }
                     "-H" => {
@@ -3104,11 +3195,30 @@ mod native {
                 };
                 Ok(serde_json::to_vec(&response).unwrap())
             }, repository, 77, workflow, "ci", &source);
-            assert_eq!(outcome.is_ok(), case == "accepted", "{case}: {outcome:?}");
+            match case {
+                "wrong-base" | "bad-merge-base" => assert_eq!(
+                    outcome.unwrap_err(),
+                    "invalid native Git history comparison",
+                    "{case}"
+                ),
+                "detached" => assert_eq!(
+                    outcome.unwrap_err(),
+                    "baseline registration is outside authorized protected history"
+                ),
+                "compare-error" => assert_eq!(outcome.unwrap_err(), "original comparison failed"),
+                _ => assert_eq!(
+                    outcome.is_ok(),
+                    matches!(case, "accepted" | "same-tip"),
+                    "{case}: {outcome:?}"
+                ),
+            }
             let read_file = requests.iter().any(|args| args[1] == "-H");
             assert_eq!(
                 read_file,
-                matches!(case, "accepted" | "wrong-unit" | "wrong-digest" | "missing")
+                matches!(
+                    case,
+                    "accepted" | "same-tip" | "wrong-unit" | "wrong-digest" | "missing"
+                )
             );
         }
     }
@@ -3118,6 +3228,7 @@ mod native {
 
     #[derive(Clone, Copy)]
     enum PushCase {
+        PullHistory(bool),
         Storage(&'static str),
         Judge(&'static str),
         Unit,
@@ -3214,6 +3325,13 @@ mod native {
             "collection":".chrono-harness/state/collection/full.json",
             "units":{"ci":".chrono-harness/state/ci/full.json"}
         });
+        let pull = matches!(scenario, PushCase::PullHistory(_));
+        if let PushCase::PullHistory(rewritten) = scenario {
+            config["full_contexts"]["worktree_origin"]["source"] =
+                json!("github-branch-publication");
+            config["gather"]["environment"]["PULL_HISTORY"] =
+                json!(if rewritten { "rewritten" } else { "direct" });
+        }
         let config_bytes = serde_json::to_vec(&config).unwrap();
         publish(&root.join(PROVIDER), &config_bytes);
         publish(
@@ -3262,9 +3380,16 @@ mod native {
                 .to_string()
                 .as_bytes(),
         );
-        let payload = json!({"before":BASE,"after":CANDIDATE,"repository":{"full_name":REPOSITORY},
-            "ref":"refs/heads/dev","created":false,"deleted":false,"forced":false});
-        publish(&root.join("push.json"), payload.to_string().as_bytes());
+        let payload = if pull {
+            json!({"repository":{"full_name":REPOSITORY},"pull_request":{"number":11,
+                "created_at":"2026-12-03T08:24:00Z","head":{"sha":HEAD,"ref":"feat/x","repo":{"full_name":REPOSITORY}},
+                "base":{"ref":"dev","repo":{"full_name":REPOSITORY}}}})
+        } else {
+            json!({"before":BASE,"after":CANDIDATE,"repository":{"full_name":REPOSITORY},
+                "ref":"refs/heads/dev","created":false,"deleted":false,"forced":false})
+        };
+        let payload_path = if pull { "pull.json" } else { "push.json" };
+        publish(&root.join(payload_path), payload.to_string().as_bytes());
         let command = |job: &str| {
             let mut command = Command::new(env::var_os("CHRONO_TEST_CI").unwrap());
             command
@@ -3273,8 +3398,11 @@ mod native {
                 .env("PATH", &bin)
                 .env("MOCK_CASE", case)
                 .env("CHECK_INPUTS_FIXTURE", "1")
-                .env("GITHUB_EVENT_NAME", "push")
-                .env("GITHUB_EVENT_PATH", "push.json")
+                .env(
+                    "GITHUB_EVENT_NAME",
+                    if pull { "pull_request" } else { "push" },
+                )
+                .env("GITHUB_EVENT_PATH", payload_path)
                 .env("GITHUB_REPOSITORY", REPOSITORY)
                 .env("CHRONO_WORKFLOW_REVISION", CANDIDATE)
                 .env("GITHUB_RUN_ID", RUN_ID.to_string())
@@ -3294,6 +3422,45 @@ mod native {
             ])
             .output()
             .unwrap();
+        if let PushCase::PullHistory(rewritten) = scenario {
+            let bytes = fs::read(root.join(DETECTOR).join("origin-transport.json"))
+                .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&detect.stderr)));
+            let original: Value = serde_json::from_slice(&bytes).unwrap();
+            let queries = original["commands"].as_array().unwrap();
+            let endpoints: Vec<_> = queries[4..]
+                .iter()
+                .map(|r| r["argv"][1].as_str().unwrap())
+                .collect();
+            let path = |a, b| format!("repos/example/project/compare/{a}...{b}?per_page=1");
+            if rewritten {
+                let error = "worktree origin is outside the native Git history";
+                assert_eq!(detect.status.code(), Some(1));
+                assert_eq!(detect.stderr, format!("E_CI: {error}\n").as_bytes());
+                assert!(detect.stdout.is_empty() && !root.join("detector-output").exists());
+                assert_eq!(original["error"], error);
+                assert!(original["observation"].is_null());
+                assert_eq!(endpoints, [path(FIRST, HEAD), path(FORK, HEAD)]);
+            } else {
+                assert!(
+                    detect.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&detect.stderr)
+                );
+                assert!(detect.stderr.is_empty());
+                let result: Value = serde_json::from_slice(&detect.stdout).unwrap();
+                let obs = &result["detection"]["worktree_observation"];
+                assert_eq!(original["observation"], *obs);
+                assert!(original["error"].is_null());
+                assert_eq!(obs["observed_at"], START);
+                assert_eq!(obs["origin"]["source_head"], FIRST);
+                assert_eq!(obs["origin"]["fork_point"], FORK);
+                assert_eq!(
+                    endpoints,
+                    [path(FIRST, HEAD), path(FORK, FIRST), path(FORK, BASE)]
+                );
+            }
+            return Ok(original);
+        }
         assert!(
             detect.status.success(),
             "detect {case}: {}",
@@ -3670,6 +3837,10 @@ mod native {
                     json!({"effective_path":PROFILE,"values":{(PROFILE):configuration(true)}})
                 }
                 Some("head") => json!(CANDIDATE),
+                Some("parents") if Path::new("pull.json").is_file() => {
+                    assert_eq!(query["commit"], CANDIDATE);
+                    json!([BASE, HEAD])
+                }
                 Some("commit-available") => {
                     assert!(matches!(query["commit"].as_str(), Some(BASE | CANDIDATE)));
                     json!(true)
@@ -4467,6 +4638,8 @@ mod native {
                     "{error}"
                 );
                 protected_registration_qualifies_only_its_declared_default_baseline();
+                check_native_inputs(PushCase::PullHistory(false)).unwrap();
+                check_native_inputs(PushCase::PullHistory(true)).unwrap();
                 check_traced_report_boundary();
                 cross_platform_judges();
                 let executable = env::current_exe().unwrap();

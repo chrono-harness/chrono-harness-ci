@@ -367,15 +367,6 @@ pub fn pulls_route(parts: Option<(&str, &str, bool, bool)>) -> (ok:bool)
     }
 }
 
-pub fn ancestry_result(ancestor:bool,base:bool,different:bool,negative:bool) -> (result:Result<bool,&'static str>)
-    ensures result == Ok::<bool,&str>(true) <==> ancestor,
-        result == Ok::<bool,&str>(false) <==> !ancestor && base && different && negative,
-        result is Err <==> !ancestor && !(base && different && negative),
-{
-    if ancestor { Ok(true) } else if base && different && negative { Ok(false) }
-    else { Err("invalid native Git history comparison") }
-}
-
 pub enum BaselineResult<T,E> { Accept(T), Reject(E), Both(E,E) }
 pub fn baseline_result<T,E>(result:Result<T,E>,save:Result<(),E>,closed:Result<(),E>) -> (out:BaselineResult<T,E>)
     ensures out == match (result,save,closed) {
@@ -1190,38 +1181,20 @@ impl<'a> Transport<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary dca6b3cd1bf9c13a03b37dbf4baeca922ecbedc9f5dda23f11a6e2dc5e5c981f Extracts the GitHub comparison fields consumed by worktree_ancestor and ancestry_result.
+// verus-boundary 04d8fd32a47aa5a228a2ce41b503ba037393505c157c17565378541e8584c369 Supplies the transport, JSON decoder and borrowed comparison fields to compare_history.
 fn github_ancestor(
     run: &mut impl FnMut(&[String]) -> Result<Vec<u8>, String>,
     repo: &str,
     ancestor: &str,
     head: &str,
 ) -> Result<bool, String> {
-    if ancestor == head {
-        return Ok(true);
-    }
-    let endpoint = format!("repos/{repo}/compare/{ancestor}...{head}?per_page=1");
-    let raw = run(&[
-        "api".into(),
-        endpoint,
-        "--jq".into(),
-        "{base:.base_commit.sha,merge_base:.merge_base_commit.sha,status}".into(),
-    ])?;
-    let result = crate::codec::json(&raw)?;
-    ancestry_result(
-        crate::verified_literals::worktree_ancestor(
-            ancestor,
-            result["base"].as_str(),
-            result["merge_base"].as_str(),
-            result["status"].as_str(),
-        ),
-        result["base"] == ancestor,
-        result["merge_base"]
-            .as_str()
-            .is_some_and(|oid| full_oid(oid) && oid != ancestor),
-        matches!(result["status"].as_str(), Some("behind" | "diverged")),
-    )
-    .map_err(str::to_owned)
+    crate::full::compare_history(repo, ancestor, head, run, crate::codec::json, |row| {
+        (
+            row["base"].as_str(),
+            row["merge_base"].as_str(),
+            row["status"].as_str(),
+        )
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1229,14 +1202,6 @@ impl Transport<'_> {
     // verus-boundary 83c6a4fb0f57bf9ec90edc8526ee0726eaa4762d558219fa4865263a5f8114e0 Binds GitHub ancestry requests to the native transport.
     fn ancestry(&mut self, repo: &str, ancestor: &str, head: &str) -> Result<bool, String> {
         github_ancestor(&mut |args| self.run(args), repo, ancestor, head)
-    }
-
-    // verus-boundary 87fffcdc8bb8692e78f540f0d0d6a6f5b82ad14fafa932b86621cf6319d0530f Propagates the verified ancestry result for a native GitHub comparison.
-    fn shared_history(&mut self, repo: &str, ancestor: &str, head: &str) -> Result<(), String> {
-        if !self.ancestry(repo, ancestor, head)? {
-            return Err("worktree origin is outside the native Git history".into());
-        }
-        Ok(())
     }
 }
 #[cfg(not(verus_keep_ghost))]
@@ -1997,7 +1962,7 @@ impl units::Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 120a38d5a6c69dd02d246becacfb9cc0f107a110ebda606c073dcc2d6f9a4f74 Records promotion API and Git observations with baseline_result preserving simultaneous failures.
+// verus-boundary f08a75d9b103b279a108eea6500ec5d02c7fa6258f157e702ec132269a2b8ecd Records promotion API and Git observations with baseline_result preserving simultaneous failures.
 pub(crate) fn promotion(
     root: &Path,
     config: &units::Config,
@@ -2013,7 +1978,7 @@ pub(crate) fn promotion(
     let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
     let mut access = Transport::new(&root, &config.collection.runner, &config.gather)?;
     let result = (|| {
-        access.shared_history(repo, before, after)?;
+        crate::full::shared_history(access.ancestry(repo, before, after))?;
         let parents = facts.parents(after)?;
         config.promotion_source(
             event,
@@ -2167,54 +2132,52 @@ fn development_check(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d0493fd6ad2bc1d88cbbd2cf5df1f1976eb679e9d44feddb469855b50e62329f Reads native run, fork and base ancestry and records publication history with bind_source_history.
+// verus-boundary 4c2d837dd3c9b96ecb2822fcf79a6dabeb441460769aad97e8a97a9d9021fdd4 Supplies the parent, publication, ancestry and source binding callbacks to full::observe_pull.
 fn observe_pull(
     access: &mut Transport<'_>,
     c: &units::Config,
     detection: &crate::gating::Detection,
     payload: &Value,
 ) -> Result<crate::full::OriginObservation, String> {
-    let base = detection
-        .base
-        .as_deref()
-        .ok_or("initial inventory cannot supply a branch origin")?;
-    let repo = &detection.repository;
-    let run = detection.run_id;
-    let attempt = detection.run_attempt;
-    let metadata = access.api(
-        &format!("repos/{repo}/actions/runs/{run}/attempts/{attempt}"),
-        false,
-    )?;
-    parent_run(&metadata, repo, detection, c, attempt)?;
-    let observed_at = metadata["run_started_at"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or("native attempt start time missing")?
-        .to_owned();
-    let selected = c
-        .full_contexts
-        .as_ref()
-        .and_then(|ctx| ctx.worktree_origin.as_ref())
-        .and_then(|input| input.source);
     let pr = &payload["pull_request"];
-    let origin =
-        crate::full::github_pull_publication(repo, pr, &metadata, |args| access.run(args))?;
-    let head = &detection.event_head;
-    if pr["head"]["sha"] != *head || pr["number"].as_u64().is_none_or(|n| n == 0) {
-        return Err("published source disagrees with the native pull request".into());
-    }
-    let descendant = access.ancestry(repo, &origin.source_head, head)?;
-    if !descendant {
-        access.shared_history(repo, &origin.fork_point, head)?;
-    }
-    access.shared_history(repo, &origin.fork_point, &origin.source_head)?;
-    access.shared_history(repo, &origin.fork_point, base)?;
-    let mut observation = crate::full::OriginObservation {
-        origin,
-        observed_at,
-    };
-    observation.bind_source_history(selected, base, head, descendant, |args| access.run(args))?;
-    Ok(observation)
+    crate::full::observe_pull(
+        access,
+        &detection.repository,
+        detection.run_id,
+        detection.run_attempt,
+        detection.base.as_deref(),
+        &detection.event_head,
+        pr["head"]["sha"].as_str(),
+        pr["number"].as_u64(),
+        |access, repo, run, attempt| {
+            let metadata = access.api(
+                &format!("repos/{repo}/actions/runs/{run}/attempts/{attempt}"),
+                false,
+            )?;
+            parent_run(&metadata, repo, detection, c, attempt)?;
+            Ok((access, metadata))
+        },
+        |metadata| metadata["run_started_at"].as_str(),
+        |access, repo, metadata| {
+            let origin =
+                crate::full::github_pull_publication(repo, pr, metadata, |args| access.run(args))?;
+            Ok((access, origin))
+        },
+        |access, repo, ancestor, head| {
+            let result = access.ancestry(repo, ancestor, head);
+            (access, result)
+        },
+        |access, mut observation, base, head, descendant| {
+            let selected = c
+                .full_contexts
+                .as_ref()
+                .and_then(|ctx| ctx.worktree_origin.as_ref())
+                .and_then(|input| input.source);
+            observation
+                .bind_source_history(selected, base, head, descendant, |args| access.run(args))?;
+            Ok(observation)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
