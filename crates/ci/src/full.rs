@@ -335,13 +335,6 @@ fn read_context(bytes: &[u8], event: Option<NativeRange<'_>>) -> Result<Value, S
     Ok(ctx)
 }
 
-/// GitHub Actions publishes job times in UTC, with second precision.
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary a9930ed0553842a578e05c8f925bee89678c2564c6e3b0960d08809273e3073f Projects the requested JSON field for timestamp.
-pub(crate) fn job_time<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
-    timestamp(row[field].as_str()?)
-}
-
 /// Read the unique merged pull attached by GitHub to this exact landed commit.
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary dc1cadef3435d1ce155b81a45e33980338e8d0609f2db37376f3baea2ae0f923 Borrows the inventory and GitHub fields in provider order for unique_pull.
@@ -628,17 +621,6 @@ pub(crate) fn branch_tip_before(
             }
         }
     }
-}
-
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 65e248063816475f19aa8784fbfa6d3e4bbe202ec9ed7d9e2a9b3e36f5cef4c9 Borrows the GitHub ref, activity ID and original timestamp for checked_activity.
-pub(crate) fn activity_time<'a>(row: &'a Value, branch: &str) -> Result<&'a str, String> {
-    Ok(checked_activity(
-        branch,
-        row["ref"].as_str(),
-        row["id"].as_u64(),
-        row["timestamp"].as_str(),
-    )?)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -3545,6 +3527,128 @@ pub(crate) fn one_creation<T>(rows:Option<&Vec<T>>) -> (out:Result<&T,&'static s
     let Some(rows) = rows else { return Err("missing source branch activity"); };
     if rows.len() != 1 { return Err("missing or ambiguous GitHub branch creation"); }
     Ok(&rows[0])
+}
+
+// A parentless template push is distinct from a PR branch publication.
+// Missing destination identity is an error, unrelated events stay initial.
+pub(crate) fn template_event<'a>(
+    enabled:bool, id:Option<u64>, branch:Option<&'a str>, reference:Option<&str>,
+    repository:&str, name:Option<&str>, created:Option<bool>, deleted:Option<bool>,
+    before:&str, after:Option<&str>, candidate:&str,
+) -> (out:Result<Option<(u64,&'a str)>,&'static str>)
+    ensures if id is None || id.unwrap() == 0 {
+        out matches Err(e) && e@ == "missing destination repository ID"@
+    } else if branch is None {
+        out matches Err(e) && e@ == "missing destination default branch"@
+    } else if enabled && (reference matches Some(r) && r@ == "refs/heads/"@ + branch.unwrap()@)
+        && optional_text_is(name,repository) && created == Some(true) && deleted == Some(false)
+        && optional_text_is(after,candidate) && before@ == "0000000000000000000000000000000000000000"@
+        && object_id(candidate.spec_bytes()) {
+        out == Ok::<_,&str>(Some((id.unwrap(),branch.unwrap())))
+    } else { out == Ok::<_,&str>(None) },
+{
+    let id = match id { Some(x) if x > 0 => x, _ => return Err("missing destination repository ID") };
+    let Some(branch) = branch else { return Err("missing destination default branch"); };
+    if !enabled { return Ok(None); }
+    let mut expected = "refs/heads/".to_string();
+    expected.push_str(branch);
+    if text_is(reference,expected.as_str()) && text_is(name,repository)
+        && created == Some(true) && deleted == Some(false)
+        && text_is(after,candidate) && published_branch_ids(before,candidate) {
+        Ok(Some((id,branch)))
+    } else { Ok(None) }
+}
+
+pub(crate) fn template_repository<'a>(
+    id:u64, repository:&str, branch:&str, observed_id:Option<u64>, name:Option<&str>,
+    observed_branch:Option<&str>, absent:bool, generator:Option<u64>, source:Option<&'a str>,
+    default_branch:Option<&'a str>, created:Option<&'a str>,
+) -> (out:Result<Option<(u64,&'a str,&'a str,&'a str)>,&'static str>)
+    ensures if observed_id != Some(id) || !optional_text_is(name,repository) ||
+        !optional_text_is(observed_branch,branch) {
+        out matches Err(e) && e@ == "destination repository differs from branch creation"@
+    } else if absent { out == Ok::<_,&str>(None) }
+    else if generator is None || generator.unwrap() == 0 || generator == Some(id) {
+        out matches Err(e) && e@ == "invalid generating repository ID"@
+    } else if source is None {
+        out matches Err(e) && e@ == "missing generating repository name"@
+    } else if !repository_name(source.unwrap().spec_bytes()) {
+        out matches Err(e) && e@ == "invalid generating repository name"@
+    } else if default_branch is None {
+        out matches Err(e) && e@ == "missing template default branch"@
+    } else if !valid_time(created) {
+        out matches Err(e) && e@ == "invalid destination creation time"@
+    } else {
+        out == Ok::<_,&str>(Some((generator.unwrap(),source.unwrap(),default_branch.unwrap(),created.unwrap())))
+    },
+{
+    if observed_id != Some(id) || !text_is(name,repository) || !text_is(observed_branch,branch) {
+        return Err("destination repository differs from branch creation");
+    }
+    if absent { return Ok(None); }
+    let generator = match generator {
+        Some(n) if n > 0 && n != id => n,
+        _ => return Err("invalid generating repository ID"),
+    };
+    let Some(source) = source else { return Err("missing generating repository name"); };
+    if !published_repository(source) { return Err("invalid generating repository name"); }
+    let Some(branch) = default_branch else { return Err("missing template default branch"); };
+    let created = match created {
+        Some(t) if timestamp(t).is_some() => t,
+        _ => return Err("invalid destination creation time"),
+    };
+    Ok(Some((generator,source,branch,created)))
+}
+
+pub(crate) struct TemplateBirth<'a> {
+    pub branch:Option<&'a str>, pub id:Option<u64>, pub time:Option<&'a str>,
+    pub kind:Option<&'a str>, pub before:Option<&'a str>, pub after:Option<&'a str>,
+}
+
+pub(crate) open spec fn birth_result(row:TemplateBirth, branch:&str, before:&str,
+    candidate:&str, created:&str, out:Result<Option<(u64,&str)>,&str>) -> bool {
+    if !valid_activity(branch,row.branch,row.id) {
+        out matches Err(e) && e@ == "GitHub branch activity identity mismatch"@
+    } else if !valid_time(row.time) {
+        out matches Err(e) && e@ == "invalid branch activity timestamp"@
+    } else if optional_text_is(row.kind,"branch_creation") && optional_text_is(row.before,before)
+        && optional_text_is(row.after,candidate)
+        && !after_time(created.spec_bytes(),row.time.unwrap().spec_bytes()) {
+        out == Ok::<_,&str>(Some((row.id.unwrap(),row.time.unwrap())))
+    } else { out == Ok::<_,&str>(None) }
+}
+
+pub(crate) fn template_birth<'a,T,F:FnOnce(&'a T)->TemplateBirth<'a>>(
+    rows:Option<&'a Vec<T>>, branch:&str, before:&str, candidate:&str, created:&str, read:F,
+) -> (out:Result<Option<(u64,&'a str)>,&'static str>)
+    requires rows is Some && rows.unwrap().len() == 1 ==> read.requires((&rows.unwrap()[0],)),
+    ensures match rows {
+        None => out matches Err(e) && e@ == "missing destination branch history"@,
+        Some(v) => if v.len() != 1 { out == Ok::<_,&str>(None) } else {
+            exists|b:TemplateBirth| #[trigger] read.ensures((&v[0],),b) &&
+                birth_result(b,branch,before,candidate,created,out)
+        },
+    },
+{
+    let Some(rows) = rows else { return Err("missing destination branch history"); };
+    let Ok(row) = one_creation(Some(rows)) else { return Ok(None); };
+    let b = read(row);
+    assert(read.ensures((&rows[0],),b));
+    let time = checked_activity(branch,b.branch,b.id,b.time)?;
+    if !text_is(b.kind,"branch_creation") || !text_is(b.before,before)
+        || !text_is(b.after,candidate) || later(created,time) {
+        return Ok(None);
+    }
+    Ok(Some((b.id.unwrap(),time)))
+}
+
+pub(crate) fn template_tip(after:Option<&str>) -> (out:Option<&str>)
+    ensures out == if full_endpoint(after) { after } else { None },
+{
+    match after {
+        Some(sha) if full_oid(sha) => Some(sha),
+        _ => None,
+    }
 }
 
 pub(crate) fn creation<'a>(branch:&str, opened:&str, name:Option<&str>, id:Option<u64>,

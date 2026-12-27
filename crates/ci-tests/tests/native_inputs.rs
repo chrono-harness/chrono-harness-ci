@@ -1001,6 +1001,16 @@ mod native {
                     dest["template_repository"] =
                         json!({"id":2,"full_name":"books/template","default_branch":"main"});
                 }
+                match case {
+                    "self-template" => dest["template_repository"] = json!({"id":1}),
+                    "wrong-destination" => {
+                        dest["id"] = json!(3);
+                        dest["template_repository"] = Value::Null;
+                    }
+                    "dot-name" => dest["template_repository"]["full_name"] = json!("books/.."),
+                    "same-second" => dest["created_at"] = json!("2026-12-06T16:59:53Z"),
+                    _ => {}
+                }
                 dest
             }
             "--method" if args[3] == "repos/example/project/activity" => {
@@ -1022,8 +1032,14 @@ mod native {
                         "per_page=2"
                     ]
                 );
-                json!([{"id":10,"ref":"refs/heads/dev","timestamp":"2026-12-06T16:59:53Z",
-                    "activity_type":"branch_creation","before":"0".repeat(40),"after":CANDIDATE}])
+                let mut birth = json!({"id":10,"ref":"refs/heads/dev","timestamp":"2026-12-06T16:59:53Z",
+                    "activity_type":"branch_creation","before":"0".repeat(40),"after":CANDIDATE});
+                match case {
+                    "bad-birth" => birth = json!({"activity_type":"push"}),
+                    "early-birth" => birth["timestamp"] = json!("2026-12-06T16:59:46Z"),
+                    _ => {}
+                }
+                json!([birth])
             }
             "--method" if args[3] == "repos/books/template/activity" => {
                 template_step("history");
@@ -1070,24 +1086,49 @@ mod native {
                         "per_page=1"
                     ]
                 );
-                json!({"workflow_runs":[{"id":12,"run_attempt":1,"repository":{"id":2},"head_repository":{"id":2},
+                let mut run = json!({"id":12,"run_attempt":1,"repository":{"id":2},"head_repository":{"id":2},
                     "event":"push","head_branch":"main","path":WORKFLOW,"status":"completed","conclusion":"success",
-                    "head_sha":BASE,"head_commit":{"id":BASE,"tree_id":HEAD}}]})
+                    "head_sha":BASE,"head_commit":{"id":BASE,"tree_id":HEAD}});
+                match case {
+                    "wrong-commit" => run["head_commit"]["id"] = json!(FORK),
+                    "no-runs" => return b"{}".to_vec(),
+                    "run-id" => run = json!({"id":0}),
+                    "attempt" => run = json!({"id":12,"run_attempt":0}),
+                    "two-runs" => {
+                        return serde_json::to_vec(&json!({"workflow_runs":[{},run]})).unwrap();
+                    }
+                    "later-attempt" => run["run_attempt"] = json!(7),
+                    _ => {}
+                }
+                json!({"workflow_runs":[run]})
             }
             _ => {
                 template_step("jobs");
+                let attempt = if case == "later-attempt" { 7 } else { 1 };
                 assert_eq!(
                     args,
                     [
                         "api",
-                        "repositories/2/actions/runs/12/attempts/1/jobs?per_page=100",
+                        &format!(
+                            "repositories/2/actions/runs/12/attempts/{attempt}/jobs?per_page=100"
+                        ),
                         "--paginate",
                         "--slurp"
                     ]
                 );
-                json!([{"jobs":[{"id":14,"run_id":12,"run_attempt":1,"head_sha":BASE,"name":"check",
+                let check = json!({"name":"Canonical harness check","status":"completed","conclusion":"success"});
+                let mut job = json!({"id":14,"run_id":12,"run_attempt":attempt,"head_sha":BASE,"name":"check",
                     "status":"completed","conclusion":"success",
-                    "steps":[{"name":"Canonical harness check","status":"completed","conclusion":"success"}]}]}])
+                    "steps":[check]});
+                match case {
+                    "duplicate-step" => job["steps"] = json!([check, {}, check]),
+                    "no-steps" => job["steps"] = Value::Null,
+                    "wrong-job" => job = json!({"name":"other"}),
+                    "running-step" => job["steps"][0]["status"] = json!("in_progress"),
+                    "later-attempt" => job["steps"] = json!([{},check,{"name":"Post"}]),
+                    _ => {}
+                }
+                json!([{"jobs":[job]}])
             }
         };
         serde_json::to_vec(&response).unwrap()
@@ -3611,7 +3652,22 @@ mod native {
         let (calls, tail, err) = match case {
             "candidate-error" => (0, "", Some("git rev-parse: candidate unavailable")),
             "absent" => (1, "", None),
+            "self-template" => (1, "", Some("invalid generating repository ID")),
+            "wrong-destination" => (
+                1,
+                "",
+                Some("destination repository differs from branch creation"),
+            ),
+            "dot-name" => (1, "", Some("invalid generating repository name")),
+            "bad-birth" => (2, "", Some("GitHub branch activity identity mismatch")),
+            "early-birth" => (2, "", None),
             "changed" => (3, "", Some("target branch update time is ambiguous")),
+            "no-runs" => (4, "", Some("missing template workflow runs")),
+            "run-id" => (4, "", Some("missing template run identity")),
+            "attempt" => (4, "", Some("missing template attempt")),
+            "wrong-commit" | "two-runs" => (4, "", None),
+            "no-steps" => (5, "", Some("missing source check steps")),
+            "duplicate-step" | "wrong-job" | "running-step" => (5, "", None),
             "fetch-error" => (5, "available fetch", Some("git fetch: fetch refused")),
             "identity" => (
                 5,
@@ -3629,7 +3685,9 @@ mod native {
                 "available fetch available resolve tree",
                 Some("git rev-parse: source unreadable"),
             ),
-            "fetch" => (5, "available fetch available resolve tree", None),
+            "fetch" | "later-attempt" | "same-second" => {
+                (5, "available fetch available resolve tree", None)
+            }
             _ => unreachable!(),
         };
         let mut expected = vec!["candidate"];
@@ -3659,7 +3717,16 @@ mod native {
         assert!(evidence["error"].is_null());
         let prepared: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(parse(&validated)["result"], prepared);
-        let initial = case == "absent";
+        let initial = matches!(
+            case,
+            "absent"
+                | "early-birth"
+                | "wrong-commit"
+                | "two-runs"
+                | "duplicate-step"
+                | "wrong-job"
+                | "running-step"
+        );
         assert_eq!(prepared["initial"], initial);
         assert_eq!(prepared["profile"], TEMPLATE_PROFILE);
         let context = parse(&event);
@@ -3693,6 +3760,12 @@ mod native {
                 let mut proof = json!({"repository_id":1,"created_at":"2026-12-06T16:59:47Z","source_repository_id":2,
                     "source_repository":"books/template","source_branch":"main","source_commit":BASE,"tree":HEAD,
                     "workflow":WORKFLOW,"run":12,"attempt":1,"job":14,"publication":10,"source_activity":9});
+                if case == "later-attempt" {
+                    proof["attempt"] = json!(7);
+                }
+                if case == "same-second" {
+                    proof["created_at"] = json!("2026-12-06T16:59:53Z");
+                }
                 assert_eq!(evidence["source"], proof);
                 proof["git_facts"] = json!({"source":"mock-git"});
                 assert_eq!(doc["generated_template"], proof);
@@ -5109,7 +5182,13 @@ mod native {
                             Some("validate-preparation-result") => {
                                 if matches!(
                                     fs::read_to_string("template-case").as_deref(),
-                                    Ok("absent")
+                                    Ok("absent"
+                                        | "early-birth"
+                                        | "wrong-commit"
+                                        | "two-runs"
+                                        | "duplicate-step"
+                                        | "wrong-job"
+                                        | "running-step")
                                 ) {
                                     assert!(q["result"]["base"].is_null());
                                 } else {
@@ -5242,6 +5321,22 @@ mod native {
                     "tree-error",
                     "absent",
                     "changed",
+                    "self-template",
+                    "wrong-destination",
+                    "dot-name",
+                    "bad-birth",
+                    "early-birth",
+                    "same-second",
+                    "wrong-commit",
+                    "duplicate-step",
+                    "running-step",
+                    "no-runs",
+                    "two-runs",
+                    "run-id",
+                    "attempt",
+                    "wrong-job",
+                    "no-steps",
+                    "later-attempt",
                     "cached",
                     "fetch",
                 ] {

@@ -22,6 +22,96 @@ mod run_trace;
 verus! {
 
 #[cfg(verus_keep_ghost)]
+fn template_run_errors_precede_unsuccessful_status(head:&str, tree:&str) {
+    use policy::{DevelopmentRun,template_run};
+    let bad_id = DevelopmentRun { repo:false, head_repo:true, push:true, branch:true, workflow:true,
+        complete:true, success:false, head:true, id:Some(0), attempt:None };
+    let a = template_run((bad_id,None,None),head,tree);
+    assert(a matches Err(e) && e@ == "missing template run identity"@);
+    let bad_attempt = DevelopmentRun { repo:false, head_repo:true, push:true, branch:true, workflow:true,
+        complete:true, success:false, head:true, id:Some(12), attempt:Some(0) };
+    let b = template_run((bad_attempt,None,None),head,tree);
+    assert(b matches Err(e) && e@ == "missing template attempt"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn same_tree_does_not_replace_the_commit(head:&str, different:&str, tree:&str)
+    requires head@ != different@,
+{
+    use policy::{DevelopmentRun,template_run};
+    let run = DevelopmentRun { repo:true, head_repo:true, push:true, branch:true, workflow:true,
+        complete:true, success:true, head:true, id:Some(12), attempt:Some(7) };
+    let result = template_run((run,Some(different),Some(tree)),head,tree);
+    assert(result == Ok::<_,&str>(None));
+}
+
+#[cfg(verus_keep_ghost)]
+fn template_receipt_keeps_job_and_attempt(head:&str,tree:&str) {
+    use policy::{DevelopmentRun,template_receipt};
+    let mut rows = Vec::new();
+    rows.push(12u64);
+    let read = |row:&u64| -> (o:(DevelopmentRun,Option<&str>,Option<&str>))
+        ensures o.0.repo && o.0.head_repo && o.0.push && o.0.branch && o.0.workflow &&
+            o.0.complete && o.0.success && o.0.head && o.0.id == Some(*row) &&
+            o.0.attempt == Some(7) && o.1 == Some(head) && o.2 == Some(tree),
+        {
+            (DevelopmentRun { repo:true, head_repo:true, push:true, branch:true, workflow:true,
+                complete:true, success:true, head:true, id:Some(*row), attempt:Some(7) },Some(head),Some(tree))
+        };
+    let job = |repo:u64,run:u64,n:u64,commit:&str| -> (o:Result<Option<u64>,String>)
+        ensures repo == 2 && run == 12 && n == 7 && commit@ == head@ ==> o == Ok::<_,String>(Some(14)),
+        { Ok(Some(14)) };
+    let result = template_receipt(Some(&rows),2,head,tree,read,job);
+    assert(result == Ok::<_,String>(Some((12,7,14))));
+}
+
+#[cfg(verus_keep_ghost)]
+fn template_checked_job_failure_is_not_a_missing_step(error:String) {
+    use policy::template_job;
+    let check = template_job(Err(error),
+        |_:&u8| -> (u64,Option<&Vec<u8>>) { (14,None) },
+        |_:&u8| -> (&str,&str,&str) { ("","","") });
+    assert(check == Ok::<_,String>(None));
+}
+
+#[cfg(verus_keep_ghost)]
+fn template_steps_require_one_complete_success(duplicate:bool) {
+    use policy::{canonical_check,step_observations,named_check,passed_check,one_check,CheckStep};
+    let mut steps = Vec::new();
+    steps.push(true);
+    steps.push(false);
+    if duplicate { steps.push(true); }
+    let read = |v:&bool| -> (s:(&str,&str,&str))
+        ensures s.0@ == (if *v { "Canonical harness check"@ } else { "Post"@ }),
+            s.1@ == "completed"@, s.2@ == "success"@,
+        { (if *v { "Canonical harness check" } else { "Post" },"completed","success") };
+    let result = canonical_check(&steps,read);
+    proof {
+        reveal_strlit("Post"); reveal_strlit("Canonical harness check");
+        assert("Post"@[0] != "Canonical harness check"@[0]);
+        assert forall|p:Seq<CheckStep>| #[trigger] step_observations(&steps,read,p)
+            implies (p.len() == steps.len() ==> one_check(p) == !duplicate) &&
+                (!duplicate ==> forall|i:int| 0 <= i < p.len() && #[trigger] named_check(p[i])
+                    ==> i == 0 && passed_check(p[i])) by {
+            if p.len() >= 1 {
+                assert(read.ensures((&steps[0],),p[0]));
+                assert(named_check(p[0]) && passed_check(p[0]));
+            }
+            if p.len() >= 2 {
+                assert(read.ensures((&steps[1],),p[1]));
+                assert(!named_check(p[1]));
+            }
+            if p.len() == 3 {
+                assert(read.ensures((&steps[2],),p[2]));
+                assert(named_check(p[2]));
+                assert(!one_check(p));
+            }
+        }
+    }
+    assert(result == !duplicate);
+}
+
+#[cfg(verus_keep_ghost)]
 proof fn tree_names()
     ensures "head"@ + "^{tree}"@ == "head^{tree}"@,
         "base"@ + "^{tree}"@ == "base^{tree}"@,

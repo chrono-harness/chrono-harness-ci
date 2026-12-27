@@ -785,6 +785,45 @@ fn last_second_of_leap_day() {
     assert(result == Some("2000-02-29T23:59:59Z"));
 }
 
+fn template_destination_is_required_even_when_disabled() {
+    use policy::full_profile::template_event;
+    let result = template_event(false,Some(0),None,None,"",None,None,None,"",None,"");
+    assert(result matches Err(e) && e@ == "missing destination repository ID"@);
+}
+
+fn template_source_identity_precedes_name(repo:&str, branch:&str) {
+    use policy::full_profile::template_repository;
+    let result = template_repository(42,repo,branch,Some(42),Some(repo),Some(branch),
+        false,Some(42),None,None,None);
+    assert(result matches Err(e) && e@ == "invalid generating repository ID"@);
+    let other = template_repository(42,repo,branch,Some(3),Some(repo),Some(branch),
+        true,None,None,None,None);
+    assert(other matches Err(e) && e@ == "destination repository differs from branch creation"@);
+}
+
+fn template_birth_uses_only_the_single_row(branch:&str, before:&str, candidate:&str, created:&str) {
+    use policy::full_profile::{TemplateBirth,template_birth};
+    let mut rows = Vec::new();
+    rows.push(0u64);
+    let read = |id:&u64| -> (b:TemplateBirth)
+        ensures b.id == Some(*id),
+        { TemplateBirth { branch:None, id:Some(*id), time:None, kind:None, before:None, after:None } };
+    let one = template_birth(Some(&rows),branch,before,candidate,created,read);
+    assert(one matches Err(e) && e@ == "GitHub branch activity identity mismatch"@);
+    let mut two = Vec::new();
+    two.push(0u64);
+    two.push(10);
+    let both = template_birth(Some(&two),branch,before,candidate,created,read);
+    assert(both == Ok::<_,&str>(None));
+}
+
+fn template_source_preserves_the_full_oid(head:&str)
+    requires policy::object_id(head.spec_bytes()),
+{
+    let tip = policy::full_profile::template_tip(Some(head));
+    assert(tip == Some(head));
+}
+
 fn zero_activity_first(branch:&str, name:&str) {
     let r = policy::full_profile::checked_activity(branch,Some(name),Some(0),None);
     assert(r matches Err(e) && e@ == "GitHub branch activity identity mismatch"@);
