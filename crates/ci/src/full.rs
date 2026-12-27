@@ -337,31 +337,9 @@ fn read_context(bytes: &[u8], event: Option<NativeRange<'_>>) -> Result<Value, S
 
 /// GitHub Actions publishes job times in UTC, with second precision.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 067bd4b5497dc8c1df8957f600c3abcf532e1ae508ac1f3dc9287f3ef7cd7233 Decodes the GitHub UTC timestamp fields for date_valid.
+// verus-boundary a9930ed0553842a578e05c8f925bee89678c2564c6e3b0960d08809273e3073f Projects the requested JSON field for timestamp.
 pub(crate) fn job_time<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
-    let time = row[field].as_str()?;
-    let pattern = b"0000-00-00T00:00:00Z";
-    if time.len() != pattern.len()
-        || !time.bytes().zip(pattern).all(|(b, p)| {
-            if *p == b'0' {
-                b.is_ascii_digit()
-            } else {
-                b == *p
-            }
-        })
-    {
-        return None;
-    }
-    let year: u16 = time[..4].parse().ok()?;
-    let month: u8 = time[5..7].parse().ok()?;
-    let day: u8 = time[8..10].parse().ok()?;
-    date_valid(
-        year,
-        month,
-        day,
-        &time[11..13] < "24" && &time[14..16] < "60" && &time[17..19] < "60",
-    )
-    .then_some(time)
+    timestamp(row[field].as_str()?)
 }
 
 /// Read the unique merged pull attached by GitHub to this exact landed commit.
@@ -532,7 +510,7 @@ pub fn publication_updates(
 /// Resolve an ordinary PR from its native run and the repository activity API.
 /// The command callback is the registered transport, including its output and time budgets.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 96430abe70fa983936421b8506bbafb00873332436695475e7de2f060d0e3ef8 Reads the PR, run, creation, target activity and comparison API responses for require_all and published_branch_ids.
+// verus-boundary a582def1b5470184724828dd83239daff07fb8d5c5f87cbf0d545d85c84053a1 Supplies GitHub JSON and transport, passing the admitted source, activity and comparison to publication_origin.
 pub fn github_pull_publication(
     repo: &str,
     pr: &Value,
@@ -541,46 +519,24 @@ pub fn github_pull_publication(
 ) -> Result<WorktreeOrigin, String> {
     let source = &pr["head"];
     let target = &pr["base"];
-    let branch = |side: &Value| {
-        side["ref"]
-            .as_str()
-            .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
-            .map(str::to_owned)
-            .ok_or("missing published branch")
-    };
-    let source_ref = branch(source)?;
-    let target_ref = branch(target)?;
-    let source_repo = source["repo"]["full_name"]
-        .as_str()
-        .ok_or("missing publication repository")?;
-    let valid_part = |s: &str| {
-        !s.is_empty()
-            && s != "."
-            && s != ".."
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    crate::verified_literals::require_all(
-        &[
-            source_repo
-                .split_once('/')
-                .is_some_and(|(owner, r)| valid_part(owner) && valid_part(r)),
-            target["repo"]["full_name"] == repo,
-            run["repository"]["full_name"] == repo,
-            run["head_repository"]["full_name"] == source_repo,
-            run["head_branch"] == source_ref,
-            source["sha"].as_str().is_some_and(full_oid),
-            source["sha"] == run["head_sha"],
-        ],
-        "published PR repository, branch or head differs from the native run",
+    let (source_repo, source_ref, target_ref, opened) = publication_input(
+        repo,
+        PullFields {
+            source_ref: source["ref"].as_str(),
+            target_ref: target["ref"].as_str(),
+            repository: source["repo"]["full_name"].as_str(),
+            target_repository: target["repo"]["full_name"].as_str(),
+            run_repository: run["repository"]["full_name"].as_str(),
+            head_repository: run["head_repository"]["full_name"].as_str(),
+            head_branch: run["head_branch"].as_str(),
+            head: source["sha"].as_str(),
+            run_head: run["head_sha"].as_str(),
+            opened: pr["created_at"].as_str(),
+            observed: run["run_started_at"].as_str(),
+        },
     )?;
-    let opened = job_time(pr, "created_at").ok_or("invalid PR creation time")?;
-    let observed = job_time(run, "run_started_at").ok_or("invalid native observation time")?;
-    if opened > observed {
-        return Err("PR creation follows the native observation".into());
-    }
 
-    let mut args = activity(source_repo, &source_ref, None);
+    let mut args = activity(source_repo, source_ref, None);
     args.extend([
         "-f".into(),
         "activity_type=branch_creation".into(),
@@ -588,31 +544,20 @@ pub fn github_pull_publication(
         "per_page=2".into(),
     ]);
     let source_page = crate::codec::json(&request(&args)?)?;
-    let [birth] = source_page
-        .as_array()
-        .ok_or("missing source branch activity")?
-        .as_slice()
-    else {
-        return Err("missing or ambiguous GitHub branch creation".into());
-    };
-    let published_at = activity_time(birth, &source_ref)?;
-    if birth["activity_type"] != "branch_creation"
-        || published_at > opened
-        || !crate::verified_literals::published_branch_ids(
-            birth["before"].as_str().unwrap_or_default(),
-            birth["after"].as_str().unwrap_or_default(),
-        )
-    {
-        return Err("invalid GitHub branch creation or publication after PR creation".into());
-    }
-
-    let prior = branch_tip_before(repo, &target_ref, published_at, published_at, &mut request)?
-        .ok_or("no target branch update before publication")?;
-    let target_commit = prior["after"]
-        .as_str()
-        .filter(|s| full_oid(s))
-        .ok_or("target branch was absent or invalid at publication")?;
-    let first = birth["after"].as_str().unwrap();
+    let birth = one_creation(source_page.as_array())?;
+    let (publication_activity, published_at, first) = creation(
+        source_ref,
+        opened,
+        birth["ref"].as_str(),
+        birth["id"].as_u64(),
+        birth["timestamp"].as_str(),
+        birth["activity_type"].as_str(),
+        birth["before"].as_str(),
+        birth["after"].as_str(),
+    )?;
+    let prior = branch_tip_before(repo, target_ref, published_at, published_at, &mut request)?;
+    let (prior, target_commit) =
+        publication_target(prior.as_ref().map(|row| (row, row["after"].as_str())))?;
     let compare = format!("repos/{repo}/compare/{target_commit}...{first}?per_page=1");
     let comparison = crate::codec::json(&request(&[
         "api".into(),
@@ -620,35 +565,24 @@ pub fn github_pull_publication(
         "--jq".into(),
         "{base:.base_commit.sha,fork:.merge_base_commit.sha}".into(),
     ])?)?;
-    if comparison["base"] != target_commit {
-        return Err("publication comparison base mismatch".into());
-    }
-    let fork_point = comparison["fork"]
-        .as_str()
-        .filter(|s| full_oid(s))
-        .ok_or("missing common ancestor at branch publication")?
-        .to_owned();
+    let fork_point = publication_fork(
+        target_commit,
+        comparison["base"].as_str(),
+        comparison["fork"].as_str(),
+    )?;
     let publication = GithubBranchPublication {
         repository: source_repo.into(),
         target_repository: repo.into(),
-        source_ref: source_ref.clone(),
-        target_ref,
-        publication_activity: birth["id"].as_u64().unwrap(),
+        source_ref: source_ref.into(),
+        target_ref: target_ref.into(),
+        publication_activity,
         first_remote_commit: first.into(),
         published_at: published_at.into(),
         target_activity: prior["id"].as_u64().unwrap(),
         target_commit: target_commit.into(),
         head_publication: None,
     };
-    Ok(WorktreeOrigin {
-        source_context_sha256: crate::codec::digest(&publication)?,
-        branch_ref: source_ref,
-        branch_started_at: published_at.into(),
-        source_head: first.into(),
-        fork_point,
-        run_kind: "integration".into(),
-        publication: Some(publication),
-    })
+    publication_origin(publication, fork_point, crate::codec::digest)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -759,15 +693,14 @@ pub(crate) fn branch_tip_before(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3fed5cd739eff9900ac6ba5a23a4d9b44d7abf3b64dc29d95df9fa771f4f2a87 Extracts GitHub ref, numeric id and timestamp for activity_id and job_time.
+// verus-boundary 65e248063816475f19aa8784fbfa6d3e4bbe202ec9ed7d9e2a9b3e36f5cef4c9 Borrows the GitHub ref, activity ID and original timestamp for checked_activity.
 pub(crate) fn activity_time<'a>(row: &'a Value, branch: &str) -> Result<&'a str, String> {
-    if !activity_id(
-        row["ref"] == format!("refs/heads/{branch}"),
+    Ok(checked_activity(
+        branch,
+        row["ref"].as_str(),
         row["id"].as_u64(),
-    ) {
-        return Err("GitHub branch activity identity mismatch".into());
-    }
-    job_time(row, "timestamp").ok_or_else(|| "invalid branch activity timestamp".into())
+        row["timestamp"].as_str(),
+    )?)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1173,13 +1106,13 @@ pub fn prepare(
 
 #[cfg(verus_keep_ghost)]
 use super::{
-    codec, full_oid, hex_digit, initial_profile as initial, object_id, optional_text_is,
-    pull_source_matches, text_is,
+    codec, full_oid, hex_digit, identifier, identifier_byte, initial_profile as initial, object_id,
+    optional_text_is, published_branch_ids, pull_source_matches, text_is,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     codec, initial,
-    verified_literals::{pull_source_matches, text_is},
+    verified_literals::{identifier, published_branch_ids, pull_source_matches, text_is},
 };
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(verus_keep_ghost)]
@@ -2625,11 +2558,360 @@ pub fn push_range(push:bool,event:bool,source:bool,delta:bool,head:bool,before:b
     !push || event && source && delta && head && before && after
 }
 
+// GitHub emits exactly YYYY-MM-DDTHH:MM:SSZ. Validate bytes before
+// interpreting the fields, so neither Unicode nor short inputs need slicing.
+pub(crate) open spec fn two_digits(b:Seq<u8>, i:int) -> bool {
+    48 <= b[i] <= 57 && 48 <= b[i+1] <= 57
+}
+
+pub(crate) open spec fn decimal(b:Seq<u8>, i:int) -> int {
+    10 * (b[i] as int - 48) + (b[i+1] as int - 48)
+}
+
+fn pair(b:&[u8], i:usize) -> (v:Option<u8>)
+    requires i + 1 < b.len(),
+    ensures (v is Some) == two_digits(b@,i as int),
+        v is Some ==> v.unwrap() == decimal(b@,i as int) && v.unwrap() <= 99,
+{
+    let a = b[i];
+    let c = b[i+1];
+    if a < 48 || a > 57 || c < 48 || c > 57 {
+        None
+    } else {
+        Some((a-48)*10 + (c-48))
+    }
+}
+
+pub(crate) open spec fn utc_bytes(b:Seq<u8>) -> bool {
+    &&& b.len() == 20
+    &&& b[4] == 45 && b[7] == 45 && b[10] == 84 && b[13] == 58 && b[16] == 58 && b[19] == 90
+    &&& two_digits(b,0) && two_digits(b,2) && two_digits(b,5) && two_digits(b,8)
+    &&& two_digits(b,11) && two_digits(b,14) && two_digits(b,17)
+    &&& calendar_date(decimal(b,0)*100 + decimal(b,2),decimal(b,5),decimal(b,8))
+    &&& decimal(b,11) < 24 && decimal(b,14) < 60 && decimal(b,17) < 60
+}
+
+pub(crate) fn timestamp(s:&str) -> (out:Option<&str>)
+    ensures out == if utc_bytes(s.spec_bytes()) { Some(s) } else { None },
+{
+    let b = s.as_bytes();
+    if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T'
+        || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
+        return None;
+    }
+    let century = pair(b,0)?;
+    let year = pair(b,2)?;
+    let month = pair(b,5)?;
+    let day = pair(b,8)?;
+    let hour = pair(b,11)?;
+    let minute = pair(b,14)?;
+    let second = pair(b,17)?;
+    let y = (century as u16)*100 + year as u16;
+    if date_valid(y,month,day,hour < 24 && minute < 60 && second < 60) {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+pub(crate) open spec fn valid_time(t:Option<&str>) -> bool {
+    t matches Some(s) && utc_bytes(s.spec_bytes())
+}
+
+pub(crate) open spec fn valid_activity(branch:&str, name:Option<&str>, id:Option<u64>) -> bool {
+    (name matches Some(r) && r@ == "refs/heads/"@ + branch@)
+        && (id matches Some(n) && n != 0)
+}
+
+pub(crate) fn checked_activity<'a>(branch:&str, name:Option<&str>, id:Option<u64>, time:Option<&'a str>)
+    -> (out:Result<&'a str,&'static str>)
+    ensures if !valid_activity(branch,name,id) {
+        out matches Err(e) && e@ == "GitHub branch activity identity mismatch"@
+    } else if !valid_time(time) {
+        out matches Err(e) && e@ == "invalid branch activity timestamp"@
+    } else { out == Ok::<_,&str>(time.unwrap()) },
+{
+    let mut expected = "refs/heads/".to_string();
+    expected.push_str(branch);
+    if !activity_id(text_is(name,expected.as_str()),id) {
+        return Err("GitHub branch activity identity mismatch");
+    }
+    if let Some(t) = time {
+        if timestamp(t).is_some() { return Ok(t); }
+    }
+    Err("invalid branch activity timestamp")
+}
+
+// Fixed-width UTC timestamps sort by their first differing byte.
+pub(crate) open spec fn after_time(a:Seq<u8>, b:Seq<u8>) -> bool {
+    exists|i:int| 0 <= i < a.len() && a[i] > b[i] &&
+        forall|j:int| 0 <= j < i ==> a[j] == b[j]
+}
+
+fn later(left:&str, right:&str) -> (late:bool)
+    requires left.spec_bytes().len() == right.spec_bytes().len(),
+    ensures late == after_time(left.spec_bytes(),right.spec_bytes()),
+{
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    let mut i = 0;
+    while i < a.len()
+        invariant a@ == left.spec_bytes(), b@ == right.spec_bytes(), i <= a.len(), a.len() == b.len(),
+            forall|j:int| 0 <= j < i ==> a@[j] == b@[j],
+        decreases a.len()-i,
+    {
+        if a[i] > b[i] {
+            assert(after_time(a@,b@)) by {
+                assert(a@[i as int] > b@[i as int]);
+            }
+            return true;
+        }
+        if a[i] < b[i] {
+            assert forall|k:int| 0 <= k < a.len() && a@[k] > b@[k] implies
+                !(forall|j:int| 0 <= j < k ==> a@[j] == b@[j]) by {
+                if k > i { assert(a@[i as int] != b@[i as int]); }
+            }
+            return false;
+        }
+        i += 1;
+    }
+    false
+}
+
+// A repository has exactly one slash. Both components use the existing
+// identifier alphabet, excluding empty components and the two dot names.
+pub(crate) open spec fn named_part(b:Seq<u8>, start:int, end:int) -> bool {
+    start < end && !(end-start == 1 && b[start] == 46)
+        && !(end-start == 2 && b[start] == 46 && b[start+1] == 46)
+}
+
+fn named(b:&[u8], start:usize, end:usize) -> (ok:bool)
+    requires start <= end <= b.len(),
+    ensures ok == named_part(b@,start as int,end as int),
+{
+    start < end && !(end-start == 1 && b[start] == b'.')
+        && !(end-start == 2 && b[start] == b'.' && b[start+1] == b'.')
+}
+
+pub(crate) open spec fn separator(b:Seq<u8>, k:int) -> bool {
+    0 <= k < b.len() && b[k] == 47 &&
+        forall|i:int| 0 <= i < b.len() && b[i] == 47 ==> i == k
+}
+
+pub(crate) open spec fn repository_name(b:Seq<u8>) -> bool {
+    (forall|i:int| 0 <= i < b.len() ==> identifier_byte(#[trigger] b[i],true)) &&
+    exists|k:int| #[trigger] separator(b,k) && named_part(b,0,k) && named_part(b,k+1,b.len() as int)
+}
+
+fn published_repository(name:&str) -> (ok:bool)
+    ensures ok == repository_name(name.spec_bytes()),
+{
+    let b = name.as_bytes();
+    if !identifier(b,true) { return false; }
+    let mut slash = b.len();
+    let mut i = 0;
+    while i < b.len()
+        invariant
+            b@ == name.spec_bytes(),
+            forall|k:int| 0 <= k < b.len() ==> identifier_byte(#[trigger] b@[k],true),
+            i <= b.len(),
+            slash == b.len() || (slash < i && b@[slash as int] == 47),
+            forall|j:int| 0 <= j < i && b@[j] == 47 ==> j == slash,
+        decreases b.len()-i,
+    {
+        if b[i] == b'/' {
+            if slash < b.len() {
+                assert forall|k:int| !(#[trigger] separator(b@,k)) by {
+                    if separator(b@,k) { assert(i == k && slash == k); }
+                }
+                return false;
+            }
+            slash = i;
+        }
+        i += 1;
+    }
+    assert forall|k:int| #[trigger] separator(b@,k) implies k == slash by {}
+    if slash == b.len() { return false; }
+    assert(separator(b@,slash as int));
+    named(b,0,slash) && named(b,slash+1,b.len())
+}
+
+pub(crate) struct PullFields<'a> {
+    pub source_ref:Option<&'a str>,
+    pub target_ref:Option<&'a str>,
+    pub repository:Option<&'a str>,
+    pub target_repository:Option<&'a str>,
+    pub run_repository:Option<&'a str>,
+    pub head_repository:Option<&'a str>,
+    pub head_branch:Option<&'a str>,
+    pub head:Option<&'a str>,
+    pub run_head:Option<&'a str>,
+    pub opened:Option<&'a str>,
+    pub observed:Option<&'a str>,
+}
+
+pub(crate) open spec fn matches_run(repo:&str, f:PullFields) -> bool {
+    &&& repository_name(f.repository.unwrap().spec_bytes())
+    &&& optional_text_is(f.target_repository,repo)
+    &&& optional_text_is(f.run_repository,repo)
+    &&& optional_text_is(f.head_repository,f.repository.unwrap())
+    &&& optional_text_is(f.head_branch,f.source_ref.unwrap())
+    &&& full_endpoint(f.head) && optional_text_is(f.run_head,f.head.unwrap())
+}
+
+pub(crate) fn publication_input<'a>(repo:&str, f:PullFields<'a>)
+    -> (out:Result<(&'a str,&'a str,&'a str,&'a str),&'static str>)
+    ensures if !(f.source_ref matches Some(s) && portable(s))
+        || !(f.target_ref matches Some(t) && portable(t)) {
+        out matches Err(e) && e@ == "missing published branch"@
+    } else if f.repository is None {
+        out matches Err(e) && e@ == "missing publication repository"@
+    } else if !matches_run(repo,f) {
+        out matches Err(e) && e@ == "published PR repository, branch or head differs from the native run"@
+    } else if !valid_time(f.opened) {
+        out matches Err(e) && e@ == "invalid PR creation time"@
+    } else if !valid_time(f.observed) {
+        out matches Err(e) && e@ == "invalid native observation time"@
+    } else if after_time(f.opened.unwrap().spec_bytes(),f.observed.unwrap().spec_bytes()) {
+        out matches Err(e) && e@ == "PR creation follows the native observation"@
+    } else {
+        out == Ok::<_,&str>((f.repository.unwrap(),f.source_ref.unwrap(),f.target_ref.unwrap(),f.opened.unwrap()))
+    },
+{
+    let source = match f.source_ref {
+        Some(s) if portable_text(s) => s,
+        _ => return Err("missing published branch"),
+    };
+    let target = match f.target_ref {
+        Some(s) if portable_text(s) => s,
+        _ => return Err("missing published branch"),
+    };
+    let Some(name) = f.repository else { return Err("missing publication repository"); };
+    if !published_repository(name) || !text_is(f.target_repository,repo)
+        || !text_is(f.run_repository,repo) || !text_is(f.head_repository,name)
+        || !text_is(f.head_branch,source)
+        || !matches!(f.head,Some(h) if full_oid(h) && text_is(f.run_head,h)) {
+        return Err("published PR repository, branch or head differs from the native run");
+    }
+    let opened = match f.opened {
+        Some(t) if timestamp(t).is_some() => t,
+        _ => return Err("invalid PR creation time"),
+    };
+    let observed = match f.observed {
+        Some(t) if timestamp(t).is_some() => t,
+        _ => return Err("invalid native observation time"),
+    };
+    if later(opened,observed) {
+        return Err("PR creation follows the native observation");
+    }
+    Ok((name,source,target,opened))
+}
+
+pub(crate) fn one_creation<T>(rows:Option<&Vec<T>>) -> (out:Result<&T,&'static str>)
+    ensures match rows {
+        None => out matches Err(e) && e@ == "missing source branch activity"@,
+        Some(v) => if v.len() != 1 {
+            out matches Err(e) && e@ == "missing or ambiguous GitHub branch creation"@
+        } else { out == Ok::<_,&str>(&v@[0]) },
+    },
+{
+    let Some(rows) = rows else { return Err("missing source branch activity"); };
+    if rows.len() != 1 { return Err("missing or ambiguous GitHub branch creation"); }
+    Ok(&rows[0])
+}
+
+pub(crate) fn creation<'a>(branch:&str, opened:&str, name:Option<&str>, id:Option<u64>,
+    time:Option<&'a str>, kind:Option<&str>, before:Option<&str>, after:Option<&'a str>)
+    -> (out:Result<(u64,&'a str,&'a str),&'static str>)
+    requires utc_bytes(opened.spec_bytes()),
+    ensures if !valid_activity(branch,name,id) {
+        out matches Err(e) && e@ == "GitHub branch activity identity mismatch"@
+    } else if !valid_time(time) {
+        out matches Err(e) && e@ == "invalid branch activity timestamp"@
+    } else if !optional_text_is(kind,"branch_creation")
+        || after_time(time.unwrap().spec_bytes(),opened.spec_bytes())
+        || !optional_text_is(before,"0000000000000000000000000000000000000000")
+        || !full_endpoint(after) {
+        out matches Err(e) && e@ == "invalid GitHub branch creation or publication after PR creation"@
+    } else { out == Ok::<_,&str>((id.unwrap(),time.unwrap(),after.unwrap())) },
+{
+    let published = checked_activity(branch,name,id,time)?;
+    let invalid = "invalid GitHub branch creation or publication after PR creation";
+    if !text_is(kind,"branch_creation") || later(published,opened) { return Err(invalid); }
+    match (before,after) {
+        (Some(old),Some(first)) if published_branch_ids(old,first) => Ok((id.unwrap(),published,first)),
+        _ => Err(invalid),
+    }
+}
+
+pub(crate) fn publication_target<T>(prior:Option<(T,Option<&str>)>)
+    -> (out:Result<(T,&str),&'static str>)
+    ensures match prior {
+        None => out matches Err(e) && e@ == "no target branch update before publication"@,
+        Some((row,oid)) => if full_endpoint(oid) { out == Ok::<_,&str>((row,oid.unwrap())) }
+            else { out matches Err(e) && e@ == "target branch was absent or invalid at publication"@ },
+    },
+{
+    match prior {
+        None => Err("no target branch update before publication"),
+        Some((row,Some(s))) if full_oid(s) => Ok((row,s)),
+        _ => Err("target branch was absent or invalid at publication"),
+    }
+}
+
+pub(crate) fn publication_fork<'a>(target:&str, base:Option<&str>, fork:Option<&'a str>)
+    -> (out:Result<&'a str,&'static str>)
+    ensures if !optional_text_is(base,target) {
+        out matches Err(e) && e@ == "publication comparison base mismatch"@
+    } else if !full_endpoint(fork) {
+        out matches Err(e) && e@ == "missing common ancestor at branch publication"@
+    } else { out == Ok::<_,&str>(fork.unwrap()) },
+{
+    if !text_is(base,target) { return Err("publication comparison base mismatch"); }
+    match fork {
+        Some(s) if full_oid(s) => Ok(s),
+        _ => Err("missing common ancestor at branch publication"),
+    }
+}
+
+pub(crate) fn publication_origin<F:FnOnce(&GithubBranchPublication)->Result<String,String>>(
+    publication:GithubBranchPublication, fork:&str, hash:F,
+) -> (out:Result<WorktreeOrigin,String>)
+    requires hash.requires((&publication,)),
+    ensures match out {
+        Err(e) => hash.ensures((&publication,),Err(e)),
+        Ok(o) => {
+            &&& o.publication == Some(publication)
+            &&& o.source_head@ == publication.first_remote_commit@
+            &&& o.branch_ref@ == publication.source_ref@
+            &&& o.branch_started_at@ == publication.published_at@
+            &&& o.fork_point@ == fork@
+            &&& o.run_kind@ == "integration"@
+            &&& hash.ensures((&publication,),Ok(o.source_context_sha256))
+        },
+    },
+{
+    let digest = hash(&publication)?;
+    assert(hash.ensures((&publication,),Ok(digest)));
+    Ok(WorktreeOrigin {
+        source_context_sha256: digest,
+        branch_ref: publication.source_ref.clone(),
+        branch_started_at: publication.published_at.clone(),
+        source_head: publication.first_remote_commit.clone(),
+        fork_point: fork.to_owned(),
+        run_kind: "integration".to_string(),
+        publication: Some(publication),
+    })
+}
+
+pub open spec fn calendar_date(year:int,month:int,day:int) -> bool {
+    1 <= month <= 12 && 1 <= day && day <= if month == 2 {
+        if year % 400 == 0 || year % 4 == 0 && year % 100 != 0 { 29int } else { 28int }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 { 30int } else { 31int }
+}
+
 pub fn date_valid(year:u16,month:u8,day:u8,clock:bool) -> (valid:bool)
-    ensures valid == (clock && 1 <= month <= 12 && 1 <= day &&
-        day <= if month == 2 {
-            if year % 400 == 0 || year % 4 == 0 && year % 100 != 0 { 29int } else { 28int }
-        } else if month == 4 || month == 6 || month == 9 || month == 11 { 30int } else { 31int }),
+    ensures valid == (clock && calendar_date(year as int,month as int,day as int)),
 {
     let last:u8 = match month {
         2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
