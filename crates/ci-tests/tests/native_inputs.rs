@@ -16,6 +16,56 @@ fn tool_fields_must_coincide() {
     assert(good);
 }
 
+fn retained_error_precedes_later_writes<'a>(observed:&'a u8,stdout:&'a [u8],stderr:&'a [u8],failed:bool)
+    requires stdout.len() == 1, stderr.len() == 2,
+{
+    use super::policy::native_inputs::deliver_command;
+    let evaluate = |p:&u8,x:Option<u8>| -> (v:(Result<(),String>,&'a [u8],&'a [u8]))
+        requires p == observed, x == Some(8u8),
+        ensures v.1 == stdout && v.2 == stderr,
+            if failed { v.0 matches Err(e) && e@ == "exit"@ } else { v.0 is Ok },
+        { (if failed { Err("exit".to_owned()) } else { Ok(()) },stdout,stderr) };
+    let write = |_:&str,data:&[u8]| -> (r:Result<(),String>)
+        ensures if data.len() == 1 { r is Ok } else if data.len() == 2 {
+            r matches Err(e) && e@ == "stderr"@
+        } else { r matches Err(e) && e@ == "report"@ },
+        {
+            if data.len() == 1 { Ok(()) }
+            else if data.len() == 2 { Err("stderr".to_owned()) }
+            else { Err("report".to_owned()) }
+        };
+    let outcome = deliver_command(Ok(observed),&[],Some(8u8),"dir/","capture",evaluate,write,
+        |_:&u8,_:&str,_:&str| -> Result<Vec<u8>,String> { Ok(Vec::new()) },
+        |_:&[String],_:&String| -> Result<Vec<u8>,String> { Ok(Vec::new()) });
+    if failed {
+        assert(outcome matches Err(e) && e@ == "E_NATIVE_INPUTS: "@ + "capture"@ + ": "@
+            + "exit"@ + "; receipt: "@ + "stderr"@);
+    } else {
+        assert(outcome matches Err(e) && e@ == "stderr"@);
+    }
+}
+
+fn observation_error_keeps_argv_and_first_error(args:&[String],first:&String,refused:bool) {
+    use super::policy::native_inputs::deliver_command;
+    let encode = |argv:&[String],e:&String| -> (r:Result<Vec<u8>,String>)
+        requires argv == args, e == first,
+        ensures r matches Ok(v) && v.len() == 0,
+        { Ok(Vec::new()) };
+    let write = |file:&str,data:&[u8]| -> (r:Result<(),String>)
+        requires file@ == "dir/"@ + "capture"@ + ".json"@,
+        ensures if refused && data.len() == 0 { r matches Err(e) && e@ == "write"@ } else { r is Ok },
+        { if refused && data.len() == 0 { Err("write".to_owned()) } else { Ok(()) } };
+    let outcome = deliver_command(Err(first),args,None,"dir/","capture",
+        |_:&u8,_:Option<u8>| -> (Result<(),String>,&[u8],&[u8]) { (Ok(()),b"",b"") },
+        write, |_:&u8,_:&str,_:&str| -> Result<Vec<u8>,String> { Ok(Vec::new()) },encode);
+    if refused {
+        assert(outcome matches Err(e) && e@ == first@ + "; "@ + "capture"@ + " receipt: "@ + "write"@);
+    } else {
+        assert(outcome matches Err(e) && e@ == "E_NATIVE_INPUTS: "@ + "capture"@ + ": "@
+            + first@ + "; receipt "@ + ("dir/"@ + "capture"@ + ".json"@));
+    }
+}
+
 fn bad_configuration_before_decode(path:&str) {
     use super::policy::full_profile::fixed_config;
     let read = |_:&str| -> (r:Result<Vec<u8>,String>)
@@ -1569,12 +1619,17 @@ mod native {
                     );
                 } else if matches!(
                     script,
-                    "capture-failure" | "capture-overlap" | "capture-incomplete"
+                    "capture-failure"
+                        | "capture-overlap"
+                        | "capture-incomplete"
+                        | "capture-both-stdout"
+                        | "capture-both-stderr"
+                        | "capture-both-json"
                 ) {
                     assert_eq!(commit, CANDIDATE);
                     (exit, stdout, stderr) =
                         (2, b"original output\n", b"missing registered input\n");
-                    if script != "capture-failure" {
+                    if matches!(script, "capture-overlap" | "capture-incomplete") {
                         err_done = false;
                         if script == "capture-overlap" {
                             failure = Some("stderr read: interrupted");
@@ -1626,6 +1681,10 @@ mod native {
                     ]
                 );
                 assert_eq!(args[6], BASE);
+                assert!(env.get(chrono_bulk::ENV).is_none());
+                if script == "checkout-both" {
+                    (exit, stdout, stderr) = (19, b"git\0out", b"checkout\xff \r\n");
+                }
                 fs::create_dir(&args[5]).unwrap();
             }
             "--disable" => panic!("fresh baseline capture must not download historical installers"),
@@ -1852,7 +1911,12 @@ mod native {
             }
         }
         let bytes = serde_json::to_vec(&terminal).unwrap();
-        if wire && matches!(script, "wire-tail" | "wire-both" | "wire-exit") {
+        if wire
+            && matches!(
+                script,
+                "wire-tail" | "wire-both" | "wire-exit" | "wire-tail-unsaved"
+            )
+        {
             let mut packet = vec![b'T'];
             packet.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
             packet.extend_from_slice(&bytes);
@@ -2235,6 +2299,77 @@ mod native {
         let config = serde_json::from_value(config).unwrap();
         let context = json!({"base": BASE, "candidate": CANDIDATE, "native_run": {"repository":"example/project","job":"aggregate"}});
         let path = root.join(PAIR);
+        if case == "checkout-both" {
+            let dir = root.join(UNIT_OUT);
+            fs::create_dir_all(&dir).unwrap();
+            let blocked = dir.join("checkout-base-inputs.json");
+            symlink("missing-target", &blocked).unwrap();
+            let error = capture_unit(&root, &config, "ci", &context).unwrap_err();
+            assert_eq!(
+                error,
+                format!(
+                    "E_NATIVE_INPUTS: checkout-base-inputs: exited 19: checkout\u{fffd}; receipt: symlink path is not allowed: {}",
+                    blocked.display()
+                )
+            );
+            assert!(dir.join("capture-candidate-inputs.json").is_file());
+            assert_eq!(
+                fs::read(dir.join("checkout-base-inputs.stdout")).unwrap(),
+                b"git\0out"
+            );
+            assert_eq!(
+                fs::read(dir.join("checkout-base-inputs.stderr")).unwrap(),
+                b"checkout\xff \r\n"
+            );
+            assert!(blocked.is_symlink());
+            assert!(!dir.join("capture-base-inputs.json").exists());
+            assert!(!path.exists());
+            return;
+        }
+        if case.starts_with("capture-both-") || case.ends_with("-unsaved") {
+            let dir = root.join(UNIT_OUT);
+            fs::create_dir_all(&dir).unwrap();
+            let file = |ext: &str| dir.join(format!("capture-candidate-inputs.{ext}"));
+            let blocked = file(case.strip_prefix("capture-both-").unwrap_or("json"));
+            symlink("missing-target", &blocked).unwrap();
+            let error = capture_unit(&root, &config, "ci", &context).unwrap_err();
+            let retention = format!("symlink path is not allowed: {}", blocked.display());
+            let expected = match case {
+                "wire-tail-unsaved" => format!(
+                    "observed command stream identity differs; capture-candidate-inputs receipt: {retention}"
+                ),
+                "wire-good-unsaved" => retention,
+                _ => format!(
+                    "E_NATIVE_INPUTS: capture-candidate-inputs: exited 2: missing registered input; receipt: {retention}"
+                ),
+            };
+            assert_eq!(error, expected);
+            assert!(blocked.is_symlink());
+            assert!(!dir.join("missing-target").exists());
+            match case {
+                "wire-tail-unsaved" | "capture-both-stdout" => {
+                    assert!(!file("stdout").exists());
+                    assert!(!file("stderr").exists());
+                }
+                "wire-good-unsaved" => {
+                    assert_eq!(fs::read(file("stdout")).unwrap(), b"a\xffb");
+                    assert_eq!(fs::read(file("stderr")).unwrap(), b"\0xyz");
+                }
+                _ => {
+                    assert_eq!(fs::read(file("stdout")).unwrap(), b"original output\n");
+                    if case == "capture-both-json" {
+                        assert_eq!(
+                            fs::read(file("stderr")).unwrap(),
+                            b"missing registered input\n"
+                        );
+                    }
+                }
+            }
+            assert!(!file("json").exists());
+            assert!(!dir.join("checkout-base-inputs.json").exists());
+            assert!(!path.exists());
+            return;
+        }
         if case.starts_with("snapshot-") {
             let result = capture_unit(&root, &config, "ci", &context);
             if case == "snapshot-ok" {
@@ -5376,6 +5511,12 @@ mod native {
                     "capture-failure",
                     "capture-overlap",
                     "capture-incomplete",
+                    "capture-both-stdout",
+                    "capture-both-stderr",
+                    "capture-both-json",
+                    "checkout-both",
+                    "wire-good-unsaved",
+                    "wire-tail-unsaved",
                     "snapshot-ok",
                     "snapshot-wrong",
                     "wire-good",

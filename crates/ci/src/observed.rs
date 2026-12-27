@@ -195,6 +195,45 @@ pub(crate) struct CommandObservation<P> {
     pub stderr_bytes: Vec<u8>,
 }
 
+/// Validate an optional export only on complete success. Always return the wire
+/// originals for retention, including on capture, exit or exchange failure.
+pub(crate) fn command_streams<'a,P,X,D,F>(
+    p:&'a CommandObservation<P>, transfer:Option<X>, diagnostic:D, finish:F,
+) -> (r:(Result<(),String>, &'a [u8], &'a [u8]))
+    where D:FnOnce(i32,&'a [u8])->String, F:FnOnce(X,&'a [u8])->Result<(),String>,
+    requires
+        forall|s:&'a [u8]| p.failure is None && p.stdout_complete && p.stderr_complete
+            && p.exit_code != 0 && s@ == p.stderr_bytes@ ==> #[trigger] diagnostic.requires((p.exit_code,s)),
+        forall|s:&'a [u8],x:X| p.failure is None && p.stdout_complete && p.stderr_complete
+            && p.exit_code == 0 && transfer == Some(x) && s@ == p.stdout_bytes@
+            ==> #[trigger] finish.requires((x,s)),
+    ensures r.1@ == p.stdout_bytes@, r.2@ == p.stderr_bytes@,
+        if p.failure is Some {
+            r.0 matches Err(e) && e@ == p.failure.unwrap()@
+        } else if !p.stdout_complete || !p.stderr_complete {
+            r.0 matches Err(e) && e@ == "incomplete observed command streams"@
+        } else if p.exit_code != 0 {
+            r.0 matches Err(e) && diagnostic.ensures((p.exit_code,r.2),e)
+        } else {
+            match transfer { None => r.0 is Ok, Some(x) => finish.ensures((x,r.1),r.0) }
+        },
+{
+    use super::requirements::{Reply,query_reply};
+    let stdout = p.stdout_bytes.as_slice();
+    let stderr = p.stderr_bytes.as_slice();
+    let failure = match &p.failure { Some(e) => Some(e.as_str()), None => None };
+    let error = capture_error(failure,p.stdout_complete,p.stderr_complete);
+    let result = match query_reply(error,p.exit_code,stdout,stderr) {
+        Reply::Failed(e) => Err(e.to_owned()),
+        Reply::Exited(code,bytes) => Err(diagnostic(code,bytes)),
+        Reply::Output(bytes) => match transfer {
+            Some(x) => finish(x,bytes),
+            None => Ok(()),
+        },
+    };
+    (result,stdout,stderr)
+}
+
 /// Compare the terminal record with both original streams before attaching either.
 pub(crate) fn admit_streams<P,H:Fn(&Vec<u8>)->String>(
     p:CommandObservation<P>, stdout:Vec<u8>, stderr:Vec<u8>, tail:Result<usize,String>, hash:H,

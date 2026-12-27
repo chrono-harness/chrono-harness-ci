@@ -144,6 +144,158 @@ fn joined(prefix: &str, suffix: &str) -> (text: String)
     text
 }
 
+/// Command and retention are independent. A second error never hides the first.
+pub(crate) open spec fn delivered(label:&str, report:&str, command:Result<(),String>,
+    saved:Result<(),String>, out:Result<(),String>) -> bool {
+    match command {
+        Ok(()) => match saved { Ok(()) => out is Ok, Err(r) => out == Err::<(),_>(r) },
+        Err(e) => {
+            let prefix = "E_NATIVE_INPUTS: "@ + label@ + ": "@ + e@;
+            out matches Err(m) && m@ == match saved {
+                Ok(()) => prefix + "; receipt "@ + report@,
+                Err(r) => prefix + "; receipt: "@ + r@,
+            }
+        },
+    }
+}
+
+fn command_receipt(label:&str, report:&str, command:Result<(),String>, saved:Result<(),String>)
+    -> (out:Result<(),String>)
+    ensures delivered(label,report,command,saved,out),
+{
+    let (first,second) = match receipt(command,saved) {
+        Receipt::Saved => return Ok(()),
+        Receipt::NotSaved(e) => return Err(e),
+        Receipt::Failed(e) => (e,None),
+        Receipt::Both(e,r) => (e,Some(r)),
+    };
+    let mut text = joined("E_NATIVE_INPUTS: ",label);
+    text.push_str(": ");
+    text.push_str(&first);
+    match second {
+        None => { text.push_str("; receipt "); text.push_str(report); },
+        Some(r) => { text.push_str("; receipt: "); text.push_str(&r); },
+    }
+    Err(text)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn retained<'a,O,W:Fn(&str,&[u8])->Result<(),String>,
+    S:FnOnce(&'a O,&str,&str)->Result<Vec<u8>,String>>(
+    p:&'a O, stem:Seq<char>, report:&str, stdout:&'a [u8], stderr:&'a [u8],
+    write:W, save:S, out:Result<(),String>,
+) -> bool {
+    exists|a:&str,first:Result<(),String>|
+        a@ == stem + ".stdout"@
+        && #[trigger] write.ensures((a,stdout),first) && match first {
+            Err(_) => out == first,
+            Ok(()) => exists|b:&str,next:Result<(),String>| b@ == stem + ".stderr"@
+                && #[trigger] write.ensures((b,stderr),next)
+                && match next {
+                    Err(_) => out == next,
+                    Ok(()) => exists|json:Result<Vec<u8>,String>| #[trigger] save.ensures((p,a,b),json)
+                        && match json {
+                            Err(e) => out == Err::<(),_>(e),
+                            Ok(bytes) => exists|data:&[u8]| data@ == bytes@
+                                && #[trigger] write.ensures((report,data),out),
+                        },
+                },
+        }
+}
+
+fn retain_streams<'a,O,W:Fn(&str,&[u8])->Result<(),String>,
+    S:FnOnce(&'a O,&str,&str)->Result<Vec<u8>,String>>(
+    p:&'a O, stem:&str, report:&str, stdout:&'a [u8], stderr:&'a [u8], write:W, save:S,
+) -> (out:Result<(),String>)
+    requires forall|a:&str| a@ == stem@ + ".stdout"@ ==> #[trigger] write.requires((a,stdout)),
+        forall|b:&str| b@ == stem@ + ".stderr"@ ==> #[trigger] write.requires((b,stderr)),
+        forall|a:&str,b:&str| a@ == stem@ + ".stdout"@ && b@ == stem@ + ".stderr"@
+            ==> #[trigger] save.requires((p,a,b)),
+        forall|data:&[u8]| #[trigger] write.requires((report,data)),
+    ensures retained(p,stem@,report,stdout,stderr,write,save,out),
+{
+    let a = joined(stem,".stdout");
+    let b = joined(stem,".stderr");
+    let a = a.as_str();
+    let b = b.as_str();
+    let first = write(a,stdout);
+    assert(write.ensures((a,stdout),first));
+    first?;
+    let next = write(b,stderr);
+    assert(write.ensures((b,stderr),next));
+    next?;
+    let json = save(p,a,b);
+    assert(save.ensures((p,a,b),json));
+    let bytes = json?;
+    let data = bytes.as_slice();
+    write(report,data)
+}
+
+/// Observation failure has no streams. Its JSON encoding and write errors have
+/// distinct diagnostics from failures after a complete terminal observation.
+pub(crate) fn deliver_command<'a,O,X,E,W,S,F>(
+    observed:Result<&'a O,&'a String>, args:&[String], transfer:Option<X>,
+    directory:&str, label:&str, evaluate:E, write:W, save:S, failure:F,
+) -> (out:Result<(),String>)
+    where E:FnOnce(&'a O,Option<X>)->(Result<(),String>,&'a [u8],&'a [u8]),
+        W:Fn(&str,&[u8])->Result<(),String>, S:FnOnce(&'a O,&str,&str)->Result<Vec<u8>,String>,
+        F:FnOnce(&[String],&String)->Result<Vec<u8>,String>,
+    requires
+        forall|p:&'a O| observed == Ok::<_,&String>(p) ==> #[trigger] evaluate.requires((p,transfer)),
+        forall|e:&'a String| observed == Err::<&O,_>(e) ==> #[trigger] failure.requires((args,e)),
+        forall|file:&str,bytes:&[u8]| (file@ == directory@ + label@ + ".json"@
+            || (observed is Ok && (file@ == directory@ + label@ + ".stdout"@
+                || file@ == directory@ + label@ + ".stderr"@))) ==> #[trigger] write.requires((file,bytes)),
+        forall|p:&'a O,a:&str,b:&str| observed == Ok::<_,&String>(p)
+            && a@ == directory@ + label@ + ".stdout"@ && b@ == directory@ + label@ + ".stderr"@
+            ==> #[trigger] save.requires((p,a,b)),
+    ensures exists|report:&str| #[trigger] report@ == directory@ + label@ + ".json"@ && match observed {
+        Err(e) => exists|encoded:Result<Vec<u8>,String>| #[trigger] failure.ensures((args,e),encoded)
+            && match encoded {
+                Err(r) => out == Err::<(),_>(r),
+                Ok(bytes) => exists|data:&[u8],saved:Result<(),String>| data@ == bytes@
+                    && #[trigger] write.ensures((report,data),saved) && match saved {
+                        Ok(()) => delivered(label,report,Err(*e),saved,out),
+                        Err(r) => out matches Err(m) && m@ == e@ + "; "@ + label@ + " receipt: "@ + r@,
+                    },
+            },
+        Ok(p) => exists|cmd:Result<(),String>,stdout:&'a [u8],stderr:&'a [u8],saved:Result<(),String>|
+            #[trigger] evaluate.ensures((p,transfer),(cmd,stdout,stderr))
+            && #[trigger] retained(p,directory@ + label@,report,stdout,stderr,write,save,saved)
+            && delivered(label,report,cmd,saved,out),
+    },
+{
+    let stem = joined(directory,label);
+    let file = joined(&stem,".json");
+    let report = file.as_str();
+    match observed {
+        Err(e) => {
+            let encoded = failure(args,e);
+            assert(failure.ensures((args,e),encoded));
+            let bytes = encoded?;
+            let data = bytes.as_slice();
+            let saved = write(report,data);
+            assert(write.ensures((report,data),saved));
+            match saved {
+                Ok(()) => command_receipt(label,report,Err(e.clone()),Ok(())),
+                Err(r) => {
+                    let mut text = joined(e,"; ");
+                    text.push_str(label);
+                    text.push_str(" receipt: ");
+                    text.push_str(&r);
+                    Err(text)
+                },
+            }
+        },
+        Ok(p) => {
+            let (cmd,stdout,stderr) = evaluate(p,transfer);
+            assert(evaluate.ensures((p,transfer),(cmd,stdout,stderr)));
+            let saved = retain_streams(p,&stem,report,stdout,stderr,write,save);
+            command_receipt(label,report,cmd,saved)
+        },
+    }
+}
+
 /// Only read the registered pair after its producer has succeeded.
 pub(crate) fn captured_pair<'a,C,R>(output:Option<&'a str>, capture:C, read:R)
     -> (out:Result<Vec<u8>,String>)
@@ -624,7 +776,7 @@ mod native {
             )
         }
 
-        // verus-boundary eeb9729fb45865db2d24260688117d5165c763cf316b41a1d1962e8d4ce3417a Runs the observed command and persists original streams, combining query_reply and retention via receipt.
+        // verus-boundary 3e2aa5bbbcdda9d79fe91ae0434a1f2087be3885ac1da74b9eb1940c7eb56406 Configures the exchange and command, passes the observation to deliver_command and command_streams, and supplies exit formatting, exchange IO, JSON and writes.
         fn run(
             &self,
             cwd: &Path,
@@ -665,7 +817,6 @@ mod native {
                     Ok::<_, String>(call)
                 })
                 .transpose()?;
-            let report = format!("{}{label}.json", self.evidence);
             let observed = observed::run(
                 cwd,
                 &self.runner,
@@ -674,63 +825,40 @@ mod native {
                 &file_identity(program)?.0,
                 remaining,
             );
-            let observed = match observed {
-                Ok(process) => process,
-                Err(error) => {
-                    write_file(
-                        self.root,
-                        &report,
-                        &serde_json::to_vec(
-                            &json!({"argv":command.args,"observation_error":error}),
-                        )
-                        .map_err(|e| e.to_string())?,
+            super::deliver_command(
+                observed.as_ref(),
+                &command.args,
+                transfer,
+                &self.evidence,
+                label,
+                |process, exchange| {
+                    observed::command_streams(
+                        process,
+                        exchange,
+                        |code, bytes| {
+                            format!(
+                                "exited {code}: {}",
+                                String::from_utf8_lossy(bytes).trim_end()
+                            )
+                        },
+                        |call, bytes| call.finish(bytes.to_vec()).map(drop),
                     )
-                    .map_err(|retention| format!("{error}; {label} receipt: {retention}"))?;
-                    return Err(format!(
-                        "E_NATIVE_INPUTS: {label}: {error}; receipt {report}"
-                    ));
-                }
-            };
-            let result = match crate::requirements::query_reply(
-                observed.capture_error(),
-                observed.exit_code,
-                &observed.stdout_bytes,
-                &observed.stderr_bytes,
-            ) {
-                crate::requirements::Reply::Failed(error) => Err(error.to_owned()),
-                crate::requirements::Reply::Exited(code, stderr) => Err(format!(
-                    "exited {code}: {}",
-                    String::from_utf8_lossy(stderr).trim_end()
-                )),
-                // The snapshot itself is published at --output. Validate the
-                // echoed export without replacing the observed stdout receipt.
-                crate::requirements::Reply::Output(bytes) => match transfer {
-                    Some(call) => call.finish(bytes.to_vec()).map(drop),
-                    None => Ok(()),
                 },
-            };
-            let retain = || -> Result<(), String> {
-                let stdout = format!("{}{label}.stdout", self.evidence);
-                let stderr = format!("{}{label}.stderr", self.evidence);
-                write_file(self.root, &stdout, &observed.stdout_bytes)?;
-                write_file(self.root, &stderr, &observed.stderr_bytes)?;
-                write_file(self.root, &report, &serde_json::to_vec(&json!({
-                "argv": observed.argv, "cwd": observed.cwd, "executable": observed.executable,
-                "sha256": observed.sha256, "exit_code": observed.exit_code, "exit_signal": observed.exit_signal, "failure": observed.failure,
-                "stdout": {"path":stdout,"sha256":observed.stdout_sha256,"complete":observed.stdout_complete},
-                "stderr": {"path":stderr,"sha256":observed.stderr_sha256,"complete":observed.stderr_complete}
-            })).map_err(|e| e.to_string())?)
-            };
-            match super::receipt(result, retain()) {
-                super::Receipt::Saved => Ok(()),
-                super::Receipt::NotSaved(error) => Err(error),
-                super::Receipt::Failed(error) => Err(format!(
-                    "E_NATIVE_INPUTS: {label}: {error}; receipt {report}"
-                )),
-                super::Receipt::Both(error, retention) => Err(format!(
-                    "E_NATIVE_INPUTS: {label}: {error}; receipt: {retention}"
-                )),
-            }
+                |path, bytes| write_file(self.root, path, bytes),
+                |p, stdout, stderr| {
+                    serde_json::to_vec(&json!({
+                        "argv": p.argv, "cwd": p.cwd, "executable": p.executable,
+                        "sha256": p.sha256, "exit_code": p.exit_code, "exit_signal": p.exit_signal,
+                        "failure": p.failure,
+                        "stdout": {"path":stdout,"sha256":p.stdout_sha256,"complete":p.stdout_complete},
+                        "stderr": {"path":stderr,"sha256":p.stderr_sha256,"complete":p.stderr_complete}
+                    })).map_err(|e| e.to_string())
+                },
+                |argv, error| {
+                    serde_json::to_vec(&json!({"argv":argv,"observation_error":error}))
+                        .map_err(|e| e.to_string())
+                },
+            )
         }
     }
 

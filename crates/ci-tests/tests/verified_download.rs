@@ -546,6 +546,34 @@ fn observed_failures() {
 }
 
 
+#[cfg(verus_keep_ghost)]
+fn command_errors_and_export_keep_the_wire_originals(p:&policy::observed::CommandObservation<()>,
+    transfer:Option<u8>)
+{
+    let diagnostic = |exit:i32,bytes:&[u8]| -> (s:String)
+        requires exit == p.exit_code, bytes@ == p.stderr_bytes@,
+        ensures s@ == "exit"@,
+        { "exit".to_owned() };
+    let finish = |x:u8,bytes:&[u8]| -> (r:Result<(),String>)
+        requires transfer == Some(x), bytes@ == p.stdout_bytes@,
+            p.failure is None, p.stdout_complete && p.stderr_complete, p.exit_code == 0,
+        ensures r matches Err(e) && e@ == "exchange"@,
+        { Err("exchange".to_owned()) };
+    let (r,stdout,stderr) = policy::observed::command_streams(p,transfer,diagnostic,finish);
+    assert(stdout@ == p.stdout_bytes@ && stderr@ == p.stderr_bytes@);
+    if let Some(first) = &p.failure {
+        assert(r matches Err(e) && e@ == first@);
+    } else if !p.stdout_complete || !p.stderr_complete {
+        assert(r matches Err(e) && e@ == "incomplete observed command streams"@);
+    } else if p.exit_code != 0 {
+        assert(r matches Err(e) && e@ == "exit"@);
+    } else if transfer.is_some() {
+        assert(r matches Err(e) && e@ == "exchange"@);
+    } else {
+        assert(r is Ok);
+    }
+}
+
 /// Even a permission-looking line cannot authorize classification of a partial response.
 #[cfg(verus_keep_ghost)]
 fn capture_precedes_transport<'a>(failure: Option<&'a str>, out_done: bool, err_done: bool,
