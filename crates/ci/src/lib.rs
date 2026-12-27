@@ -1,6 +1,6 @@
 //! Owned GitHub Actions projection and event input preparation; no judgment or test discovery.
 #[cfg(verus_keep_ghost)]
-use super::{cache_action, observed_field_equal};
+use super::{cache_action, incremental_receipts, initial_profile as initial, observed_field_equal};
 #[cfg(not(verus_keep_ghost))]
 use verified_literals::observed_field_equal;
 #[cfg(not(verus_keep_ghost))]
@@ -64,6 +64,75 @@ pub fn inventory_match(adopting:bool, equal:bool) -> (same:Result<bool,()>)
     ensures same.is_err() == (adopting && !equal), same.is_ok() ==> same.unwrap() == equal,
 {
     if adopting && !equal { Err(()) } else { Ok(equal) }
+}
+
+
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize), serde(deny_unknown_fields))]
+pub struct InitialInventory {
+    pub path: String,
+    pub profile: initial::Profile,
+}
+
+pub(crate) fn inventory_bytes<'a,F: FnOnce(&'a initial::Profile)->Result<Vec<u8>,String>>(
+    selected: Option<&'a InitialInventory>, encode:F,
+) -> (out:Result<Option<(&'a str,Vec<u8>)>,String>)
+    requires selected is Some ==> encode.requires((&selected.unwrap().profile,)),
+    ensures match selected {
+        None => out == Ok::<Option<(&str,Vec<u8>)>,String>(None),
+        Some(item) => match out {
+            Err(e) => encode.ensures((&item.profile,),Err(e)),
+            Ok(None) => false,
+            Ok(Some((path,bytes))) => path@ == item.path@ &&
+                exists|raw: Vec<u8>| #[trigger] encode.ensures((&item.profile,),Ok(raw))
+                    && bytes@ == raw@.push(10u8),
+        },
+    },
+{
+    let item = match selected { Some(item) => item, None => return Ok(None) };
+    let mut bytes = encode(&item.profile)?;
+    assert(encode.ensures((&item.profile,),Ok(bytes)));
+    bytes.push(b'\n');
+    Ok(Some((item.path.as_str(),bytes)))
+}
+
+pub(crate) enum InventoryUse { Generate, Init { existing: bool } }
+
+pub(crate) open spec fn inventory_observed(path:&str, expected:Seq<u8>, usage:InventoryUse,
+    observed:Result<Option<Vec<u8>>,String>, out:Result<bool,String>) -> bool {
+    match observed {
+        Err(e) => out == Err::<bool,String>(e),
+        Ok(None) => out == Ok::<bool,String>(false),
+        Ok(Some(bytes)) => if (usage matches InventoryUse::Init { existing:false }) && bytes@ != expected {
+            out matches Err(e) && e@ == "initial inventory adoption collision: "@ + path@
+        } else { out == Ok::<bool,String>(bytes@ == expected) },
+    }
+}
+
+pub(crate) fn inventory_status<'a,F:FnOnce(&'a str)->Result<Option<Vec<u8>>,String>>(
+    initial:Option<&(&'a str,Vec<u8>)>, usage:InventoryUse, read:F,
+) -> (out:Result<bool,String>)
+    requires initial is Some ==> read.requires((initial.unwrap().0,)),
+    ensures match initial {
+        None => out == Ok::<bool,String>(true),
+        Some(item) => exists|observed:Result<Option<Vec<u8>>,String>|
+            #[trigger] read.ensures((item.0,),observed)
+            && inventory_observed(item.0,item.1@,usage,observed,out),
+    },
+{
+    let item = match initial { Some(item) => item, None => return Ok(true) };
+    let path = item.0;
+    let observed = read(path);
+    assert(read.ensures((path,),observed));
+    let bytes = match observed {
+        Err(e) => return Err(e),
+        Ok(None) => return Ok(false),
+        Ok(Some(bytes)) => bytes,
+    };
+    let adopting = match usage { InventoryUse::Generate => false, InventoryUse::Init { existing } => !existing };
+    match inventory_match(adopting,incremental_receipts::equal_bytes(&item.1,&bytes)) {
+        Ok(same) => Ok(same),
+        Err(()) => Err(String::from_str("initial inventory adoption collision: ").concat(path)),
+    }
 }
 
 pub fn cli_option(name:&str, fresh:bool) -> (allowed:bool)
@@ -288,13 +357,6 @@ pub struct Config {
         deserialize_with = "string_present"
     )]
     pub failure_artifact_directory: Option<String>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg(not(verus_keep_ghost))]
-pub struct InitialInventory {
-    pub path: String,
-    pub profile: initial::Profile,
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 5c96fae6c62115650a0cf1e6f4b1d4019903f028d4d71bc242e8811176e28846 Deserializes an explicitly supplied initial inventory.
@@ -853,35 +915,30 @@ fn write_file(root: &Path, path: &str, bytes: &[u8]) -> Result<(), String> {
     result
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4d43580f666e1d667aa661de48140d6ab8f83094085052efc4ca4ca0e6203c1d Serializes an optional registered initial inventory profile as newline-terminated JSON.
+// verus-boundary 1bbec65d9772c9e81ed6b6e56a6b2dc1251ddecf7c98f72b0e5651ba8d960975 Supplies the optional registration and serde JSON encoder to inventory_bytes.
 fn inventory_output(c: &Config) -> Result<Option<(&str, Vec<u8>)>, String> {
-    c.initial_inventory
-        .as_ref()
-        .map(|p| {
-            let mut bytes = serde_json::to_vec_pretty(&p.profile).map_err(|e| e.to_string())?;
-            bytes.push(b'\n');
-            Ok((p.path.as_str(), bytes))
-        })
-        .transpose()
+    inventory_bytes(c.initial_inventory.as_ref(), |profile| {
+        serde_json::to_vec_pretty(profile).map_err(|e| e.to_string())
+    })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 367be0e2f062cb9a72a84855860c582389bc7fad0da587258fe9df1be1ca71a4 Classifies filesystem errors and feeds existing inventory bytes to inventory_match.
+// verus-boundary e9b71c63aed0f10ae3e00421a01dbdb6cf7ce91b05fd0f1ef74aff2a6f32fdea Supplies no_symlink_parents and the actual bytes, absence or read error to inventory_status.
 fn inventory_preflight(
     root: &Path,
-    path: &str,
-    expected: &[u8],
-    adopting: bool,
+    initial: Option<&(&str, Vec<u8>)>,
+    usage: InventoryUse,
 ) -> Result<bool, String> {
-    let target = no_symlink_parents(root, path)?;
-    match fs::read(target) {
-        Ok(bytes) => inventory_match(adopting, bytes == expected)
-            .map_err(|()| format!("initial inventory adoption collision: {path}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.to_string()),
-    }
+    inventory_status(initial, usage, |path| {
+        let target = no_symlink_parents(root, path)?;
+        match fs::read(target) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a9f0f07e999292026e19ffddb1da1e9a18dd1c6d99362c061566890b2d5c58a7 Routes decoded projections to registered generators and executes workflow and inventory output_change decisions.
+// verus-boundary ebd386f4856801468d5a67869a10b275f09c39c0f707e2e430bc70cbe538c435 Routes decoded projections to registered generators and executes workflow and inventory output_change decisions.
 pub fn generate(root: &Path, config_path: &str, verify: bool) -> Result<bool, String> {
     relative_path(config_path)?;
     let c = match load_projection(&no_symlink_parents(root, config_path)?)? {
@@ -900,10 +957,7 @@ pub fn generate(root: &Path, config_path: &str, verify: bool) -> Result<bool, St
     cache::validate_registry(root, c.persistent_cache.as_ref())?;
     let same = output_preflight(root, &c.workflow_path, &rendered, MARKER)?;
     let initial = inventory_output(&c)?;
-    let initial_same = match &initial {
-        Some((path, bytes)) => inventory_preflight(root, path, bytes, false)?,
-        None => true,
-    };
+    let initial_same = inventory_preflight(root, initial.as_ref(), InventoryUse::Generate)?;
     let workflow_change = output_change(same, verify);
     if matches!(workflow_change, OutputChange::Drift) {
         return Err(format!("generated workflow drift: {}", c.workflow_path));
@@ -925,7 +979,7 @@ pub fn generate(root: &Path, config_path: &str, verify: bool) -> Result<bool, St
     Ok(!same || !initial_same)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 14cc15f0a13f32ca36c45b45ceaa5a34fa8e88a41e08559b5e5518b4b0112db8 Reads existing host configuration and adopts initial inventory and rendered workflow after preflight checks.
+// verus-boundary bb91ce7f4706f8e7894e63567811df360717b8ffc38575d0e68ad3cba88cdefe Reads existing host configuration and adopts initial inventory and rendered workflow after preflight checks.
 pub fn init(root: &Path, input: &Path) -> Result<bool, String> {
     let incoming = match load_projection(input)? {
         Projection::Check(c) => c,
@@ -947,10 +1001,8 @@ pub fn init(root: &Path, input: &Path) -> Result<bool, String> {
     cache::validate_registry(root, c.persistent_cache.as_ref())?;
     let same = output_preflight(root, &c.workflow_path, &rendered, MARKER)?;
     let initial = inventory_output(&c)?;
-    let initial_same = match &initial {
-        Some((path, bytes)) => inventory_preflight(root, path, bytes, !existing)?,
-        None => true,
-    };
+    let initial_same =
+        inventory_preflight(root, initial.as_ref(), InventoryUse::Init { existing })?;
     if !initial_same {
         let (path, bytes) = initial.as_ref().unwrap();
         write_file(root, path, bytes)?;
