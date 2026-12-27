@@ -312,26 +312,29 @@ fn matching_output(root: &Path, path: &str, bytes: &[u8]) -> Result<bool, String
 
 /// The dispatch and automatic units consumers share exact full context parsing.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 61ea4fad03a6e8da41a25db5efc91ba1c0e9faf9f61fb4351d4cfce6198e691e Feeds supplied JSON bytes to the external context parser.
+// verus-boundary 3775a7331a0969c58385d1c5ef4e2abf33fcc0ae70b23ce9833774b858730e7a Feeds supplied JSON bytes to the external context parser.
 pub(crate) fn context_input(bytes: &[u8]) -> Result<Value, String> {
-    parse_context(bytes, false)
+    read_context(bytes, None)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 79c97734860bc4d4b9efe9d89a9d4590bccca41389932374aff4f77b3ccf7ed5 Decodes v2 JSON roles for context_kind and calls full_oid on both endpoints.
-fn parse_context(bytes: &[u8], automatic_push: bool) -> Result<Value, String> {
+// verus-boundary d58d50a58a46237e3d5aed132f9fd70001fd47070ee7ae8aaf2b25da77a2e648 Decodes the original JSON, borrows its fields for parse_context and returns the unchanged document.
+fn read_context(bytes: &[u8], event: Option<NativeRange<'_>>) -> Result<Value, String> {
     let ctx: Value = decode(bytes)?;
-    let kind = ctx["run_kind"].as_str();
-    if !context_kind(ctx["schema_version"] == 2, kind, automatic_push) {
-        return Err("full CI requires explicit context v2 and integration/delivery role".into());
-    }
-    for key in ["base", "candidate"] {
-        if !ctx[key].as_str().is_some_and(full_oid) {
-            return Err(format!("full context {key} OID required"));
-        }
-    }
+    parse_context(
+        ContextFields {
+            v2: ctx["schema_version"] == 2,
+            kind: ctx["run_kind"].as_str(),
+            base: ctx["base"].as_str(),
+            candidate: ctx["candidate"].as_str(),
+            tip: ctx["dev_tip"].as_str(),
+            branch: ctx["branch_ref"].as_str(),
+        },
+        event,
+    )?;
     Ok(ctx)
 }
+
 /// GitHub Actions publishes job times in UTC, with second precision.
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 067bd4b5497dc8c1df8957f600c3abcf532e1ae508ac1f3dc9287f3ef7cd7233 Decodes the GitHub UTC timestamp fields for date_valid.
@@ -398,46 +401,10 @@ pub fn landed_pull<'a>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorktreeOrigin {
-    /// Present exclusively for an explicitly selected remote publication.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub publication: Option<GithubBranchPublication>,
-    pub branch_ref: String,
-    pub branch_started_at: String,
-    pub fork_point: String,
-    pub source_head: String,
-    pub run_kind: String,
-    pub source_context_sha256: String,
-}
-
-#[cfg(not(verus_keep_ghost))]
 impl WorktreeOrigin {
-    // verus-boundary 235209003a0f3f02f9a1597572fd1ca75ea53f4ac66c80886816747e71022cc8 Checks serialized origin identities with full_oid, context_kind and publication digest observations.
+    // verus-boundary 8893076d845a160c0db0622493917a1575ab4f0dbee62e1b6e73b7cf7c9fda0f Supplies the native publication digest to validate_with for local origins.
     fn validate(&self) -> Result<(), String> {
-        if !full_oid(&self.fork_point)
-            || !full_oid(&self.source_head)
-            || !context_kind(true, Some(&self.run_kind), false)
-            || self.branch_ref.is_empty()
-            || self.branch_started_at.is_empty()
-            || self.branch_ref.chars().any(char::is_control)
-            || self.branch_started_at.chars().any(char::is_control)
-            || !crate::codec::is_digest(&self.source_context_sha256)
-        {
-            return Err("invalid portable worktree origin".into());
-        }
-        if let Some(publication) = &self.publication {
-            if self.branch_ref != publication.source_ref
-                || self.source_head != publication.first_remote_commit
-                || self.branch_started_at != publication.published_at
-                || self.run_kind != "integration"
-                || crate::codec::digest(publication)? != self.source_context_sha256
-            {
-                return Err("origin fields disagree with the recorded GitHub publication".into());
-            }
-        }
-        Ok(())
+        self.validate_with(codec::digest)
     }
 
     const PREFIX: &'static str = "<!-- chrono-ci-worktree-origin/v1 ";
@@ -502,33 +469,6 @@ impl WorktreeOrigin {
         origin.validate()?;
         Ok(origin)
     }
-}
-
-/// GitHub records publication on a remote branch independently of any local worktree.
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GithubBranchPublication {
-    pub repository: String,
-    pub target_repository: String,
-    pub source_ref: String,
-    pub target_ref: String,
-    pub publication_activity: u64,
-    pub first_remote_commit: String,
-    pub published_at: String,
-    pub target_activity: u64,
-    pub target_commit: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub head_publication: Option<HeadPublication>,
-}
-
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HeadPublication {
-    pub head: String,
-    pub activity: u64,
-    pub published_at: String,
 }
 
 /// Return the native source updates from creation through the fixed PR head. Pages and rows
@@ -831,14 +771,6 @@ pub(crate) fn activity_time<'a>(row: &'a Value, branch: &str) -> Result<&'a str,
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct OriginObservation {
-    pub origin: WorktreeOrigin,
-    pub observed_at: String,
-}
-
-#[cfg(not(verus_keep_ghost))]
 impl OriginObservation {
     /// Verify the native PR head against the source branch's published history.
     // verus-boundary afc0f6439a8631dd8f218e9722578270625496758223e7d9b11112e52cc005a2 Fetches the history selected by history and serializes the unique fixed push into the origin digest.
@@ -897,81 +829,55 @@ impl OriginObservation {
         Ok(updates)
     }
 
-    // verus-boundary 6e96776cfd8ce082ec5af678e2d65acac2b2afd9ff32cd02bb57017bc4083108 Maps native origin and integration evidence through observation into a serialized worktree context.
+    // verus-boundary 0185ba7300fb6aa5e93829fb84aa0f323367e06f9a9f9aeaaf0f4b4c397011f5 Projects registered inputs and serializes the publication admitted by checked_publication.
     pub fn context(
         &self,
         base: &str,
         candidate: &str,
         inputs: &units::NativeOriginInputs,
     ) -> Result<Value, String> {
-        self.origin.validate()?;
-        if !full_oid(base) || !full_oid(candidate) || self.observed_at.is_empty() {
-            return Err(
-                "automatic worktree context requires fixed endpoints and observation".into(),
-            );
-        }
-        observation(
-            self.origin.run_kind == "delivery",
+        let publication = self.checked_publication(
+            base,
+            candidate,
             inputs.integration_evidence.is_some(),
-            self.origin.publication.is_some(),
-            self.origin
-                .publication
-                .as_ref()
-                .is_some_and(|p| p.head_publication.is_some()),
             inputs.source == Some(units::BranchSource::GithubFixedHeadPublication),
+            codec::digest,
         )?;
-        let mut ctx = json!({
+        Ok(json!({
             "schema_version":2, "base":base, "candidate":candidate, "dev_tip":base,
             "branch_ref":self.origin.branch_ref, "fork_point":self.origin.fork_point,
             "branch_started_at":self.origin.branch_started_at, "observed_at":self.observed_at,
             "run_kind":self.origin.run_kind, "operation":"validate.delta",
-            "retained_inputs":inputs.retained_inputs, "integration_evidence":inputs.integration_evidence
-        });
-        if let Some(publication) = &self.origin.publication {
-            ctx["github_branch_publication"] = json!(publication);
-        }
-        Ok(ctx)
+            "retained_inputs":inputs.retained_inputs, "integration_evidence":inputs.integration_evidence,
+            "github_branch_publication":publication
+        }))
     }
 }
 
 /// Match the supplied full context to the fixed native event being prepared.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 993423881e9ad94233cb6cdca1a1f5745e6c43c5758fac90a190ad6161bbcf2b Projects event and context JSON into push_range, context_range and pull_source_matches.
+// verus-boundary 0b11c44ea239cba6f76a38ca93a202dcc54656ab598480711792e45da8848a34 Projects native event and payload fields for read_context and automatic_range.
 pub fn automatic_context(
     raw: &[u8],
     event: &str,
     payload: &Value,
     endpoints: &Value,
 ) -> Result<Value, String> {
-    let ctx = parse_context(raw, event == "push")?;
-    if !push_range(
-        ctx["run_kind"] == "push",
-        endpoints["event"] == "push",
-        endpoints["source"] == "push-before-after",
-        endpoints["initial"] == false,
-        endpoints["event_head"] == ctx["candidate"],
-        payload["before"] == ctx["base"],
-        payload["after"] == ctx["candidate"],
-    ) {
-        return Err("automatic push context disagrees with the native range".into());
-    }
-    if !context_range(
-        ctx["base"] == endpoints["base"],
-        ctx["dev_tip"] == endpoints["base"],
-        ctx["candidate"] == endpoints["candidate"],
-        endpoints["initial"] == true,
-    ) {
-        return Err("exact full context disagrees with automatic event endpoints".into());
-    }
-    if event == "pull_request"
-        && !crate::verified_literals::pull_source_matches(
-            payload["pull_request"]["head"]["ref"].as_str(),
-            ctx["branch_ref"].as_str(),
-        )
-    {
-        return Err("exact full context disagrees with pull request source branch".into());
-    }
-    Ok(ctx)
+    read_context(
+        raw,
+        Some(NativeRange {
+            event,
+            detected: endpoints["event"].as_str(),
+            source: endpoints["source"].as_str(),
+            initial: endpoints["initial"].as_bool(),
+            head: endpoints["event_head"].as_str(),
+            before: payload["before"].as_str(),
+            after: payload["after"].as_str(),
+            base: endpoints["base"].as_str(),
+            candidate: endpoints["candidate"].as_str(),
+            branch: payload["pull_request"]["head"]["ref"].as_str(),
+        }),
+    )
 }
 
 /// Read a cross-platform unit's judge observations against the same fixed candidate as its native run.
@@ -1266,9 +1172,15 @@ pub fn prepare(
 }
 
 #[cfg(verus_keep_ghost)]
-use super::{codec, hex_digit, initial_profile as initial, optional_text_is, text_is};
+use super::{
+    codec, full_oid, hex_digit, initial_profile as initial, object_id, optional_text_is,
+    pull_source_matches, text_is,
+};
 #[cfg(not(verus_keep_ghost))]
-use crate::{codec, initial, verified_literals::text_is};
+use crate::{
+    codec, initial,
+    verified_literals::{pull_source_matches, text_is},
+};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(verus_keep_ghost)]
 use vstd::{
@@ -1281,6 +1193,303 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize), serde(deny_unknown_fields))]
+pub struct WorktreeOrigin {
+    /// Present exclusively for an explicitly selected remote publication.
+    #[cfg_attr(not(verus_keep_ghost), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub publication: Option<GithubBranchPublication>,
+    pub branch_ref: String,
+    pub branch_started_at: String,
+    pub fork_point: String,
+    pub source_head: String,
+    pub run_kind: String,
+    pub source_context_sha256: String,
+}
+
+/// GitHub records publication on a remote branch independently of any local worktree.
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize), serde(deny_unknown_fields))]
+pub struct GithubBranchPublication {
+    pub repository: String,
+    pub target_repository: String,
+    pub source_ref: String,
+    pub target_ref: String,
+    pub publication_activity: u64,
+    pub first_remote_commit: String,
+    pub published_at: String,
+    pub target_activity: u64,
+    pub target_commit: String,
+    #[cfg_attr(not(verus_keep_ghost), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub head_publication: Option<HeadPublication>,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize), serde(deny_unknown_fields))]
+pub struct HeadPublication {
+    pub head: String,
+    pub activity: u64,
+    pub published_at: String,
+}
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize), serde(deny_unknown_fields))]
+pub struct OriginObservation {
+    pub origin: WorktreeOrigin,
+    pub observed_at: String,
+}
+
+/// Only the Serde projections are native. An absent or non-boolean initial
+/// flag is distinct from both true and false for a push.
+pub(crate) struct ContextFields<'a> {
+    pub v2: bool,
+    pub kind: Option<&'a str>,
+    pub base: Option<&'a str>,
+    pub candidate: Option<&'a str>,
+    pub tip: Option<&'a str>,
+    pub branch: Option<&'a str>,
+}
+
+pub(crate) struct NativeRange<'a> {
+    pub event: &'a str,
+    pub detected: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub initial: Option<bool>,
+    pub head: Option<&'a str>,
+    pub before: Option<&'a str>,
+    pub after: Option<&'a str>,
+    pub base: Option<&'a str>,
+    pub candidate: Option<&'a str>,
+    pub branch: Option<&'a str>,
+}
+
+pub(crate) open spec fn push_matches(r:NativeRange, base:&str, candidate:&str) -> bool {
+    &&& optional_text_is(r.detected,"push")
+    &&& optional_text_is(r.source,"push-before-after")
+    &&& r.initial == Some(false)
+    &&& optional_text_is(r.head,candidate)
+    &&& optional_text_is(r.before,base)
+    &&& optional_text_is(r.after,candidate)
+}
+
+pub(crate) open spec fn range_result(r:NativeRange, base:&str, candidate:&str,
+    kind:Option<&str>, tip:Option<&str>, branch:Option<&str>, out:Result<(),&str>) -> bool {
+    if optional_text_is(kind,"push") && !push_matches(r,base,candidate) {
+        out matches Err(e) && e@ == "automatic push context disagrees with the native range"@
+    } else if !optional_text_is(r.base,base) || !optional_text_is(tip,base)
+        || !optional_text_is(r.candidate,candidate) || r.initial == Some(true) {
+        out matches Err(e) && e@ == "exact full context disagrees with automatic event endpoints"@
+    } else if r.event@ == "pull_request"@ && !(r.branch matches Some(name)
+        && name@.len() > 0 && optional_text_is(branch,name)) {
+        out matches Err(e) && e@ == "exact full context disagrees with pull request source branch"@
+    } else { out is Ok }
+}
+
+fn automatic_range(r:NativeRange, base:&str, candidate:&str, kind:Option<&str>,
+    tip:Option<&str>, branch:Option<&str>) -> (out:Result<(),&'static str>)
+    ensures range_result(r,base,candidate,kind,tip,branch,out),
+{
+    if !push_range(text_is(kind,"push"),text_is(r.detected,"push"),
+        text_is(r.source,"push-before-after"),matches!(r.initial,Some(false)),
+        text_is(r.head,candidate),text_is(r.before,base),text_is(r.after,candidate)) {
+        return Err("automatic push context disagrees with the native range");
+    }
+    // A valid base is text. Once it matches the detected base, checking
+    // dev_tip against it is equivalent to comparing with the detected value.
+    if !context_range(text_is(r.base,base),text_is(tip,base),
+        text_is(r.candidate,candidate),matches!(r.initial,Some(true))) {
+        return Err("exact full context disagrees with automatic event endpoints");
+    }
+    if r.event == "pull_request" && !pull_source_matches(r.branch,branch) {
+        return Err("exact full context disagrees with pull request source branch");
+    }
+    Ok(())
+}
+
+pub(crate) open spec fn full_endpoint(oid:Option<&str>) -> bool {
+    oid matches Some(value) && object_id(value.spec_bytes())
+}
+
+pub(crate) fn parse_context(doc:ContextFields, event:Option<NativeRange>)
+    -> (out:Result<(),&'static str>)
+    ensures if !doc.v2 || !(optional_text_is(doc.kind,"delivery")
+        || optional_text_is(doc.kind,"integration")
+        || ((event matches Some(r) && r.event@ == "push"@) && optional_text_is(doc.kind,"push"))) {
+        out matches Err(e) && e@ == "full CI requires explicit context v2 and integration/delivery role"@
+    } else if !full_endpoint(doc.base) {
+        out matches Err(e) && e@ == "full context base OID required"@
+    } else if !full_endpoint(doc.candidate) {
+        out matches Err(e) && e@ == "full context candidate OID required"@
+    } else {
+        match event {
+            None => out is Ok,
+            Some(r) => range_result(r,doc.base.unwrap(),doc.candidate.unwrap(),doc.kind,doc.tip,doc.branch,out),
+        }
+    },
+{
+    let push = match &event { Some(r) => r.event == "push", None => false };
+    if !context_kind(doc.v2,doc.kind,push) {
+        return Err("full CI requires explicit context v2 and integration/delivery role");
+    }
+    let base = match doc.base {
+        Some(s) if full_oid(s) => s,
+        _ => return Err("full context base OID required"),
+    };
+    let candidate = match doc.candidate {
+        Some(s) if full_oid(s) => s,
+        _ => return Err("full context candidate OID required"),
+    };
+    match event {
+        None => Ok(()),
+        Some(r) => automatic_range(r,base,candidate,doc.kind,doc.tip,doc.branch),
+    }
+}
+
+// Unicode Cc consists of U+0000..U+001F and U+007F..U+009F.
+// In a valid Rust str only C2 80..9F can encode the non-ASCII part.
+pub(crate) open spec fn clean_at(b:Seq<u8>, i:int) -> bool {
+    b[i] >= 32 && b[i] != 127 &&
+        !(b[i] == 194 && i + 1 < b.len() && 128 <= b[i+1] <= 159)
+}
+
+pub(crate) open spec fn portable(s:&str) -> bool {
+    s.spec_bytes().len() > 0 && forall|i:int| 0 <= i < s.spec_bytes().len() ==>
+        #[trigger] clean_at(s.spec_bytes(),i)
+}
+
+pub(crate) fn portable_text(s:&str) -> (ok:bool)
+    ensures ok == portable(s),
+{
+    let bytes = s.as_bytes();
+    if bytes.is_empty() { return false; }
+    let mut i = 0;
+    while i < bytes.len()
+        invariant bytes@ == s.spec_bytes(), bytes.len() > 0, i <= bytes.len(), forall|j:int| 0 <= j < i ==> #[trigger] clean_at(bytes@,j),
+        decreases bytes.len()-i,
+    {
+        let b = bytes[i];
+        if b < 32 || b == 127 || (b == 194 && i+1 < bytes.len()
+            && bytes[i+1] >= 128 && bytes[i+1] <= 159) {
+            assert(!clean_at(bytes@,i as int));
+            assert(!portable(s));
+            return false;
+        }
+        assert(clean_at(bytes@,i as int));
+        i += 1;
+    }
+    true
+}
+
+pub(crate) open spec fn oid_text(s:Seq<char>) -> bool {
+    exists|v:&str| (#[trigger] v@) == s && object_id(v.spec_bytes())
+}
+
+pub(crate) open spec fn portable_value(s:Seq<char>) -> bool {
+    exists|v:&str| (#[trigger] v@) == s && portable(v)
+}
+
+pub(crate) open spec fn digest_text(s:Seq<char>) -> bool {
+    exists|v:&str| (#[trigger] v@) == s && identity_digest(Some(v))
+}
+impl WorktreeOrigin {
+    pub(crate) open spec fn portable_fields(&self) -> bool {
+        &&& oid_text(self.fork_point@)
+        &&& oid_text(self.source_head@)
+        &&& (self.run_kind@ == "integration"@ || self.run_kind@ == "delivery"@)
+        &&& portable_value(self.branch_ref@)
+        &&& portable_value(self.branch_started_at@)
+        &&& digest_text(self.source_context_sha256@)
+    }
+
+    pub(crate) open spec fn agrees(&self, p:&GithubBranchPublication) -> bool {
+        &&& self.branch_ref@ == p.source_ref@
+        &&& self.source_head@ == p.first_remote_commit@
+        &&& self.branch_started_at@ == p.published_at@
+        &&& self.run_kind@ == "integration"@
+    }
+
+    #[verifier::prophetic]
+    pub(crate) open spec fn validation<F:FnOnce(&GithubBranchPublication)->Result<String,String>>(
+        &self, hash:F, out:Result<(),String>,
+    ) -> bool {
+        let mismatch = out matches Err(e) && e@ == "origin fields disagree with the recorded GitHub publication"@;
+        if !self.portable_fields() {
+            out matches Err(e) && e@ == "invalid portable worktree origin"@
+        } else {
+            match self.publication {
+                None => out is Ok,
+                Some(p) => if !self.agrees(&p) { mismatch } else {
+                    (out matches Err(e) && hash.ensures((&p,),Err(e))) ||
+                    exists|digest:String| #[trigger] hash.ensures((&p,),Ok(digest)) &&
+                        if digest@ == self.source_context_sha256@ { out is Ok } else { mismatch }
+                },
+            }
+        }
+    }
+
+    pub(crate) fn validate_with<F:FnOnce(&GithubBranchPublication)->Result<String,String>>(
+        &self, hash:F,
+    ) -> (out:Result<(),String>)
+        requires self.publication is Some ==> hash.requires((&self.publication.unwrap(),)),
+        ensures self.validation(hash,out),
+    {
+        if !full_oid(self.fork_point.as_str()) || !full_oid(self.source_head.as_str())
+            || !context_kind(true,Some(self.run_kind.as_str()),false)
+            || !portable_text(self.branch_ref.as_str()) || !portable_text(self.branch_started_at.as_str())
+            || !codec::is_digest(self.source_context_sha256.as_str()) {
+            return Err("invalid portable worktree origin".to_string());
+        }
+        if let Some(p) = &self.publication {
+            if self.branch_ref.as_str() != p.source_ref.as_str()
+                || self.source_head.as_str() != p.first_remote_commit.as_str()
+                || self.branch_started_at.as_str() != p.published_at.as_str()
+                || self.run_kind.as_str() != "integration" {
+                return Err("origin fields disagree with the recorded GitHub publication".to_string());
+            }
+            let actual = hash(p)?;
+            assert(hash.ensures((p,),Ok(actual)));
+            if actual.as_str() != self.source_context_sha256.as_str() {
+                return Err("origin fields disagree with the recorded GitHub publication".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl OriginObservation {
+    pub(crate) fn checked_publication<'a,F:FnOnce(&GithubBranchPublication)->Result<String,String>>(
+        &'a self, base:&str, candidate:&str, integration:bool, allowed:bool, hash:F,
+    ) -> (out:Result<&'a GithubBranchPublication,String>)
+        requires self.origin.publication is Some ==> hash.requires((&self.origin.publication.unwrap(),)),
+        ensures exists|valid:Result<(),String>| #[trigger] self.origin.validation(hash,valid) &&
+            match valid {
+                Err(e) => out == Err::<&GithubBranchPublication,String>(e),
+                Ok(()) => if !object_id(base.spec_bytes()) || !object_id(candidate.spec_bytes())
+                    || self.observed_at@.len() == 0 {
+                    out matches Err(e) && e@ == "automatic worktree context requires fixed endpoints and observation"@
+                } else if self.origin.run_kind@ == "delivery"@ && !integration {
+                    out matches Err(e) && e@ == "delivery requires registered integration evidence"@
+                } else {
+                    match self.origin.publication {
+                        None => out matches Err(e) && e@ == "automatic PR context requires a GitHub publication"@,
+                        Some(p) => if p.head_publication is Some && !allowed {
+                            out matches Err(e) && e@ == "head publication requires the fixed head source"@
+                        } else { out == Ok::<_,String>(&p) },
+                    }
+                },
+            },
+    {
+        let valid = self.origin.validate_with(hash);
+        assert(self.origin.validation(hash,valid));
+        valid?;
+        if !full_oid(base) || !full_oid(candidate) || self.observed_at.is_empty() {
+            return Err("automatic worktree context requires fixed endpoints and observation".to_string());
+        }
+        let publication = self.origin.publication.as_ref();
+        let fixed = match publication { None => false, Some(p) => p.head_publication.is_some() };
+        match observation(self.origin.run_kind.as_str() == "delivery",integration,
+            publication.is_some(),fixed,allowed) {
+            Err(e) => Err(e.to_string()),
+            Ok(()) => Ok(publication.unwrap()),
+        }
+    }
+}
+
 /// Borrow the original row alongside the Serde projections. A present null
 /// field is distinct from an absent field on a v2 declaration.
 pub(crate) struct Judge<'a,T> {
