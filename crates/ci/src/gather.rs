@@ -2820,26 +2820,23 @@ fn inner(
                 relative_path(relative)?;
                 Ok(format!("{destination}/{relative}"))
             };
-            let mismatch = || format!("unit {unit} artifact differs from original production output");
-            let (context_bytes, _) = downloaded_original(
-                run["production"]["context_sha256"].as_str(),
-                || {
+            let mismatch =
+                || format!("unit {unit} artifact differs from original production output");
+            let (context_bytes, _) =
+                downloaded_original(run["production"]["context_sha256"].as_str(), || {
                     let path = no_symlink_parents(root, &downloaded(&w.context_path)?)?;
                     let mut bytes = Vec::new();
                     let (digest, _) = crate::files::read_hashed_file(&path, &mut bytes)?;
                     Ok((bytes, digest))
-                },
-            )?
-            .ok_or_else(mismatch)?;
-            let (report_path, report_sha256) = downloaded_original(
-                run["production"]["report_sha256"].as_str(),
-                || {
+                })?
+                .ok_or_else(mismatch)?;
+            let (report_path, report_sha256) =
+                downloaded_original(run["production"]["report_sha256"].as_str(), || {
                     let path = downloaded(&registered[&unit].report_path)?;
                     let (digest, _) = file_identity(&no_symlink_parents(root, &path)?)?;
                     Ok((path, digest))
-                },
-            )?
-            .ok_or_else(mismatch)?;
+                })?
+                .ok_or_else(mismatch)?;
             if retained_streams {
                 let budget = transport
                     .acquisition

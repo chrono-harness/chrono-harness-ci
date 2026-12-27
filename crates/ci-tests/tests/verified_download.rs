@@ -386,7 +386,11 @@ fn requirements_only_decode_complete_success<'a>(original: &'a str, exit: i32,
 #[test]
 fn original_is_read_once_and_only_the_bound_observation_survives() {
     let mut reads = 0;
-    for (expected, bound) in [(Some("original"), true), (Some("other"), false), (None, false)] {
+    for (expected, bound) in [
+        (Some("original"), true),
+        (Some("other"), false),
+        (None, false),
+    ] {
         let before = reads;
         let bytes = b"unit event".to_vec();
         let result = policy::downloaded_original(expected, || {
