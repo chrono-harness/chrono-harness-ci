@@ -465,6 +465,70 @@ fn two_ended_git_records() {
     assert(renamed == 2 && copied == 2 && removed == 1 && !truncated && !malformed && !linked);
 }
 
+fn explicit_context_rejects_push() {
+    use policy::full_profile::*;
+    let doc = ContextFields {v2:true,kind:Some("push"),base:None,candidate:None,tip:None,branch:None};
+    let out = parse_context(doc,None);
+    assert(out matches Err(e) && e@ == "full CI requires explicit context v2 and integration/delivery role"@);
+}
+
+fn malformed_candidate_before_range(base:&str)
+    requires policy::object_id(base.spec_bytes()),
+{
+    use policy::full_profile::*;
+    let doc = ContextFields {v2:true,kind:Some("delivery"),base:Some(base),candidate:None,tip:None,branch:None};
+    let out = parse_context(doc,None);
+    assert(out matches Err(e) && e@ == "full context candidate OID required"@);
+}
+
+fn push_needs_explicit_delta(base:&str, head:&str)
+    requires policy::object_id(base.spec_bytes()),policy::object_id(head.spec_bytes()),
+{
+    use policy::full_profile::*;
+    let doc = ContextFields {v2:true,kind:Some("push"),base:Some(base),candidate:Some(head),
+        tip:Some(base),branch:None};
+    let native = NativeRange {event:"push",detected:Some("push"),source:Some("push-before-after"),
+        initial:None,head:Some(head),before:Some(base),after:Some(head),base:Some(base),
+        candidate:Some(head),branch:None};
+    let out = parse_context(doc,Some(native));
+    assert(out matches Err(e) && e@ == "automatic push context disagrees with the native range"@);
+}
+
+fn pull_tip_before_source(base:&str, head:&str)
+    requires policy::object_id(base.spec_bytes()),policy::object_id(head.spec_bytes()),base@ != head@,
+{
+    use policy::full_profile::*;
+    let doc = ContextFields {v2:true,kind:Some("integration"),base:Some(base),candidate:Some(head),
+        tip:Some(head),branch:None};
+    let native = NativeRange {event:"pull_request",detected:None,source:None,initial:Some(false),
+        head:None,before:None,after:None,base:Some(base),candidate:Some(head),branch:None};
+    let out = parse_context(doc,Some(native));
+    assert(out matches Err(e) && e@ == "exact full context disagrees with automatic event endpoints"@);
+}
+
+fn published_head_before_invalid_endpoint(row:&policy::full_profile::OriginObservation)
+    requires row.origin.portable_fields(), row.origin.publication is Some,
+        row.origin.source_head@ != row.origin.publication.unwrap().first_remote_commit@,
+{
+    use policy::full_profile::*;
+    let out = row.checked_publication("","",false,false,
+        |_:&GithubBranchPublication| -> Result<String,String> { Ok("".to_string()) });
+    assert(out matches Err(e) && e@ == "origin fields disagree with the recorded GitHub publication"@);
+}
+
+fn original_publication_is_returned(row:&policy::full_profile::OriginObservation,base:&str,head:&str)
+    requires row.origin.portable_fields(),row.origin.publication is Some,
+        row.origin.agrees(&row.origin.publication.unwrap()),row.observed_at@.len() > 0,
+        policy::object_id(base.spec_bytes()), policy::object_id(head.spec_bytes()),
+{
+    use policy::full_profile::*;
+    let hash = |_:&GithubBranchPublication| -> (r:Result<String,String>)
+        ensures r matches Ok(s) && s@ == row.origin.source_context_sha256@,
+        { Ok(row.origin.source_context_sha256.clone()) };
+    let out = row.checked_publication(base,head,false,true,hash);
+    assert(out == Ok::<_,String>(&row.origin.publication.unwrap()));
+}
+
 fn fixed_platform_policy() {
     use policy::full_profile::{role_policy,all_pins,context_range,date_valid};
     let fallback = role_policy(true,true,1);
@@ -3931,6 +3995,53 @@ fn automatic_full_context_uses_the_event_source_branch_and_range() {
         check("pull_request", &pull, &endpoints, &context).unwrap(),
         context
     );
+    // A malformed endpoint must fail even if every projection repeats it.
+    let exact = "exact full context disagrees with automatic event endpoints";
+    let branch = "exact full context disagrees with pull request source branch";
+    let role = "full CI requires explicit context v2 and integration/delivery role";
+    for bad in [json!("0".repeat(40)), json!("A".repeat(64)), json!(null)] {
+        let mut wrong = context.clone();
+        let mut detection = endpoints.clone();
+        wrong["candidate"] = bad.clone();
+        detection["candidate"] = bad.clone();
+        assert_eq!(
+            check("pull_request", &pull, &detection, &wrong).unwrap_err(),
+            "full context candidate OID required"
+        );
+        wrong["base"] = bad;
+        assert_eq!(
+            check("pull_request", &json!({}), &detection, &wrong).unwrap_err(),
+            "full context base OID required"
+        );
+        wrong["schema_version"] = json!(1);
+        assert_eq!(
+            check("pull_request", &pull, &detection, &wrong).unwrap_err(),
+            role
+        );
+    }
+    let mut wrong = context.clone();
+    wrong["dev_tip"] = json!(candidate);
+    for source in [&pull, &json!({})] {
+        assert_eq!(
+            check("pull_request", source, &endpoints, &wrong).unwrap_err(),
+            exact
+        );
+    }
+    let mut absent = endpoints.clone();
+    absent.as_object_mut().unwrap().remove("initial");
+    assert_eq!(
+        check("pull_request", &pull, &absent, &context).unwrap(),
+        context
+    );
+    let mut wide = context.clone();
+    wide["candidate"] = json!("f".repeat(64));
+    wide["extra"] = json!({"unchanged":true});
+    absent["candidate"] = wide["candidate"].clone();
+    assert_eq!(check("pull_request", &pull, &absent, &wide).unwrap(), wide);
+    assert_eq!(
+        check("pull_request", &json!({}), &endpoints, &context).unwrap_err(),
+        branch
+    );
     context["branch_ref"] = json!("integration/elsewhere");
     assert!(check("pull_request", &pull, &endpoints, &context).is_err());
     assert!(check("pull_request", &json!({}), &endpoints, &context).is_err());
@@ -3942,6 +4053,31 @@ fn automatic_full_context_uses_the_event_source_branch_and_range() {
         "candidate":candidate,"dev_tip":base,"operation":"validate.delta",
         "retained_inputs":".chrono-harness/state/ci/pair.json"});
     assert_eq!(check("push", &push, &endpoints, &context).unwrap(), context);
+    let mut invalid = context.clone();
+    invalid["dev_tip"] = json!(null);
+    let mut missing = endpoints.clone();
+    missing.as_object_mut().unwrap().remove("initial");
+    for initial in [json!(null), json!("false"), json!(true)] {
+        let mut detection = missing.clone();
+        detection["initial"] = initial;
+        assert_eq!(
+            check("push", &push, &detection, &invalid).unwrap_err(),
+            "automatic push context disagrees with the native range"
+        );
+    }
+    assert_eq!(
+        check("push", &push, &missing, &context).unwrap_err(),
+        "automatic push context disagrees with the native range"
+    );
+    assert_eq!(
+        check("pull_request", &pull, &endpoints, &context).unwrap_err(),
+        role
+    );
+    assert_eq!(
+        chrono_ci::full::WorktreeOrigin::from_context(&serde_json::to_vec(&context).unwrap())
+            .unwrap_err(),
+        role
+    );
     assert!(check("pull_request", &pull, &endpoints, &context).is_err());
     for key in ["before", "after"] {
         let mut other = push.clone();
@@ -4004,6 +4140,25 @@ fn local_worktree_header_cannot_supply_automatic_ci_publication() {
         promotions: Default::default(),
     };
     assert!(obs.context(&base, &merge, &inputs).is_err());
+    // Use Rust's classification as an independent oracle for the UTF-8 scan.
+    let mut printable = String::new();
+    for ch in (char::MIN..=char::MAX).filter(|ch| !ch.is_control()) {
+        printable.push(ch);
+    }
+    let mut probe = obs.clone();
+    probe.origin.branch_ref = printable;
+    assert_eq!(
+        probe.context(&base, &merge, &inputs).unwrap_err(),
+        "automatic PR context requires a GitHub publication"
+    );
+    for ch in (char::MIN..=char::MAX).filter(|ch| ch.is_control()) {
+        let mut bad = obs.clone();
+        bad.origin.branch_started_at.push(ch);
+        assert_eq!(
+            bad.context(&base, &merge, &inputs).unwrap_err(),
+            "invalid portable worktree origin"
+        );
+    }
     let mut delivery = obs;
     delivery.origin.run_kind = "delivery".into();
     assert!(delivery.context(&base, &merge, &inputs).is_err());
@@ -4403,6 +4558,101 @@ fn publication_transport_checks_native_identity_and_cursor_boundaries() {
     assert_eq!(
         (origin.source_head.as_str(), origin.fork_point.as_str()),
         (oid("1").as_str(), oid("3").as_str())
+    );
+    // Bind the actual mocked publication to the context which both jobs read.
+    let observed = chrono_ci::full::OriginObservation {
+        origin: origin.clone(),
+        observed_at: "2026-12-03T08:25:00Z".into(),
+    };
+    let inputs = chrono_ci::units::NativeOriginInputs {
+        source: None,
+        baseline_unit_originals: Default::default(),
+        retained_inputs: ".chrono-harness/state/inputs/retained.json".into(),
+        integration_evidence: None,
+        initial_publication: None,
+        promotions: Default::default(),
+    };
+    let ctx = observed.context(&oid("5"), &oid("6"), &inputs).unwrap();
+    assert_eq!(
+        ctx,
+        json!({
+            "schema_version":2, "base":oid("5"), "dev_tip":oid("5"), "candidate":oid("6"),
+            "branch_ref":"feat/chapter", "fork_point":oid("3"),
+            "branch_started_at":"2026-12-03T08:23:23Z","observed_at":"2026-12-03T08:25:00Z",
+            "run_kind":"integration","operation":"validate.delta",
+            "retained_inputs":".chrono-harness/state/inputs/retained.json",
+            "integration_evidence":null, "github_branch_publication":publication
+        })
+    );
+    assert_eq!(
+        chrono_ci::full::automatic_context(
+            &serde_json::to_vec(&ctx).unwrap(),
+            "pull_request",
+            &json!({"pull_request":pr}),
+            &json!({"base":oid("5"),"candidate":oid("6"),"initial":false}),
+        )
+        .unwrap(),
+        ctx
+    );
+    let fixed = "automatic worktree context requires fixed endpoints and observation";
+    for (base, candidate) in [("0", "6"), ("5", "0")] {
+        assert_eq!(
+            observed
+                .context(&oid(base), &oid(candidate), &inputs)
+                .unwrap_err(),
+            fixed
+        );
+    }
+    let mut bad = observed.clone();
+    bad.observed_at.clear();
+    assert_eq!(
+        bad.context(&oid("5"), &oid("6"), &inputs).unwrap_err(),
+        fixed
+    );
+    let disagreement = "origin fields disagree with the recorded GitHub publication";
+    for field in ["head", "branch", "time", "role", "digest"] {
+        let mut bad = observed.clone();
+        match field {
+            "head" => bad.origin.source_head = oid("7"),
+            "branch" => bad.origin.branch_ref.push('x'),
+            "time" => bad.origin.branch_started_at.push('x'),
+            "role" => bad.origin.run_kind = "delivery".into(),
+            _ => bad.origin.source_context_sha256 = "0".repeat(64),
+        }
+        for candidate in ["0", "6"] {
+            assert_eq!(
+                bad.context(&oid("5"), &oid(candidate), &inputs)
+                    .unwrap_err(),
+                disagreement
+            );
+        }
+    }
+    for control in ['\0', '\u{7f}', '\u{85}', '\u{9f}'] {
+        let mut bad = observed.clone();
+        bad.origin.branch_ref.push(control);
+        assert_eq!(
+            bad.context(&oid("5"), &oid("6"), &inputs).unwrap_err(),
+            "invalid portable worktree origin"
+        );
+    }
+    let mut pinned = observed.clone();
+    pinned.origin.publication.as_mut().unwrap().head_publication =
+        Some(chrono_ci::full::HeadPublication {
+            head: oid("4"),
+            activity: 21,
+            published_at: "2026-12-03T08:24:10Z".into(),
+        });
+    let fixed_pub = serde_json::to_value(&pinned.origin.publication).unwrap();
+    pinned.origin.source_context_sha256 = chrono_ci::value_digest(&fixed_pub).unwrap();
+    assert_eq!(
+        pinned.context(&oid("5"), &oid("6"), &inputs).unwrap_err(),
+        "head publication requires the fixed head source"
+    );
+    let mut selected = inputs.clone();
+    selected.source = Some(chrono_ci::units::BranchSource::GithubFixedHeadPublication);
+    assert_eq!(
+        pinned.context(&oid("5"), &oid("6"), &selected).unwrap()["github_branch_publication"],
+        fixed_pub
     );
     assert!(origin.pull_request_line().is_err());
     let header = format!(
