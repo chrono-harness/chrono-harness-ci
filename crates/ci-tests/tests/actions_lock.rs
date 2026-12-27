@@ -1039,6 +1039,194 @@ mod projection {
         let mut foreign = pr.clone();
         foreign["head"]["repo"]["full_name"] = json!("another/host");
         assert!(decide("pull_request", &event(&foreign), &parents, vec![]).is_err());
+        // The first success wins, but the whole response still has to be complete.
+        let mut other = successful_run(&after);
+        other["id"] = json!(47);
+        let first = successful_run(&after);
+        let two = json!([
+            {"total_count":3,"workflow_runs":[first,other]},
+            {"total_count":3,"workflow_runs":[]},
+            {"total_count":3,"workflow_runs":[other]}
+        ]);
+        let accepted_first = decide(
+            "push",
+            &push,
+            &different_parents,
+            vec![
+                (runs(&after), true, two.clone()),
+                (jobs.clone(), true, job_page(success_job(&after))),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            accepted_first,
+            json!({
+                "kind":"fast_forward","development":{"branch":"dev","head":after,
+                "run":38,"attempt":1,"workflow":WORKFLOW,"aggregate_job":302}
+            })
+        );
+        let mut invalid = two.clone();
+        invalid[0]["workflow_runs"][0]["head_sha"] = json!(dev_head);
+        let mut changed = invalid.clone();
+        changed[2]["total_count"] = json!(4);
+        let mut missing = changed.clone();
+        missing[2]["workflow_runs"] = json!(false);
+        for (pages, error) in [
+            (missing, "promotion source workflow runs missing"),
+            (changed, "inconsistent promotion source workflow count"),
+            (
+                invalid,
+                "accepted promotion source differs from declared development check",
+            ),
+            (json!([]), "promotion source workflow pages missing"),
+            (json!([{}]), "promotion source workflow count missing"),
+            (
+                json!([{"total_count":1,"workflow_runs":[]}]),
+                "incomplete promotion source workflow runs",
+            ),
+        ] {
+            assert_eq!(
+                decide("push", &push, &parents, vec![(runs(&after), true, pages)]).unwrap_err(),
+                error
+            );
+        }
+        for (id, attempt, error) in [
+            (0, 0, "development run ID missing"),
+            (38, 0, "development attempt missing"),
+        ] {
+            let mut run = first.clone();
+            run["id"] = json!(id);
+            run["run_attempt"] = json!(attempt);
+            assert_eq!(
+                decide(
+                    "push",
+                    &push,
+                    &parents,
+                    vec![(runs(&after), true, page(run))]
+                )
+                .unwrap_err(),
+                error
+            );
+        }
+        // Exact parents and the matched pull's own number must survive the handoff.
+        assert_eq!(pull["pull"], 8);
+        assert_eq!(pull["development"]["head"], dev_head);
+        let mut promoted = merged.clone();
+        promoted["head"]["ref"] = json!("dev");
+        promoted["number"] = json!(74);
+        let mut query = merge_query(&promoted);
+        query.extend(accepted(&dev_head));
+        assert_eq!(
+            decide("push", &push, &parents, query).unwrap().unwrap(),
+            json!({
+                "kind":"delivery_merge","pull":74,"development":pull["development"]
+            })
+        );
+        let mut foreign_delivery = promoted.clone();
+        foreign_delivery["head"]["repo"]["full_name"] = json!("another/host");
+        assert_eq!(
+            decide("push", &push, &parents, merge_query(&foreign_delivery)).unwrap(),
+            None
+        );
+        let mut malformed = promoted.clone();
+        malformed["number"] = json!(0);
+        for (items, error) in [
+            (
+                json!([[promoted], [], [promoted]]),
+                "delivery merge needs one matching merged pull request",
+            ),
+            (
+                json!([[promoted], [malformed], null]),
+                "invalid landed pull request identity",
+            ),
+            (
+                json!([[promoted], null, [malformed]]),
+                "invalid delivery pull request page",
+            ),
+        ] {
+            assert_eq!(
+                decide(
+                    "push",
+                    &push,
+                    &parents,
+                    vec![
+                        (runs(&after), true, empty.clone()),
+                        (pulls.clone(), true, items)
+                    ]
+                )
+                .unwrap_err(),
+                error
+            );
+        }
+        let mut no_source = merge_query(&promoted);
+        no_source.push((runs(&dev_head), true, empty.clone()));
+        assert_eq!(
+            decide("push", &push, &parents, no_source).unwrap_err(),
+            "delivery merge source has no successful development check"
+        );
+        assert_eq!(
+            decide(
+                "pull_request",
+                &event(&pr),
+                &parents,
+                vec![(runs(&dev_head), true, empty.clone())]
+            )
+            .unwrap_err(),
+            "promotion PR source has no successful development check"
+        );
+        let mut calls = [runs(&after), pulls.clone()].into_iter();
+        let error = config
+            .promotion_source(
+                "push",
+                &push,
+                repo,
+                &base,
+                &after,
+                &parents,
+                |endpoint, paginate| {
+                    assert_eq!(endpoint, calls.next().unwrap());
+                    assert!(paginate);
+                    if endpoint == pulls {
+                        Err("pull lookup failed".into())
+                    } else {
+                        Ok(empty.clone())
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error, "pull lookup failed");
+        assert_eq!(calls.next(), None);
+        let mut named = config.clone();
+        named.job_gating.aggregate_name_by_event = true;
+        let mut rerun = first.clone();
+        rerun["run_attempt"] = json!(2);
+        let mut later = success_job(&after);
+        later["name"] = json!(format!("{} / push", config.collection.name));
+        later["run_attempt"] = json!(2);
+        later["id"] = json!(304);
+        let responses = json!([{"jobs":[success_job(&after)]},{"jobs":[later]}]);
+        let mut calls = [(runs(&after), page(rerun)), (jobs.clone(), responses)].into_iter();
+        let result = named
+            .promotion_source(
+                "push",
+                &push,
+                repo,
+                &base,
+                &after,
+                &parents,
+                |endpoint, paginate| {
+                    let (path, doc) = calls.next().unwrap();
+                    assert_eq!(endpoint, path);
+                    assert!(paginate);
+                    Ok(doc)
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(calls.next().is_none());
+        assert_eq!(result["development"]["attempt"], 2);
+        assert_eq!(result["development"]["aggregate_job"], 304);
         let mut failed = successful_run(&after);
         failed["conclusion"] = json!("failure");
         let prior_success = json!([

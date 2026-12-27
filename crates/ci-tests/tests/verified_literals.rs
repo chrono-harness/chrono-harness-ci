@@ -83,6 +83,40 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn merged_pull_rejects_a_malformed_duplicate(head:&str, after:&str)
+    requires policy::object_id(head.spec_bytes()),
+{
+    use policy::full_profile::{choose_pull,PullQuery,LandedFields};
+    let q = PullQuery { repo:"r",target:"main",after,head:Some(head) };
+    let first = LandedFields {repo:Some("r"),target:Some("main"),commit:Some(after),
+        merged:true,head:Some(head),number:Some(74)};
+    let a = 7u8;
+    let b = 9u8;
+    let row = choose_pull(&q,first,&a,None);
+    assert(row == Ok::<_,&str>(Some(&a)));
+    let bad = LandedFields {repo:Some("r"),target:Some("main"),commit:Some(after),
+        merged:true,head:Some(head),number:Some(0)};
+    let result = choose_pull(&q,bad,&b,row.unwrap());
+    assert(result matches Err(e) && e@ == "invalid landed pull request identity"@);
+}
+
+fn delivery_binds_second_parent(before:&str, after:&str, parents:&[String])
+    requires parents.len() == 2, parents[0]@ == before@,
+{
+    use policy::full_profile::{promotion_route,Delivery};
+    let check = |s:u8,head:&str| -> (o:Result<(u8,Option<String>),String>)
+        ensures if s == 0 { o == Ok::<_,String>((1u8,None)) }
+            else { o matches Ok((_,Some(h))) && h@ == head@ },
+        { if s == 0 { Ok((1,None)) } else { Ok((s,Some(head.to_string()))) } };
+    let lookup = |s:u8,commit:&str,source:&str| -> (r:Result<(u8,Delivery),String>)
+        ensures r matches Ok((next,d)) && next == s && d.same_repo && d.development && d.number == Some(74u64),
+        { Ok((s,Delivery {same_repo:true,development:true,number:Some(74)})) };
+    let result = promotion_route(0,"push",before,after,parents,None,None,check,lookup);
+    assert(result matches Ok(Some(p)) && p.kind@ == "delivery_merge"@ && p.pull == Some(74u64)
+        && p.run@ == parents[1]@);
+}
+
+
 fn equal_tail_keeps_the_first_large_batch(rows: &[policy::allocation::Batch])
     requires rows.len() == 2,
         rows[0].size == 10, rows[1].size == 10,

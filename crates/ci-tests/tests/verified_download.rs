@@ -20,6 +20,33 @@ mod mock_publisher_gh;
 mod run_trace;
 
 verus! {
+
+#[cfg(verus_keep_ghost)]
+fn promotion_checks_original_run_and_job(name:&str, head:&str) {
+    use policy::{DevelopmentRun,checked_development,checked_page};
+    let changed = checked_page(3,Some(4),u64::MAX,1);
+    let overflow = checked_page(3,Some(3),u64::MAX,1);
+    assert(changed matches Err(e) && e@ == "inconsistent promotion source workflow count"@);
+    assert(overflow matches Err(e) && e@ == "promotion source workflow count overflow"@);
+    let r = DevelopmentRun { repo:true, head_repo:true, push:true, branch:true, workflow:true,
+        complete:true, success:true, head:true, id:Some(38), attempt:Some(2) };
+    let job = |id:u64,n:u64,h:&str,start:u64,label:String| -> (o:Result<(u64,u64,String),String>)
+        ensures o == Ok::<_,String>((id,n,label)),
+        { Ok((id,n,label)) };
+    let result = checked_development(Ok(Some(r)),head,name,true,job);
+    assert(result matches Ok(Some((38,2,(38,2,s)))) && s@ == name@ + " / push"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn promotion_identity_precedes_missing_attempt(head:&str) {
+    use policy::{DevelopmentRun,checked_development};
+    let run = DevelopmentRun { repo:true, head_repo:false, push:true, branch:true, workflow:true,
+        complete:true, success:true, head:true, id:None, attempt:None };
+    let result = checked_development(Ok(Some(run)),head,"check",false,
+        |_:u64,_:u64,_:&str,_:u64,_:String| -> Result<(),String> { Ok(()) });
+    assert(result matches Err(e) && e@ == "accepted promotion source differs from declared development check"@);
+}
+
 #[cfg(verus_keep_ghost)]
 fn failed_acquisition_keeps_the_original_and_both_errors(
     originals: &mut policy::GatherOriginals, path: String, transfer: String, close: String,

@@ -38,9 +38,258 @@ pub fn checked_page(total:u64, observed:Option<u64>, seen:u64, count:u64)
     -> (out:Result<u64,&'static str>)
     ensures out.is_ok() == (observed == Some(total) && seen as int + count <= u64::MAX),
         out.is_ok() ==> out.unwrap() == seen as int + count,
+        out is Err ==> out->Err_0@ == if observed != Some(total) { "inconsistent promotion source workflow count"@ } else { "promotion source workflow count overflow"@ },
 {
     if observed != Some(total) { return Err("inconsistent promotion source workflow count"); }
     match seen.checked_add(count) { Some(n) => Ok(n), None => Err("promotion source workflow count overflow") }
+}
+
+// Preserve the provider order. Even after finding a successful run, every
+// remaining page must still supply the same total and its array of runs.
+pub(crate) struct DevelopmentRun {
+    pub repo:bool, pub head_repo:bool, pub push:bool, pub branch:bool,
+    pub workflow:bool, pub complete:bool, pub success:bool, pub head:bool,
+    pub id:Option<u64>, pub attempt:Option<u64>,
+}
+
+#[verifier::prophetic]
+spec fn skipped<'a,T,R:Fn(&'a T)->DevelopmentRun>(row:&'a T, read:R) -> bool {
+    exists|r:DevelopmentRun| #[trigger] read.ensures((row,),r) && !(r.complete && r.success)
+}
+
+#[verifier::prophetic]
+spec fn first_success<'a,T,R:Fn(&'a T)->DevelopmentRun>(rows:&'a Vec<T>, read:R, choice:Option<DevelopmentRun>) -> bool {
+    match choice {
+        None => forall|i:int| 0 <= i < rows.len() ==> #[trigger] skipped(&rows[i],read),
+        Some(r) => r.complete && r.success &&
+            exists|j:int| 0 <= j < rows.len() && #[trigger] read.ensures((&rows[j],),r) &&
+                forall|i:int| 0 <= i < j ==> #[trigger] skipped(&rows[i],read),
+    }
+}
+
+fn successful_run<'a,T,R:Fn(&'a T)->DevelopmentRun>(rows:&'a Vec<T>, read:&R)
+    -> (choice:Option<DevelopmentRun>)
+    requires forall|r:&'a T| (*read).requires((r,)),
+    ensures first_success(rows,*read,choice),
+{
+    let mut j = 0;
+    while j < rows.len()
+        invariant j <= rows.len(), forall|i:int| 0 <= i < j ==> #[trigger] skipped(&rows[i],*read),
+            forall|r:&'a T| (*read).requires((r,)),
+        decreases rows.len()-j,
+    {
+        let r = read(&rows[j]);
+        assert((*read).ensures((&rows[j as int],),r));
+        if r.complete && r.success {
+            assert(first_success(rows,*read,Some(r)));
+            return Some(r);
+        }
+        assert(skipped(&rows[j as int],*read));
+        j += 1;
+    }
+    None
+}
+
+type Counted = (u64,Option<DevelopmentRun>);
+
+#[verifier::prophetic]
+spec fn page_counted<'a,T,R:Fn(&'a T)->DevelopmentRun>(
+    total:u64, observed:Option<u64>, list:Option<&'a Vec<T>>, read:R, before:Counted,
+    out:Result<Counted,&str>,
+) -> bool {
+    if list is None { out matches Err(e) && e@ == "promotion source workflow runs missing"@ }
+    else if observed != Some(total) { out matches Err(e) && e@ == "inconsistent promotion source workflow count"@ }
+    else if before.0 as int + list.unwrap().len() > u64::MAX {
+        out matches Err(e) && e@ == "promotion source workflow count overflow"@
+    } else {
+        out matches Ok((count,choice)) && count == before.0 as int + list.unwrap().len()
+            && if before.1 is Some { choice == before.1 } else { first_success(list.unwrap(),read,choice) }
+    }
+}
+
+fn count_runs<'a,T,R:Fn(&'a T)->DevelopmentRun>(
+    total:u64, observed:Option<u64>, list:Option<&'a Vec<T>>, read:&R, before:Counted,
+) -> (out:Result<Counted,&'static str>)
+    requires forall|r:&'a T| (*read).requires((r,)),
+    ensures page_counted(total,observed,list,*read,before,out),
+{
+    let Some(rows) = list else { return Err("promotion source workflow runs missing"); };
+    let count = checked_page(total,observed,before.0,rows.len() as u64)?;
+    let choice = match before.1 {
+        Some(r) => Some(r),
+        None => successful_run(rows,read),
+    };
+    Ok((count,choice))
+}
+
+#[verifier::prophetic]
+spec fn run_step<'a,T,P:Fn(&'a T)->(Option<u64>,Option<&'a Vec<T>>),R:Fn(&'a T)->DevelopmentRun>(
+    page:&'a T, project:P, read:R, total:u64, before:Counted, out:Result<Counted,&str>,
+) -> bool {
+    exists|fields:(Option<u64>,Option<&Vec<T>>)| #[trigger] project.ensures((page,),fields)
+        && page_counted(total,fields.0,fields.1,read,before,out)
+}
+
+#[verifier::prophetic]
+spec fn counted_pages<'a,T,P:Fn(&'a T)->(Option<u64>,Option<&'a Vec<T>>),R:Fn(&'a T)->DevelopmentRun>(
+    pages:&'a Vec<T>, project:P, read:R, total:u64, path:Seq<Counted>,
+) -> bool {
+    &&& 1 <= path.len() <= pages.len()+1 && path[0] == (0u64,None)
+    &&& forall|i:int| 0 <= i < path.len()-1 ==>
+        #[trigger] run_step(&pages[i],project,read,total,path[i],Ok(path[i+1]))
+}
+
+#[verifier::prophetic]
+spec fn all_runs<'a,T,P:Fn(&'a T)->(Option<u64>,Option<&'a Vec<T>>),R:Fn(&'a T)->DevelopmentRun>(
+    ps:&'a Vec<T>, project:P, read:R, total:u64, out:Result<Option<DevelopmentRun>,&str>,
+) -> bool {
+    exists|path:Seq<Counted>| #[trigger] counted_pages(ps,project,read,total,path)
+        && if path.len() <= ps.len() {
+            out matches Err(e) && run_step(&ps[path.len()-1],project,read,total,path.last(),Err(e))
+        } else if path.last().0 != total {
+            out matches Err(e) && e@ == "incomplete promotion source workflow runs"@
+        } else { out == Ok::<_,&str>(path.last().1) }
+}
+
+#[verifier::prophetic]
+spec fn run_selection<'a,T,P:Fn(&'a T)->(Option<u64>,Option<&'a Vec<T>>),R:Fn(&'a T)->DevelopmentRun>(
+    pages:Option<&'a Vec<T>>, project:P, read:R, out:Result<Option<DevelopmentRun>,&str>,
+) -> bool {
+    if pages is None || pages.unwrap().len() == 0 {
+        out matches Err(e) && e@ == "promotion source workflow pages missing"@
+    } else {
+        let ps = pages.unwrap();
+        exists|first:(Option<u64>,Option<&Vec<T>>)| #[trigger] project.ensures((&ps[0],),first)
+        && match first.0 {
+            None => out matches Err(e) && e@ == "promotion source workflow count missing"@,
+            Some(total) => all_runs(ps,project,read,total,out),
+        }
+    }
+}
+
+fn select_development<'a,T,P:Fn(&'a T)->(Option<u64>,Option<&'a Vec<T>>),R:Fn(&'a T)->DevelopmentRun>(
+    pages:Option<&'a Vec<T>>, project:P, read:R,
+) -> (out:Result<Option<DevelopmentRun>,&'static str>)
+    requires forall|p:&'a T| project.requires((p,)), forall|r:&'a T| read.requires((r,)),
+    ensures run_selection(pages,project,read,out),
+{
+    let ps = match pages {
+        Some(ps) if ps.len() > 0 => ps,
+        _ => return Err("promotion source workflow pages missing"),
+    };
+    let first = project(&ps[0]);
+    assert(project.ensures((&ps[0],),first));
+    let Some(total) = first.0 else { return Err("promotion source workflow count missing"); };
+    let mut state:Counted = (0,None);
+    let ghost mut path = seq![state];
+    let mut i = 0;
+    while i < ps.len()
+        invariant i <= ps.len(), path.len() == i+1, state == path.last(),
+            counted_pages(ps,project,read,total,path),
+            project.ensures((&ps[0],),first), first.0 == Some(total), pages == Some(ps), ps.len() > 0,
+            forall|p:&'a T| project.requires((p,)), forall|r:&'a T| read.requires((r,)),
+        decreases ps.len()-i,
+    {
+        let fields = if i == 0 { first } else { project(&ps[i]) };
+        assert(project.ensures((&ps[i as int],),fields));
+        let step = count_runs(total,fields.0,fields.1,&read,state);
+        assert(run_step(&ps[i as int],project,read,total,state,step));
+        let next = match step {
+            Ok(n) => n,
+            Err(e) => {
+                assert(counted_pages(ps,project,read,total,path));
+                assert(all_runs(ps,project,read,total,Err(e)));
+                return Err(e);
+            },
+        };
+        proof {
+            let t = path.push(next);
+            assert forall|j:int| 0 <= j < t.len()-1 implies
+                #[trigger] run_step(&ps[j],project,read,total,t[j],Ok(t[j+1])) by {
+                if j < i { assert(run_step(&ps[j],project,read,total,path[j],Ok(path[j+1]))); }
+            }
+            assert(t[0] == path[0]);
+            path = t;
+        }
+        state = next;
+        i += 1;
+    }
+    assert(counted_pages(ps,project,read,total,path));
+    if state.0 != total { return Err("incomplete promotion source workflow runs"); }
+    Ok(state.1)
+}
+
+pub(crate) open spec fn push_name(name:&str, by_event:bool, label:String) -> bool {
+    label@ == if by_event { name@ + " / push"@ } else { name@ }
+}
+
+pub(crate) open spec fn run_matches(r:DevelopmentRun) -> bool {
+    r.repo && r.head_repo && r.push && r.branch && r.workflow && r.complete && r.success && r.head
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn development_result<J,F:FnOnce(u64,u64,&str,u64,String)->Result<J,String>>(
+    choice:Result<Option<DevelopmentRun>,&str>, head:&str, name:&str, by_event:bool, job:F,
+    out:Result<Option<(u64,u64,J)>,String>,
+) -> bool {
+    match choice {
+        Err(msg) => out matches Err(e) && e@ == msg@,
+        Ok(None) => out == Ok::<_,String>(None),
+        Ok(Some(r)) => if !run_matches(r) {
+            out matches Err(e) && e@ == "accepted promotion source differs from declared development check"@
+        } else if r.id is None || r.id.unwrap() == 0 {
+            out matches Err(e) && e@ == "development run ID missing"@
+        } else if r.attempt is None || r.attempt.unwrap() == 0 {
+            out matches Err(e) && e@ == "development attempt missing"@
+        } else {
+            let id = r.id.unwrap();
+            let n = r.attempt.unwrap();
+            exists|label:String| #[trigger] push_name(name,by_event,label) && match out {
+                Err(e) => job.ensures((id,n,head,1u64,label),Err(e)),
+                Ok(Some((run,attempt,j))) => run == id && attempt == n && job.ensures((id,n,head,1u64,label),Ok(j)),
+                _ => false,
+            }
+        },
+    }
+}
+
+pub(crate) fn checked_development<J,F:FnOnce(u64,u64,&str,u64,String)->Result<J,String>>(
+    choice:Result<Option<DevelopmentRun>,&'static str>, head:&str, name:&str, by_event:bool, job:F,
+) -> (out:Result<Option<(u64,u64,J)>,String>)
+    requires forall|id:u64,a:u64,n:String| 0 < id && 0 < a && push_name(name,by_event,n) ==>
+            #[trigger] job.requires((id,a,head,1u64,n)),
+    ensures development_result(choice,head,name,by_event,job,out),
+{
+    let r = match choice {
+        Err(msg) => return Err(msg.to_string()),
+        Ok(None) => return Ok(None),
+        Ok(Some(r)) => r,
+    };
+    if !push_identity(r.repo,r.head_repo,r.push,r.branch,r.workflow,r.complete,r.success,r.head) {
+        return Err("accepted promotion source differs from declared development check".to_string());
+    }
+    let id = match r.id { Some(id) if id > 0 => id, _ => return Err("development run ID missing".to_string()) };
+    let attempt = match r.attempt { Some(a) if a > 0 => a, _ => return Err("development attempt missing".to_string()) };
+    let mut label = name.to_string();
+    if by_event { label.push_str(" / push"); }
+    assert(push_name(name,by_event,label));
+    let aggregate = job(id,attempt,head,1,label);
+    assert(job.ensures((id,attempt,head,1u64,label),aggregate));
+    Ok(Some((id,attempt,aggregate?)))
+}
+
+fn development_receipt<'a,T,J,P:Fn(&'a T)->(Option<u64>,Option<&'a Vec<T>>),R:Fn(&'a T)->DevelopmentRun,
+    F:FnOnce(u64,u64,&str,u64,String)->Result<J,String>>(
+    pages:Option<&'a Vec<T>>, project:P, read:R, head:&str, name:&str, by_event:bool, job:F,
+) -> (out:Result<Option<(u64,u64,J)>,String>)
+    requires forall|p:&'a T| project.requires((p,)), forall|r:&'a T| read.requires((r,)),
+        forall|id:u64,a:u64,n:String| 0 < id && 0 < a && push_name(name,by_event,n) ==>
+            #[trigger] job.requires((id,a,head,1u64,n)),
+    ensures exists|choice:Result<Option<DevelopmentRun>,&str>| #[trigger] run_selection(pages,project,read,choice)
+        && development_result(choice,head,name,by_event,job,out),
+{
+    let choice = select_development(pages,project,read);
+    checked_development(choice,head,name,by_event,job)
 }
 
 pub fn retained_result<T,E>(download:Result<T,E>,storage:Result<(),E>) -> (result:Result<T,E>)
@@ -1802,7 +2051,7 @@ pub(crate) fn promotion(
 #[cfg(not(verus_keep_ghost))]
 impl units::Config {
     /// Resolve the immutable event using registered branch names and the read-only GitHub API.
-    // verus-boundary ae6dd626612049e8747a4fefe2f0240d54ca389e341675e3c9519965b7ca7cb5 Reads PR, delivery parents and development runs against pull_request_base and development_check.
+    // verus-boundary 9b2c0eb73d8e2710c37e28f5ea312369d24761fc9f3375ad76e9ca3771cbf6a8 Supplies registered branches, PR fields and API lookups to promotion_route and encodes its receipt.
     pub fn promotion_source(
         &self,
         event: &str,
@@ -1816,55 +2065,46 @@ impl units::Config {
         let (target, development) = self
             .promotion_branches(event, payload, repo)
             .ok_or("unregistered promotion event")?;
-        if event == "pull_request" {
-            let pr = &payload["pull_request"];
-            let source = pr["head"]["sha"]
-                .as_str()
-                .ok_or("promotion PR head missing")?;
-            let number = pr["number"]
-                .as_u64()
-                .filter(|n| *n > 0)
-                .ok_or("promotion PR number missing")?;
-            if crate::event_git::pull_request_base(parents, source) != Some(before) {
-                return Err("promotion PR parents differ from the fixed range".into());
-            }
-            let run = development_check(self, repo, development, source, &mut api)?
-                .ok_or("promotion PR source has no successful development check")?;
-            return Ok(Some(
-                json!({"kind":"pull_request","pull":number,"development":run}),
-            ));
-        }
-        if let Some(run) = development_check(self, repo, development, after, &mut api)? {
-            return Ok(Some(json!({"kind":"fast_forward","development":run})));
-        }
-        let [first, source] = parents else {
-            return Err("promotion has no verified development source or delivery merge".into());
-        };
-        if first != before {
-            return Err("promotion range has no verified development source".into());
-        }
-        let pages = api(
-            &format!("repos/{repo}/commits/{after}/pulls?per_page=100"),
-            true,
+        let pr = &payload["pull_request"];
+        let source = crate::full::promotion_route(
+            &mut api,
+            event,
+            before,
+            after,
+            parents,
+            pr["head"]["sha"].as_str(),
+            pr["number"].as_u64(),
+            |api, head| {
+                let run = development_check(self, repo, development, head, api)?;
+                Ok((api, run))
+            },
+            |api, commit, head| {
+                let pages = api(
+                    &format!("repos/{repo}/commits/{commit}/pulls?per_page=100"),
+                    true,
+                )?;
+                let pr = crate::full::landed_pull(&pages, repo, target, commit, Some(head))?;
+                Ok((
+                    api,
+                    crate::full::Delivery {
+                        same_repo: pr["head"]["repo"]["full_name"] == repo,
+                        development: pr["head"]["ref"] == development,
+                        number: pr["number"].as_u64(),
+                    },
+                ))
+            },
         )?;
-        let pr = crate::full::landed_pull(&pages, repo, target, after, Some(source))?;
-        if pr["head"]["repo"]["full_name"] != repo || pr["head"]["ref"] != development {
-            // A worktree delivery and its original receipt follow the ordinary detector.
-            return Ok(None);
-        }
-        let number = pr["number"]
-            .as_u64()
-            .filter(|n| *n > 0)
-            .ok_or("delivery PR number missing")?;
-        let run = development_check(self, repo, development, source, &mut api)?
-            .ok_or("delivery merge source has no successful development check")?;
-        Ok(Some(
-            json!({"kind":"delivery_merge","pull":number,"development":run}),
-        ))
+        Ok(source.map(|receipt| {
+            let mut value = json!({"kind":receipt.kind,"development":receipt.run});
+            if let Some(number) = receipt.pull {
+                value["pull"] = json!(number);
+            }
+            value
+        }))
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a0f252cdd4188afc9e6eb75b455903bfe07eb18da501df0361c7c073c3d83676 Reads all workflow pages through checked_page, then binds push_identity to the checked aggregate job.
+// verus-boundary edbb9d873c711577352d5c8a7470ba27c21f86cb51b42f574171d473d6b756a3 Supplies workflow JSON and checked_job to development_receipt and projects its result.
 fn development_check(
     config: &units::Config,
     repo: &str,
@@ -1881,71 +2121,49 @@ fn development_check(
         "repos/{repo}/actions/workflows/{name}/runs?branch={development}&event=push&head_sha={head}&per_page=100"
     );
     let pages = api(&endpoint, true)?;
-    let pages = pages
-        .as_array()
-        .filter(|pages| !pages.is_empty())
-        .ok_or("promotion source workflow pages missing")?;
-    let mut count = 0;
-    let mut selected = None;
-    let total = pages[0]["total_count"]
-        .as_u64()
-        .ok_or("promotion source workflow count missing")?;
-    for page in pages {
-        let runs = page["workflow_runs"]
-            .as_array()
-            .ok_or("promotion source workflow runs missing")?;
-        count = checked_page(
-            total,
-            page["total_count"].as_u64(),
-            count,
-            runs.len() as u64,
-        )?;
-        if selected.is_none() {
-            selected = runs
-                .iter()
-                .find(|run| run["status"] == "completed" && run["conclusion"] == "success");
-        }
-    }
-    if count != total {
-        return Err("incomplete promotion source workflow runs".into());
-    }
-    let Some(run) = selected else {
-        return Ok(None);
-    };
-    if !push_identity(
-        run["repository"]["full_name"] == repo,
-        run["head_repository"]["full_name"] == repo,
-        run["event"] == "push",
-        run["head_branch"] == development,
-        run["path"] == workflow,
-        run["status"] == "completed",
-        run["conclusion"] == "success",
-        run["head_sha"] == head,
-    ) {
-        return Err("accepted promotion source differs from declared development check".into());
-    }
-    let id = run["id"]
-        .as_u64()
-        .filter(|n| *n > 0)
-        .ok_or("development run ID missing")?;
-    let attempt = run["run_attempt"]
-        .as_u64()
-        .filter(|n| *n > 0)
-        .ok_or("development attempt missing")?;
-    let pages = api(
-        &format!("repos/{repo}/actions/runs/{id}/jobs?filter=all&per_page=100"),
-        true,
+    let receipt = development_receipt(
+        pages.as_array(),
+        |page| {
+            (
+                page["total_count"].as_u64(),
+                page["workflow_runs"].as_array(),
+            )
+        },
+        |run| DevelopmentRun {
+            repo: run["repository"]["full_name"] == repo,
+            head_repo: run["head_repository"]["full_name"] == repo,
+            push: run["event"] == "push",
+            branch: run["head_branch"] == development,
+            workflow: run["path"] == workflow,
+            complete: run["status"] == "completed",
+            success: run["conclusion"] == "success",
+            head: run["head_sha"] == head,
+            id: run["id"].as_u64(),
+            attempt: run["run_attempt"].as_u64(),
+        },
+        head,
+        &config.collection.name,
+        config.job_gating.aggregate_name_by_event,
+        |id, attempt, head, earliest, name| {
+            let pages = api(
+                &format!("repos/{repo}/actions/runs/{id}/jobs?filter=all&per_page=100"),
+                true,
+            )?;
+            let jobs = job_rows(&pages)?;
+            let aggregate = checked_job(
+                &jobs,
+                &config.run_job_name(&name),
+                id,
+                head,
+                earliest,
+                attempt,
+            )?;
+            Ok(aggregate["id"].clone())
+        },
     )?;
-    let name = if config.job_gating.aggregate_name_by_event {
-        format!("{} / push", config.collection.name)
-    } else {
-        config.collection.name.clone()
-    };
-    let jobs = job_rows(&pages)?;
-    let aggregate = checked_job(&jobs, &config.run_job_name(&name), id, head, 1, attempt)?;
-    Ok(Some(
-        json!({"branch":development,"head":head,"run":id,"attempt":attempt,"workflow":workflow,"aggregate_job":aggregate["id"]}),
-    ))
+    Ok(receipt.map(|(id, attempt, aggregate)| {
+        json!({"branch":development,"head":head,"run":id,"attempt":attempt,"workflow":workflow,"aggregate_job":aggregate})
+    }))
 }
 
 #[cfg(not(verus_keep_ghost))]

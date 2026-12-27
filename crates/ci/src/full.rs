@@ -344,7 +344,7 @@ pub(crate) fn job_time<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
 
 /// Read the unique merged pull attached by GitHub to this exact landed commit.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e107f22054bc242d97d18045d2d7a2ad73393ff30c81b370da8c46c20d3d7ca4 Projects paginated GitHub pull JSON to merged_pull for unique commit and head selection.
+// verus-boundary dc1cadef3435d1ce155b81a45e33980338e8d0609f2db37376f3baea2ae0f923 Borrows the inventory and GitHub fields in provider order for unique_pull.
 pub fn landed_pull<'a>(
     pages: &'a Value,
     repo: &str,
@@ -352,30 +352,24 @@ pub fn landed_pull<'a>(
     after: &str,
     expected_head: Option<&str>,
 ) -> Result<&'a Value, String> {
-    let mut selected = None;
-    for page in pages
-        .as_array()
-        .ok_or("delivery pull request inventory missing")?
-    {
-        for pr in page
-            .as_array()
-            .ok_or("invalid delivery pull request page")?
-        {
-            if merged_pull(
-                pr["merge_commit_sha"] == after,
-                pr["base"]["repo"]["full_name"] == repo,
-                pr["base"]["ref"] == target,
-                pr["merged_at"].is_string(),
-                expected_head.is_none_or(|head| pr["head"]["sha"] == head),
-                pr["head"]["sha"].as_str().is_some_and(full_oid),
-                pr["number"].as_u64(),
-                selected.is_some(),
-            )? {
-                selected = Some(pr);
-            }
-        }
-    }
-    selected.ok_or_else(|| "delivery merge needs one matching merged pull request".into())
+    Ok(unique_pull(
+        &PullQuery {
+            repo,
+            target,
+            after,
+            head: expected_head,
+        },
+        pages.as_array(),
+        Value::as_array,
+        |pr| LandedFields {
+            commit: pr["merge_commit_sha"].as_str(),
+            repo: pr["base"]["repo"]["full_name"].as_str(),
+            target: pr["base"]["ref"].as_str(),
+            merged: pr["merged_at"].is_string(),
+            head: pr["head"]["sha"].as_str(),
+            number: pr["number"].as_u64(),
+        },
+    )?)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1034,13 +1028,14 @@ pub fn prepare(
 use super::{
     codec, fixed_publication_candidate, full_oid, hex_digit, identifier, identifier_byte,
     initial_profile as initial, object_id, optional_text_is, published_branch_ids,
-    pull_source_matches, text_is,
+    pull_request_base, pull_source_matches, text_is, visit, visited,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     codec, initial,
     verified_literals::{
-        fixed_publication_candidate, identifier, published_branch_ids, pull_source_matches, text_is,
+        fixed_publication_candidate, identifier, published_branch_ids, pull_request_base,
+        pull_source_matches, text_is, visit,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -3665,6 +3660,295 @@ pub fn merged_pull(commit:bool,repo:bool,target:bool,merged:bool,head:bool,valid
     if !valid || number.is_none() || number == Some(0u64) { return Err("invalid landed pull request identity"); }
     if seen { return Err("delivery merge needs one matching merged pull request"); }
     Ok(true)
+}
+
+// Each projection borrows the original row. A duplicate is diagnosed only
+// after validating its identity, even when the first match was on another page.
+pub(crate) struct PullQuery<'a> {
+    pub repo:&'a str, pub target:&'a str, pub after:&'a str, pub head:Option<&'a str>,
+}
+pub(crate) struct LandedFields<'a> {
+    pub repo:Option<&'a str>, pub target:Option<&'a str>, pub commit:Option<&'a str>,
+    pub merged:bool, pub head:Option<&'a str>, pub number:Option<u64>,
+}
+
+pub(crate) open spec fn pull_choice<T>(q:PullQuery, row:LandedFields, raw:&T, prev:Option<&T>,
+    out:Result<Option<&T>,&str>) -> bool {
+    let matches = optional_text_is(row.repo,q.repo) && optional_text_is(row.target,q.target)
+        && optional_text_is(row.commit,q.after) && row.merged
+        && (q.head is Some ==> optional_text_is(row.head,q.head.unwrap()));
+    if !matches { out == Ok::<_,&str>(prev) }
+    else if !full_endpoint(row.head) || row.number is None || row.number.unwrap() == 0 {
+        out matches Err(e) && e@ == "invalid landed pull request identity"@
+    } else if prev is Some {
+        out matches Err(e) && e@ == "delivery merge needs one matching merged pull request"@
+    } else { out == Ok::<_,&str>(Some(raw)) }
+}
+
+pub(crate) fn choose_pull<'a,T>(q:&PullQuery, row:LandedFields, raw:&'a T, prev:Option<&'a T>)
+    -> (out:Result<Option<&'a T>,&'static str>)
+    ensures pull_choice(*q,row,raw,prev,out),
+{
+    let same = match q.head { None => true, Some(head) => text_is(row.head,head) };
+    let valid = match row.head { None => false, Some(s) => full_oid(s) };
+    if merged_pull(text_is(row.commit,q.after),text_is(row.repo,q.repo),text_is(row.target,q.target),
+        row.merged,same,valid,row.number,prev.is_some())? {
+        Ok(Some(raw))
+    } else { Ok(prev) }
+}
+
+#[verifier::prophetic]
+spec fn pull_step<'a,T,R:Fn(&'a T)->LandedFields<'a>>(q:PullQuery, raw:&'a T, read:R,
+    prev:Option<&T>, out:Result<Option<&T>,&str>) -> bool {
+    exists|fields:LandedFields| #[trigger] read.ensures((raw,),fields) && pull_choice(q,fields,raw,prev,out)
+}
+
+#[verifier::prophetic]
+spec fn pull_rows<'a,T,R:Fn(&'a T)->LandedFields<'a>>(q:PullQuery, rows:&'a Vec<T>, read:R,
+    start:Option<&T>, out:Result<Option<&T>,&str>) -> bool {
+    exists|path:Seq<Option<&T>>| 1 <= #[trigger] path.len() <= rows.len()+1 && path[0] == start
+        && (forall|j:int| 0 <= j < path.len()-1 ==>
+            #[trigger] pull_step(q,&rows[j],read,path[j],Ok(path[j+1])))
+        && if path.len() == rows.len()+1 { out == Ok::<_,&str>(path.last()) }
+           else { out is Err && pull_step(q,&rows[path.len()-1],read,path.last(),out) }
+}
+
+fn pull_list<'a,T,R:Fn(&'a T)->LandedFields<'a>+Copy>(q:&PullQuery, rows:&'a Vec<T>, read:&R, start:Option<&'a T>)
+    -> (out:Result<Option<&'a T>,&'static str>)
+    requires forall|r:&'a T| (*read).requires((r,)),
+    ensures pull_rows(*q,rows,*read,start,out),
+{
+    let step = |prev:Option<&'a T>,i:usize| -> (out:Result<Option<&'a T>,&'static str>)
+        requires i < rows.len(),
+        ensures pull_step(*q,&rows[i as int],*read,prev,out),
+    {
+        let fields = read(&rows[i]);
+        assert((*read).ensures((&rows[i as int],),fields));
+        choose_pull(q,fields,&rows[i],prev)
+    };
+    let result = visit(start,rows.len(),step);
+    proof {
+        let path = choose|p:Seq<Option<&T>>| #[trigger] visited(step,start,p) && match result {
+            Ok(last) => p.len() == rows.len()+1 && last == p.last(),
+            Err(e) => p.len() <= rows.len() && step.ensures((p.last(),(p.len()-1) as usize),Err(e)),
+        };
+        assert forall|j:int| 0 <= j < path.len()-1 implies
+            #[trigger] pull_step(*q,&rows[j],*read,path[j],Ok(path[j+1])) by {
+            assert(step.ensures((path[j],j as usize),Ok(path[j+1])));
+        }
+        assert(pull_rows(*q,rows,*read,start,result));
+    }
+    result
+}
+
+#[verifier::prophetic]
+spec fn pull_page<'a,T,P:Fn(&'a T)->Option<&'a Vec<T>>,R:Fn(&'a T)->LandedFields<'a>>(
+    q:PullQuery, page:&'a T, project:P, read:R, prev:Option<&T>, out:Result<Option<&T>,&str>,
+) -> bool {
+    exists|rows:Option<&Vec<T>>| #[trigger] project.ensures((page,),rows) && match rows {
+        None => out matches Err(e) && e@ == "invalid delivery pull request page"@,
+        Some(list) => pull_rows(q,list,read,prev,out),
+    }
+}
+
+#[verifier::prophetic]
+spec fn pull_inventory<'a,T,P:Fn(&'a T)->Option<&'a Vec<T>>,R:Fn(&'a T)->LandedFields<'a>>(
+    q:PullQuery, pages:Option<&'a Vec<T>>, project:P, read:R, out:Result<&T,&str>,
+) -> bool {
+    match pages {
+        None => out matches Err(e) && e@ == "delivery pull request inventory missing"@,
+        Some(ps) => exists|path:Seq<Option<&T>>| 1 <= #[trigger] path.len() <= ps.len()+1 && path[0] is None
+            && (forall|j:int| 0 <= j < path.len()-1 ==>
+                #[trigger] pull_page(q,&ps[j],project,read,path[j],Ok(path[j+1])))
+            && if path.len() == ps.len()+1 {
+                match path.last() {
+                    Some(raw) => out == Ok::<_,&str>(raw),
+                    None => out matches Err(e) && e@ == "delivery merge needs one matching merged pull request"@,
+                }
+            } else {
+                out matches Err(e) && pull_page(q,&ps[path.len()-1],project,read,path.last(),Err(e))
+            },
+    }
+}
+
+fn unique_pull<'a,T,P:Fn(&'a T)->Option<&'a Vec<T>>+Copy,R:Fn(&'a T)->LandedFields<'a>+Copy>(
+    q:&PullQuery, pages:Option<&'a Vec<T>>, project:P, read:R,
+) -> (out:Result<&'a T,&'static str>)
+    requires forall|p:&'a T| project.requires((p,)), forall|r:&'a T| read.requires((r,)),
+    ensures pull_inventory(*q,pages,project,read,out),
+{
+    let Some(ps) = pages else { return Err("delivery pull request inventory missing"); };
+    let step = |prev:Option<&'a T>,i:usize| -> (out:Result<Option<&'a T>,&'static str>)
+        requires i < ps.len(),
+        ensures pull_page(*q,&ps[i as int],project,read,prev,out),
+    {
+        let rows = project(&ps[i]);
+        assert(project.ensures((&ps[i as int],),rows));
+        match rows {
+            None => Err("invalid delivery pull request page"),
+            Some(list) => pull_list(q,list,&read,prev),
+        }
+    };
+    let result = visit(None,ps.len(),step);
+    proof {
+        let path = choose|p:Seq<Option<&T>>| #[trigger] visited(step,None,p) && match result {
+            Ok(last) => p.len() == ps.len()+1 && last == p.last(),
+            Err(e) => p.len() <= ps.len() && step.ensures((p.last(),(p.len()-1) as usize),Err(e)),
+        };
+        assert forall|j:int| 0 <= j < path.len()-1 implies
+            #[trigger] pull_page(*q,&ps[j],project,read,path[j],Ok(path[j+1])) by {
+            assert(step.ensures((path[j],j as usize),Ok(path[j+1])));
+        }
+    }
+    match result? {
+        None => Err("delivery merge needs one matching merged pull request"),
+        Some(raw) => Ok(raw),
+    }
+}
+
+// A transport is threaded through the lookups. Only an absent successful
+// development run permits the merge fallback; an API error is terminal.
+pub(crate) struct Delivery {
+    pub same_repo:bool, pub development:bool, pub number:Option<u64>,
+}
+
+pub(crate) struct Promotion<T> {
+    pub kind:&'static str, pub pull:Option<u64>, pub run:T,
+}
+
+pub(crate) open spec fn promoted<T>(kind:&str, pull:Option<u64>, run:T,
+    out:Result<Option<Promotion<T>>,String>) -> bool {
+    out matches Ok(Some(p)) && p.kind@ == kind@ && p.pull == pull && p.run == run
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn required_check<S,T,F:Fn(S,&str)->Result<(S,Option<T>),String>>(
+    state:S, source:&str, number:u64, pr:bool, check:F, out:Result<Option<Promotion<T>>,String>,
+) -> bool {
+    (out matches Err(e) && check.ensures((state,source),Err(e))) ||
+    exists|next:S, run:Option<T>| #[trigger] check.ensures((state,source),Ok((next,run))) &&
+        match run {
+            None => out matches Err(e) && e@ == if pr {
+                "promotion PR source has no successful development check"@
+            } else { "delivery merge source has no successful development check"@ },
+            Some(r) => promoted(if pr { "pull_request" } else { "delivery_merge" },Some(number),r,out),
+        }
+}
+
+fn require_development<S,T,F:Fn(S,&str)->Result<(S,Option<T>),String>>(
+    state:S, source:&str, number:u64, pr:bool, check:&F,
+) -> (out:Result<Option<Promotion<T>>,String>)
+    requires (*check).requires((state,source)),
+    ensures required_check(state,source,number,pr,*check,out),
+{
+    let result = check(state,source);
+    assert((*check).ensures((state,source),result));
+    let (_,run) = result?;
+    match run {
+        None => Err(if pr { "promotion PR source has no successful development check" }
+                    else { "delivery merge source has no successful development check" }.to_string()),
+        Some(run) => Ok(Some(Promotion {kind:if pr {"pull_request"} else {"delivery_merge"},
+            pull:Some(number),run})),
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn delivery_choice<S,T,F:Fn(S,&str)->Result<(S,Option<T>),String>,
+    L:FnOnce(S,&str,&str)->Result<(S,Delivery),String>>(
+    state:S, before:&str, after:&str, parents:Seq<String>, check:F, lookup:L,
+    out:Result<Option<Promotion<T>>,String>,
+) -> bool {
+    if parents.len() != 2 {
+        out matches Err(e) && e@ == "promotion has no verified development source or delivery merge"@
+    } else if parents[0]@ != before@ {
+        out matches Err(e) && e@ == "promotion range has no verified development source"@
+    } else {
+        exists|source:&str| #[trigger] source@ == parents[1]@ && (
+            (out matches Err(e) && lookup.ensures((state,after,source),Err(e))) ||
+            exists|next:S, pr:Delivery| #[trigger] lookup.ensures((state,after,source),Ok((next,pr))) &&
+                if !pr.same_repo || !pr.development { out == Ok::<_,String>(None) }
+                else if pr.number is None || pr.number.unwrap() == 0 {
+                    out matches Err(e) && e@ == "delivery PR number missing"@
+                } else { required_check(next,source,pr.number.unwrap(),false,check,out) })
+    }
+}
+
+fn delivery_source<S,T,F:Fn(S,&str)->Result<(S,Option<T>),String>,
+    L:FnOnce(S,&str,&str)->Result<(S,Delivery),String>>(
+    state:S, before:&str, after:&str, parents:&[String], check:&F, lookup:L,
+) -> (out:Result<Option<Promotion<T>>,String>)
+    requires forall|s:S,h:&str| (*check).requires((s,h)),
+        forall|h:&str| lookup.requires((state,after,h)),
+    ensures delivery_choice(state,before,after,parents@,*check,lookup,out),
+{
+    if parents.len() != 2 {
+        return Err("promotion has no verified development source or delivery merge".to_string());
+    }
+    if parents[0].as_str() != before {
+        return Err("promotion range has no verified development source".to_string());
+    }
+    let source = parents[1].as_str();
+    let result = lookup(state,after,source);
+    assert(lookup.ensures((state,after,source),result));
+    let (next,pr) = result?;
+    if !pr.same_repo || !pr.development { return Ok(None); }
+    let number = match pr.number {
+        Some(n) if n > 0 => n,
+        _ => return Err("delivery PR number missing".to_string()),
+    };
+    require_development(next,source,number,false,check)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn promotion_result<S,T,F:Fn(S,&str)->Result<(S,Option<T>),String>,
+    L:FnOnce(S,&str,&str)->Result<(S,Delivery),String>>(
+    state:S, event:&str, before:&str, after:&str, parents:Seq<String>, head:Option<&str>, number:Option<u64>,
+    check:F, lookup:L, out:Result<Option<Promotion<T>>,String>,
+) -> bool {
+    if event@ == "pull_request"@ {
+        if head is None { out matches Err(e) && e@ == "promotion PR head missing"@ }
+        else if number is None || number.unwrap() == 0 { out matches Err(e) && e@ == "promotion PR number missing"@ }
+        else if parents.len() != 2 || parents[0]@ != before@ || parents[1]@ != head.unwrap()@
+            || !object_id(vstd::utf8::encode_utf8(parents[0]@)) || !full_endpoint(head) {
+            out matches Err(e) && e@ == "promotion PR parents differ from the fixed range"@
+        } else { required_check(state,head.unwrap(),number.unwrap(),true,check,out) }
+    } else {
+        (out matches Err(e) && check.ensures((state,after),Err(e))) ||
+        exists|next:S, run:Option<T>| #[trigger] check.ensures((state,after),Ok((next,run))) &&
+            match run {
+                Some(r) => promoted("fast_forward",None,r,out),
+                None => delivery_choice(next,before,after,parents,check,lookup,out),
+            }
+    }
+}
+
+pub(crate) fn promotion_route<S,T,F:Fn(S,&str)->Result<(S,Option<T>),String>,
+    L:FnOnce(S,&str,&str)->Result<(S,Delivery),String>>(
+    state:S, event:&str, before:&str, after:&str, parents:&[String], head:Option<&str>,
+    number:Option<u64>, check:F, lookup:L,
+) -> (out:Result<Option<Promotion<T>>,String>)
+    requires forall|s:S,h:&str| check.requires((s,h)),
+        forall|s:S,h:&str| lookup.requires((s,after,h)),
+    ensures promotion_result(state,event,before,after,parents@,head,number,check,lookup,out),
+{
+    if event == "pull_request" {
+        let Some(source) = head else { return Err("promotion PR head missing".to_string()); };
+        let n = match number {
+            Some(n) if n > 0 => n,
+            _ => return Err("promotion PR number missing".to_string()),
+        };
+        if !text_is(pull_request_base(parents,source),before) {
+            return Err("promotion PR parents differ from the fixed range".to_string());
+        }
+        return require_development(state,source,n,true,&check);
+    }
+    let result = check(state,after);
+    assert(check.ensures((state,after),result));
+    let (next,run) = result?;
+    match run {
+        Some(run) => Ok(Some(Promotion {kind:"fast_forward",pull:None,run})),
+        None => delivery_source(next,before,after,parents,&check,lookup),
+    }
 }
 
 pub fn policy_path(host:bool,root:bool,state:bool,overlap:bool) -> (valid:bool)
