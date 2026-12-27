@@ -10,7 +10,7 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::selected_jobs::key_texts;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::btree::btree_map_inv;
 #[cfg(verus_keep_ghost)]
@@ -662,6 +662,130 @@ pub(crate) fn detector_files<'a,P,Rows,Read>(
     scan_manifest(expected,dir,source,&items,read)
 }
 
+/// Only the two registered schema versions expose the credential environment.
+pub(crate) fn credential_names<'a,C,Q>(version:Option<u64>, config:&'a C, query:Q)
+    -> (out:Result<BTreeSet<String>,String>)
+    where Q:FnOnce(&'static str,&'static str,&'a C)->Result<BTreeSet<String>,String>,
+    requires version == Some(4) || version == Some(5) ==>
+        query.requires(("judge-evidence-v1","credential-environment",config)),
+    ensures if version == Some(4) || version == Some(5) {
+        query.ensures(("judge-evidence-v1","credential-environment",config),out)
+    } else { out matches Ok(names) && names@ == Set::<String>::empty() },
+{
+    match version {
+        Some(4) | Some(5) => query("judge-evidence-v1","credential-environment",config),
+        _ => Ok(BTreeSet::new()),
+    }
+}
+
+type Tool<'a> = (Option<&'a str>,Option<&'a str>);
+
+#[verifier::prophetic]
+pub(crate) open spec fn misses<'a,T,F:Fn(&'a T)->Tool<'a>>(item:&'a T,id:&str,read:F) -> bool {
+    exists|row:Tool| #[trigger] read.ensures((item,),row) && !policy::optional_text_is(row.0,id)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn selected_program<'a,T,F:Fn(&'a T)->Tool<'a>>(
+    rows:&'a [T], id:&str, read:F, i:int, out:Result<&str,&str>,
+) -> bool {
+    &&& 0 <= i <= rows.len()
+    &&& forall|j:int| 0 <= j < i ==> #[trigger] misses(&rows[j],id,read)
+    &&& if i == rows.len() {
+        out matches Err(e) && e@ == "native input Git program not registered"@
+    } else {
+        exists|row:Tool| #[trigger] read.ensures((&rows[i],),row)
+            && policy::optional_text_is(row.0,id) && match row.1 {
+                Some(program) => out == Ok::<_,&str>(program),
+                None => out matches Err(e) && e@ == "native input Git program not registered"@,
+            }
+    }
+}
+
+/// A missing program on the first matching declaration is final.
+pub(crate) fn git_program<'a,T,F:Fn(&'a T)->Tool<'a>>(
+    tool:Option<&str>, tools:Option<&'a [T]>, read:F,
+) -> (out:Result<&'a str,&'static str>)
+    requires forall|r:&'a T| #[trigger] read.requires((r,)),
+    ensures match tool {
+        None => out matches Err(e) && e@ == "native input Git tool not registered"@,
+        Some(id) => match tools {
+            None => out matches Err(e) && e@ == "native input tools missing"@,
+            Some(rows) => exists|i:int| #[trigger] selected_program(rows,id,read,i,out),
+        },
+    },
+{
+    let Some(id) = tool else { return Err("native input Git tool not registered"); };
+    let Some(rows) = tools else { return Err("native input tools missing"); };
+    let mut i = 0;
+    while i < rows.len()
+        invariant tool == Some(id), tools == Some(rows), i <= rows.len(),
+            forall|j:int| 0 <= j < i ==> #[trigger] misses(&rows[j],id,read),
+            forall|r:&'a T| #[trigger] read.requires((r,)),
+        decreases rows.len()-i,
+    {
+        let row = read(&rows[i]);
+        assert(read.ensures((&rows[i as int],),row));
+        if policy::text_is(row.0,id) {
+            let result = match row.1 {
+                Some(program) => Ok(program),
+                None => Err("native input Git program not registered"),
+            };
+            assert(selected_program(tools.unwrap(),tool.unwrap(),read,i as int,result));
+            assert(exists|k:int| #[trigger] selected_program(tools.unwrap(),tool.unwrap(),read,k,result));
+            return result;
+        }
+        assert(misses(&rows[i as int],id,read));
+        i += 1;
+    }
+    let result = Err("native input Git program not registered");
+    assert(selected_program(tools.unwrap(),tool.unwrap(),read,i as int,result));
+    assert(exists|k:int| #[trigger] selected_program(tools.unwrap(),tool.unwrap(),read,k,result));
+    result
+}
+
+/// Do not create anything on a rejected path or absent parent.
+pub(crate) fn create_parent<D,F:FnOnce(D)->Result<(),String>>(
+    checked:Result<Option<D>,String>, create:F,
+) -> (out:Result<(),String>)
+    requires forall|dir:D| checked == Ok::<_,String>(Some(dir)) ==> #[trigger] create.requires((dir,)),
+    ensures match checked {
+        Err(e) => out == Err::<(),String>(e),
+        Ok(None) => out matches Err(e) && e@ == "native input output parent missing"@,
+        Ok(Some(dir)) => create.ensures((dir,),out),
+    },
+{
+    let Some(dir) = checked? else { return Err("native input output parent missing".to_owned()); };
+    create(dir)
+}
+
+/// Prepare the retained pair first, then return the exact prepared snapshot path.
+pub(crate) fn prepare_outputs<F:Fn(&str)->Result<(),String>>(
+    output:&str, evidence:&str, prepare:F,
+) -> (out:Result<String,String>)
+    requires prepare.requires((output,)),
+        forall|path:&str| path@ == evidence@ + "native-candidate-inputs.json"@
+            && prepare.ensures((output,),Ok::<(),String>(())) ==> #[trigger] prepare.requires((path,)),
+    ensures exists|first:Result<(),String>| #[trigger] prepare.ensures((output,),first) && match first {
+        Err(e) => out == Err::<String,String>(e),
+        Ok(()) => exists|path:&str,next:Result<(),String>| #[trigger] prepare.ensures((path,),next)
+            && path@ == evidence@ + "native-candidate-inputs.json"@ && match next {
+                Err(e) => out == Err::<String,String>(e),
+                Ok(()) => out matches Ok(file) && file@ == path@,
+            },
+    },
+{
+    let first = prepare(output);
+    assert(prepare.ensures((output,),first));
+    first?;
+    let path = joined(evidence,"native-candidate-inputs.json");
+    let snapshot = path.as_str();
+    let next = prepare(snapshot);
+    assert(prepare.ensures((snapshot,),next));
+    next?;
+    Ok(path)
+}
+
 pub(crate) fn fixed_endpoints<'a>(base:Option<&'a str>, candidate:Option<&'a str>)
     -> (out:Result<(&'a str,&'a str),&'static str>)
     ensures if !policy::full_profile::full_endpoint(base) {
@@ -966,16 +1090,23 @@ mod native {
         }
     }
 
-    // verus-boundary ef0cb55abe084a80c88391b27af5f70b032ab5b118b18d4058b5ac7e61ed633a Queries the selected schema's evidence service for registered credential names.
+    // verus-boundary b110471c7a23e1f323336460b73ac69570069908f26d80fbeb572c810ab9cfe0 Projects the schema and supplies JSON and runner IO to credential_names and query_once.
     fn credentials(root: &Path, runner: &Path, cfg: &Value) -> Result<BTreeSet<String>, String> {
-        if matches!(cfg["schema_version"].as_u64(), Some(4 | 5)) {
-            let mut session = Session::open(root, runner, "judge-evidence-v1")?;
-            let keys = session.call(json!({"operation":"credential-environment","config":cfg}))?;
-            session.close()?;
-            Ok(keys)
-        } else {
-            Ok(BTreeSet::new())
-        }
+        super::credential_names(
+            cfg["schema_version"].as_u64(),
+            cfg,
+            |service, op, config| {
+                crate::runtime_session::query_once(
+                    Session::open(root, runner, service),
+                    (op, config),
+                    |mut session, (operation, config)| {
+                        let names = session.call(json!({"operation":operation,"config":config}));
+                        (session, names)
+                    },
+                    Session::close,
+                )
+            },
+        )
     }
 
     // verus-boundary 84aaa9b9fe2c1657c83971c77f41016b181a5e908c915182f8d6c90b62da1d91 Projects JSON endpoint fields and forwards the fixed_endpoints result.
@@ -984,11 +1115,16 @@ mod native {
             .map_err(str::to_owned)
     }
 
-    // verus-boundary f3578e037bbd76f43a1db52d5fe4ca22693ed2407e4ab0c224d73d6cf5012bd8 Creates the native output directory after no_symlink_parents.
+    // verus-boundary 34552170e510aacb2df0ced50c6ae023fc8c69bd2b27b3e4bce138fed5d10e87 Projects the parent of the symlink-checked target and supplies directory creation to create_parent.
     fn output_parent(root: &Path, path: &str) -> Result<(), String> {
-        let path = no_symlink_parents(root, path)?;
-        fs::create_dir_all(path.parent().ok_or("native input output parent missing")?)
-            .map_err(|e| e.to_string())
+        let checked = no_symlink_parents(root, path);
+        let parent = match checked {
+            Ok(ref target) => Ok(target.parent()),
+            Err(error) => Err(error),
+        };
+        super::create_parent(parent, |dir| {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())
+        })
     }
 
     // verus-boundary c5631e891ab5c867b6456a13cfa25f883bc6545970c93a22b97e2acb4cafb9e3 Adapts an optional registered output to a pair capture for the requested unit.
@@ -1389,7 +1525,7 @@ mod native {
         )
     }
 
-    // verus-boundary 4cc542b5197333319441c7068bc99c3fabe5b687853713d534182941c1e8f83f Supplies profile, producer, snapshots, baseline registration and canonical root to capture_args. Restores protected originals separately.
+    // verus-boundary 2b3a58026d59baa3fe9dcd0dfba10d4066e2c8155d474c3d3ee85f7c528ddcdf Supplies Git tool rows, paths, baseline registration and root to git_program, prepare_outputs and capture_args. Restores protected originals separately.
     fn capture_pair(
         root: &Path,
         c: &Config,
@@ -1420,20 +1556,14 @@ mod native {
         let unit = producer.unit();
         let mut commands = Commands::new(root, c, &cfg, timeout, evidence)?;
         let inputs = commands.program("chrono-inputs")?;
-        let git_id = cfg["facts_git"]["tool"]
-            .as_str()
-            .ok_or("native input Git tool not registered")?;
-        let git_program = cfg["tools"]
-            .as_array()
-            .ok_or("native input tools missing")?
-            .iter()
-            .find(|tool| tool["id"] == git_id)
-            .and_then(|tool| tool["program"].as_str())
-            .ok_or("native input Git program not registered")?;
+        let git_program = super::git_program(
+            cfg["facts_git"]["tool"].as_str(),
+            cfg["tools"].as_array().map(Vec::as_slice),
+            |row| (row["id"].as_str(), row["program"].as_str()),
+        )?;
         let git = commands.program(git_program)?;
-        output_parent(root, output)?;
-        let candidate_snapshot = format!("{}native-candidate-inputs.json", commands.evidence);
-        output_parent(root, &candidate_snapshot)?;
+        let candidate_snapshot =
+            super::prepare_outputs(output, &commands.evidence, |path| output_parent(root, path))?;
         if unit.is_some() {
             commands.run(
                 root,
