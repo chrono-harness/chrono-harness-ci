@@ -83,6 +83,71 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn comparison_keeps_invalid_distinct(ancestor:&str, fork:&str)
+    requires policy::object_id(fork.spec_bytes()), ancestor@ != fork@,
+{
+    use policy::full_profile::{ancestry_result,shared_history};
+    let negative = ancestry_result(ancestor,Some(ancestor),Some(fork),Some("behind"));
+    assert(negative == Ok::<_,String>(false));
+    let outside = shared_history(negative);
+    assert(outside matches Err(e) && e@ == "worktree origin is outside the native Git history"@);
+    let bad = ancestry_result(ancestor,Some(ancestor),None,Some("diverged"));
+    let rejected = shared_history(bad);
+    assert(rejected matches Err(e) && e@ == "invalid native Git history comparison"@);
+    let wrong = ancestry_result(ancestor,Some(fork),Some(ancestor),Some("ahead"));
+    assert(wrong matches Err(e) && e@ == "invalid native Git history comparison"@);
+}
+
+fn comparison_preserves_transport(repo:&str, from:&str, to:&str)
+    requires from@ != to@,
+{
+    use policy::full_profile::compare_history;
+    let out = compare_history(repo,from,to,
+        |args:&[String]| -> (r:Result<Vec<u8>,String>)
+            requires args.len() == 4, args@[0]@ == "api"@,
+                args@[1]@ == "repos/"@ + repo@ + "/compare/"@ + from@ + "..."@ + to@ + "?per_page=1"@,
+                args@[2]@ == "--jq"@, args@[3]@ == "{base:.base_commit.sha,merge_base:.merge_base_commit.sha,status}"@,
+            ensures r matches Err(e) && e@ == "offline"@,
+            { Err("offline".to_string()) },
+        |_:&[u8]| -> Result<u8,String> { Ok(1) }, |_:&u8| { (None,None,None) });
+    assert(out matches Err(e) && e@ == "offline"@);
+    let same = compare_history(repo,from,from,
+        |_:&[String]| -> Result<Vec<u8>,String> requires false, { Err("unexpected".to_string()) },
+        |_:&[u8]| -> Result<u8,String> { Ok(1) }, |_:&u8| { (None,None,None) });
+    assert(same == Ok::<_,String>(true));
+}
+
+fn rewritten_head_stops_on_fork_error() {
+    use policy::full_profile::pull_history;
+    let check = |s:u8,repo:&str,from:&str,to:&str| -> (r:(u8,Result<bool,String>))
+        ensures if s == 0 && repo@ == "r"@ && from@ == "first"@ && to@ == "head"@ {
+            r == (1u8,Ok::<_,String>(false))
+        } else if s == 1 && repo@ == "r"@ && from@ == "fork"@ && to@ == "head"@ {
+            r.1 matches Err(e) && e@ == "fork failure"@
+        } else { r.1 == Ok::<_,String>(true) },
+        {
+            if s == 0 && repo == "r" && from == "first" && to == "head" { (1,Ok(false)) }
+            else if s == 1 && repo == "r" && from == "fork" && to == "head" { (2,Err("fork failure".to_string())) }
+            else { (3,Ok(true)) }
+        };
+    let out = pull_history(check,0,"r","fork","first","base","head");
+    assert(out matches Err(e) && e@ == "fork failure"@);
+}
+
+fn attempt_precedes_missing_number() {
+    use policy::full_profile::{observe_pull,OriginObservation,WorktreeOrigin};
+    let out = observe_pull(0u8,"repo",13,2,Some("base"),"head",None,None,
+        |s:u8,r:&str,run:u64,attempt:u64| -> (reply:Result<(u8,u8),String>)
+            requires s == 0, r@ == "repo"@, run == 13, attempt == 2,
+            ensures reply == Ok::<_,String>((1u8,7u8)),
+            { Ok((1,7)) },
+        |v:&u8| -> (at:Option<&str>) ensures at == None, { None },
+        |_:u8,_:&str,_:&u8| -> Result<(u8,WorktreeOrigin),String> { Err("publication".to_string()) },
+        |s:u8,_:&str,_:&str,_:&str| -> (u8,Result<bool,String>) { (s,Ok(true)) },
+        |_:u8,o:OriginObservation,_:&str,_:&str,_:bool| -> Result<OriginObservation,String> { Ok(o) });
+    assert(out matches Err(e) && e@ == "native attempt start time missing"@);
+}
+
 fn merged_pull_rejects_a_malformed_duplicate(head:&str, after:&str)
     requires policy::object_id(head.spec_bytes()),
 {

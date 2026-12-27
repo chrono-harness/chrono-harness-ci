@@ -1028,14 +1028,14 @@ pub fn prepare(
 use super::{
     codec, fixed_publication_candidate, full_oid, hex_digit, identifier, identifier_byte,
     initial_profile as initial, object_id, optional_text_is, published_branch_ids,
-    pull_request_base, pull_source_matches, text_is, visit, visited,
+    pull_request_base, pull_source_matches, text_is, visit, visited, worktree_ancestor,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     codec, initial,
     verified_literals::{
         fixed_publication_candidate, identifier, published_branch_ids, pull_request_base,
-        pull_source_matches, text_is, visit,
+        pull_source_matches, text_is, visit, worktree_ancestor,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -3584,6 +3584,271 @@ pub(crate) fn publication_target<T>(prior:Option<(T,Option<&str>)>)
         Some((row,Some(s))) if full_oid(s) => Ok((row,s)),
         _ => Err("target branch was absent or invalid at publication"),
     }
+}
+
+// The same comparison is used for PR origins, protected baselines and promotions.
+pub(crate) open spec fn comparison_result(ancestor:&str, base:Option<&str>, fork:Option<&str>,
+    status:Option<&str>, out:Result<bool,String>) -> bool {
+    if optional_text_is(base,ancestor) && optional_text_is(fork,ancestor)
+        && (optional_text_is(status,"ahead") || optional_text_is(status,"identical")) {
+        out == Ok::<_,String>(true)
+    } else if optional_text_is(base,ancestor) && full_endpoint(fork) && !optional_text_is(fork,ancestor)
+        && (optional_text_is(status,"behind") || optional_text_is(status,"diverged")) {
+        out == Ok::<_,String>(false)
+    } else { out matches Err(e) && e@ == "invalid native Git history comparison"@ }
+}
+
+pub(crate) fn ancestry_result(ancestor:&str, base:Option<&str>, fork:Option<&str>, status:Option<&str>)
+    -> (out:Result<bool,String>)
+    ensures comparison_result(ancestor,base,fork,status,out),
+{
+    if worktree_ancestor(ancestor,base,fork,status) { return Ok(true); }
+    if text_is(base,ancestor) && matches!(fork,Some(oid) if full_oid(oid) && oid != ancestor)
+        && (text_is(status,"behind") || text_is(status,"diverged")) {
+        return Ok(false);
+    }
+    Err("invalid native Git history comparison".to_string())
+}
+
+pub(crate) open spec fn comparison_query(args:Seq<String>, repo:&str, ancestor:&str, head:&str) -> bool {
+    &&& args.len() == 4 && args[0]@ == "api"@ && args[2]@ == "--jq"@
+    &&& args[1]@ == "repos/"@ + repo@ + "/compare/"@ + ancestor@ + "..."@ + head@ + "?per_page=1"@
+    &&& args[3]@ == "{base:.base_commit.sha,merge_base:.merge_base_commit.sha,status}"@
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn comparison_exchange<T,Q:FnOnce(&[String])->Result<Vec<u8>,String>,
+    D:FnOnce(&[u8])->Result<T,String>,R:FnOnce(&T)->(Option<&str>,Option<&str>,Option<&str>)>(
+    repo:&str, ancestor:&str, head:&str, request:Q, decode:D, read:R, out:Result<bool,String>,
+) -> bool {
+    if ancestor@ == head@ { out == Ok::<_,String>(true) } else {
+        exists|args:&[String],reply:Result<Vec<u8>,String>| comparison_query(args@,repo,ancestor,head)
+            && #[trigger] request.ensures((args,),reply) && match reply {
+                Err(e) => out == Err::<bool,_>(e),
+                Ok(bytes) => exists|data:&[u8],parsed:Result<T,String>| data@ == bytes@
+                    && #[trigger] decode.ensures((data,),parsed) && match parsed {
+                        Err(e) => out == Err::<bool,_>(e),
+                        Ok(row) => exists|f:(Option<&str>,Option<&str>,Option<&str>)|
+                            #[trigger] read.ensures((&row,),f) && comparison_result(ancestor,f.0,f.1,f.2,out),
+                    },
+            }
+    }
+}
+
+pub(crate) fn compare_history<T,Q:FnOnce(&[String])->Result<Vec<u8>,String>,
+    D:FnOnce(&[u8])->Result<T,String>,R:FnOnce(&T)->(Option<&str>,Option<&str>,Option<&str>)>(
+    repo:&str, ancestor:&str, head:&str, request:Q, decode:D, read:R,
+) -> (out:Result<bool,String>)
+    requires forall|args:&[String]| ancestor@ != head@ && comparison_query(args@,repo,ancestor,head)
+            ==> #[trigger] request.requires((args,)),
+        forall|data:&[u8]| decode.requires((data,)), forall|row:&T| read.requires((row,)),
+    ensures comparison_exchange(repo,ancestor,head,request,decode,read,out),
+{
+    if ancestor == head { return Ok(true); }
+    let mut endpoint = "repos/".to_string();
+    endpoint.push_str(repo);
+    endpoint.push_str("/compare/");
+    endpoint.push_str(ancestor);
+    endpoint.push_str("...");
+    endpoint.push_str(head);
+    endpoint.push_str("?per_page=1");
+    let mut args = Vec::new();
+    args.push("api".to_string());
+    args.push(endpoint);
+    args.push("--jq".to_string());
+    args.push("{base:.base_commit.sha,merge_base:.merge_base_commit.sha,status}".to_string());
+    let query = args.as_slice();
+    assert(comparison_query(query@,repo,ancestor,head));
+    let reply = request(query);
+    assert(request.ensures((query,),reply));
+    let bytes = reply?;
+    let data = bytes.as_slice();
+    let parsed = decode(data);
+    assert(decode.ensures((data,),parsed));
+    let row = parsed?;
+    let f = read(&row);
+    assert(read.ensures((&row,),f));
+    ancestry_result(ancestor,f.0,f.1,f.2)
+}
+
+pub(crate) open spec fn history_failure(reply:Result<bool,String>, error:String) -> bool {
+    reply == Err::<bool,_>(error) ||
+        (reply == Ok::<_,String>(false) && error@ == "worktree origin is outside the native Git history"@)
+}
+
+pub(crate) fn shared_history(reply:Result<bool,String>) -> (out:Result<(),String>)
+    ensures match out {
+        Ok(()) => reply == Ok::<_,String>(true),
+        Err(e) => history_failure(reply,e),
+    },
+{
+    if !reply? { return Err("worktree origin is outside the native Git history".to_string()); }
+    Ok(())
+}
+
+
+// The first comparison selects the history mode. A negative result is allowed
+// only there. Each remaining edge must hold before the publication is used.
+#[verifier::prophetic]
+pub(crate) open spec fn required_edge<S,C:Fn(S,&str,&str,&str)->(S,Result<bool,String>)>(
+    cmp:C, s:S, repo:&str, fork:&str, tip:&str, out:Result<S,String>,
+) -> bool {
+    exists|next:S,r:Result<bool,String>| #[trigger] cmp.ensures((s,repo,fork,tip),(next,r)) &&
+        match out {
+            Ok(t) => r == Ok::<_,String>(true) && next == t,
+            Err(e) => history_failure(r,e),
+        }
+}
+
+fn require_edge<S,C:Fn(S,&str,&str,&str)->(S,Result<bool,String>)>(
+    cmp:&C, s:S, repo:&str, fork:&str, tip:&str,
+) -> (out:Result<S,String>)
+    requires (*cmp).requires((s,repo,fork,tip)),
+    ensures required_edge(*cmp,s,repo,fork,tip,out),
+{
+    let (next,r) = cmp(s,repo,fork,tip);
+    assert((*cmp).ensures((s,repo,fork,tip),(next,r)));
+    shared_history(r)?;
+    Ok(next)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn confirmed_fork<S,C:Fn(S,&str,&str,&str)->(S,Result<bool,String>)>(
+    cmp:C, s:S, repo:&str, fork:&str, first:&str, base:&str, out:Result<S,String>,
+) -> bool {
+    (out is Err && required_edge(cmp,s,repo,fork,first,out)) ||
+    exists|t:S| #[trigger] required_edge(cmp,s,repo,fork,first,Ok(t)) && required_edge(cmp,t,repo,fork,base,out)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn pull_edges<S,C:Fn(S,&str,&str,&str)->(S,Result<bool,String>)>(
+    cmp:C, s:S, repo:&str, fork:&str, first:&str, base:&str, head:&str, out:Result<(S,bool),String>,
+) -> bool {
+    exists|next:S,r:Result<bool,String>| #[trigger] cmp.ensures((s,repo,first,head),(next,r)) && match r {
+        Err(e) => out == Err::<_,String>(e),
+        Ok(descendant) =>
+            (!descendant && (out matches Err(e) && required_edge(cmp,next,repo,fork,head,Err(e)))) ||
+            exists|t:S,last:Result<S,String>|
+                (if descendant { t == next } else { required_edge(cmp,next,repo,fork,head,Ok(t)) }) &&
+                #[trigger] confirmed_fork(cmp,t,repo,fork,first,base,last) &&
+                out == match last { Err(e) => Err(e), Ok(end) => Ok((end,descendant)) },
+    }
+}
+
+pub(crate) fn pull_history<S,C:Fn(S,&str,&str,&str)->(S,Result<bool,String>)>(
+    cmp:C, s:S, repo:&str, fork:&str, first:&str, base:&str, head:&str,
+) -> (out:Result<(S,bool),String>)
+    requires cmp.requires((s,repo,first,head)),
+        forall|state:S,tip:&str| (tip == head || tip == first || tip == base) ==>
+            #[trigger] cmp.requires((state,repo,fork,tip)),
+    ensures pull_edges(cmp,s,repo,fork,first,base,head,out),
+{
+    let (next,r) = cmp(s,repo,first,head);
+    assert(cmp.ensures((s,repo,first,head),(next,r)));
+    let descendant = r?;
+    let t = if descendant { next } else { require_edge(&cmp,next,repo,fork,head)? };
+    let step = require_edge(&cmp,t,repo,fork,first);
+    let next = match step {
+        Err(e) => {
+            assert(confirmed_fork(cmp,t,repo,fork,first,base,Err(e)));
+            return Err(e);
+        },
+        Ok(next) => next,
+    };
+    let last = require_edge(&cmp,next,repo,fork,base);
+    assert(confirmed_fork(cmp,t,repo,fork,first,base,last));
+    Ok((last?,descendant))
+}
+
+
+// The parent and publication readers keep their original errors. Both use the
+// same attempt response, including the clock supplied to source history.
+#[verifier::prophetic]
+pub(crate) open spec fn bound_pull<S,C:Fn(S,&str,&str,&str)->(S,Result<bool,String>),
+    B:FnOnce(S,OriginObservation,&str,&str,bool)->Result<OriginObservation,String>>(
+    state:S, repo:&str, base:&str, head:&str, reported:Option<&str>, number:Option<u64>,
+    origin:WorktreeOrigin, stamp:&str, cmp:C, bind:B, out:Result<OriginObservation,String>,
+) -> bool {
+    if !optional_text_is(reported,head) || number is None || number.unwrap() == 0 {
+        out matches Err(e) && e@ == "published source disagrees with the native pull request"@
+    } else {
+        exists|fork:&str,first:&str,edges:Result<(S,bool),String>|
+            fork@ == origin.fork_point@ && first@ == origin.source_head@ &&
+            #[trigger] pull_edges(cmp,state,repo,fork,first,base,head,edges) &&
+            match edges {
+                Err(e) => out == Err::<_,String>(e),
+                Ok((end,descendant)) => exists|obs:OriginObservation| obs.origin == origin
+                    && obs.observed_at@ == stamp@ && #[trigger] bind.ensures((end,obs,base,head,descendant),out),
+            }
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn observed_pull<S,T,M:FnOnce(S,&str,u64,u64)->Result<(S,T),String>,
+    R:FnOnce(&T)->Option<&str>,P:FnOnce(S,&str,&T)->Result<(S,WorktreeOrigin),String>,
+    C:Fn(S,&str,&str,&str)->(S,Result<bool,String>),
+    B:FnOnce(S,OriginObservation,&str,&str,bool)->Result<OriginObservation,String>>(
+    state:S, repo:&str, run:u64, attempt:u64, base:Option<&str>, head:&str, reported:Option<&str>,
+    number:Option<u64>, metadata:M, time:R, publish:P, cmp:C, bind:B, out:Result<OriginObservation,String>,
+) -> bool {
+    match base {
+        None => out matches Err(e) && e@ == "initial inventory cannot supply a branch origin"@,
+        Some(base) => exists|reply:Result<(S,T),String>| #[trigger] metadata.ensures((state,repo,run,attempt),reply)
+            && match reply {
+                Err(e) => out == Err::<_,String>(e),
+                Ok((s,data)) => exists|stamp:Option<&str>| #[trigger] time.ensures((&data,),stamp) &&
+                    if stamp is None || stamp.unwrap()@.len() == 0 {
+                        out matches Err(e) && e@ == "native attempt start time missing"@
+                    } else {
+                        exists|result:Result<(S,WorktreeOrigin),String>| #[trigger] publish.ensures((s,repo,&data),result)
+                            && match result {
+                                Err(e) => out == Err::<_,String>(e),
+                                Ok((t,origin)) => bound_pull(t,repo,base,head,reported,number,origin,stamp.unwrap(),cmp,bind,out),
+                            }
+                    },
+            },
+    }
+}
+
+pub(crate) fn observe_pull<S,T,M:FnOnce(S,&str,u64,u64)->Result<(S,T),String>,
+    R:FnOnce(&T)->Option<&str>,P:FnOnce(S,&str,&T)->Result<(S,WorktreeOrigin),String>,
+    C:Fn(S,&str,&str,&str)->(S,Result<bool,String>),
+    B:FnOnce(S,OriginObservation,&str,&str,bool)->Result<OriginObservation,String>>(
+    state:S, repo:&str, run:u64, attempt:u64, base:Option<&str>, head:&str, reported:Option<&str>,
+    number:Option<u64>, metadata:M, time:R, publish:P, cmp:C, bind:B,
+) -> (out:Result<OriginObservation,String>)
+    requires base is Some ==> metadata.requires((state,repo,run,attempt)),
+        forall|data:&T| time.requires((data,)),
+        forall|s:S,data:&T| publish.requires((s,repo,data)),
+        forall|s:S,from:&str,to:&str| cmp.requires((s,repo,from,to)),
+        forall|s:S,o:OriginObservation,d:bool| base is Some ==> #[trigger] bind.requires((s,o,base.unwrap(),head,d)),
+    ensures observed_pull(state,repo,run,attempt,base,head,reported,number,metadata,time,publish,cmp,bind,out),
+{
+    let Some(base) = base else { return Err("initial inventory cannot supply a branch origin".to_string()); };
+    let reply = metadata(state,repo,run,attempt);
+    assert(metadata.ensures((state,repo,run,attempt),reply));
+    let (s,data) = reply?;
+    let stamp = time(&data);
+    assert(time.ensures((&data,),stamp));
+    let at = match stamp {
+        Some(t) if !t.is_empty() => t,
+        _ => return Err("native attempt start time missing".to_string()),
+    };
+    let result = publish(s,repo,&data);
+    assert(publish.ensures((s,repo,&data),result));
+    let (t,origin) = result?;
+    if !text_is(reported,head) || !matches!(number,Some(n) if n > 0) {
+        return Err("published source disagrees with the native pull request".to_string());
+    }
+    let fork = origin.fork_point.as_str();
+    let first = origin.source_head.as_str();
+    let edges = pull_history(cmp,t,repo,fork,first,base,head);
+    assert(pull_edges(cmp,t,repo,fork,first,base,head,edges));
+    let (end,descendant) = edges?;
+    let obs = OriginObservation { origin, observed_at:at.to_string() };
+    let out = bind(end,obs,base,head,descendant);
+    assert(bind.ensures((end,obs,base,head,descendant),out));
+    out
 }
 
 pub(crate) fn publication_fork<'a>(target:&str, base:Option<&str>, fork:Option<&'a str>)
