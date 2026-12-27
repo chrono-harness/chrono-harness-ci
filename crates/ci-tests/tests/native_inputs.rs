@@ -622,6 +622,87 @@ fn composition_output_identity() {
     assert(valid && !schema && !base && !candidate && !path && !digest);
 }
 
+fn credential_service(version:u64, cfg:&u8, keys:std::collections::BTreeSet<String>)
+    requires version == 4 || version == 5,
+{
+    use super::policy::native_inputs::credential_names;
+    let call = |service:&str, op:&str, config:&u8| -> (r:Result<std::collections::BTreeSet<String>,String>)
+        requires service@ == "judge-evidence-v1"@, op@ == "credential-environment"@, config == cfg,
+        ensures r == Ok::<_,String>(keys),
+        { Ok(keys) };
+    let names = credential_names(Some(version),cfg,call);
+    assert(names == Ok::<_,String>(keys));
+}
+
+fn no_credential_session(version:Option<u64>, cfg:&u8)
+    requires version != Some(4), version != Some(5),
+{
+    let names = super::policy::native_inputs::credential_names(version,cfg,
+        |_:&str,_:&str,_:&u8| -> Result<std::collections::BTreeSet<String>,String>
+            requires false, { Err("unreachable".to_owned()) });
+    assert(names matches Ok(keys) && keys@ == Set::<String>::empty());
+}
+
+fn git_first_declaration<'a>(tools:&'a [(Option<&'a str>,Option<&'a str>)])
+    requires tools.len() >= 3, tools[0].0 == None,
+        tools[1].0 == Some("git"), tools[2] == (Some("git"),Some("fallback")),
+{
+    use super::policy::native_inputs::{git_program,misses,selected_program};
+    let row = |t:&(Option<&'a str>,Option<&'a str>)| -> (r:(Option<&'a str>,Option<&'a str>))
+        ensures r == *t, { *t };
+    let selected = git_program(Some("git"),Some(tools),row);
+    proof {
+        let i = choose|i:int| #[trigger] selected_program(tools,"git",row,i,selected);
+        if i > 1 {
+            assert(misses(&tools[1],"git",row));
+            assert(false);
+        }
+        assert(i == 1);
+    }
+    match tools[1].1 {
+        None => assert(selected matches Err(e) && e@ == "native input Git program not registered"@),
+        Some(path) => assert(selected == Ok::<_,&str>(path)),
+    }
+}
+
+fn parent_error_precedes_creation(error:String, dir:u8) {
+    use super::policy::native_inputs::create_parent;
+    let refused = create_parent(Err(error),|_:u8| -> Result<(),String> requires false, { Ok(()) });
+    assert(refused == Err::<(),String>(error));
+    let absent = create_parent(Ok(None),|_:u8| -> Result<(),String> requires false, { Ok(()) });
+    assert(absent matches Err(e) && e@ == "native input output parent missing"@);
+    let made = create_parent(Ok(Some(dir)),|d:u8| -> (r:Result<(),String>)
+        requires d == dir, ensures r matches Err(e) && e@ == "mkdir"@,
+        { Err("mkdir".to_owned()) });
+    assert(made matches Err(e) && e@ == "mkdir"@);
+}
+
+fn output_order(pair_failed:bool,snapshot_failed:bool) {
+    proof {
+        reveal_strlit("pair"); reveal_strlit("dir/");
+        reveal_strlit("native-candidate-inputs.json"); reveal_strlit("dir/native-candidate-inputs.json");
+        assert("dir/native-candidate-inputs.json"@ =~= "dir/"@ + "native-candidate-inputs.json"@);
+    }
+    let make = |path:&str| -> (r:Result<(),String>)
+        requires path@ == "pair"@ || (!pair_failed && path@ == "dir/native-candidate-inputs.json"@),
+        ensures if path@ == "pair"@ {
+            if pair_failed { r matches Err(e) && e@ == "pair refused"@ } else { r is Ok }
+        } else if snapshot_failed { r matches Err(e) && e@ == "snapshot refused"@ } else { r is Ok },
+        {
+            if str::eq(path,"pair") {
+                if pair_failed { Err("pair refused".to_owned()) } else { Ok(()) }
+            } else if snapshot_failed { Err("snapshot refused".to_owned()) } else { Ok(()) }
+        };
+    let result = super::policy::native_inputs::prepare_outputs("pair","dir/",make);
+    if pair_failed {
+        assert(result matches Err(e) && e@ == "pair refused"@);
+    } else if snapshot_failed {
+        assert(result matches Err(e) && e@ == "snapshot refused"@);
+    } else {
+        assert(result matches Ok(p) && p@ == "dir/native-candidate-inputs.json"@);
+    }
+}
+
 fn fixed_capture_ids<'a>(base:&'a str, candidate:&'a str)
     requires super::policy::object_id(base.spec_bytes()), super::policy::object_id(candidate.spec_bytes()),
 {
@@ -1378,6 +1459,10 @@ mod native {
         if matches!(args[0].as_str(), "capture" | "capture-delta") {
             let here = env::current_dir().unwrap();
             let baseline = here.ends_with("checkout");
+            if !baseline && script == "ordinary" {
+                assert!(Path::new(PAIR).parent().unwrap().is_dir());
+                assert!(Path::new(UNIT_OUT).is_dir());
+            }
             if matches!(
                 script,
                 "ordinary" | "migration" | "detector" | "detector-shared" | "collection"
@@ -2234,6 +2319,23 @@ mod native {
                 }
             }
         }
+        match case.as_str() {
+            "keys-both" if base => cfg["schema_version"] = json!(4),
+            "keys-skip" => {
+                cfg["schema_version"] = json!(6);
+                cfg["facts_git"] = Value::Null;
+                cfg["tools"] = Value::Null;
+            }
+            "git-table" => cfg["tools"] = Value::Null,
+            "git-first" => {
+                cfg["tools"] = json!([
+                    {"id":"unrelated","program":"git"},
+                    {"id":"git"},
+                    {"id":"git","program":"git"}
+                ]);
+            }
+            _ => {}
+        }
         cfg
     }
 
@@ -2377,6 +2479,52 @@ mod native {
         let config = serde_json::from_value(config).unwrap();
         let context = json!({"base": BASE, "candidate": CANDIDATE, "native_run": {"repository":"example/project","job":"aggregate"}});
         let path = root.join(PAIR);
+        let early = match case {
+            "keys-close" => Some("judge-evidence-v1 exited exit status: 39"),
+            "keys-both" => Some("credential query refused"),
+            "keys-skip" => Some("native input Git tool not registered"),
+            "git-table" => Some("native input tools missing"),
+            "git-first" => Some("native input Git program not registered"),
+            _ => None,
+        };
+        if let Some(expected) = early {
+            let dir = root.join(UNIT_OUT);
+            let error = capture_unit(&root, &config, "ci", &context).unwrap_err();
+            assert_eq!(error, expected, "{case}");
+            for step in ["capture-candidate-inputs", "checkout-base-inputs"] {
+                assert_eq!(
+                    dir.join(format!("{step}.json")).is_file(),
+                    case == "keys-both",
+                    "{case}"
+                );
+            }
+            assert!(!dir.join("capture-base-inputs.json").exists());
+            assert!(!path.exists());
+            return;
+        }
+        if matches!(case, "pair-blocked" | "snapshot-blocked") {
+            let dir = root.join(UNIT_OUT);
+            let snapshot = dir.join("native-candidate-inputs.json");
+            fs::create_dir_all(&dir).unwrap();
+            symlink("missing-target", &snapshot).unwrap();
+            let first = if case == "pair-blocked" {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                symlink("missing-target", &path).unwrap();
+                &path
+            } else {
+                &snapshot
+            };
+            let error = capture_unit(&root, &config, "ci", &context).unwrap_err();
+            assert_eq!(
+                error,
+                format!("symlink path is not allowed: {}", first.display())
+            );
+            assert!(first.is_symlink() && snapshot.is_symlink());
+            assert!(path.parent().unwrap().is_dir());
+            assert!(!dir.join("capture-candidate-inputs.json").exists());
+            assert!(!dir.join("missing-target").exists());
+            return;
+        }
         if case == "ordinary" {
             for (invalid, expected) in [
                 (json!({}), "E_NATIVE_INPUTS: fixed base missing"),
@@ -5304,6 +5452,24 @@ mod native {
                                 query["binding"]["executable"].clone()
                             }
                             Some("credential-environment") => {
+                                let case = env::var("MOCK_CASE").unwrap_or_default();
+                                let base = env::current_dir().unwrap().ends_with("checkout");
+                                if case.starts_with("keys-") {
+                                    assert_eq!(
+                                        query,
+                                        json!({"operation":"credential-environment","config":configuration(base)})
+                                    );
+                                    if case == "keys-skip" || (case == "keys-both" && base) {
+                                        println!("{}", json!({"Err":"credential query refused"}));
+                                        std::io::stdout().flush().unwrap();
+                                        std::process::exit(39);
+                                    }
+                                    if case == "keys-close" {
+                                        println!("{}", json!({"Ok":["OTHER_SECRET"]}));
+                                        std::io::stdout().flush().unwrap();
+                                        std::process::exit(39);
+                                    }
+                                }
                                 if env::current_dir().unwrap().ends_with("checkout") {
                                     json!(["OTHER_SECRET", "BASE_SECRET"])
                                 } else {
@@ -5627,6 +5793,13 @@ mod native {
                     "tool-upgrade",
                     "tool-unchanged",
                     "migration",
+                    "keys-both",
+                    "keys-close",
+                    "keys-skip",
+                    "git-table",
+                    "git-first",
+                    "pair-blocked",
+                    "snapshot-blocked",
                     "ordinary",
                     "stale-base",
                     "other-unit",
