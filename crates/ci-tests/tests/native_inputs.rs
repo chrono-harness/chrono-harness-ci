@@ -622,6 +622,41 @@ fn composition_output_identity() {
     assert(valid && !schema && !base && !candidate && !path && !digest);
 }
 
+fn fixed_capture_ids<'a>(base:&'a str, candidate:&'a str)
+    requires super::policy::object_id(base.spec_bytes()), super::policy::object_id(candidate.spec_bytes()),
+{
+    use super::policy::native_inputs::fixed_endpoints;
+    let both = fixed_endpoints(None, None);
+    let second = fixed_endpoints(Some(base), None);
+    let good = fixed_endpoints(Some(base), Some(candidate));
+    assert(both matches Err(e) && e@ == "E_NATIVE_INPUTS: fixed base missing"@);
+    assert(second matches Err(e) && e@ == "E_NATIVE_INPUTS: fixed candidate missing"@);
+    assert(good == Ok::<_,&str>((base,candidate)));
+}
+
+fn unit_originals(config:&str,base:&str,head:&str,file:&str,unit:&str,root:&str) {
+    use super::policy::native_inputs::{Producer,capture_args};
+    let candidate = capture_args(config,base,head,file,Producer::Unit(unit),None);
+    let scoped = capture_args(config,base,head,file,Producer::Detector(Some(unit)),Some((root,true)));
+    let migrated = capture_args(config,base,head,file,Producer::Unit(unit),Some((root,false)));
+    assert(candidate@ == seq!["capture","--host-root",".","--config",config,"--commit",head,
+        "--output",file,"--unit",unit]);
+    assert(scoped@ == seq!["capture","--host-root",".","--config",config,"--commit",base,
+        "--output",file,"--unit",unit,"--base",base,"--candidate",head,"--candidate-root",root]);
+    assert(migrated@ == seq!["capture","--host-root",".","--config",config,"--commit",base,
+        "--output",file,"--base",base,"--candidate",head,"--candidate-root",root]);
+}
+
+fn delta_originals(config:&str,base:&str,head:&str,file:&str,root:&str) {
+    use super::policy::native_inputs::{Producer,capture_args};
+    let detector = capture_args(config,base,head,file,Producer::Detector(None),Some((root,false)));
+    let collection = capture_args(config,base,head,file,Producer::Collection,None);
+    assert(detector@ == seq!["capture-delta","--host-root",".","--config",config,"--commit",base,
+        "--output",file,"--base",base,"--candidate",head,"--candidate-root",root]);
+    assert(collection@ == seq!["capture-delta","--host-root",".","--config",config,"--commit",head,
+        "--output",file,"--base",base,"--candidate",head,"--scope","collection"]);
+}
+
 fn native_retained_inputs_scope() {
     let plain = super::policy::native_inputs::baseline_endpoints(false, "base", "candidate");
     let delta = super::policy::native_inputs::baseline_endpoints(true, "base", "candidate");
@@ -1343,6 +1378,47 @@ mod native {
         if matches!(args[0].as_str(), "capture" | "capture-delta") {
             let here = env::current_dir().unwrap();
             let baseline = here.ends_with("checkout");
+            if matches!(
+                script,
+                "ordinary" | "migration" | "detector" | "detector-shared" | "collection"
+            ) {
+                let directory = match script {
+                    "detector" | "detector-shared" => ".chrono-harness/state/detector/preparation",
+                    "collection" => AGGREGATE_OUT,
+                    _ => UNIT_OUT,
+                };
+                let snapshot = format!("{directory}/native-candidate-inputs.json");
+                let delta = matches!(script, "detector" | "collection");
+                let mut expected = vec![
+                    if delta { "capture-delta" } else { "capture" },
+                    "--host-root",
+                    ".",
+                    "--config",
+                    PROFILE,
+                    "--commit",
+                    if baseline { BASE } else { CANDIDATE },
+                    "--output",
+                    if baseline {
+                        ".chrono-harness/state/ci-base-inputs.json"
+                    } else {
+                        &snapshot
+                    },
+                ];
+                if !delta && (!baseline || script == "ordinary") {
+                    expected.extend(["--unit", "ci"]);
+                }
+                if baseline || delta {
+                    expected.extend(["--base", BASE, "--candidate", CANDIDATE]);
+                }
+                if script == "collection" {
+                    expected.extend(["--scope", "collection"]);
+                }
+                if baseline {
+                    let candidate = here.ancestors().nth(4).unwrap();
+                    expected.extend(["--candidate-root", candidate.to_str().unwrap()]);
+                }
+                assert_eq!(args, expected, "{script} capture in {}", here.display());
+            }
             let count = |flag: &str| args.iter().filter(|v| *v == flag).count();
             assert_eq!(get("--host-root"), ".");
             assert_eq!(get("--commit"), if baseline { BASE } else { CANDIDATE });
@@ -2301,6 +2377,37 @@ mod native {
         let config = serde_json::from_value(config).unwrap();
         let context = json!({"base": BASE, "candidate": CANDIDATE, "native_run": {"repository":"example/project","job":"aggregate"}});
         let path = root.join(PAIR);
+        if case == "ordinary" {
+            for (invalid, expected) in [
+                (json!({}), "E_NATIVE_INPUTS: fixed base missing"),
+                (
+                    json!({"base":"a", "candidate":false}),
+                    "E_NATIVE_INPUTS: fixed base missing",
+                ),
+                (
+                    json!({"base":"0".repeat(40), "candidate":CANDIDATE}),
+                    "E_NATIVE_INPUTS: fixed base missing",
+                ),
+                (
+                    json!({"base":BASE, "candidate":null}),
+                    "E_NATIVE_INPUTS: fixed candidate missing",
+                ),
+                (
+                    json!({"base":BASE, "candidate":"B".repeat(40)}),
+                    "E_NATIVE_INPUTS: fixed candidate missing",
+                ),
+            ] {
+                let error = capture_unit(&root, &config, "ci", &invalid).unwrap_err();
+                assert_eq!(error, expected, "{invalid}");
+                assert!(
+                    !root
+                        .join(UNIT_OUT)
+                        .join("capture-candidate-inputs.json")
+                        .exists()
+                );
+                assert!(!path.exists());
+            }
+        }
         if case == "checkout-both" {
             let dir = root.join(UNIT_OUT);
             fs::create_dir_all(&dir).unwrap();
@@ -2704,6 +2811,13 @@ mod native {
         }
         let report = json!({"artifacts":{PAIR:{"sha256":digest(b"unit pair")}}});
         let source = composition_source(PAIR, &report, &transport).unwrap();
+        if case == "compose" {
+            let invalid = json!({"base": BASE, "candidate": 1});
+            let error =
+                compose_collection(&root, &config, &invalid, vec![source.clone()]).unwrap_err();
+            assert_eq!(error, "E_NATIVE_INPUTS: fixed candidate missing");
+            assert!(!root.join(SOURCES).exists());
+        }
         assert!(
             compose_collection(&root, &config, &context, vec![])
                 .unwrap_err()

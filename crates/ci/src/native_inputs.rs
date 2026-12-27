@@ -662,6 +662,109 @@ pub(crate) fn detector_files<'a,P,Rows,Read>(
     scan_manifest(expected,dir,source,&items,read)
 }
 
+pub(crate) fn fixed_endpoints<'a>(base:Option<&'a str>, candidate:Option<&'a str>)
+    -> (out:Result<(&'a str,&'a str),&'static str>)
+    ensures if !policy::full_profile::full_endpoint(base) {
+        out matches Err(e) && e@ == "E_NATIVE_INPUTS: fixed base missing"@
+    } else if !policy::full_profile::full_endpoint(candidate) {
+        out matches Err(e) && e@ == "E_NATIVE_INPUTS: fixed candidate missing"@
+    } else {
+        out == Ok::<_,&str>((base.unwrap(),candidate.unwrap()))
+    },
+{
+    let base = match base {
+        Some(oid) if policy::full_oid(oid) => oid,
+        _ => return Err("E_NATIVE_INPUTS: fixed base missing"),
+    };
+    match candidate {
+        Some(oid) if policy::full_oid(oid) => Ok((base,oid)),
+        _ => Err("E_NATIVE_INPUTS: fixed candidate missing"),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Producer<'a> {
+    Unit(&'a str),
+    Detector(Option<&'a str>),
+    Collection,
+}
+
+impl<'a> Producer<'a> {
+    pub(crate) open spec fn selected(self) -> Option<&'a str> {
+        match self {
+            Self::Unit(unit) => Some(unit),
+            Self::Detector(unit) => unit,
+            Self::Collection => None,
+        }
+    }
+
+    pub(crate) fn unit(self) -> (out:Option<&'a str>)
+        ensures out == self.selected(),
+    {
+        match self {
+            Self::Unit(unit) => Some(unit),
+            Self::Detector(unit) => unit,
+            Self::Collection => None,
+        }
+    }
+}
+
+/// A fresh baseline supplies the candidate checkout and whether it declared the unit.
+pub(crate) fn capture_args<'a>(
+    config:&'a str, base:&'a str, candidate:&'a str, output:&'a str,
+    producer:Producer<'a>, baseline:Option<(&'a str,bool)>,
+) -> (args:Vec<&'a str>)
+    ensures ({
+        let unit = producer.selected();
+        let delta = unit.is_none();
+        let commit = if baseline.is_some() { base } else { candidate };
+        args@ == seq![if delta { "capture-delta" } else { "capture" },
+                "--host-root",".","--config",config,"--commit",commit,"--output",output]
+            + (if unit.is_some() && (baseline.is_none() || baseline.unwrap().1) {
+                seq!["--unit",unit.unwrap()]
+            } else { seq![] })
+            + (if delta || baseline.is_some() { seq!["--base",base,"--candidate",candidate] } else { seq![] })
+            + (if producer is Collection { seq!["--scope","collection"] } else { seq![] })
+            + (if baseline.is_some() { seq!["--candidate-root",baseline.unwrap().0] } else { seq![] })
+    }),
+{
+    let unit = producer.unit();
+    let delta = unit.is_none();
+    let operation = if delta { "capture-delta" } else { "capture" };
+    let commit = if baseline.is_some() { base } else { candidate };
+    let mut args = vec![operation,"--host-root",".","--config",config,"--commit",commit,"--output",output];
+    if let Some(id) = unit {
+        let scope = match baseline {
+            None => Some(id),
+            Some((_,registered)) => baseline_capture_scope(id,registered),
+        };
+        if let Some(name) = scope {
+            args.push("--unit");
+            args.push(name);
+        }
+    } else {
+        args.push("--base");
+        args.push(base);
+        args.push("--candidate");
+        args.push(candidate);
+        if matches!(producer,Producer::Collection) {
+            args.push("--scope");
+            args.push("collection");
+        }
+    }
+    if let Some((root,_)) = baseline {
+        if let Some((old,new)) = baseline_endpoints(delta,base,candidate) {
+            args.push("--base");
+            args.push(old);
+            args.push("--candidate");
+            args.push(new);
+        }
+        args.push("--candidate-root");
+        args.push(root);
+    }
+    args
+}
+
 pub fn detector_captures_inputs(registered: bool, selected: usize) -> (capture: bool)
     ensures capture == (registered && selected == 0),
 {
@@ -693,6 +796,7 @@ pub use native::{
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::detector_manifest_path;
+    use super::{Producer, capture_args};
     use crate::{
         Value, decode,
         files::{file_identity, resolve_program},
@@ -874,15 +978,10 @@ mod native {
         }
     }
 
-    // verus-boundary f45ea1e619e958c583df3f3441c320033bfec846fe0ac4a5759fed98c4245f92 Reads fixed base and candidate from JSON, checking both via full_oid.
+    // verus-boundary 84aaa9b9fe2c1657c83971c77f41016b181a5e908c915182f8d6c90b62da1d91 Projects JSON endpoint fields and forwards the fixed_endpoints result.
     fn endpoints(context: &Value) -> Result<(&str, &str), String> {
-        let endpoint = |key: &str| {
-            context[key]
-                .as_str()
-                .filter(|oid| crate::full_oid(oid))
-                .ok_or_else(|| format!("E_NATIVE_INPUTS: fixed {key} missing"))
-        };
-        Ok((endpoint("base")?, endpoint("candidate")?))
+        super::fixed_endpoints(context["base"].as_str(), context["candidate"].as_str())
+            .map_err(str::to_owned)
     }
 
     // verus-boundary f3578e037bbd76f43a1db52d5fe4ca22693ed2407e4ab0c224d73d6cf5012bd8 Creates the native output directory after no_symlink_parents.
@@ -890,52 +989,6 @@ mod native {
         let path = no_symlink_parents(root, path)?;
         fs::create_dir_all(path.parent().ok_or("native input output parent missing")?)
             .map_err(|e| e.to_string())
-    }
-
-    #[derive(Clone, Copy)]
-    enum Capture<'a> {
-        Unit(Option<&'a str>),
-        Delta {
-            base: &'a str,
-            candidate: &'a str,
-            collection: bool,
-        },
-    }
-
-    // verus-boundary 24d16e80570b51ae479670175239982ff593bbb4416247d33968592406b596a4 Encodes the selected capture scope and fixed endpoints as chrono-inputs CLI arguments.
-    fn capture_args<'a>(
-        config: &'a str,
-        endpoint: &'a str,
-        output: &'a str,
-        scope: Capture<'a>,
-    ) -> Vec<&'a str> {
-        let mut args = vec![
-            "capture",
-            "--host-root",
-            ".",
-            "--config",
-            config,
-            "--commit",
-            endpoint,
-            "--output",
-            output,
-        ];
-        match scope {
-            Capture::Unit(Some(unit)) => args.extend(["--unit", unit]),
-            Capture::Unit(None) => {}
-            Capture::Delta {
-                base,
-                candidate,
-                collection,
-            } => {
-                args[0] = "capture-delta";
-                args.extend(["--base", base, "--candidate", candidate]);
-                if collection {
-                    args.extend(["--scope", "collection"]);
-                }
-            }
-        }
-        args
     }
 
     // verus-boundary c5631e891ab5c867b6456a13cfa25f883bc6545970c93a22b97e2acb4cafb9e3 Adapts an optional registered output to a pair capture for the requested unit.
@@ -1112,13 +1165,6 @@ mod native {
     // verus-boundary 673b771d795d6081bfcbd439068a8e8f0ee71253b5a65c70a4277d49efd54868 Encodes the storage identity, digest and length for the retained blob wire format.
     fn retained_blob(storage: &str, digest: &str, length: u64) -> Value {
         json!({"schema":"chrono-retained-blob/v1","storage":storage,"sha256":digest,"length":length})
-    }
-
-    #[derive(Clone, Copy)]
-    enum Producer<'a> {
-        Unit(&'a str),
-        Detector(Option<&'a str>),
-        Collection,
     }
 
     /// Capture this job's endpoint identities when transported unit pairs use another platform.
@@ -1343,7 +1389,7 @@ mod native {
         )
     }
 
-    // verus-boundary 41569dca412173c576aac98b422a875d270c9249888f2edfca1c7a62912cbe73 Uses baseline_capture_scope and baseline_endpoints when passing fixed roots and commits to Inputs. Protected units read their registered originals.
+    // verus-boundary 4cc542b5197333319441c7068bc99c3fabe5b687853713d534182941c1e8f83f Supplies profile, producer, snapshots, baseline registration and canonical root to capture_args. Restores protected originals separately.
     fn capture_pair(
         root: &Path,
         c: &Config,
@@ -1371,11 +1417,7 @@ mod native {
             ),
         };
         let evidence = format!("{directory}preparation/");
-        let unit = match producer {
-            Producer::Unit(unit) => Some(unit),
-            Producer::Detector(unit) => unit,
-            Producer::Collection => None,
-        };
+        let unit = producer.unit();
         let mut commands = Commands::new(root, c, &cfg, timeout, evidence)?;
         let inputs = commands.program("chrono-inputs")?;
         let git_id = cfg["facts_git"]["tool"]
@@ -1392,15 +1434,17 @@ mod native {
         output_parent(root, output)?;
         let candidate_snapshot = format!("{}native-candidate-inputs.json", commands.evidence);
         output_parent(root, &candidate_snapshot)?;
-        if let Some(unit) = unit {
+        if unit.is_some() {
             commands.run(
                 root,
                 &inputs,
                 &capture_args(
                     profile,
+                    base,
                     candidate,
                     &candidate_snapshot,
-                    Capture::Unit(Some(unit)),
+                    producer,
+                    None,
                 ),
                 "capture-candidate-inputs",
             )?;
@@ -1446,25 +1490,21 @@ mod native {
         for key in credentials(&base_root, &commands.runner, baseline)? {
             commands.env.remove(&key);
         }
-        let base_scope = if let Some(unit) = unit {
-            Capture::Unit(super::baseline_capture_scope(
-                unit,
-                baseline["execution_units"]["units"].get(unit).is_some(),
-            ))
-        } else {
-            let scope = Capture::Delta {
-                base,
-                candidate,
-                collection: matches!(producer, Producer::Collection),
-            };
+        if unit.is_none() {
             commands.run(
                 root,
                 &inputs,
-                &capture_args(profile, candidate, &candidate_snapshot, scope),
+                &capture_args(
+                    profile,
+                    base,
+                    candidate,
+                    &candidate_snapshot,
+                    producer,
+                    None,
+                ),
                 "capture-candidate-inputs",
             )?;
-            scope
-        };
+        }
         let archived = unit.and_then(|unit| {
             c.baseline_unit_original(unit, Some(base))
                 .map(|source| (unit, source))
@@ -1478,18 +1518,17 @@ mod native {
                 &base_root, baseline, c, context, unit, source, profile, &current,
             )?;
         } else {
-            let mut args = capture_args(profile, base, SNAPSHOT, base_scope);
-            if let Some((base, candidate)) = super::baseline_endpoints(
-                matches!(base_scope, Capture::Delta { .. }),
+            let registered =
+                unit.is_some_and(|id| baseline["execution_units"]["units"].get(id).is_some());
+            let candidate_root = root.to_str().ok_or("UTF-8 candidate root required")?;
+            let args = capture_args(
+                profile,
                 base,
                 candidate,
-            ) {
-                args.extend(["--base", base, "--candidate", candidate]);
-            }
-            args.extend([
-                "--candidate-root",
-                root.to_str().ok_or("UTF-8 candidate root required")?,
-            ]);
+                SNAPSHOT,
+                producer,
+                Some((candidate_root, registered)),
+            );
             commands.run(&base_root, &inputs, &args, "capture-base-inputs")?;
         }
         let base_snapshot =
