@@ -128,6 +128,40 @@ fn original_operation_or_first_error() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn manifest_and_judge_use_their_own_rows() {
+    use super::policy::run_trace::{manifest_report,admitted_report};
+    let unit = |row:&u8| -> (key:Option<&str>)
+        ensures if *row == 0 { key is None }
+            else if *row == 1 { key matches Some(s) && s@ == "db"@ }
+            else { key matches Some(s) && s@ == "ui"@ },
+        { if *row == 0 { None } else if *row == 1 { Some("db") } else { Some("ui") } };
+    let fields = |row:&u8| -> (pair:(Option<&str>,Option<&str>))
+        ensures pair.0 matches Some(p) && p@ == "state/ui"@,
+            pair.1 matches Some(h) && h@ == "original"@,
+        { (Some("state/ui"),Some("original")) };
+    let manifest = [0u8,1,7];
+    let admitted = [1u8,9,0];
+    let missing = [0u8,1];
+    let repeated = [7u8,1,9];
+    let report = manifest_report(manifest.as_slice(),"ui",unit);
+    assert(report matches Ok((i,row)) && i == 2 && *row == 7);
+    let used = admitted_report(admitted.as_slice(),"ui","state/ui","original",unit,fields);
+    assert(used matches Ok(Some((i,row))) && i == 1 && *row == 9);
+    let absent = manifest_report(missing.as_slice(),"ui",unit);
+    assert(absent matches Err((k,d)) && k@ == "missing"@ && d@ == "ui"@);
+    let unused = admitted_report(missing.as_slice(),"ui","state/ui","original",unit,fields);
+    assert(unused matches Ok(None));
+    let duplicate = manifest_report(repeated.as_slice(),"ui",unit);
+    assert(duplicate matches Err((k,d)) && k@ == "conflict"@ && d@ == "duplicate report"@);
+    let ambiguous = admitted_report(repeated.as_slice(),"ui","state/ui","original",unit,fields);
+    assert(ambiguous matches Err((k,d)) && k@ == "conflict"@ && d@ == "judge report binding"@);
+    let wrong_path = admitted_report(admitted.as_slice(),"ui","ui","original",unit,fields);
+    assert(wrong_path matches Err((k,d)) && k@ == "conflict"@ && d@ == "judge report binding"@);
+    let wrong_hash = admitted_report(admitted.as_slice(),"ui","state/ui","other",unit,fields);
+    assert(wrong_hash matches Err((k,d)) && k@ == "conflict"@ && d@ == "judge report binding"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn page_order_and_pagination() {
     use super::policy::run_trace::{api_args,required_pages};
     let list = api_args("org/host","jobs",true);
@@ -699,6 +733,10 @@ mod native {
                 assert_eq!(found["latest_job_attempt"], 2);
                 assert_eq!(found["report_bytes_equal"], true);
                 assert_eq!(found["admission"]["status"], "verified");
+                assert_eq!(
+                    found["admission"]["source"],
+                    "check.json#/response/evidence/reports/0"
+                );
                 assert_eq!(found["operations"][0]["status"], verdict);
                 if change == "middle" {
                     assert_eq!(found["operations"][0]["cause"], "original");
@@ -709,6 +747,106 @@ mod native {
                 assert_eq!(
                     found["operations"][0]["source"],
                     "ui.json#/response/evidence/executed/0"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn full_collection_keeps_manifest_and_admission_indices_distinct() {
+        for (case, status, detail, projections) in [
+            ("reordered", "resolved", "", 1),
+            ("not-admitted", "resolved", "", 1),
+            ("missing", "missing", "ui", 0),
+            ("duplicate", "conflict", "duplicate report", 0),
+            ("duplicate-before-path", "conflict", "duplicate report", 0),
+            ("duplicate-admission", "conflict", "judge report binding", 1),
+            ("wrong-path", "conflict", "judge report binding", 1),
+            ("wrong-hash", "conflict", "judge report binding", 1),
+            ("missing-hash", "conflict", "judge report binding", 1),
+        ] {
+            let mut req = request();
+            req["unit"] = json!("ui");
+            req["verify_originals"] = json!(true);
+            let doc = json!({"candidate":"c","base":"b","status":"warn",
+                "execution_scope":{"kind":"unit","unit":"ui"},
+                "tests":{"executed":[{"operation":"compile","status":"passed","receipt":{"process":{"exit_code":0}}}]}});
+            let mut calls = 0;
+            let mut projected = 0;
+            let result = query(&req.to_string(), |args| {
+                calls += 1;
+                if calls == 1 {
+                    assert_eq!(args, ["api","repos/org/host/actions/runs/92/artifacts?per_page=100","--paginate","--slurp"]);
+                    return Ok(serde_json::to_vec(&json!([{"artifacts":[
+                        {"name":"chrono-collection-92-3","id":11,"expired":false,"workflow_run":{"id":92}},
+                        {"name":"chrono-unit-ui-92-1","id":12,"expired":false,"workflow_run":{"id":92}}
+                    ]}])).unwrap());
+                }
+                let name = if calls == 2 {"chrono-collection-92-3"} else {"chrono-unit-ui-92-1"};
+                assert_eq!(args.len(),9);
+                assert_eq!(args[..8], ["run","download","92","--repo","org/host","--name",name,"--dir"]);
+                let root = Path::new(&args[8]);
+                if calls == 3 {
+                    write(root,"check.json",doc.clone());
+                    return Ok(vec![]);
+                }
+                let hash = write(root,"ui.json",doc.clone());
+                let row = json!({"unit":"ui","path":"state/ui.json","sha256":hash});
+                let db = json!({"unit":"db","path":"state/db.json","sha256":"other"});
+                let mut reports = json!([db,{"unit":"api"},row]);
+                let mut used = json!([db,row,{"unit":null}]);
+                used[1]["status"] = json!("accepted");
+                match case {
+                    "missing" => reports[2]["unit"] = json!(null),
+                    "duplicate" => reports[0] = row.clone(),
+                    "duplicate-before-path" => reports[0] = json!({"unit":"ui","path":"invalid"}),
+                    "not-admitted" => used[1] = Value::Null,
+                    "duplicate-admission" => used = json!([used[1],db,row]),
+                    "wrong-path" => used[1]["path"] = db["path"].clone(),
+                    "wrong-hash" => used[1]["sha256"] = db["sha256"].clone(),
+                    "missing-hash" => used[1]["sha256"] = Value::Null,
+                    _ => {}
+                }
+                let digest = write(root,"manifest.json",json!({"schema":"chrono-full-collection/v1","reports":reports}));
+                write(root,"gather.json",json!({"schema":"chrono-ci-gather/v1","repository":"org/host",
+                    "result":{"base":"b","candidate":"c","status":"gathered-unjudged","run_attempt":3,
+                    "manifest_path":"state/manifest.json","manifest_sha256":digest,"units":[
+                        {"unit":"ui","run":92,"attempt":1,"latest_job_attempt":2,"job_id":231,"report_sha256":hash},
+                        {"unit":"api","run":92,"job_id":232},{"unit":"db","run":92,"job_id":233}]}}));
+                write(root,"check.json",json!({"candidate":"c","base":"b","status":"warn",
+                    "execution_scope":{"kind":"collect","manifest":"state/manifest.json"},
+                    "judges":[{"id":"routes"},{"id":"projects","response":{"outputs":{"collected_completion":{
+                        "status":"passed","source_sha256":digest,"reports":used}}}},{"id":"workflow"}]}));
+                Ok(vec![])
+            }, |p| {
+                projected += 1;
+                Ok(p.clone())
+            }).unwrap();
+            assert_eq!(result["status"], status, "{case}: {result}");
+            assert_eq!(projected, projections, "{case}");
+            assert_eq!(result["judgment"]["completion"], "passed");
+            if !detail.is_empty() {
+                assert_eq!(calls, 2);
+                assert_eq!(result["units"], json!([]));
+                assert_eq!(
+                    result["diagnostics"],
+                    json!([{"kind":status,"detail":detail}])
+                );
+                continue;
+            }
+            assert_eq!(calls, 3);
+            assert_eq!(result["units"].as_array().unwrap().len(), 1);
+            let item = &result["units"][0];
+            assert_eq!(item["manifest"], "manifest.json#/reports/2");
+            assert_eq!(item["gather"], "gather.json#/result/units/0");
+            assert_eq!(item["report"], "ui.json");
+            assert_eq!(item["report_bytes_equal"], true);
+            if case == "not-admitted" {
+                assert_eq!(item.get("admission"), Some(&Value::Null));
+            } else {
+                assert_eq!(
+                    item["admission"],
+                    json!({"status":"accepted","source":"check.json#/judges/1/response/outputs/collected_completion/reports/1"})
                 );
             }
         }
