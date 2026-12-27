@@ -43,7 +43,7 @@ mod gather;
 #[cfg(verus_keep_ghost)]
 pub use self::gather::{
     AcquisitionBudget, GatherOriginals, LatestAttempt, available_time, baseline_result,
-    check_context, composition, download_accepted, execution_identity, latest_attempt,
+    check_context, composition, download_accepted, downloaded_original, execution_identity, latest_attempt,
     native_parent, obligations, original_attempt, original_field, producer_matches,
     retained_result, transport_limits,
 };
@@ -54,7 +54,7 @@ pub(crate) use self::gather::{
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::gather::{
-    AcquisitionBudget, GatherOriginals, LatestAttempt, available_time, execution_identity,
+    AcquisitionBudget, GatherOriginals, LatestAttempt, available_time, downloaded_original, execution_identity,
     gathered_unit, latest_attempt, original_attempt, original_field, record_download,
     transport_failure, transport_limits,
 };
