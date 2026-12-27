@@ -251,6 +251,16 @@
   "deliveries": [
     {
       "requirement": "ci/bulk-queries",
+      "tag": "v0.2.4",
+      "change": "fixed",
+      "state": "ready",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/520",
+        "https://github.com/chrono-harness/chrono-harness-judge-ci/issues/396#issuecomment-8120606100"
+      ]
+    },
+    {
+      "requirement": "ci/bulk-queries",
       "tag": "v0.2.3",
       "change": "added",
       "state": "ready",
