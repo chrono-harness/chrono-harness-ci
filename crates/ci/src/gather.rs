@@ -501,6 +501,220 @@ pub(crate) fn deliver<T,S,
     }
 }
 
+// A template run is usable only for the exact source commit and tree.
+// A missing run ID or attempt is a protocol error even on an unsuccessful row.
+pub(crate) type TemplateRun<'a> = (DevelopmentRun, Option<&'a str>, Option<&'a str>);
+
+pub(crate) open spec fn template_run_result(row:TemplateRun, head:&str, tree:&str,
+    out:Result<Option<(u64,u64)>,&str>) -> bool {
+    let r = row.0;
+    if r.id is None || r.id.unwrap() == 0 {
+        out matches Err(e) && e@ == "missing template run identity"@
+    } else if r.attempt is None || r.attempt.unwrap() == 0 {
+        out matches Err(e) && e@ == "missing template attempt"@
+    } else if run_matches(r) && row.1 is Some && row.1.unwrap()@ == head@
+        && row.2 is Some && row.2.unwrap()@ == tree@ {
+        out == Ok::<_,&str>(Some((r.id.unwrap(),r.attempt.unwrap())))
+    } else { out == Ok::<_,&str>(None) }
+}
+
+pub(crate) fn template_run(row:TemplateRun, head:&str, tree:&str)
+    -> (out:Result<Option<(u64,u64)>,&'static str>)
+    ensures template_run_result(row,head,tree,out),
+{
+    let (r,commit,root) = row;
+    let id = match r.id { Some(id) if id > 0 => id, _ => return Err("missing template run identity") };
+    let attempt = match r.attempt { Some(n) if n > 0 => n, _ => return Err("missing template attempt") };
+    if !push_identity(r.repo,r.head_repo,r.push,r.branch,r.workflow,r.complete,r.success,r.head) {
+        return Ok(None);
+    }
+    let (Some(c),Some(t)) = (commit,root) else { return Ok(None); };
+    if !str::eq(c,head) || !str::eq(t,tree) { return Ok(None); }
+    Ok(Some((id,attempt)))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn template_selection<'a,T,R:FnOnce(&'a T)->TemplateRun<'a>>(
+    rows:Option<&'a Vec<T>>, read:R, head:&str, tree:&str,
+    out:Result<Option<(u64,u64)>,&str>) -> bool {
+    match rows {
+        None => out matches Err(e) && e@ == "missing template workflow runs"@,
+        Some(rs) => if rs.len() != 1 { out == Ok::<_,&str>(None) } else {
+            exists|row:TemplateRun| #[trigger] read.ensures((&rs[0],),row)
+                && template_run_result(row,head,tree,out)
+        }
+    }
+}
+
+fn select_template<'a,T,R:FnOnce(&'a T)->TemplateRun<'a>>(
+    rows:Option<&'a Vec<T>>, read:R, head:&str, tree:&str)
+    -> (out:Result<Option<(u64,u64)>,&'static str>)
+    requires rows is Some && rows.unwrap().len() == 1 ==> read.requires((&rows.unwrap()[0],)),
+    ensures template_selection(rows,read,head,tree,out),
+{
+    let Some(rs) = rows else { return Err("missing template workflow runs"); };
+    if rs.len() != 1 { return Ok(None); }
+    let row = read(&rs[0]);
+    assert(read.ensures((&rs[0],),row));
+    template_run(row,head,tree)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn template_delivery<J,F:FnOnce(u64,u64,u64,&str)->Result<Option<J>,String>>(
+    source:u64, head:&str, selected:Result<Option<(u64,u64)>,&str>, job:F,
+    out:Result<Option<(u64,u64,J)>,String>) -> bool {
+    match selected {
+        Err(msg) => out matches Err(e) && e@ == msg@,
+        Ok(None) => out == Ok::<_,String>(None),
+        Ok(Some((id,n))) => match out {
+            Ok(Some((r,a,j))) => r == id && a == n && job.ensures((source,id,n,head),Ok(Some(j))),
+            Ok(None) => job.ensures((source,id,n,head),Ok(None)),
+            Err(e) => job.ensures((source,id,n,head),Err(e)),
+        },
+    }
+}
+
+pub(crate) fn template_receipt<'a,T,J,R:FnOnce(&'a T)->TemplateRun<'a>,
+    F:FnOnce(u64,u64,u64,&str)->Result<Option<J>,String>>(
+    rows:Option<&'a Vec<T>>, source:u64, head:&str, tree:&str, read:R, job:F)
+    -> (out:Result<Option<(u64,u64,J)>,String>)
+    requires rows is Some && rows.unwrap().len() == 1 ==> read.requires((&rows.unwrap()[0],)),
+        forall|id:u64,n:u64| id > 0 && n > 0 ==> #[trigger] job.requires((source,id,n,head)),
+    ensures exists|sel:Result<Option<(u64,u64)>,&str>|
+        #[trigger] template_selection(rows,read,head,tree,sel) &&
+        template_delivery(source,head,sel,job,out),
+{
+    let sel = select_template(rows,read,head,tree);
+    assert(template_selection(rows,read,head,tree,sel));
+    let (id,n) = match sel {
+        Err(e) => return Err(e.to_string()),
+        Ok(None) => return Ok(None),
+        Ok(Some(pair)) => pair,
+    };
+    let result = job(source,id,n,head);
+    assert(job.ensures((source,id,n,head),result));
+    match result {
+        Err(e) => Err(e),
+        Ok(None) => Ok(None),
+        Ok(Some(j)) => Ok(Some((id,n,j))),
+    }
+}
+
+// Only matching names count. A failed match or a second match rules out
+// this source immediately, regardless of any later steps.
+pub(crate) type CheckStep<'a> = (&'a str,&'a str,&'a str);
+
+pub(crate) open spec fn named_check(s:CheckStep) -> bool {
+    s.0@ == "Canonical harness check"@
+}
+
+pub(crate) open spec fn passed_check(s:CheckStep) -> bool {
+    s.1@ == "completed"@ && s.2@ == "success"@
+}
+
+pub(crate) open spec fn one_check(seen:Seq<CheckStep>) -> bool {
+    exists|i:int| 0 <= i < seen.len() && #[trigger] named_check(seen[i]) && passed_check(seen[i]) &&
+        forall|k:int| 0 <= k < seen.len() && k != i ==> !#[trigger] named_check(seen[k])
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn step_observations<'a,T,R:Fn(&'a T)->CheckStep<'a>>(
+    rows:&'a Vec<T>,read:R,seen:Seq<CheckStep>) -> bool {
+    seen.len() <= rows.len() && forall|i:int| 0 <= i < seen.len() ==>
+        #[trigger] read.ensures((&rows[i],),seen[i])
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn steps_result<'a,T,R:Fn(&'a T)->CheckStep<'a>>(
+    rows:&'a Vec<T>,read:R,ok:bool) -> bool {
+    exists|seen:Seq<CheckStep>| #[trigger] step_observations(rows,read,seen) &&
+        if ok { seen.len() == rows.len() && one_check(seen) }
+        else {
+            (seen.len() == rows.len() && !one_check(seen)) ||
+            (exists|i:int| 0 <= i < seen.len() && #[trigger] named_check(seen[i]) &&
+                (!passed_check(seen[i]) ||
+                exists|j:int| 0 <= j < i && #[trigger] named_check(seen[j])))
+        }
+}
+
+pub(crate) fn canonical_check<'a,T,R:Fn(&'a T)->CheckStep<'a>>(rows:&'a Vec<T>, read:R) -> (ok:bool)
+    requires forall|i:int| 0 <= i < rows.len() ==> #[trigger] read.requires((&rows[i],)),
+    ensures steps_result(rows,read,ok),
+{
+    let ghost mut seen:Seq<CheckStep> = Seq::empty();
+    let mut found:Option<usize> = None;
+    let mut i = 0;
+    while i < rows.len()
+        invariant i == seen.len(), step_observations(rows,read,seen),
+            found is Some ==> found.unwrap() < i && passed_check(seen[found.unwrap() as int]),
+            forall|k:int| 0 <= k < i ==> #[trigger] named_check(seen[k])
+                == (found is Some && found.unwrap() == k),
+            forall|k:int| 0 <= k < rows.len() ==> #[trigger] read.requires((&rows[k],)),
+        decreases rows.len()-i,
+    {
+        let s = read(&rows[i]);
+        assert(read.ensures((&rows[i as int],),s));
+        let ghost next = seen.push(s);
+        assert(next[i as int] == s);
+        assert(step_observations(rows,read,next));
+        if str::eq(s.0,"Canonical harness check") {
+            if found.is_some() || !str::eq(s.1,"completed") || !str::eq(s.2,"success") {
+                if let Some(j) = found {
+                    assert(named_check(next[j as int]));
+                }
+                assert(named_check(next[i as int]));
+                assert(steps_result(rows,read,false));
+                return false;
+            }
+            found = Some(i);
+        }
+        proof {
+            assert forall|k:int| 0 <= k <= i implies #[trigger] named_check(next[k])
+                == (found is Some && found.unwrap() == k) by {
+                if k < i { assert(next[k] == seen[k]); }
+            }
+            seen = next;
+        }
+        i += 1;
+    }
+    if let Some(j) = found {
+        assert(named_check(seen[j as int]));
+        assert(one_check(seen));
+    }
+    found.is_some()
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn template_job_result<'a,T,J,P:FnOnce(&'a T)->(J,Option<&'a Vec<T>>),
+    R:Fn(&'a T)->CheckStep<'a>>(job:Result<&'a T,String>, project:P, read:R,
+    out:Result<Option<J>,String>) -> bool {
+    match job {
+        Err(_) => out == Ok::<_,String>(None),
+        Ok(j) => exists|p:(J,Option<&Vec<T>>)| #[trigger] project.ensures((j,),p) &&
+            match p.1 {
+                None => out matches Err(e) && e@ == "missing source check steps"@,
+                Some(rows) => exists|ok:bool| #[trigger] steps_result(rows,read,ok) &&
+                    out == Ok::<_,String>(if ok { Some(p.0) } else { None }),
+            },
+    }
+}
+
+pub(crate) fn template_job<'a,T,J,P:FnOnce(&'a T)->(J,Option<&'a Vec<T>>),
+    R:Fn(&'a T)->CheckStep<'a>>(job:Result<&'a T,String>, project:P, read:R)
+    -> (out:Result<Option<J>,String>)
+    requires job is Ok ==> project.requires((job.unwrap(),)),
+        forall|s:&'a T| read.requires((s,)),
+    ensures template_job_result(job,project,read,out),
+{
+    let Ok(j) = job else { return Ok(None); };
+    let p = project(j);
+    assert(project.ensures((j,),p));
+    let Some(steps) = p.1 else { return Err("missing source check steps".to_string()); };
+    let ok = canonical_check(steps,read);
+    assert(steps_result(steps,read,ok));
+    Ok(if ok { Some(p.0) } else { None })
+}
+
 pub(crate) open spec fn tree_args(args:Seq<&str>, commit:&str) -> bool {
     args.len() == 3 && args[0]@ == "rev-parse"@ && args[1]@ == "--verify"@
         && args[2]@ == commit@ + "^{tree}"@
@@ -2085,7 +2299,7 @@ pub(crate) fn generated_template(
 #[cfg(not(verus_keep_ghost))]
 impl units::Config {
     /// Resolve only a checked source tree from the generating repository recorded by GitHub.
-    // verus-boundary 88bf7517effaa66c3786c379398544054d659722c6f9141583ff780740611d04 Observes template and destination metadata, activity, push_identity and canonical check steps.
+    // verus-boundary af3d5026c19b792bdc4ef59d30bcfd96293e7fae0c7e23d84d64213ab0e784a1 Projects GitHub metadata, activity and checked_job into the template selectors, formats requests and serializes the selected receipt.
     pub fn generated_template_source(
         &self,
         repository: &str,
@@ -2094,60 +2308,46 @@ impl units::Config {
         tree: &str,
         mut request: impl FnMut(&[String]) -> Result<Vec<u8>, String>,
     ) -> Result<Option<Value>, String> {
-        let id = event["repository"]["id"]
-            .as_u64()
-            .filter(|id| *id > 0)
-            .ok_or("missing destination repository ID")?;
-        let branch = event["repository"]["default_branch"]
-            .as_str()
-            .ok_or("missing destination default branch")?;
-        if !self.generated_template_baseline
-            || event["ref"] != format!("refs/heads/{branch}")
-            || event["repository"]["full_name"] != repository
-            || event["created"] != true
-            || event["deleted"] != false
-            || event["after"] != candidate
-            || !crate::verified_literals::published_branch_ids(
-                event["before"].as_str().unwrap_or_default(),
-                candidate,
-            )
-        {
+        use crate::full::{
+            TemplateBirth, template_birth, template_event, template_repository, template_tip,
+        };
+
+        let before = event["before"].as_str().unwrap_or_default();
+        let Some((id, branch)) = template_event(
+            self.generated_template_baseline,
+            event["repository"]["id"].as_u64(),
+            event["repository"]["default_branch"].as_str(),
+            event["ref"].as_str(),
+            repository,
+            event["repository"]["full_name"].as_str(),
+            event["created"].as_bool(),
+            event["deleted"].as_bool(),
+            before,
+            event["after"].as_str(),
+            candidate,
+        )?
+        else {
             return Ok(None);
-        }
+        };
         let destination =
             crate::codec::json(&request(&["api".into(), format!("repositories/{id}")])?)?;
-        if destination["id"] != id
-            || destination["full_name"] != repository
-            || destination["default_branch"] != branch
-        {
-            return Err("destination repository differs from branch creation".into());
-        }
         let template = &destination["template_repository"];
-        if template.is_null() {
+        let Some((source_id, source, source_branch, created)) = template_repository(
+            id,
+            repository,
+            branch,
+            destination["id"].as_u64(),
+            destination["full_name"].as_str(),
+            destination["default_branch"].as_str(),
+            template.is_null(),
+            template["id"].as_u64(),
+            template["full_name"].as_str(),
+            template["default_branch"].as_str(),
+            destination["created_at"].as_str(),
+        )?
+        else {
             return Ok(None);
-        }
-        let source_id = template["id"]
-            .as_u64()
-            .filter(|i| *i > 0 && *i != id)
-            .ok_or("invalid generating repository ID")?;
-        let source = template["full_name"]
-            .as_str()
-            .ok_or("missing generating repository name")?;
-        if !source.split_once('/').is_some_and(|(owner, name)| {
-            units::valid_id(owner)
-                && units::valid_id(name)
-                && owner != "."
-                && owner != ".."
-                && name != "."
-                && name != ".."
-        }) {
-            return Err("invalid generating repository name".into());
-        }
-        let source_branch = template["default_branch"]
-            .as_str()
-            .ok_or("missing template default branch")?;
-        let created = crate::full::job_time(&destination, "created_at")
-            .ok_or("invalid destination creation time")?;
+        };
         let workflow = self.run_workflow();
         let workflow_file = workflow.rsplit('/').next().ok_or("missing workflow file")?;
         let mut birth_request = crate::full::activity(repository, branch, None);
@@ -2158,21 +2358,24 @@ impl units::Config {
             "per_page=2".into(),
         ]);
         let births = crate::codec::json(&request(&birth_request)?)?;
-        let [birth] = births
-            .as_array()
-            .ok_or("missing destination branch history")?
-            .as_slice()
+        let Some((publication, published)) = template_birth(
+            births.as_array(),
+            branch,
+            before,
+            candidate,
+            created,
+            |birth| TemplateBirth {
+                branch: birth["ref"].as_str(),
+                id: birth["id"].as_u64(),
+                time: birth["timestamp"].as_str(),
+                kind: birth["activity_type"].as_str(),
+                before: birth["before"].as_str(),
+                after: birth["after"].as_str(),
+            },
+        )?
         else {
             return Ok(None);
         };
-        let published = crate::full::activity_time(birth, branch)?;
-        if birth["activity_type"] != "branch_creation"
-            || birth["before"] != event["before"]
-            || birth["after"] != candidate
-            || published < created
-        {
-            return Ok(None);
-        }
         let Some(tip) = crate::full::branch_tip_before(
             source,
             source_branch,
@@ -2183,10 +2386,7 @@ impl units::Config {
         else {
             return Ok(None);
         };
-        let Some(sha) = tip["after"]
-            .as_str()
-            .filter(|s| crate::verified_literals::full_oid(s))
-        else {
+        let Some(sha) = template_tip(tip["after"].as_str()) else {
             return Ok(None);
         };
         let runs = crate::codec::json(&request(&[
@@ -2203,72 +2403,66 @@ impl units::Config {
             "-f".into(),
             "per_page=1".into(),
         ])?)?;
-        let rows = runs["workflow_runs"]
-            .as_array()
-            .ok_or("missing template workflow runs")?;
-        let [run] = rows.as_slice() else {
-            return Ok(None);
-        };
-        let run_id = run["id"]
-            .as_u64()
-            .filter(|n| *n > 0)
-            .ok_or("missing template run identity")?;
-        let attempt = run["run_attempt"]
-            .as_u64()
-            .filter(|n| *n > 0)
-            .ok_or("missing template attempt")?;
-        if !push_identity(
-            run["repository"]["id"] == source_id,
-            run["head_repository"]["id"] == source_id,
-            run["event"] == "push",
-            run["head_branch"] == source_branch,
-            run["path"] == workflow,
-            run["status"] == "completed",
-            run["conclusion"] == "success",
-            run["head_sha"] == sha,
-        ) || run["head_commit"]["id"] != sha
-            || run["head_commit"]["tree_id"] != tree
-        {
-            return Ok(None);
-        }
-        let jobs = crate::codec::json(&request(&[
-            "api".into(),
-            format!(
-                "repositories/{source_id}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
-            ),
-            "--paginate".into(),
-            "--slurp".into(),
-        ])?)?;
-        let jobs = job_rows(&jobs)?;
-        let Ok(job) = checked_job(
-            &jobs,
-            &self.run_job_name(&self.collection.name),
-            run_id,
+        let receipt = template_receipt(
+            runs["workflow_runs"].as_array(),
+            source_id,
             sha,
-            attempt,
-            attempt,
-        ) else {
-            return Ok(None);
-        };
-        let steps = job["steps"]
-            .as_array()
-            .ok_or("missing source check steps")?;
-        let mut checks = steps
-            .iter()
-            .filter(|step| step["name"] == "Canonical harness check");
-        if !checks
-            .next()
-            .is_some_and(|step| step["conclusion"] == "success" && step["status"] == "completed")
-            || checks.next().is_some()
-        {
-            return Ok(None);
-        }
-        Ok(Some(
+            tree,
+            |run| {
+                (
+                    DevelopmentRun {
+                        repo: run["repository"]["id"] == source_id,
+                        head_repo: run["head_repository"]["id"] == source_id,
+                        push: run["event"] == "push",
+                        branch: run["head_branch"] == source_branch,
+                        workflow: run["path"] == workflow,
+                        complete: run["status"] == "completed",
+                        success: run["conclusion"] == "success",
+                        head: run["head_sha"] == sha,
+                        id: run["id"].as_u64(),
+                        attempt: run["run_attempt"].as_u64(),
+                    },
+                    run["head_commit"]["id"].as_str(),
+                    run["head_commit"]["tree_id"].as_str(),
+                )
+            },
+            |repo, run, attempt, head| {
+                let pages = crate::codec::json(&request(&[
+                    "api".into(),
+                    format!(
+                        "repositories/{repo}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"
+                    ),
+                    "--paginate".into(),
+                    "--slurp".into(),
+                ])?)?;
+                let jobs = job_rows(&pages)?;
+                let job = checked_job(
+                    &jobs,
+                    &self.run_job_name(&self.collection.name),
+                    run,
+                    head,
+                    attempt,
+                    attempt,
+                );
+                template_job(
+                    job,
+                    |row| (row["id"].clone(), row["steps"].as_array()),
+                    |step| {
+                        (
+                            step["name"].as_str().unwrap_or_default(),
+                            step["status"].as_str().unwrap_or_default(),
+                            step["conclusion"].as_str().unwrap_or_default(),
+                        )
+                    },
+                )
+            },
+        )?;
+        Ok(receipt.map(|(run, attempt, job)| {
             json!({"repository_id":id, "created_at":created, "source_repository_id":source_id,
-            "source_repository":source, "source_branch":source_branch,"source_commit":sha,"tree":tree,
-            "workflow":workflow,"run":run_id,"attempt":attempt,"job":job["id"],
-            "publication":birth["id"],"source_activity":tip["id"]}),
-        ))
+                "source_repository":source, "source_branch":source_branch,"source_commit":sha,"tree":tree,
+                "workflow":workflow,"run":run,"attempt":attempt,"job":job,
+                "publication":publication,"source_activity":tip["id"]})
+        }))
     }
 }
 
