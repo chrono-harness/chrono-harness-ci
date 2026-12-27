@@ -132,67 +132,138 @@ pub(crate) fn scoped_binding<V>(
 }
 
 #[verifier::prophetic]
-pub(crate) open spec fn operation_id<'a,T,F:Fn(&'a T)->Option<&'a str>>(
-    row:&'a T, read:F, op:&str, hit:bool,
+pub(crate) open spec fn row_key<'a,T,F:Fn(&'a T)->Option<&'a str>>(
+    row:&'a T, read:F, key:&str, hit:bool,
 ) -> bool {
     exists|id:Option<&str>| #[trigger] read.ensures((row,),id)
-        && hit == (id matches Some(s) && s@ == op@)
+        && hit == (id matches Some(s) && s@ == key@)
 }
 
-/// Each inspected row agrees with its projected ID. Only the saved row may match.
+/// Each inspected row agrees with its projected key. Only the saved row may match.
 #[verifier::prophetic]
-pub(crate) open spec fn operation_prefix<'a,T,F:Fn(&'a T)->Option<&'a str>>(
-    rows:&'a [T], read:F, op:&str, end:int, found:Option<usize>,
+pub(crate) open spec fn key_prefix<'a,T,F:Fn(&'a T)->Option<&'a str>>(
+    rows:&'a [T], read:F, key:&str, end:int, found:Option<usize>,
 ) -> bool {
     &&& 0 <= end <= rows.len()
     &&& found is Some ==> found.unwrap() < end
     &&& forall|j:int| 0 <= j < end ==>
-        operation_id(&(#[trigger] rows[j]),read,op,found == Some(j as usize))
+        row_key(&(#[trigger] rows[j]),read,key,found == Some(j as usize))
 }
 
-/// Scan to the second hit or the end. A bad receipt cannot hide a missing result.
+#[verifier::prophetic]
+pub(crate) open spec fn duplicate_key<'a,T,F:Fn(&'a T)->Option<&'a str>>(
+    rows:&'a [T], read:F, key:&str,
+) -> bool {
+    exists|first:usize,end:int| #[trigger] key_prefix(rows,read,key,end,Some(first))
+        && end < rows.len() && row_key(&rows[end],read,key,true)
+}
+
+/// Keep the original index. A second hit ends the scan before any row is used.
+pub(crate) fn unique_index<'a,T,F:Fn(&'a T)->Option<&'a str>>(
+    rows:&'a [T], key:&str, read:F,
+) -> (out:Result<Option<usize>,()>)
+    requires forall|r:&'a T| read.requires((r,)),
+    ensures match out {
+        Ok(found) => key_prefix(rows,read,key,rows.len() as int,found),
+        Err(()) => duplicate_key(rows,read,key),
+    },
+{
+    let mut found:Option<usize> = None;
+    let mut i = 0;
+    while i < rows.len()
+        invariant key_prefix(rows,read,key,i as int,found),
+            forall|r:&'a T| read.requires((r,)),
+        decreases rows.len()-i,
+    {
+        let id = read(&rows[i]);
+        assert(read.ensures((&rows[i as int],),id));
+        if original_field(id,key) {
+            assert(row_key(&rows[i as int],read,key,true));
+            if found.is_some() {
+                assert(key_prefix(rows,read,key,i as int,Some(found.unwrap())));
+                return Err(());
+            }
+            found = Some(i);
+        } else {
+            assert(row_key(&rows[i as int],read,key,false));
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+
+/// A bad receipt cannot hide a missing operation.
 pub(crate) fn unique_operation<'a,T,F:Fn(&'a T)->Option<&'a str>>(
     rows:&'a [T], op:&str, receipt:Option<&str>, read:F,
 ) -> (out:Result<&'a T,(&'static str,String)>)
     requires forall|r:&'a T| read.requires((r,)),
     ensures match out {
         Ok(row) => (receipt matches Some(s) && s@ == op@) && exists|k:usize|
-            #[trigger] operation_prefix(rows,read,op,rows.len() as int,Some(k)) && row == &rows[k as int],
+            #[trigger] key_prefix(rows,read,op,rows.len() as int,Some(k)) && row == &rows[k as int],
         Err((kind,detail)) =>
-            (kind@ == "missing"@ && detail@ == op@ && operation_prefix(rows,read,op,rows.len() as int,None))
-            || (kind@ == "conflict"@ && detail@ == "operation identity"@ && exists|k:usize,end:int|
-                #[trigger] operation_prefix(rows,read,op,end,Some(k)) &&
-                if end == rows.len() { !(receipt matches Some(s) && s@ == op@) }
-                else { operation_id(&rows[end],read,op,true) }),
+            (kind@ == "missing"@ && detail@ == op@ && key_prefix(rows,read,op,rows.len() as int,None))
+            || (kind@ == "conflict"@ && detail@ == "operation identity"@ &&
+                (duplicate_key(rows,read,op) || (!(receipt matches Some(s) && s@ == op@) &&
+                    exists|k:usize| #[trigger] key_prefix(rows,read,op,rows.len() as int,Some(k))))),
     },
 {
-    let mut found:Option<usize> = None;
-    let mut i = 0;
-    while i < rows.len()
-        invariant operation_prefix(rows,read,op,i as int,found),
-            forall|r:&'a T| read.requires((r,)),
-        decreases rows.len()-i,
-    {
-        let id = read(&rows[i]);
-        assert(read.ensures((&rows[i as int],),id));
-        if matches!(id,Some(s) if str::eq(s,op)) {
-            assert(operation_id(&rows[i as int],read,op,true));
-            if found.is_some() {
-                assert(operation_prefix(rows,read,op,i as int,Some(found.unwrap())));
-                return Err(("conflict","operation identity".to_string()));
+    match unique_index(rows,op,read) {
+        Ok(None) => Err(("missing",op.to_string())),
+        Ok(Some(k)) if original_field(receipt,op) => Ok(&rows[k]),
+        _ => Err(("conflict","operation identity".to_string())),
+    }
+}
+
+/// The manifest must contain exactly one report for the selected unit.
+pub(crate) fn manifest_report<'a,T,F:Fn(&'a T)->Option<&'a str>>(
+    rows:&'a [T], unit:&str, read:F,
+) -> (out:Result<(usize,&'a T),(&'static str,String)>)
+    requires forall|r:&'a T| read.requires((r,)),
+    ensures match out {
+        Ok((i,row)) => key_prefix(rows,read,unit,rows.len() as int,Some(i)) && row == &rows[i as int],
+        Err((kind,detail)) =>
+            (kind@ == "missing"@ && detail@ == unit@ && key_prefix(rows,read,unit,rows.len() as int,None))
+            || (kind@ == "conflict"@ && detail@ == "duplicate report"@ && duplicate_key(rows,read,unit)),
+    },
+{
+    match unique_index(rows,unit,read) {
+        Ok(Some(i)) => Ok((i,&rows[i])),
+        Ok(None) => Err(("missing",unit.to_string())),
+        Err(()) => Err(("conflict","duplicate report".to_string())),
+    }
+}
+
+/// A judge may omit a unit. Its admission must refer to the exact report we read.
+pub(crate) fn admitted_report<'a,T,F,G>(
+    rows:&'a [T], unit:&str, path:&str, hash:&str, read:F, fields:G,
+) -> (out:Result<Option<(usize,&'a T)>,(&'static str,String)>)
+    where F:Fn(&'a T)->Option<&'a str>, G:FnOnce(&'a T)->(Option<&'a str>,Option<&'a str>),
+    requires forall|r:&'a T| read.requires((r,)) && fields.requires((r,)),
+    ensures match out {
+        Ok(None) => key_prefix(rows,read,unit,rows.len() as int,None),
+        Ok(Some((i,row))) => key_prefix(rows,read,unit,rows.len() as int,Some(i)) &&
+            row == &rows[i as int] && exists|p:&str,h:&str|
+                #[trigger] fields.ensures((row,),(Some(p),Some(h))) && p@ == path@ && h@ == hash@,
+        Err((kind,detail)) => kind@ == "conflict"@ && detail@ == "judge report binding"@ &&
+            (duplicate_key(rows,read,unit) || exists|i:usize,p:Option<&str>,h:Option<&str>|
+                key_prefix(rows,read,unit,rows.len() as int,Some(i)) &&
+                #[trigger] fields.ensures((&rows[i as int],),(p,h)) &&
+                (!(p matches Some(s) && s@ == path@) || !(h matches Some(s) && s@ == hash@))),
+    },
+{
+    match unique_index(rows,unit,read) {
+        Ok(None) => return Ok(None),
+        Ok(Some(i)) => {
+            let row = &rows[i];
+            let (p,h) = fields(row);
+            assert(fields.ensures((row,),(p,h)));
+            if original_field(p,path) && original_field(h,hash) {
+                return Ok(Some((i,row)));
             }
-            found = Some(i);
-        } else {
-            assert(operation_id(&rows[i as int],read,op,false));
         }
-        i += 1;
+        Err(()) => {}
     }
-    let Some(k) = found else { return Err(("missing",op.to_string())); };
-    assert(operation_prefix(rows,read,op,rows.len() as int,Some(k)));
-    if !matches!(receipt,Some(s) if str::eq(s,op)) {
-        return Err(("conflict","operation identity".to_string()));
-    }
-    Ok(&rows[k])
+    Err(("conflict","judge report binding".to_string()))
 }
 
 pub fn replace_status(resolved:bool, conflict:bool) -> (replace:bool)
@@ -734,7 +805,7 @@ mod native {
         )
     }
 
-    // verus-boundary 549015a4447126fffdffa6a1ee4d49300eb05fb4b62dbb8dab02628578ab4100 Projects gathered JSON into required_pages, artifact_match, scoped_binding, from_gather and observe_original, keeping the verdict separate.
+    // verus-boundary f6b6a31a1f5cf55ca2d5e321c598aec77bafc7084b49ebe22b46612ae05a6d44 Projects full and scoped JSON, including ordered manifest and admission rows, their unit keys and original path and digest fields.
     fn locate(
         request: &Request,
         read: &mut ReadGh<'_>,
@@ -946,17 +1017,13 @@ mod native {
             }
             let artifact = artifact(&artifacts, &original, run)
                 .and_then(|row| row.ok_or_else(|| missing(&original)));
-            let mut rows = reports
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r["unit"] == unit);
-            let (report_index, row) = rows.next().ok_or_else(|| missing(unit))?;
-            if rows.next().is_some() {
-                return Err(conflict("duplicate report"));
-            }
-            let path = row["path"]
+            let (report_index, row) =
+                super::manifest_report(reports, unit, |r| r["unit"].as_str())?;
+            let report_path = row["path"]
                 .as_str()
-                .and_then(|p| p.strip_prefix(&format!("{prefix}/")))
+                .ok_or_else(|| conflict("report path"))?;
+            let path = report_path
+                .strip_prefix(&format!("{prefix}/"))
                 .ok_or_else(|| conflict("report path"))?;
             let (unit_doc, hash) = document(root, path)?;
             let report = if scoped {
@@ -1011,27 +1078,25 @@ mod native {
             }
             let mut admission = Value::Null;
             let accepted_reports = if scoped { check } else { completion };
-            if let Some(used) = accepted_reports["reports"].as_array() {
-                let mut accepted = used
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, item)| item["unit"] == unit);
-                if let Some((i, admitted)) = accepted.next() {
-                    if accepted.next().is_some()
-                        || admitted["path"] != row["path"]
-                        || admitted["sha256"] != hash
-                    {
-                        return Err(conflict("judge report binding"));
-                    }
-                    let source = if scoped {
-                        format!("check.json#/response/evidence/reports/{i}")
-                    } else {
-                        format!(
-                            "check.json#/judges/{completion_index}/response/outputs/collected_completion/reports/{i}"
-                        )
-                    };
-                    admission = json!({"status":admitted["status"],"source":source});
-                }
+            if let Some((i, admitted)) = super::admitted_report(
+                accepted_reports["reports"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+                unit,
+                report_path,
+                &hash,
+                |r| r["unit"].as_str(),
+                |r| (r["path"].as_str(), r["sha256"].as_str()),
+            )? {
+                let source = if scoped {
+                    format!("check.json#/response/evidence/reports/{i}")
+                } else {
+                    format!(
+                        "check.json#/judges/{completion_index}/response/outputs/collected_completion/reports/{i}"
+                    )
+                };
+                admission = json!({"status":admitted["status"],"source":source});
             }
             let observed =
                 super::observe_original(artifact, request.verify_originals, &hash, || {
