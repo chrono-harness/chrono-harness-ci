@@ -120,13 +120,13 @@ pub(crate) fn copy_hashed(
     Ok((digest_text(hash.finalize().into()), total))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary babe85cc544a9f07fb580225c9354914ca3d0ee172d104c0d2c368c8f412cb1e Stream the regular file through read_hashed_file without retaining its bytes.
+// verus-boundary d433fe29703b94dbfe0c53aa22cf2e501cdcecfdab1256604cacd27c30f2684a Stream the regular file through read_hashed_file without retaining its bytes.
 pub fn file_identity(path: &Path) -> Result<(String, u64), String> {
     read_hashed_file(path, std::io::sink())
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary babe85cc544a9f07fb580225c9354914ca3d0ee172d104c0d2c368c8f412cb1e Check path and file descriptor metadata before forwarding the same input blocks to the writer and SHA-256.
+// verus-boundary 990f5442ea0a2fbd970210781eb05022f3b9300ee7595a0c8034efc1723755d3 Check path and file descriptor metadata before forwarding the same input blocks to the writer and SHA-256.
 pub(crate) fn read_hashed_file(path: &Path, output: impl Write) -> Result<(String, u64), String> {
     if !fs::metadata(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
