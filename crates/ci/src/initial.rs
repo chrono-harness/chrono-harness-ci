@@ -55,11 +55,11 @@ pub struct Binding {
     pub modes: Vec<String>,
 }
 
-type Pending<'a> = BTreeMap<&'a String, &'a Vec<String>>;
+pub(crate) type Pending<'a> = BTreeMap<&'a String, (&'a Vec<String>,usize)>;
 #[cfg(verus_keep_ghost)]
-type Graph<'a> = Map<&'a String, &'a Vec<String>>;
+pub(crate) type Graph<'a> = Map<&'a String, (&'a Vec<String>,usize)>;
 
-spec fn contains(graph: Graph, name: &String) -> bool {
+pub(crate) open spec fn contains(graph: Graph, name: &String) -> bool {
     graph.dom().map(|id: &String| id@).contains(name@)
 }
 
@@ -101,12 +101,12 @@ fn distinct(names: &[String]) -> (ok: bool)
     true
 }
 
-spec fn all_edges(graph: Graph, after: Seq<String>, present: bool) -> bool {
+pub(crate) open spec fn all_edges(graph: Graph, after: Seq<String>, present: bool) -> bool {
     forall|j:int| 0 <= j < after.len() ==> #[trigger] contains(graph, &after[j]) == present
 }
 
 /// Before elimination every predecessor must exist. During elimination none may remain.
-fn first_mismatch<'a>(pending: &Pending, after: &'a [String], present: bool) -> (bad: Option<&'a String>)
+pub(crate) fn first_mismatch<'a>(pending: &Pending, after: &'a [String], present: bool) -> (bad: Option<&'a String>)
     requires vstd::laws_cmp::obeys_cmp::<&String>(), btree_map_inv(pending),
     ensures match bad {
         None => all_edges(pending@,after@,present),
@@ -139,23 +139,23 @@ fn first_mismatch<'a>(pending: &Pending, after: &'a [String], present: bool) -> 
 }
 
 #[cfg(verus_keep_ghost)]
-type Entry<'a,'b> = (&'b &'a String, &'b &'a Vec<String>);
+pub(crate) type Entry<'a,'b> = (&'b &'a String, &'b (&'a Vec<String>,usize));
 
-spec fn ordered(graph: Graph, rows: Seq<Entry>) -> bool {
+pub(crate) open spec fn ordered(graph: Graph, rows: Seq<Entry>) -> bool {
     &&& rows.len() == graph.dom().len()
     &&& rows.unref().to_set() == graph.kv_pairs()
     &&& rows.no_duplicates()
     &&& increasing_seq(rows.map_values(|row: Entry| *row.0))
 }
 
-spec fn scan(graph: Graph, rows: Seq<Entry>, i:int, id:Option<&String>) -> bool {
+pub(crate) open spec fn scan(graph: Graph, rows: Seq<Entry>, i:int, id:Option<&String>) -> bool {
     ordered(graph,rows) && 0 <= i <= rows.len()
-        && (forall|j:int| 0 <= j < i ==> !#[trigger] all_edges(graph, (*rows[j].1)@, false))
+        && (forall|j:int| 0 <= j < i ==> !#[trigger] all_edges(graph, rows[j].1.0@, false))
         && if i == rows.len() { id is None }
-           else { id == Some(*rows[i].0) && all_edges(graph, (*rows[i].1)@, false) }
+           else { id == Some(*rows[i].0) && all_edges(graph, rows[i].1.0@, false) }
 }
 
-spec fn chosen(graph: Graph, id: Option<&String>) -> bool {
+pub(crate) open spec fn chosen(graph: Graph, id: Option<&String>) -> bool {
     exists|rows:Seq<Entry>, i:int| #[trigger] scan(graph,rows,i,id)
 }
 
@@ -169,7 +169,7 @@ fn next_ready<'a>(pending: &Pending<'a>) -> (id: Option<&'a String>)
     loop
         invariant btree_map_inv(pending), vstd::laws_cmp::obeys_cmp::<&String>(),
             ordered(pending@,rows), 0 <= i <= rows.len(), iter.remaining() == rows.skip(i),
-            forall|j:int| 0 <= j < i ==> !#[trigger] all_edges(pending@, (*rows[j].1)@, false),
+            forall|j:int| 0 <= j < i ==> !#[trigger] all_edges(pending@, rows[j].1.0@, false),
         decreases iter.remaining().len(),
     {
         let (id,after) = match iter.next() {
@@ -177,18 +177,47 @@ fn next_ready<'a>(pending: &Pending<'a>) -> (id: Option<&'a String>)
             Some(row) => row,
         };
         assert(rows[i] == (id,after));
-        if first_mismatch(pending,after,false).is_none() {
+        if first_mismatch(pending,after.0,false).is_none() {
             assert(rows.unref()[i] == (*id,*after));
             assert(pending@.kv_pairs().contains((*id,*after)));
             assert(scan(pending@,rows,i,Some(*id)));
             return Some(*id);
         }
         proof {
-            assert(!all_edges(pending@, (*rows[i].1)@, false));
+            assert(!all_edges(pending@, rows[i].1.0@, false));
             i = i + 1;
             assert(iter.remaining() =~= rows.skip(i));
         }
     }
+}
+
+/// Both consumers remove the same first ready entry. Keep the original position
+/// with its edges so full governance can return the original binding.
+pub(crate) fn take_ready<'a>(pending:&mut Pending<'a>) -> (out:Option<(&'a String,usize)>)
+    requires vstd::laws_cmp::obeys_cmp::<&String>(), btree_map_inv(old(pending)),
+    ensures btree_map_inv(final(pending)), match out {
+        None => chosen(old(pending)@,None) && *final(pending) == *old(pending),
+        Some((id,pos)) => chosen(old(pending)@,Some(id)) && old(pending)@.contains_key(id)
+            && pos == old(pending)@[id].1 && final(pending)@ == old(pending)@.remove(id)
+            && final(pending)@.dom().len() + 1 == old(pending)@.dom().len(),
+    },
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<&String>());
+    }
+    let id = next_ready(pending)?;
+    let ghost before = pending@;
+    let removed = pending.remove(&id);
+    proof {
+        assert(removed is Some);
+        let stored = choose|k:&String| before.contains_key(k) && id.cmp_spec(&k) is Equal && pending@ == before.remove(k);
+        assert(stored == id);
+        assert(pending@ == before.remove(id));
+    }
+    Some((id,removed.unwrap().1))
 }
 
 spec fn step(graph: Graph, rest: Graph) -> bool {
@@ -212,21 +241,17 @@ fn eliminate(initial: Pending) -> (out: Result<(),String>)
     ensures reduced(initial@,out),
 {
     broadcast use vstd::std_specs::btree::group_btree_axioms;
-    proof {
-        reveal(vstd::laws_cmp::obeys_cmp_ord);
-        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
-        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<&String>());
-    }
     let mut pending = initial;
     let ghost start = initial@;
     let ghost mut trace = seq![start];
     while pending.len() > 0
         invariant btree_map_inv(&pending), vstd::laws_cmp::obeys_cmp::<&String>(),
-            start == initial@, reduction(start,trace,pending@), vstd::laws_cmp::obeys_cmp_deep_eq::<&String>(),
+            start == initial@, reduction(start,trace,pending@),
         decreases pending@.dom().len(),
     {
-        let id = match next_ready(&pending) {
-            Some(id) => id,
+        let ghost before = pending@;
+        match take_ready(&mut pending) {
+            Some(_) => (),
             None => {
                 assert(reduction(start,trace,trace.last()));
                 let result = Err("judge dependency cycle".to_string());
@@ -236,13 +261,7 @@ fn eliminate(initial: Pending) -> (out: Result<(),String>)
                 return result;
             },
         };
-        let ghost before = pending@;
-        let _removed = pending.remove(&id);
         proof {
-            assert(_removed is Some);
-            let stored = choose|k:&String| before.contains_key(k) && id.cmp_spec(&k) is Equal && pending@ == before.remove(k);
-            assert(stored == id);
-            assert(pending@ == before.remove(id));
             assert(step(before,pending@));
             trace = trace.push(pending@);
         }
@@ -260,11 +279,11 @@ spec fn row_error(graph: Graph, row: Binding) -> Option<Seq<char>> {
 
 #[verifier::prophetic]
 spec fn accepted<'a,F: Fn(&'a String)->Option<String>>(
-    check:F, graph:Graph, row:&'a Binding, next:Graph,
+    check:F, graph:Graph, row:&'a Binding, pos:usize, next:Graph,
 ) -> bool {
     &&& check.ensures((&row.executable,),None)
     &&& row_error(graph,*row) is None
-    &&& next == graph.insert(&row.id,&row.after)
+    &&& next == graph.insert(&row.id,(&row.after,pos))
 }
 
 #[verifier::prophetic]
@@ -274,7 +293,7 @@ spec fn registration<'a,F: Fn(&'a String)->Option<String>>(
     &&& 0 <= end <= judges.len()
     &&& trace.len() == end+1 && trace[0] == Map::empty()
     &&& forall|i:int| 0 <= i < end ==>
-        #[trigger] accepted(check,trace[i],&judges[i],trace[i+1])
+        #[trigger] accepted(check,trace[i],&judges[i],i as usize,trace[i+1])
 }
 
 #[verifier::prophetic]
@@ -319,7 +338,7 @@ fn register<'a,F: Fn(&'a String)->Option<String>>(judges:&'a Vec<Binding>, check
         assert((*check).ensures((&row.executable,),path));
         if let Some(e) = path { return Err(e); }
         assert((*check).ensures((&row.executable,),None));
-        let fresh = pending.insert(&row.id,&row.after).is_none();
+        let fresh = pending.insert(&row.id,(&row.after,i)).is_none();
         assert(fresh == !contains(trace[i as int],&row.id));
         let inventory = row.modes.len() == 1 && row.modes[0].as_str() == "inventory";
         if let Err(e) = judge_input(row.id.as_str() != "", fresh, row.selector.as_str(),
@@ -329,8 +348,8 @@ fn register<'a,F: Fn(&'a String)->Option<String>>(judges:&'a Vec<Binding>, check
         }
         proof {
             assert(row_error(trace[i as int],*row) is None);
-            assert(pending@ == trace[i as int].insert(&row.id,&row.after));
-            assert(accepted(*check,trace[i as int],row,pending@));
+            assert(pending@ == trace[i as int].insert(&row.id,(&row.after,i)));
+            assert(accepted(*check,trace[i as int],row,i,pending@));
             trace = trace.push(pending@);
         }
         i += 1;

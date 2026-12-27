@@ -976,7 +976,7 @@ pub fn automatic_context(
 
 /// Read a cross-platform unit's judge observations against the same fixed candidate as its native run.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ad8e74fdde4ce8c8f15c51425244d3754703e51f8ce3f43022817e468877c4d3 Reads candidate blobs and projects platform selection and registry declarations into unit_policy and all_pins.
+// verus-boundary ea554e58ef71ef130f58db0f7659c13b2e2ead881877f1c004786614d37933ee Reads candidate blobs and projects platform selection, declarations and observations into unit_policy, scheduled_judges, judge_ids and same_order.
 pub fn verify_unit_judges(
     config_path: &str,
     selector_path: &str,
@@ -1024,7 +1024,7 @@ pub fn verify_unit_judges(
     let observed = &unit_context["executables"];
     let bindings = &registry["judges"];
     let pins = &observed["judges"];
-    let scheduled = scheduled_judges(bindings)?;
+    let scheduled = scheduled_judges(judge_table(bindings).as_ref(), Value::as_str)?;
     let git = config["facts_git"]["tool"]
         .as_str()
         .ok_or("missing Git tool")?;
@@ -1034,15 +1034,12 @@ pub fn verify_unit_judges(
                 .iter()
                 .any(|row| row["id"] == git && row["program"] == binding["program"])
         })
-        || !judge_ids(pins, true)?
-            .iter()
-            .zip(&scheduled)
-            .all(|(id, binding)| binding["id"] == *id)
+        || !same_order(&judge_ids(judge_table(pins).as_ref(), true)?, &scheduled)
         || observed["judge_sha256"] != crate::codec::digest(pins)?
     {
         return Err("unit observations differ from the fixed platform configuration".into());
     }
-    judge_ids(collection, true)?;
+    judge_ids(judge_table(collection).as_ref(), true)?;
     Ok(())
 }
 
@@ -1123,87 +1120,24 @@ pub fn verify_native_pair(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d9cc911b2310a14c2a68cae2ed2d068eb75f32b23d29ceb9b0fb1c87fbb312c3 Reads declared or observed judge IDs for all_pins and checks the observation digest format.
-fn judge_ids(raw: &Value, observed: bool) -> Result<Vec<&str>, String> {
-    let bindings = raw
-        .as_array()
-        .ok_or("full judge bindings must be an array")?;
-    let ids: std::collections::BTreeSet<_> = bindings
-        .iter()
-        .map(|binding| binding["id"].as_str().ok_or("full judge ID"))
-        .collect::<Result<_, _>>()?;
-    if !all_pins(
-        bindings.len(),
-        ids.len(),
-        ids == [
-            "registration",
-            "filemap",
-            "routes",
-            "projects",
-            "cost",
-            "mixed",
-            "workflow",
-        ]
-        .into_iter()
-        .collect(),
-    ) {
-        return Err("full provider requires all seven judge bindings".into());
-    }
-    for binding in bindings {
-        if observed {
-            if !binding["sha256"]
-                .as_str()
-                .is_some_and(crate::codec::is_digest)
-            {
-                return Err("full judge observation lacks digest".into());
-            }
-        } else if binding.get("version").is_some() || binding.get("sha256").is_some() {
-            return Err("v2 judge binding retains removed version or sha256".into());
-        }
-    }
-    Ok(bindings
-        .iter()
-        .map(|binding| binding["id"].as_str().unwrap())
-        .collect())
-}
-
-/// Runner emits one image per judge, selecting the smallest ready ID after every step.
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 58587851836c826286e5c13d2fce8ad22e85bea2caa48fe20322e44a8d8e13da Read the registry's Serde dependency lists and order the seven validated IDs with BTreeMap.
-fn scheduled_judges(raw: &Value) -> Result<Vec<&Value>, String> {
-    use std::collections::{BTreeMap, BTreeSet};
-    let ids = judge_ids(raw, false)?;
-    let mut pending = BTreeMap::new();
-    for (index, id) in ids.into_iter().enumerate() {
-        let row = &raw[index];
-        let mut after = BTreeSet::new();
-        for parent in row["after"]
-            .as_array()
-            .ok_or("missing judge predecessors")?
-        {
-            if !after.insert(parent.as_str().ok_or("invalid judge predecessor")?) {
-                return Err("duplicate judge predecessor".into());
-            }
-        }
-        pending.insert(id, (row, after));
-    }
-    let mut done = BTreeSet::new();
-    let mut ordered = Vec::with_capacity(pending.len());
-    while !pending.is_empty() {
-        let id = pending
-            .iter()
-            .find(|(_, (_, after))| after.is_subset(&done))
-            .map(|(&id, _)| id)
-            .ok_or("missing judge predecessor or dependency cycle")?;
-        let (row, _) = pending.remove(id).ok_or("missing scheduled judge")?;
-        done.insert(id);
-        ordered.push(row);
-    }
-    Ok(ordered)
+// verus-boundary 5879b2177f62f4205aef59925e5fa8b402b9fb2cefd7f75448a34d55171b65e7 Borrows each Serde row and its optional fields in array order, retaining presence even for null.
+fn judge_table(raw: &Value) -> Option<Vec<Judge<'_, Value>>> {
+    raw.as_array().map(|rows| {
+        rows.iter()
+            .map(|row| Judge {
+                row,
+                id: row["id"].as_str(),
+                version: row.get("version").is_some(),
+                sha_present: row.get("sha256").is_some(),
+                sha: row["sha256"].as_str(),
+                after: row["after"].as_array().map(Vec::as_slice),
+            })
+            .collect()
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d51277983a0f9f7aac048f0bf9b0f1ae6ad86564fa9aac7a392b8aa6f3ca7cfc Queries the runner for the selected schedule and bound executable paths.
+// verus-boundary 4181b31c3daa72cec9c7c28abd1ce81ffa074e944070dd520e980ff6d346982e Projects config and registry JSON, supplies runner and file operations to collect_pins and serializes the returned identities.
 pub(crate) fn executable_pins(root: &Path, config: &str, runner: &str) -> Result<Value, String> {
     let cfg = crate::runtime_session::Session::selected_config(root, runner, config)?;
     let path = cfg["registries"]["judges"]
@@ -1211,21 +1145,33 @@ pub(crate) fn executable_pins(root: &Path, config: &str, runner: &str) -> Result
         .ok_or("full judges registry")?;
     let registry: Value =
         decode(&fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?)?;
-    if cfg["schema_version"] != 5 || registry["schema_version"] != 2 {
-        return Err("migrate current config to v5 and judges registry to v2".into());
-    }
-    let raw = registry.get("judges").ok_or("full judges")?;
+    let raw = registry_rows(
+        cfg["schema_version"] == 5,
+        registry["schema_version"] == 2,
+        registry.get("judges"),
+    )?;
     let program = crate::units::installed_runner_path(root, runner)?;
     let mut session = crate::runtime_session::Session::open(root, &program, "judge-evidence-v1")?;
-    session.call::<()>(json!({"operation":"validate-schedule","bindings":raw}))?;
-    let mut pins = Vec::new();
-    for binding in scheduled_judges(raw)? {
-        let path =
-            session.call::<String>(json!({"operation":"bound-judge-path","binding":binding}))?;
-        let (sha, _) = crate::files::file_identity(&root.join(path))?;
-        pins.push(json!({"id":binding["id"],"sha256":sha}));
-    }
-    session.close()?;
+    let bound = collect_pins(
+        raw,
+        |bindings| {
+            session.call::<()>(json!({"operation":"validate-schedule","bindings":bindings}))?;
+            Ok(session)
+        },
+        judge_table,
+        Value::as_str,
+        |mut session, binding| {
+            let path = session
+                .call::<String>(json!({"operation":"bound-judge-path","binding":binding}))?;
+            let (sha, _) = crate::files::file_identity(&root.join(path))?;
+            Ok((session, sha))
+        },
+        crate::runtime_session::Session::close,
+    )?;
+    let pins: Vec<_> = bound
+        .into_iter()
+        .map(|(id, sha)| json!({"id":id,"sha256":sha}))
+        .collect();
     Ok(
         json!({"runner_sha256":super::units::installed_runner_sha256(root, runner)?,"judge_sha256":crate::codec::digest(&pins)?,"judges":pins}),
     )
@@ -1326,11 +1272,631 @@ pub fn prepare(
     Ok(report)
 }
 
+#[cfg(verus_keep_ghost)]
+use super::{codec, hex_digit, initial_profile as initial};
+#[cfg(not(verus_keep_ghost))]
+use crate::{codec, initial};
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(verus_keep_ghost)]
+use vstd::{
+    std_specs::btree::{btree_map_inv, btree_set_inv},
+    string::StringSliceAdditionalSpecFns,
+};
+
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 verus! {
+/// Borrow the original row alongside the Serde projections. A present null
+/// field is distinct from an absent field on a v2 declaration.
+pub(crate) struct Judge<'a,T> {
+    pub row: &'a T,
+    pub id: Option<&'a str>,
+    pub version: bool,
+    pub sha_present: bool,
+    pub sha: Option<&'a str>,
+    pub after: Option<&'a [T]>,
+}
+
+pub(crate) type Pin<'a,T> = (&'a str,&'a T);
+
+pub(crate) open spec fn members<T>(rows:Seq<Judge<T>>, n:int) -> Set<Seq<char>> {
+    rows.take(n).map_values(|r:Judge<T>| r.id.unwrap()@).to_set()
+}
+
+pub(crate) open spec fn seven(names:Set<Seq<char>>) -> bool {
+    names.len() == 7 && names.contains("registration"@) && names.contains("filemap"@)
+        && names.contains("routes"@) && names.contains("projects"@) && names.contains("cost"@)
+        && names.contains("mixed"@) && names.contains("workflow"@)
+}
+
+pub(crate) open spec fn valid_pin<T>(r:Judge<T>, observed:bool) -> bool {
+    if observed {
+        r.sha matches Some(s) && s.spec_bytes().len() == 64 &&
+            forall|i:int| 0 <= i < 64 ==> hex_digit(#[trigger] s.spec_bytes()[i])
+    } else { !r.version && !r.sha_present }
+}
+
+pub(crate) open spec fn pin_result<T>(table:Option<&Vec<Judge<T>>>, observed:bool, result:Result<Vec<Pin<T>>,String>) -> bool {
+    match table {
+        None => result matches Err(e) && e@ == "full judge bindings must be an array"@,
+        Some(rows) => {
+            if exists|i:int| 0 <= i < rows.len() && #[trigger] rows[i].id is None {
+                result matches Err(e) && e@ == "full judge ID"@
+            } else if rows.len() != 7 || !seven(members(rows@,rows.len() as int)) {
+                result matches Err(e) && e@ == "full provider requires all seven judge bindings"@
+            } else if exists|i:int| 0 <= i < rows.len() && !#[trigger] valid_pin(rows[i],observed) {
+                result matches Err(e) && e@ == if observed { "full judge observation lacks digest"@ }
+                    else { "v2 judge binding retains removed version or sha256"@ }
+            } else {
+                result matches Ok(pins) && pins.len() == rows.len() &&
+                    forall|i:int| 0 <= i < rows.len() ==> #[trigger] pins[i] == (rows[i].id.unwrap(),rows[i].row)
+            }
+        },
+    }
+}
+
+pub(crate) open spec fn distinct_ids<T>(rows:Seq<Judge<T>>,n:int) -> bool {
+    forall|i:int,j:int| 0 <= i < j < n ==> rows[i].id.unwrap()@ != rows[j].id.unwrap()@
+}
+
+pub(crate) fn judge_ids<'a,T>(table:Option<&Vec<Judge<'a,T>>>, observed:bool)
+    -> (result:Result<Vec<Pin<'a,T>>,String>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(),
+    ensures pin_result(table,observed,result),
+        result is Ok ==> table is Some && result->Ok_0.len() == 7 && table.unwrap().len() == 7
+            && distinct_ids(table.unwrap()@,7),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<&str>());
+    }
+    let Some(rows) = table else { return Err("full judge bindings must be an array".to_string()); };
+    let mut names = BTreeSet::new();
+    assert(names.deep_view() =~= Set::<Seq<char>>::empty());
+    let mut i = 0;
+    while i < rows.len()
+        invariant table == Some(rows), i <= rows.len(), btree_set_inv(&names),
+            names.deep_view().len() == names@.len() <= i,
+            names@.len() == i ==> distinct_ids(rows@,i as int),
+            vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+            names.deep_view() == members(rows@,i as int),
+            forall|j:int| 0 <= j < i ==> #[trigger] rows[j].id is Some,
+        decreases rows.len()-i,
+    {
+        let Some(id) = rows[i].id else { return Err("full judge ID".to_string()); };
+        let ghost old_names = names.deep_view();
+        let _fresh = names.insert(id);
+        assert(_fresh == !old_names.contains(id@));
+        assert(names.deep_view() == old_names.insert(id@));
+        proof {
+            let a = rows@.take(i as int).map_values(|r:Judge<T>| r.id.unwrap()@);
+            let b = rows@.take(i+1).map_values(|r:Judge<T>| r.id.unwrap()@);
+            if names@.len() == i + 1 {
+                assert(!a.to_set().contains(id@));
+                assert forall|j:int| 0 <= j < i implies #[trigger] rows[j].id.unwrap()@ != id@ by {
+                    assert(a[j] == rows[j].id.unwrap()@);
+                    assert(a.to_set().contains(a[j]));
+                }
+                assert(distinct_ids(rows@,i+1));
+            }
+            assert(b =~= a.push(id@));
+            a.lemma_push_to_set_commute(id@);
+        }
+        i += 1;
+    }
+    let complete = names.contains(&"registration") && names.contains(&"filemap")
+        && names.contains(&"routes") && names.contains(&"projects") && names.contains(&"cost")
+        && names.contains(&"mixed") && names.contains(&"workflow");
+    if !all_pins(rows.len(),names.len(),complete) {
+        return Err("full provider requires all seven judge bindings".to_string());
+    }
+    let mut pins = Vec::new();
+    let mut j = 0;
+    while j < rows.len()
+        invariant table == Some(rows), j <= rows.len() == 7, distinct_ids(rows@,7),
+            pins.len() == j, seven(members(rows@,rows.len() as int)),
+            forall|k:int| 0 <= k < rows.len() ==> #[trigger] rows[k].id is Some,
+            forall|k:int| 0 <= k < j ==> #[trigger] valid_pin(rows[k],observed),
+            forall|k:int| 0 <= k < j ==> #[trigger] pins[k] == (rows[k].id.unwrap(),rows[k].row),
+        decreases rows.len()-j,
+    {
+        let row = &rows[j];
+        let valid = if observed {
+            match row.sha { Some(s) => codec::is_digest(s), None => false }
+        } else { !row.version && !row.sha_present };
+        assert(valid == valid_pin(*row,observed));
+        if !valid {
+            return Err(if observed { "full judge observation lacks digest" }
+                else { "v2 judge binding retains removed version or sha256" }.to_string());
+        }
+        pins.push((row.id.unwrap(),row.row));
+        j += 1;
+    }
+    Ok(pins)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn read_prefix<'a,T,F:Fn(&'a T)->Option<&'a str>>(raw:&'a [T], read:F, text:Seq<&str>) -> bool {
+    &&& text.len() <= raw.len()
+    &&& forall|i:int| 0 <= i < text.len() ==> #[trigger] read.ensures((&raw[i],),Some(text[i]))
+    &&& forall|i:int| 0 <= i < text.len() ==>
+        !text.take(i).map_values(|s:&str| s@).to_set().contains(#[trigger] text[i]@)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn parsed<'a,T,F:Fn(&'a T)->Option<&'a str>>(
+    raw:&'a [T], read:F, text:Seq<&str>, out:Result<Vec<String>,String>
+) -> bool {
+    read_prefix(raw,read,text) && match out {
+        Ok(ids) => text.len() == raw.len() && ids@.map_values(|s:String| s@) == text.map_values(|s:&str| s@),
+        Err(e) => text.len() < raw.len() && {
+            let row = &raw[text.len() as int];
+            (read.ensures((row,),None) && e@ == "invalid judge predecessor"@)
+            || (e@ == "duplicate judge predecessor"@ && exists|s:&str| #[trigger] read.ensures((row,),Some(s))
+                && text.map_values(|x:&str| x@).to_set().contains(s@))
+        },
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn parent_result<'a,T,F:Fn(&'a T)->Option<&'a str>>(
+    after:Option<&'a [T]>, read:F, out:Result<Vec<String>,String>
+) -> bool {
+    match after {
+        None => out matches Err(e) && e@ == "missing judge predecessors"@,
+        Some(raw) => exists|text:Seq<&str>| #[trigger] parsed(raw,read,text,out),
+    }
+}
+
+pub(crate) fn predecessors<'a,T,F:Fn(&'a T)->Option<&'a str>>(after:Option<&'a [T]>,read:&F)
+    -> (out:Result<Vec<String>,String>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), forall|r:&'a T| (*read).requires((r,)),
+    ensures parent_result(after,*read,out),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<&str>());
+    }
+    let Some(raw) = after else { return Err("missing judge predecessors".to_string()); };
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    let ghost mut text:Seq<&str> = Seq::empty();
+    let mut i = 0;
+    while i < raw.len()
+        invariant after == Some(raw), i == text.len(), read_prefix(raw,*read,text), btree_set_inv(&seen),
+            vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+            forall|r:&'a T| (*read).requires((r,)),
+            ids@.map_values(|s:String| s@) == text.map_values(|s:&str| s@),
+            seen.deep_view() == text.map_values(|s:&str| s@).to_set(),
+        decreases raw.len()-i,
+    {
+        let parent = (*read)(&raw[i]);
+        assert((*read).ensures((&raw[i as int],),parent));
+        let Some(id) = parent else {
+            assert(read_prefix(raw,*read,text));
+            assert((*read).ensures((&raw[text.len() as int],),None));
+            let error = Err("invalid judge predecessor".to_string());
+            assert(parsed(after.unwrap(),*read,text,error));
+            assert(exists|t:Seq<&str>| #[trigger] parsed(after.unwrap(),*read,t,error));
+            assert(parent_result(after,*read,error));
+            return error;
+        };
+        assert((*read).ensures((&raw[i as int],),Some(id)));
+        if !seen.insert(id) {
+            assert(read_prefix(raw,*read,text));
+            assert((*read).ensures((&raw[text.len() as int],),Some(id)));
+            assert(text.map_values(|x:&str| x@).to_set().contains(id@));
+            let error = Err("duplicate judge predecessor".to_string());
+            assert(parsed(after.unwrap(),*read,text,error));
+            assert(exists|t:Seq<&str>| #[trigger] parsed(after.unwrap(),*read,t,error));
+            assert(parent_result(after,*read,error));
+            return error;
+        }
+        ids.push(id.to_string());
+        proof {
+            let a = text.map_values(|s:&str| s@);
+            let b = text.push(id).map_values(|s:&str| s@);
+            assert(b =~= a.push(id@));
+            assert(ids@.map_values(|s:String| s@) =~= b);
+            a.lemma_push_to_set_commute(id@);
+            assert forall|j:int| 0 <= j < text.len()+1 implies
+                !text.push(id).take(j).map_values(|s:&str| s@).to_set().contains(#[trigger] text.push(id)[j]@) by {
+                assert(text.push(id).take(j) =~= text.take(j));
+                if j == text.len() { assert(text.take(j) =~= text); }
+            }
+            text = text.push(id);
+        }
+        i += 1;
+    }
+    assert(parsed(raw,*read,text,Ok(ids)));
+    Ok(ids)
+}
+
+type Edges = Vec<(String,Vec<String>)>;
+
+spec fn distinct_keys(edges:&Edges) -> bool {
+    forall|i:int,j:int| 0 <= i < j < edges.len() ==> edges[i].0@ != edges[j].0@
+}
+
+spec fn indexed(edges:&Edges,graph:initial::Graph,n:int) -> bool {
+    &&& 0 <= n <= edges.len() && graph.dom().len() == n
+    &&& forall|i:int| 0 <= i < n ==> #[trigger] graph.contains_key(&edges[i].0)
+        && graph[&edges[i].0] == (&edges[i].1,i as usize)
+}
+
+spec fn bound(edges:&Edges, graph:initial::Graph, n:int) -> bool {
+    forall|id:&String| #[trigger] graph.contains_key(id) ==> {
+        let i = graph[id].1;
+        i < n && id@ == edges[i as int].0@ && graph[id].0 == &edges[i as int].1
+    }
+}
+
+spec fn no_gaps(edges:&Edges, graph:initial::Graph, n:int) -> bool {
+    forall|i:int| 0 <= i < n ==> #[trigger] initial::all_edges(graph,edges[i].1@,true)
+}
+
+spec fn picked(graph:initial::Graph, index:usize, rest:initial::Graph) -> bool {
+    exists|id:&String| graph.contains_key(id) && initial::chosen(graph,Some(id))
+        && graph[id].1 == index && rest == graph.remove(id)
+}
+
+spec fn ordered_steps<T>(graph:initial::Graph, pins:Seq<Pin<T>>, rows:Seq<Pin<T>>,
+    indices:Seq<usize>, trace:Seq<initial::Graph>) -> bool {
+    &&& trace.len() == rows.len()+1 && trace[0] == graph && indices.len() == rows.len()
+    &&& forall|j:int| 0 <= j < rows.len() ==> #[trigger] picked(trace[j],indices[j],trace[j+1])
+        && indices[j] < pins.len() && rows[j] == pins[indices[j] as int]
+}
+
+spec fn emitted<T>(graph:initial::Graph,pins:Seq<Pin<T>>,rows:Seq<Pin<T>>) -> bool {
+    exists|indices:Seq<usize>,trace:Seq<initial::Graph>|
+        #[trigger] ordered_steps(graph,pins,rows,indices,trace) && trace.last().dom().len() == 0
+}
+
+spec fn built_order<T>(edges:&Edges,pins:Seq<Pin<T>>,graph:initial::Graph,out:Result<Vec<Pin<T>>,String>) -> bool {
+    indexed(edges,graph,edges.len() as int) && {
+        let complete = no_gaps(edges,graph,edges.len() as int);
+        match out {
+            Err(e) => e@ == "missing judge predecessor or dependency cycle"@ &&
+                (!complete || exists|rows:Seq<Pin<T>>, indices:Seq<usize>, trace:Seq<initial::Graph>|
+                    #[trigger] ordered_steps(graph,pins,rows,indices,trace)
+                    && trace.last().dom().len() > 0 && initial::chosen(trace.last(),None)),
+            Ok(rows) => complete && emitted(graph,pins,rows@),
+        }
+    }
+}
+
+spec fn ordering<T>(edges:&Edges,pins:Seq<Pin<T>>,out:Result<Vec<Pin<T>>,String>) -> bool {
+    exists|graph:initial::Graph| #[trigger] built_order(edges,pins,graph,out)
+}
+
+fn ordered_rows<'a,T>(edges:&Edges,pins:&[Pin<'a,T>]) -> (out:Result<Vec<Pin<'a,T>>,String>)
+    requires distinct_keys(edges), edges.len() == pins.len(), vstd::laws_cmp::obeys_cmp::<&String>(),
+    ensures ordering(edges,pins@,out), out is Ok ==> out->Ok_0.len() == pins.len(),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<&String>());
+    }
+    broadcast use vstd::set::Set::lemma_map_contains;
+    let failure = "missing judge predecessor or dependency cycle";
+    let mut pending = BTreeMap::new();
+    let mut i = 0;
+    while i < edges.len()
+        invariant indexed(edges,pending@,i as int), distinct_keys(edges),
+            bound(edges,pending@,i as int), btree_map_inv(&pending),
+            vstd::laws_cmp::obeys_cmp::<&String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&String>(),
+        decreases edges.len()-i,
+    {
+        let item = &edges[i];
+        let ghost before = pending@;
+        proof {
+            if initial::contains(before,&item.0) {
+                let key = choose|key:&String| before.contains_key(key) && key@ == item.0@;
+                let k = before[key].1;
+                assert(edges[k as int].0@ == item.0@);
+                assert(false);
+            }
+        }
+        let _prior = pending.insert(&item.0,(&item.1,i));
+        proof {
+            assert(_prior is None);
+            assert(pending@ == before.insert(&item.0,(&item.1,i)));
+            assert forall|j:int| 0 <= j < i+1 implies #[trigger] pending@.contains_key(&edges[j].0)
+                && pending@[&edges[j].0] == (&edges[j].1,j as usize) by {
+                if j < i {
+                    assert(before.contains_key(&edges[j].0));
+                    assert(edges[j].0@ != item.0@);
+                }
+            }
+            assert(indexed(edges,pending@,i+1));
+        }
+        i += 1;
+    }
+    let ghost graph = pending@;
+    let mut j = 0;
+    while j < edges.len()
+        invariant failure@ == "missing judge predecessor or dependency cycle"@, j <= edges.len(), no_gaps(edges,graph,j as int),
+            graph == pending@, btree_map_inv(&pending), vstd::laws_cmp::obeys_cmp::<&String>(),
+            indexed(edges,graph,edges.len() as int),
+        decreases edges.len()-j,
+    {
+        let after = &edges[j].1;
+        if initial::first_mismatch(&pending,after,true).is_some() {
+            assert(!initial::all_edges(graph,after@,true));
+            assert(!no_gaps(edges,graph,edges.len() as int));
+            assert(indexed(edges,graph,edges.len() as int));
+            let err = Err(failure.to_string());
+            assert(built_order(edges,pins@,graph,err));
+            return err;
+        }
+        j += 1;
+    }
+    let mut rows = Vec::new();
+    let ghost mut trace = seq![graph];
+    let ghost mut indices:Seq<usize> = Seq::empty();
+    while pending.len() > 0
+        invariant failure@ == "missing judge predecessor or dependency cycle"@,
+            btree_map_inv(&pending), vstd::laws_cmp::obeys_cmp::<&String>(),
+            bound(edges,pending@,edges.len() as int), edges.len() == pins.len(),
+            indexed(edges,graph,edges.len() as int), no_gaps(edges,graph,edges.len() as int),
+            rows.len()+pending@.dom().len() == pins.len(),
+            trace.last() == pending@, ordered_steps(graph,pins@,rows@,indices,trace),
+        decreases pending@.dom().len(),
+    {
+        let ghost before = pending@;
+        let Some((_id,pos)) = initial::take_ready(&mut pending) else {
+            assert(initial::chosen(trace.last(),None));
+            assert(ordered_steps(graph,pins@,rows@,indices,trace));
+            assert(indexed(edges,graph,edges.len() as int));
+            let err = Err(failure.to_string());
+            assert(built_order(edges,pins@,graph,err));
+            return err;
+        };
+        assert(before.contains_key(_id));
+        rows.push(pins[pos]);
+        proof {
+            assert(picked(before,pos,pending@));
+            trace = trace.push(pending@);
+            indices = indices.push(pos);
+        }
+    }
+    assert(indexed(edges,graph,edges.len() as int));
+    assert(ordered_steps(graph,pins@,rows@,indices,trace));
+    assert(trace.last().dom().len() == 0);
+    assert(no_gaps(edges,graph,edges.len() as int));
+    assert(emitted(graph,pins@,rows@));
+    assert(built_order(edges,pins@,graph,Ok(rows)));
+    Ok(rows)
+}
+
+#[verifier::prophetic]
+spec fn edge_prefix<'a,T,F:Fn(&'a T)->Option<&'a str>>(rows:&Vec<Judge<'a,T>>,read:F,edges:&Edges) -> bool {
+    &&& edges.len() <= rows.len()
+    &&& forall|i:int| 0 <= i < edges.len() ==>
+        #[trigger] edges[i].0@ == rows[i].id.unwrap()@
+        && parent_result(rows[i].after,read,Ok(edges[i].1))
+}
+
+#[verifier::prophetic]
+spec fn from_table<'a,T,F:Fn(&'a T)->Option<&'a str>>(
+    rows:&Vec<Judge<'a,T>>,read:F,pins:Vec<Pin<'a,T>>,edges:&Edges,out:Result<Vec<Pin<'a,T>>,String>,
+) -> bool {
+    &&& pin_result(Some(rows),false,Ok(pins))
+    &&& edge_prefix(rows,read,edges)
+    &&& if edges.len() == rows.len() { ordering(edges,pins@,out) }
+        else { out matches Err(e) && parent_result(rows[edges.len() as int].after,read,Err(e)) }
+}
+
+#[verifier::prophetic]
+spec fn scheduled<'a,T,F:Fn(&'a T)->Option<&'a str>>(
+    table:Option<&Vec<Judge<'a,T>>>,read:F,out:Result<Vec<Pin<'a,T>>,String>,
+) -> bool {
+    ||| out is Err && pin_result(table,false,out)
+    ||| table is Some && exists|pins:Vec<Pin<'a,T>>,edges:&Edges|
+        #[trigger] from_table(table.unwrap(),read,pins,edges,out)
+}
+
+/// Check all field syntax before looking for unresolved dependencies.
+fn scheduled_judges<'a,T,F:Fn(&'a T)->Option<&'a str>>(table:Option<&Vec<Judge<'a,T>>>,read:F)
+    -> (out:Result<Vec<Pin<'a,T>>,String>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp::<&String>(),
+        forall|r:&'a T| read.requires((r,)),
+    ensures scheduled(table,read,out), out is Ok ==> out->Ok_0.len() == 7,
+{
+    let pins = judge_ids(table,false)?;
+    let rows = table.unwrap();
+    let mut edges = Vec::new();
+    let mut i = 0;
+    while i < rows.len()
+        invariant i == edges.len(), edge_prefix(rows,read,&edges), table == Some(rows),
+            pin_result(table,false,Ok(pins)), rows.len() == pins.len() == 7, distinct_ids(rows@,7),
+            vstd::laws_cmp::obeys_cmp::<&str>(), forall|r:&'a T| read.requires((r,)),
+        decreases rows.len()-i,
+    {
+        let after = match predecessors(rows[i].after,&read) {
+            Ok(after) => after,
+            Err(e) => {
+                assert(from_table(rows,read,pins,&edges,Err(e)));
+                return Err(e);
+            },
+        };
+        edges.push((pins[i].0.to_string(),after));
+        i += 1;
+    }
+    assert forall|j:int,k:int| 0 <= j < k < edges.len() implies edges[j].0@ != edges[k].0@ by {
+        assert(edges[j].0@ == rows[j].id.unwrap()@);
+        assert(edges[k].0@ == rows[k].id.unwrap()@);
+    }
+    let ordered = ordered_rows(&edges,&pins);
+    assert(from_table(rows,read,pins,&edges,ordered));
+    ordered
+}
+
+pub(crate) fn same_order<T>(observed:&[Pin<T>],ordered:&[Pin<T>]) -> (ok:bool)
+    ensures ok == (observed.len() == ordered.len() && forall|i:int| 0 <= i < ordered.len() ==>
+        #[trigger] observed[i].0@ == ordered[i].0@),
+{
+    if observed.len() != ordered.len() { return false; }
+    let mut i = 0;
+    while i < ordered.len()
+        invariant i <= ordered.len(), observed.len() == ordered.len(),
+            forall|j:int| 0 <= j < i ==> #[trigger] observed[j].0@ == ordered[j].0@,
+        decreases ordered.len()-i,
+    {
+        if observed[i].0 != ordered[i].0 { return false; }
+        i += 1;
+    }
+    true
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn pinned<'a,T,S,F:Fn(S,&'a T)->Result<(S,String),String>>(
+    session:S, row:Pin<'a,T>, bind:F, next:S, pin:(&'a str,String)
+) -> bool {
+    pin.0 == row.0 && bind.ensures((session,row.1),Ok((next,pin.1)))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn delivered<'a,T,S,F:Fn(S,&'a T)->Result<(S,String),String>>(
+    start:S, rows:Seq<Pin<'a,T>>, bind:F, states:Seq<S>, pins:Seq<(&'a str,String)>
+) -> bool {
+    &&& pins.len() <= rows.len() && states.len() == pins.len()+1 && states[0] == start
+    &&& forall|i:int| 0 <= i < pins.len() ==> pinned(states[i],rows[i],bind,states[i+1],#[trigger] pins[i])
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn bound_pins<'a,T,S,F:Fn(S,&'a T)->Result<(S,String),String>,C:FnOnce(S)->Result<(),String>>(
+    start:S, rows:Seq<Pin<'a,T>>, bind:F, close:C, out:Result<Vec<(&'a str,String)>,String>,
+) -> bool {
+    exists|states:Seq<S>, pins:Seq<(&'a str,String)>| #[trigger] delivered(start,rows,bind,states,pins)
+        && if pins.len() < rows.len() {
+            out matches Err(e) && bind.ensures((states.last(),rows[pins.len() as int].1),Err(e))
+        } else {
+            match out {
+                Err(e) => close.ensures((states.last(),),Err(e)),
+                Ok(actual) => (exists|u:()| #[trigger] close.ensures((states.last(),),Ok(u))) && actual@ == pins,
+            }
+        }
+}
+
+/// A failed request drops its session. Only the complete sequence explicitly closes it.
+pub(crate) fn bind_pins<'a,T,S,F:Fn(S,&'a T)->Result<(S,String),String>,C:FnOnce(S)->Result<(),String>>(
+    start:S, rows:&[Pin<'a,T>], bind:F, close:C,
+) -> (out:Result<Vec<(&'a str,String)>,String>)
+    requires forall|s:S,i:int| 0 <= i < rows.len() ==> #[trigger] bind.requires((s,rows[i].1)),
+        forall|s:S| close.requires((s,)),
+    ensures bound_pins(start,rows@,bind,close,out),
+{
+    let mut session = start;
+    let mut pins = Vec::new();
+    let ghost mut states = seq![start];
+    let mut i = 0;
+    while i < rows.len()
+        invariant i == pins.len(), states.last() == session, delivered(start,rows@,bind,states,pins@),
+            forall|s:S,j:int| 0 <= j < rows.len() ==> #[trigger] bind.requires((s,rows[j].1)),
+        decreases rows.len()-i,
+    {
+        let (id,row) = rows[i];
+        let reply = bind(session,row);
+        assert(bind.ensures((session,row),reply));
+        match reply {
+            Err(e) => {
+                assert(delivered(start,rows@,bind,states,pins@));
+                assert(bind.ensures((states.last(),rows[i as int].1),Err(e)));
+                assert(bound_pins(start,rows@,bind,close,Err(e)));
+                return Err(e);
+            },
+            Ok((next,sha)) => {
+                let ghost before = pins@;
+                pins.push((id,sha));
+                proof {
+                    assert(bind.ensures((session,row),Ok((next,sha))));
+                    let t = states.push(next);
+                    assert forall|j:int| 0 <= j < pins.len() implies
+                        pinned(t[j],rows@[j],bind,t[j+1],#[trigger] pins@[j]) by {
+                        if j < i { assert(pinned(states[j],rows@[j],bind,states[j+1],before[j])); }
+                    }
+                    assert(t[0] == start);
+                    assert(t.len() == pins.len()+1);
+                    assert(pins.len() <= rows.len());
+                    assert(delivered(start,rows@,bind,t,pins@));
+                    states = t;
+                }
+                session = next;
+            },
+        }
+        i += 1;
+    }
+    let closed = close(session);
+    assert(close.ensures((states.last(),),closed));
+    assert(delivered(start,rows@,bind,states,pins@));
+    match closed {
+        Err(e) => {
+            assert(close.ensures((states.last(),),Err(e)));
+            assert(bound_pins(start,rows@,bind,close,Err(e)));
+            Err(e)
+        },
+        Ok(_unit) => {
+            assert(close.ensures((states.last(),),Ok(_unit)));
+            assert(bound_pins(start,rows@,bind,close,Ok(pins)));
+            Ok(pins)
+        },
+    }
+}
+
+fn registry_rows<T>(v5:bool,v2:bool,raw:Option<T>) -> (result:Result<T,String>)
+    ensures if !v5 || !v2 {
+        result matches Err(e) && e@ == "migrate current config to v5 and judges registry to v2"@
+    } else {
+        match raw {
+            None => result matches Err(e) && e@ == "full judges"@,
+            Some(rows) => result == Ok::<T,String>(rows),
+        }
+    },
+{
+    if !v5 || !v2 { return Err("migrate current config to v5 and judges registry to v2".to_string()); }
+    match raw { None => Err("full judges".to_string()), Some(rows) => Ok(rows) }
+}
+
+spec fn projection<'a,T>(table:Option<Vec<Judge<'a,T>>>) -> Option<&'a Vec<Judge<'a,T>>> {
+    match table {None => None, Some(t) => Some(&t)}
+}
+
+fn collect_pins<'a,T,S,V:FnOnce(&'a T)->Result<S,String>,P:FnOnce(&'a T)->Option<Vec<Judge<'a,T>>>,
+    R:Fn(&'a T)->Option<&'a str>,F:Fn(S,&'a T)->Result<(S,String),String>,C:FnOnce(S)->Result<(),String>>(
+    raw:&'a T,validate:V,project:P,read:R,bind:F,close:C,
+) -> (out:Result<Vec<(&'a str,String)>,String>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(),vstd::laws_cmp::obeys_cmp::<&String>(),
+        validate.requires((raw,)), project.requires((raw,)), forall|r:&'a T| read.requires((r,)),
+        forall|s:S,r:&'a T| bind.requires((s,r)), forall|s:S| close.requires((s,)),
+    ensures
+        (out matches Err(e) && validate.ensures((raw,),Err(e))) ||
+        exists|s:S,table:Option<Vec<Judge<'a,T>>>,rows:Result<Vec<Pin<'a,T>>,String>|
+            #[trigger] validate.ensures((raw,),Ok(s)) && #[trigger] project.ensures((raw,),table)
+            && #[trigger] scheduled(projection(table),read,rows)
+            && match rows {
+                Err(e) => out == Err::<_,String>(e),
+                Ok(ordered) => bound_pins(s,ordered@,bind,close,out),
+            },
+{
+    let session = validate(raw)?;
+    assert(validate.ensures((raw,),Ok(session)));
+    let table = project(raw);
+    assert(project.ensures((raw,),table));
+    let scheduled_rows = scheduled_judges(table.as_ref(),read);
+    assert(scheduled(projection(table),read,scheduled_rows));
+    let rows = scheduled_rows?;
+    bind_pins(session,&rows,bind,close)
+}
+
 pub enum Tip { Newer, Nearest, Done, Unordered, Ambiguous }
 pub fn target_activity(out_of_order:bool,window:bool,tied:bool,found:bool,older:bool) -> (action:Tip)
     ensures action == if out_of_order { Tip::Unordered } else if window || tied { Tip::Ambiguous }

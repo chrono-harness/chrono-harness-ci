@@ -6,6 +6,73 @@ use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn full_judge_shape_before_set_and_fields<'a>(rows:&Vec<super::policy::full_profile::Judge<'a,u8>>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), rows.len() == 2,
+        rows[0].version, rows[1].id is None,
+{
+    let out = super::policy::full_profile::judge_ids(Some(rows),false);
+    assert(out matches Err(e) && e@ == "full judge ID"@);
+}
+
+fn full_judge_late_digest<'a>(rows:&Vec<super::policy::full_profile::Judge<'a,u8>>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), rows.len() == 7,
+        forall|i:int| 0 <= i < 7 ==> #[trigger] rows[i].id is Some,
+        super::policy::full_profile::seven(super::policy::full_profile::members(rows@,7)),
+        rows[6].sha is None,
+{
+    use super::policy::full_profile::*;
+    let out = judge_ids(Some(rows),true);
+    assert(!valid_pin(rows[6],true));
+    assert(out matches Err(e) && e@ == "full judge observation lacks digest"@);
+}
+
+fn full_judge_order_tail<'a>(first:&[(&'a str,&'a u8)],second:&[(&'a str,&'a u8)])
+    requires first.len() == 7, second.len() == 7, first[6].0@ != second[6].0@,
+{
+    let same = super::policy::full_profile::same_order(first,second);
+    assert(!same);
+}
+
+fn full_judge_stop_after_second<'a>(rows:&[(&'a str,&'a u8)])
+    requires rows.len() == 3, *rows[0].1 == 1, *rows[1].1 == 2, *rows[2].1 == 3,
+{
+    use super::policy::full_profile::*;
+    let bind = |s:u8,row:&u8| -> (res:Result<(u8,String),String>)
+        ensures if s == 0 && *row == 1 { res matches Ok((next,_)) && next == 1 }
+            else if s == 1 && *row == 2 { res matches Err(e) && e@ == "filemap"@ }
+            else { res matches Err(e) && e@ == "wrong row"@ },
+        {
+            if s == 0 && *row == 1 { Ok((1,String::new())) }
+            else if s == 1 && *row == 2 { Err("filemap".to_string()) }
+            else { Err("wrong row".to_string()) }
+        };
+    let close = |_:u8| -> (r:Result<(),String>)
+        ensures r matches Err(e) && e@ == "close"@, { Err("close".to_string()) };
+    let out = bind_pins(0u8,rows,bind,close);
+    proof {
+        let (states,pins) = choose|states:Seq<u8>,pins:Seq<(&str,String)>|
+            #[trigger] delivered(0u8,rows@,bind,states,pins)
+            && if pins.len() < rows.len() {
+                out matches Err(e) && bind.ensures((states.last(),rows@[pins.len() as int].1),Err(e))
+            } else {
+                match out {
+                    Err(e) => close.ensures((states.last(),),Err(e)),
+                    Ok(actual) => (exists|u:()| #[trigger] close.ensures((states.last(),),Ok(u))) && actual@ == pins,
+                }
+            };
+        assert(delivered(0u8,rows@,bind,states,pins));
+        if pins.len() > 0 {
+            assert(pinned(states[0],rows@[0],bind,states[1],pins[0]));
+            assert(states[1] == 1);
+        }
+        if pins.len() > 1 {
+            assert(pinned(states[1],rows@[1],bind,states[2],pins[1]));
+            assert(false);
+        }
+        assert(out matches Err(e) && e@ == "filemap"@);
+    }
+}
+
 fn scoped_invalid_oid_stops_git(candidate:&str) {
     use super::policy::scoped::endpoints;
     proof {
@@ -2169,6 +2236,61 @@ mod native {
             })
         };
         check(&ctx, &mac, CONFIG, &bindings).unwrap();
+        let mut collection = mac.clone();
+        collection.as_array_mut().unwrap().reverse();
+        collection[6]["version"] = Value::Null;
+        check(&ctx, &collection, CONFIG, &bindings).unwrap();
+        collection[6]["sha256"] = json!("f".repeat(63) + "x");
+        assert_eq!(
+            check(&ctx, &collection, CONFIG, &bindings).unwrap_err(),
+            "full judge observation lacks digest"
+        );
+        for (after, expected) in [
+            (Value::Null, "missing judge predecessors"),
+            (json!([0]), "invalid judge predecessor"),
+            (
+                json!(["filemap", "filemap", 0]),
+                "duplicate judge predecessor",
+            ),
+            (
+                json!(["filemap", "unknown"]),
+                "missing judge predecessor or dependency cycle",
+            ),
+            (
+                json!(["filemap", "workflow"]),
+                "missing judge predecessor or dependency cycle",
+            ),
+        ] {
+            let mut bad = bindings.clone();
+            bad[4]["after"] = after;
+            assert_eq!(check(&ctx, &mac, CONFIG, &bad).unwrap_err(), expected);
+        }
+        let mut bad = bindings.clone();
+        bad[0]["after"] = json!(["absent"]);
+        bad[6]["after"] = json!([false]);
+        assert_eq!(
+            check(&ctx, &mac, CONFIG, &bad).unwrap_err(),
+            "invalid judge predecessor"
+        );
+        bad[6]["version"] = Value::Null;
+        assert_eq!(
+            check(&ctx, &mac, CONFIG, &bad).unwrap_err(),
+            "v2 judge binding retains removed version or sha256"
+        );
+        bad[1]["id"] = json!("registration");
+        assert_eq!(
+            check(&ctx, &mac, CONFIG, &bad).unwrap_err(),
+            "full provider requires all seven judge bindings"
+        );
+        bad[6]["id"] = Value::Null;
+        assert_eq!(
+            check(&ctx, &mac, CONFIG, &bad).unwrap_err(),
+            "full judge ID"
+        );
+        assert_eq!(
+            check(&ctx, &mac, CONFIG, &Value::Null).unwrap_err(),
+            "full judge bindings must be an array"
+        );
         let mut reversed = bindings.clone();
         reversed.as_array_mut().unwrap().reverse();
         check(&ctx, &mac, CONFIG, &reversed).unwrap();
@@ -2644,6 +2766,7 @@ mod native {
     #[derive(Clone, Copy)]
     enum PushCase {
         Storage(&'static str),
+        Judge(&'static str),
         Unit,
         Collect,
         Reject(&'static str, usize, &'static str),
@@ -2755,6 +2878,10 @@ mod native {
         }
         publish(&root.join(PROFILE), b"{}");
         publish(&root.join(FACTS), b"{}");
+        let trace_judges = matches!(scenario, PushCase::Unit | PushCase::Judge(_));
+        if let PushCase::Judge(fault) = scenario {
+            fs::write(root.join("judge-fault"), fault).unwrap();
+        }
         let bindings: Vec<Value> = [
             "registration",
             "filemap",
@@ -2765,7 +2892,16 @@ mod native {
             "workflow",
         ]
         .into_iter()
-        .map(|id| json!({"id":id,"after":[],"executable":".chrono-harness/bin/chrono-judge-ci"}))
+        .map(|id| {
+            let executable = if trace_judges {
+                let path = format!(".chrono-harness/bin/judge-{id}");
+                publish(&root.join(&path), id.as_bytes());
+                path
+            } else {
+                ".chrono-harness/bin/chrono-judge-ci".to_owned()
+            };
+            json!({"id":id,"after":[],"executable":executable})
+        })
         .collect();
         publish(
             &root.join(".chrono-harness/judges.json"),
@@ -2878,6 +3014,46 @@ mod native {
             .stdin(Stdio::from(stdin))
             .output()
             .unwrap();
+        let order = [
+            "cost",
+            "filemap",
+            "mixed",
+            "projects",
+            "registration",
+            "routes",
+            "workflow",
+        ];
+        if trace_judges {
+            let calls: Vec<Value> = fs::read_to_string(root.join("judge-calls"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let mut expected = vec![json!({"operation":"validate-schedule","bindings":bindings})];
+            let count = match scenario {
+                PushCase::Judge("validate") => 0,
+                PushCase::Judge("filemap") => 2,
+                _ => order.len(),
+            };
+            for id in &order[..count] {
+                expected.push(json!({"operation":"bound-judge-path","binding":{
+                    "id":id,"after":[],"executable":format!(".chrono-harness/bin/judge-{id}")
+                }}));
+            }
+            assert_eq!(calls, expected);
+            if let PushCase::Judge(fault) = scenario {
+                let error = String::from_utf8(output.stderr).unwrap();
+                assert_eq!(output.status.code(), Some(1), "{error}");
+                assert!(output.stdout.is_empty());
+                let diagnostic = if fault == "close" {
+                    "judge-evidence-v1 exited exit status: 39".to_owned()
+                } else {
+                    format!("judge refused {fault}")
+                };
+                assert!(error.contains(&diagnostic), "{error}");
+                return Err(error);
+            }
+        }
         if let PushCase::Storage(fault) = scenario {
             let calls = fs::read_to_string(root.join("calls")).unwrap();
             let steps: Vec<_> = calls.lines().collect();
@@ -3064,6 +3240,12 @@ mod native {
             );
         }
         if matches!(scenario, PushCase::Unit) {
+            let pins = order.map(|id| json!({"id":id,"sha256":digest(id.as_bytes())}));
+            assert_eq!(report["executables"]["judges"], json!(pins));
+            assert_eq!(
+                report["executables"]["judge_sha256"],
+                digest(&serde_json::to_vec(&pins).unwrap())
+            );
             // A matching scope reaches the dispatch check, a wrong scope must fail before it.
             let runner = ".chrono-harness/bin/chrono-harness";
             let mut full = json!({
@@ -3662,6 +3844,8 @@ mod native {
                 "git-facts-v1" => mock_event_git(),
                 "selected-host-config-v1" => selected_config(),
                 "judge-evidence-v1" => {
+                    let fault = fs::read_to_string("judge-fault").unwrap_or_default();
+                    let mut validated = false;
                     for request in std::io::stdin().lock().lines() {
                         let query: Value = serde_json::from_str(&request.unwrap()).unwrap();
                         let result = match query["operation"].as_str() {
@@ -3670,10 +3854,26 @@ mod native {
                             }
                             Some("validate-schedule") => {
                                 assert_eq!(query["bindings"].as_array().unwrap().len(), 7);
+                                validated = true;
+                                fs::write("judge-calls", format!("{query}\n")).unwrap();
+                                if fault == "validate" {
+                                    println!("{}", json!({"Err":"judge refused validate"}));
+                                    continue;
+                                }
                                 Value::Null
                             }
                             Some("bound-judge-path") => {
-                                json!(".chrono-harness/bin/chrono-judge-ci")
+                                assert!(validated);
+                                let mut log = fs::OpenOptions::new()
+                                    .append(true)
+                                    .open("judge-calls")
+                                    .unwrap();
+                                writeln!(log, "{query}").unwrap();
+                                if fault == "filemap" && query["binding"]["id"] == "filemap" {
+                                    println!("{}", json!({"Err":"judge refused filemap"}));
+                                    continue;
+                                }
+                                query["binding"]["executable"].clone()
                             }
                             Some("credential-environment") => {
                                 if env::current_dir().unwrap().ends_with("checkout") {
@@ -3685,6 +3885,9 @@ mod native {
                             other => panic!("unexpected judge operation {other:?}"),
                         };
                         println!("{}", json!({"Ok":result}));
+                    }
+                    if validated && !fault.is_empty() {
+                        std::process::exit(39);
                     }
                 }
                 "retained-artifacts-v1" => {
@@ -3853,6 +4056,9 @@ mod native {
                 runner_lookup();
                 trace_replies();
                 let unit = check_native_inputs(PushCase::Unit).unwrap();
+                for fault in ["validate", "filemap", "close"] {
+                    check_native_inputs(PushCase::Judge(fault)).unwrap_err();
+                }
                 assert_eq!(check_native_inputs(PushCase::Collect).unwrap(), unit);
                 for op in [
                     "validate-preparation-request",
