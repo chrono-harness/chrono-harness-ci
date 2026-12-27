@@ -547,29 +547,192 @@ pub(crate) fn retained_json<B,V,R,P,H>(file:bool, name:&str, read:R, parse:P, di
     }
 }
 
-/// The segment character set is checked by units::valid_id.
-pub(crate) fn segment(text:&str, valid:bool) -> (ok:bool)
-    ensures ok == (valid && text@ != "."@ && text@ != ".."@),
-{ valid && text != "." && text != ".." }
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize), serde(deny_unknown_fields))]
+pub(crate) struct Request {
+    pub repository: String,
+    pub run_id: u64,
+    pub attempt: u64,
+    pub unit: Option<String>,
+    pub job_id: Option<u64>,
+    pub failure_id: Option<String>,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    pub verify_originals: bool,
+}
 
-/// Reject malformed identifiers before starting a lookup, including optional filters.
-pub(crate) fn lookup<T,F:FnOnce()->T>(repository:bool,run:u64,attempt:u64,job:Option<u64>,
-    unit:bool,failure:Option<&str>,read:F) -> (out:Result<T,&'static str>)
-    requires repository && run > 0 && attempt > 0 && job != Some(0u64) && unit &&
-        (failure is None || failure.unwrap()@.len() > 0) ==> read.requires(()),
-    ensures
-        out.is_ok() == (repository && run > 0 && attempt > 0 && job != Some(0u64) && unit &&
-            (failure is None || failure.unwrap()@.len() > 0)),
-        out is Ok ==> read.ensures((),out->Ok_0),
+#[verifier::prophetic]
+pub(crate) open spec fn checked_segment<'a,V:Fn(&'a str)->bool>(text:&'a str, valid:V, ok:bool) -> bool {
+    exists|id:bool| #[trigger] valid.ensures((text,),id) &&
+        ok == (id && text@ != "."@ && text@ != ".."@)
+}
+
+/// The identifier policy is shared with units::valid_id in the literals root.
+pub(crate) fn segment<'a,V:Fn(&'a str)->bool>(text:&'a str, valid:&V) -> (ok:bool)
+    requires valid.requires((text,)),
+    ensures checked_segment(text,*valid,ok),
+{
+    let id = valid(text);
+    assert(valid.ensures((text,),id));
+    id && text != "." && text != ".."
+}
+
+pub(crate) open spec fn permitted(req:&Request, repo:bool, unit:bool) -> bool {
+    repo && unit && req.run_id > 0 && req.attempt > 0 && req.job_id != Some(0u64)
+        && (req.failure_id is None || req.failure_id.unwrap()@.len() > 0)
+}
+
+/// The splitter supplies the first slash. The identifier policy also excludes any further slash.
+#[verifier::prophetic]
+pub(crate) open spec fn admitted<'a,S,V>(req:&'a Request, split:S, valid:V, ok:bool) -> bool
+    where S:FnOnce(&'a String)->Option<(&'a str,&'a str)>, V:Fn(&'a str)->bool,
+{
+    exists|parts:Option<(&'a str,&'a str)>, repo:bool, unit:bool|
+        #[trigger] split.ensures((&req.repository,),parts) &&
+        (match parts {
+            None => !repo,
+            Some((owner,name)) =>
+                (checked_segment(owner,valid,false) && !repo) ||
+                (checked_segment(owner,valid,true) && checked_segment(name,valid,repo)),
+        }) &&
+        (match req.unit {
+            None => unit,
+            Some(u) => exists|s:&str| s@ == u@ && #[trigger] checked_segment(s,valid,unit),
+        }) &&
+        ok == #[trigger] permitted(req,repo,unit)
+}
+
+pub(crate) struct Answer<'a,T> {
+    pub schema: &'static str,
+    pub repository: &'a str,
+    pub run_id: u64,
+    pub attempt: u64,
+    pub trace: Trace<T>,
+}
+
+pub(crate) type Located<T> = (Trace<T>,Result<(),Fault>);
+
+/// The response keeps the request identity and the evidence returned even on a terminal fault.
+#[verifier::prophetic]
+pub(crate) open spec fn delivered<T,E:FnOnce(&'static str,String)->T>(
+    req:&Request, located:Located<T>, encode:E, answer:Answer<T>,
+) -> bool {
+    let (prior,result) = located;
+    &&& answer.schema@ == "chrono-ci-trace/v1"@
+    &&& answer.repository@ == req.repository@
+    &&& answer.run_id == req.run_id && answer.attempt == req.attempt
+    &&& answer.trace.evidence == prior.evidence
+    &&& match result {
+        Ok(()) => answer.trace == prior,
+        Err((kind,detail)) => answer.trace.status == kind && exists|row:T|
+            #[trigger] encode.ensures((kind,detail),row) &&
+            answer.trace.diagnostics@ == prior.diagnostics@.push(row),
+    }
+}
+
+/// Only the checked request can reach the reader, including its filters and verification mode.
+pub(crate) fn lookup<'a,T,S,V,F,E>(req:&'a Request, split:S, valid:V, read:F, encode:E)
+    -> (out:Result<Answer<'a,T>,&'static str>)
+    where S:FnOnce(&'a String)->Option<(&'a str,&'a str)>, V:Fn(&'a str)->bool,
+        F:FnOnce(&'a Request)->Located<T>, E:FnOnce(&'static str,String)->T,
+    requires split.requires((&req.repository,)),
+        forall|s:&'a str| valid.requires((s,)),
+        admitted(req,split,valid,true) ==> read.requires((req,)),
+        forall|prior:Trace<T>,fault:Fault| admitted(req,split,valid,true) &&
+            #[trigger] read.ensures((req,),(prior,Err(fault))) ==> encode.requires(fault),
+    ensures admitted(req,split,valid,out.is_ok()),
+        out is Ok ==> exists|located:Located<T>| #[trigger] read.ensures((req,),located) &&
+            delivered(req,located,encode,out->Ok_0),
         out is Err ==> (out->Err_0)@ == "invalid run identity"@,
 {
-    if !repository || run == 0 || attempt == 0 || job == Some(0) || !unit ||
-        matches!(failure,Some(id) if id.is_empty()) {
+    let parts = split(&req.repository);
+    assert(split.ensures((&req.repository,),parts));
+    let repo = match parts {
+        None => false,
+        Some((owner,name)) => segment(owner,&valid) && segment(name,&valid),
+    };
+    let unit = match &req.unit {
+        None => true,
+        Some(u) => {
+            let s = u.as_str();
+            let ok = segment(s,&valid);
+            assert(exists|t:&str| t@ == u@ && #[trigger] checked_segment(t,valid,ok));
+            ok
+        },
+    };
+    assert(admitted(req,split,valid,permitted(req,repo,unit)));
+    if !repo || !unit || req.run_id == 0 || req.attempt == 0 || req.job_id == Some(0) ||
+        matches!(&req.failure_id,Some(id) if id.is_empty()) {
         return Err("invalid run identity");
     }
-    let value = read();
-    assert(read.ensures((),value));
-    Ok(value)
+    let located = read(req);
+    assert(read.ensures((req,),located));
+    let (mut trace,result) = located;
+    // A terminal fault always wins, even after a producer conflict.
+    if let Err((kind,detail)) = result {
+        trace.status = kind;
+        let row = encode(kind,detail);
+        assert(encode.ensures((kind,detail),row));
+        trace.diagnostics.push(row);
+    }
+    let answer = Answer { schema:"chrono-ci-trace/v1", repository:req.repository.as_str(),
+        run_id:req.run_id, attempt:req.attempt, trace };
+    assert(delivered(req,located,encode,answer));
+    Ok(answer)
+}
+
+pub(crate) type Fault = (&'static str,String);
+
+/// Evidence and earlier diagnostics survive an unsuccessful lookup.
+pub(crate) struct Trace<V> {
+    pub evidence: V,
+    pub status: &'static str,
+    pub diagnostics: Vec<V>,
+}
+
+impl<V> Trace<V> {
+    pub(crate) fn new(evidence:V) -> (out:Self)
+        ensures out.evidence == evidence, out.status@ == "resolved"@, out.diagnostics@ == Seq::<V>::empty(),
+    {
+        Trace { evidence, status:"resolved", diagnostics:Vec::new() }
+    }
+
+    /// The same row describes the unit gap and the next diagnostic in the trace.
+    pub(crate) fn gap<F:FnOnce(&'static str,String)->V>(
+        &mut self, gap:Option<Gap<Fault>>, encode:F,
+    ) -> (row:Option<&V>)
+        requires forall|reason:Fault| #[trigger] producer_fault(gap,reason) ==> encode.requires(reason),
+        ensures match gap {
+            None => row is None && *final(self) == *old(self),
+            Some(_) => row is Some && final(self).evidence == old(self).evidence &&
+                final(self).diagnostics@ == old(self).diagnostics@.push(*row.unwrap()) &&
+                exists|reason:Fault| #[trigger] producer_fault(gap,reason) &&
+                    encode.ensures(reason,*row.unwrap()) &&
+                    final(self).status == if old(self).status@ == "resolved"@ || reason.0@ == "conflict"@ {
+                        reason.0
+                    } else { old(self).status },
+        },
+    {
+        let (kind,detail) = match gap {
+            None => return None,
+            Some(Gap::Unavailable(reason)) => reason,
+            Some(Gap::Mismatch) => ("conflict","producer check.json digest".to_string()),
+        };
+        assert(producer_fault(gap,(kind,detail)));
+        let diagnostic = encode(kind,detail);
+        assert(encode.ensures((kind,detail),diagnostic));
+        self.diagnostics.push(diagnostic);
+        if replace_status(self.status == "resolved",kind == "conflict") {
+            self.status = kind;
+        }
+        self.diagnostics.last()
+    }
+}
+
+pub(crate) open spec fn producer_fault(gap:Option<Gap<Fault>>, reason:Fault) -> bool {
+    match gap {
+        None => false,
+        Some(Gap::Unavailable(e)) => reason == e,
+        Some(Gap::Mismatch) => reason.0@ == "conflict"@ && reason.1@ == "producer check.json digest"@,
+    }
 }
 
 /// Only the current artifact listing and independent read can supply these fields.
@@ -673,28 +836,13 @@ pub use native::query;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::ordered;
+    use super::{Fault, Request, Trace, ordered};
     use crate::gather::ArtifactPage;
     use crate::verified_download::{artifact_match, trace_artifact};
     use crate::{files, observed, units};
-    use serde::Deserialize;
     use serde_json::{Value, json};
     use std::{collections::BTreeSet, fs, io::Read, path::Path, time::Duration};
 
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Request {
-        repository: String,
-        run_id: u64,
-        attempt: u64,
-        unit: Option<String>,
-        job_id: Option<u64>,
-        failure_id: Option<String>,
-        #[serde(default)]
-        verify_originals: bool,
-    }
-
-    type Fault = (&'static str, String);
     type Result<T> = std::result::Result<T, Fault>;
     type ReadGh<'a> = dyn FnMut(&[String]) -> std::result::Result<Vec<u8>, String> + 'a;
     // verus-boundary a25dc6d5c549673bd7c5c0817ce484fb8fc723b53d698e09a3c35bb3c36d7eb9 Encodes the missing evidence diagnostic.
@@ -971,12 +1119,12 @@ mod native {
         )
     }
 
-    // verus-boundary 0eef0ff7fae92c96a3cb8abb83a2cb94be07187f6de4cee4c06be5969ebfa27d Projects ordered JSON rows, completion and failure fields, operation results and delivered units for trace selection.
+    // verus-boundary ba302f8288a6303666618f302bdafbc2ab2027f59928162935c94c7f4999bd7a Projects ordered JSON rows, completion and failure fields, operation results and producer gaps for trace selection.
     fn locate(
         request: &Request,
         read: &mut ReadGh<'_>,
         project: &mut Process<'_>,
-        output: &mut Value,
+        trace: &mut Trace<Value>,
     ) -> Result<()> {
         let (repo, run, attempt) = (&request.repository, request.run_id, request.attempt);
         let name = format!("chrono-collection-{run}-{attempt}");
@@ -994,9 +1142,9 @@ mod native {
         })
         .map_err(|_| conflict("artifact list"))?;
         let Some(source) = artifact(&artifacts, &name, run)? else {
-            return single(request, read, project, &artifacts, output);
+            return single(request, read, project, &artifacts, &mut trace.evidence);
         };
-        output["collection"] = json!({"artifact":name,"id":source["id"],"digest":source["digest"],"gather":"gather.json","check":"check.json"});
+        trace.evidence["collection"] = json!({"artifact":name,"id":source["id"],"digest":source["digest"],"gather":"gather.json","check":"check.json"});
         let temp = download(read, repo, run, &name)?;
         let root = temp.path();
 
@@ -1008,10 +1156,10 @@ mod native {
         {
             return Err(conflict("gather identity"));
         }
-        output["collection"]["gather_sha256"] = json!(gather_sha);
-        output["collection"]["status"] = result["status"].clone();
+        trace.evidence["collection"]["gather_sha256"] = json!(gather_sha);
+        trace.evidence["collection"]["status"] = result["status"].clone();
         if !gather["error"].is_null() {
-            output["collection"]["error"] = gather["error"].clone();
+            trace.evidence["collection"]["error"] = gather["error"].clone();
             if let Some(unit) = gather["error"]
                 .as_str()
                 .and_then(|s| s.strip_prefix("unit "))
@@ -1049,7 +1197,7 @@ mod native {
                         .unwrap_or_else(|gap| json!({"state":"unknown","gap":gap}));
                     ops.push(json!({"operation":op,"status":"failed","exit_code":obs["process"]["exit_code"],"process":process,"source":path}));
                 }
-                output["units"] = json!([{"unit":unit,"artifact":name,"artifact_id":original["id"],"attempt":attempt,"operations":ops}]);
+                trace.evidence["units"] = json!([{"unit":unit,"artifact":name,"artifact_id":original["id"],"attempt":attempt,"operations":ops}]);
             }
             return Err(missing("gather.json#/result"));
         }
@@ -1063,7 +1211,7 @@ mod native {
         if result["manifest_sha256"] != digest {
             return Err(conflict("manifest digest"));
         }
-        output["manifest"] = json!({"path":manifest_path,"sha256":digest});
+        trace.evidence["manifest"] = json!({"path":manifest_path,"sha256":digest});
         let (check_doc, sha) = document(root, "check.json")?;
         let scoped = manifest["schema"] == "chrono-ci-collection/v1";
         let check = if scoped {
@@ -1109,7 +1257,7 @@ mod native {
             )?
             .unwrap_or((0, &Value::Null))
         };
-        output["judgment"] = if scoped {
+        trace.evidence["judgment"] = if scoped {
             json!({"status":status,"sha256":sha,"candidate":check["candidate"],"base":check["base"],"exit_code":check_doc["judge"]["exit_code"],"results":verdict["results"],"source":"check.json#/response"})
         } else {
             let mut judgments = vec![];
@@ -1292,21 +1440,11 @@ mod native {
                 item["original_report_sha256"] = Value::String(actual);
                 item["report_bytes_equal"] = Value::Bool(same);
             }
-            if let Some(gap) = observed.gap {
-                let (status, detail) = match gap {
-                    super::Gap::Unavailable(reason) => reason,
-                    super::Gap::Mismatch => conflict("producer check.json digest"),
-                };
-                let diagnostic =
-                    json!({"kind":status,"detail":detail,"unit":unit,"artifact":original});
-                item["original_gap"] = diagnostic.clone();
-                output["diagnostics"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(diagnostic);
-                if super::replace_status(output["status"] == "resolved", status == "conflict") {
-                    output["status"] = json!(status);
-                }
+            if let Some(row) = trace.gap(
+                observed.gap,
+                |kind, detail| json!({"kind":kind,"detail":detail,"unit":unit,"artifact":original}),
+            ) {
+                item["original_gap"] = row.clone();
             }
             item["report_sha256"] = json!(hash);
             item["report"] = json!(path);
@@ -1321,55 +1459,45 @@ mod native {
             }
             item["operations"] = json!(operations);
             item["admission"] = admission;
-            output["units"].as_array_mut().unwrap().push(item);
+            trace.evidence["units"].as_array_mut().unwrap().push(item);
         }
         super::trace_result(
             request.unit.as_deref(),
             request.job_id,
-            output["units"].as_array().unwrap(),
+            trace.evidence["units"].as_array().unwrap(),
             pending,
         )
     }
 
-    // verus-boundary 5f23132e99c0a0ddb0758f58621059d2eac454476cdb6935d63affb2307110bf Deserializes JSON, checks identifiers through valid_id and lookup, and serializes locate diagnostics.
+    // verus-boundary b84832c94fe13c4a78061ca0a08dfbf3fac1cf3c922bf06d94e8662c11737b70 Supplies serde, slash splitting and valid_id to lookup and encodes the trace and ordered diagnostics.
     pub fn query(
         input: &str,
         mut read: impl FnMut(&[String]) -> std::result::Result<Vec<u8>, String>,
         mut project: impl FnMut(&Value) -> std::result::Result<Value, String>,
     ) -> std::result::Result<Value, String> {
         let req: Request = serde_json::from_str(input).map_err(|e| e.to_string())?;
-        let segment = |s: &str| super::segment(s, units::valid_id(s));
-        let repository = req
-            .repository
-            .split_once('/')
-            .is_some_and(|(a, b)| segment(a) && segment(b));
-        super::lookup(
-            repository,
-            req.run_id,
-            req.attempt,
-            req.job_id,
-            req.unit.as_deref().is_none_or(segment),
-            req.failure_id.as_deref(),
-            || {
-                let mut out = json!({
-                    "schema":"chrono-ci-trace/v1",
-                    "repository":req.repository,
-                    "run_id":req.run_id,
-                    "attempt":req.attempt,
-                    "status":"resolved",
-                    "collection":null,"manifest":null,"units":[],"judgment":null,"diagnostics":[]
-                });
-                if let Err((status, detail)) = locate(&req, &mut read, &mut project, &mut out) {
-                    out["status"] = json!(status);
-                    out["diagnostics"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(json!({"kind":status,"detail":detail}));
-                }
-                out
+        let answer = super::lookup(
+            &req,
+            |s| s.split_once('/'),
+            units::valid_id,
+            |request| {
+                let mut trace = Trace::new(json!({
+                    "collection":null,"manifest":null,"units":[],"judgment":null
+                }));
+                let result = locate(request, &mut read, &mut project, &mut trace);
+                (trace, result)
             },
+            |kind, detail| json!({"kind":kind,"detail":detail}),
         )
-        .map_err(str::to_owned)
+        .map_err(str::to_owned)?;
+        let mut out = answer.trace.evidence;
+        out["schema"] = json!(answer.schema);
+        out["repository"] = json!(answer.repository);
+        out["run_id"] = json!(answer.run_id);
+        out["attempt"] = json!(answer.attempt);
+        out["status"] = json!(answer.trace.status);
+        out["diagnostics"] = Value::Array(answer.trace.diagnostics);
+        Ok(out)
     }
 
     // verus-boundary 9e40f6feeb03607dbfc1d3fc5b6089c4efaaf372cad1affe05f0b0f64fc9a2e3 Supplies the observed runner result, exit formatter and JSON field projection to trace_output and process_reply.

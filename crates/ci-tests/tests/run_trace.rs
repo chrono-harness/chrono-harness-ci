@@ -282,14 +282,86 @@ fn read_and_decode() {
 
 #[cfg(verus_keep_ghost)]
 fn invalid_queries_do_not_read() {
-    use super::policy::run_trace::{segment,lookup};
-    let dot = segment("..",true);
+    use super::policy::run_trace::{Request,Trace,Located,segment,lookup};
+    let valid = |s:&str| -> (yes:bool) ensures yes, { true };
+    let dot = segment("..",&valid);
     assert(!dot);
-    let invalid = lookup(true,1,1,Some(0),true,None,|| -> (r:u8) requires false, { 1 });
-    assert(invalid is Err && invalid.unwrap_err()@=="invalid run identity"@);
+    let req = Request { repository:"o/r".to_string(), run_id:92, attempt:3,
+        unit:None, job_id:Some(0), failure_id:None, verify_originals:false };
+    let split = |s:&String| -> (p:Option<(&str,&str)>)
+        ensures p == Some(("o","r")), { Some(("o","r")) };
+    let read = |_:&Request| -> (r:Located<u8>) requires false, { (Trace::new(1),Ok(())) };
+    let encode = |_:&'static str,_:String| -> (v:u8) requires false, { 0 };
+    let invalid = lookup(&req,split,valid,read,encode);
+    assert(invalid matches Err(e) && e@=="invalid run identity"@);
+    let req = Request { repository:"o/r".to_string(), run_id:92, attempt:3,
+        unit:Some(".".to_owned()), job_id:None, failure_id:None, verify_originals:false };
+    let bad_unit = lookup(&req,split,valid,read,encode);
+    assert(bad_unit is Err);
+    let req = Request { repository:"../r".to_string(), run_id:92, attempt:3,
+        unit:None, job_id:None, failure_id:None, verify_originals:false };
+    let bad_owner = lookup(&req,|s:&String| -> (p:Option<(&str,&str)>)
+        ensures p == Some(("..","r")), { Some(("..","r")) },valid,read,encode);
+    assert(bad_owner is Err);
+}
+
+#[cfg(verus_keep_ghost)]
+fn query_delivers_the_same_evidence_and_final_fault() {
+    use super::policy::run_trace::{Gap,Request,Trace,Located,lookup};
+    let req = Request { repository:"o/r".to_string(), run_id:92, attempt:3,
+        unit:Some("ci".to_owned()), job_id:Some(8), failure_id:Some("x".to_string()), verify_originals:true };
+    proof { reveal_strlit("o"); reveal_strlit("r"); reveal_strlit("ci"); reveal_strlit("x"); }
+    let split = |s:&String| -> (p:Option<(&str,&str)>)
+        requires s@ == "o/r"@, ensures p == Some(("o","r")), { Some(("o","r")) };
+    let valid = |s:&str| -> (yes:bool) ensures yes, { true };
+    let read = |q:&Request| -> (r:Located<u8>)
+        requires *q == req,
+        ensures r.0.evidence == 7, r.0.status@ == "conflict"@,
+            r.0.diagnostics@ == seq![1u8,2u8,3u8],
+            r.1 matches Err((kind,detail)) && kind@ == "missing"@ && detail@ == "failure_id"@,
+    {
+        let mut t = Trace::new(7u8);
+        let none = t.gap(None,|_:&'static str,_:String| -> (v:u8) requires false, { 0 });
+        assert(none is None && t.diagnostics@.len() == 0);
+        let first = t.gap(Some(Gap::Unavailable(("transport","offline".to_string()))),
+            |k:&'static str,d:String| -> (v:u8)
+                requires k@ == "transport"@ && d@ == "offline"@, ensures v == 1, { 1 });
+        assert(first matches Some(v) && *v == 1);
+        let second = t.gap(Some(Gap::Unavailable(("missing","file".to_string()))),
+            |k:&'static str,d:String| -> (v:u8)
+                requires k@ == "missing"@ && d@ == "file"@, ensures v == 2, { 2 });
+        assert(second matches Some(v) && *v == 2);
+        assert(t.status@ == "transport"@);
+        let last = t.gap(Some(Gap::Mismatch),|k:&'static str,d:String| -> (v:u8)
+            requires k@ == "conflict"@ && d@ == "producer check.json digest"@, ensures v == 3, { 3 });
+        assert(last matches Some(v) && *v == 3);
+        assert(t.diagnostics@ =~= seq![1u8,2u8,3u8]);
+        (t,Err(("missing","failure_id".to_string())))
+    };
+    let encode = |k:&'static str,d:String| -> (v:u8)
+        requires k@ == "missing"@ && d@ == "failure_id"@, ensures v == 4, { 4 };
+    let reply = lookup(&req,split,valid,read,encode);
+    assert(reply is Ok);
+    let a = reply.unwrap();
+    assert(a.schema@ == "chrono-ci-trace/v1"@ && a.repository@ == "o/r"@);
+    assert(a.run_id == 92 && a.attempt == 3);
+    assert(a.trace.evidence == 7 && a.trace.status@ == "missing"@);
+    assert(a.trace.diagnostics@ =~= seq![1u8,2u8,3u8,4u8]);
     proof { reveal_strlit("error"); }
-    let valid = lookup(true,1,1,None,true,Some("error"),|| -> (r:u8) ensures r==5, { 5 });
-    assert(valid == Ok::<u8,&str>(5));
+    let req = Request { repository:"o/r".to_string(), run_id:1, attempt:1,
+        unit:None, job_id:None, failure_id:Some("error".to_string()), verify_originals:false };
+    let ok = lookup(&req,split,valid,|q:&Request| -> (r:Located<u8>)
+        requires *q == req,
+        ensures r.0.evidence == 5, r.0.status@ == "transport"@,
+            r.0.diagnostics@ == seq![6u8], r.1 is Ok,
+        { let mut t = Trace::new(5u8);
+          let _ = t.gap(Some(Gap::Unavailable(("transport","offline".to_string()))),
+              |_:&'static str,_:String| -> (v:u8) ensures v == 6, { 6 });
+          (t,Ok(())) },
+        |_:&'static str,_:String| -> (v:u8) requires false, { 0 });
+    assert(ok is Ok);
+    let kept = ok.unwrap().trace;
+    assert(kept.evidence == 5 && kept.status@ == "transport"@ && kept.diagnostics@ == seq![6u8]);
 }
 
 #[cfg(verus_keep_ghost)]
@@ -594,7 +666,26 @@ mod native {
 
     #[test]
     fn reject_invalid_trace_identity_before_reading() {
+        for field in ["unknown", "verify_originals"] {
+            let mut req = request();
+            req[field] = json!(1);
+            let err = query(
+                &req.to_string(),
+                |_| panic!("malformed request must not read"),
+                |_| panic!("no report"),
+            )
+            .unwrap_err();
+            assert!(err.contains(if field == "unknown" {
+                "unknown field"
+            } else {
+                "boolean"
+            }));
+        }
         for (key, invalid) in [
+            ("repository", json!("A!/repo")),
+            ("repository", json!("org/re po")),
+            ("repository", json!("/repo")),
+            ("unit", json!("")),
             ("repository", json!("owner")),
             ("repository", json!("owner/repo/more")),
             ("repository", json!("./repo")),
@@ -617,6 +708,42 @@ mod native {
             .unwrap_err();
             assert_eq!(err, "invalid run identity", "{req}");
         }
+    }
+
+    #[test]
+    fn transport_keeps_the_request_and_exact_failure() {
+        let input = json!({
+            "repository":"o-1/R_x.y","run_id":92,"attempt":3,
+            "job_id":1,"unit":"...","failure_id":"not/an/id"
+        });
+        let mut calls = 0;
+        let reply = query(
+            &input.to_string(),
+            |args| {
+                calls += 1;
+                assert_eq!(
+                    args,
+                    [
+                        "api",
+                        "repos/o-1/R_x.y/actions/runs/92/artifacts?per_page=100",
+                        "--paginate",
+                        "--slurp"
+                    ]
+                );
+                Err(" offline \n".into())
+            },
+            |_| panic!("no process on transport failure"),
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            reply,
+            json!({
+                "schema":"chrono-ci-trace/v1","repository":"o-1/R_x.y","run_id":92,"attempt":3,
+                "collection":null,"manifest":null,"units":[],"judgment":null,"status":"transport",
+                "diagnostics":[{"kind":"transport","detail":"runs/92/artifacts?per_page=100:  offline \n"}]
+            })
+        );
     }
 
     #[test]
@@ -1150,11 +1277,24 @@ mod native {
         assert_eq!(mismatch["diagnostics"].as_array().unwrap().len(), 2);
         assert_eq!(mismatch["units"][0]["original_gap"]["kind"], "transport");
         assert_eq!(mismatch["units"][1]["report_bytes_equal"], false);
+        assert_eq!(
+            mismatch["diagnostics"][1],
+            json!({"kind":"conflict","detail":"producer check.json digest",
+                "unit":"db","artifact":"chrono-unit-db-92-3"})
+        );
         assert_eq!(mismatch["units"][0]["latest_job_attempt"], 2);
         let miss = answer(
             json!({"verify_originals":true, "failure_id":"absent"}),
             "unavailable",
         );
+        assert_eq!(miss["diagnostics"].as_array().unwrap().len(), 3);
+        for i in 0..2 {
+            assert_eq!(miss["diagnostics"][i], miss["units"][i]["original_gap"]);
+        }
+        for key in ["collection", "manifest", "judgment", "units"] {
+            assert!(!mismatch[key].is_null());
+            assert_eq!(miss[key], mismatch[key], "{key}");
+        }
         assert_eq!(miss["status"], "missing");
         assert_eq!(miss["judgment"]["status"], "fail");
         assert_eq!(miss["units"][1]["report_bytes_equal"], false);
