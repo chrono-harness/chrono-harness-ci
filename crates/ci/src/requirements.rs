@@ -46,7 +46,7 @@ use crate::{
 use std::time::Duration;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a75ca18592146af63193a0fb4455f5551926524892c045a9dc2b03593afa33aa Serializes the profile for the selected adjudicator and decodes only query_reply output from observed IO.
+// verus-boundary 6b4ad687ab06fd4999166e576426e6ebd3a0e98ecfdcede47576386fed1db7d0 Bind the exact serialized offer to the observed child environment and decode only verified query_reply output.
 pub(crate) fn request(
     root: &Path,
     config: &units::Config,
@@ -101,6 +101,11 @@ pub(crate) fn request(
         chrono_bulk::MAX_BYTES,
     )?;
     exchange.configure(&mut command.env);
+    // A nested Runner service must recognize this offer as the judge's.
+    command.env.insert(
+        "CHRONO_BULK_DATA_SHA256".into(),
+        crate::files::sha256(command.env[chrono_bulk::ENV].as_bytes()),
+    );
     let result = crate::observed::run(
         root,
         &root.join(&config.collection.runner),

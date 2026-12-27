@@ -1341,9 +1341,11 @@ mod native {
             }
             "requirements-v1" => {
                 assert_eq!(args, ["requirements-v1"]);
+                let offer = env[chrono_bulk::ENV].as_str().unwrap();
+                assert_eq!(env["CHRONO_BULK_DATA_SHA256"], digest(offer.as_bytes()));
                 let peer = chrono_bulk::Receiver::parse(
                     "requirements-v1",
-                    env[chrono_bulk::ENV].as_str().unwrap(),
+                    offer,
                     1_048_576,
                     chrono_bulk::MAX_BYTES,
                 )
@@ -3926,6 +3928,12 @@ mod native {
                 .env("GITHUB_RUN_ID", RUN_ID.to_string())
                 .env("GITHUB_RUN_ATTEMPT", "1")
                 .env("GITHUB_JOB", job);
+            if matches!(scenario, PushCase::Collect) && job == "detect" {
+                let parent = r#"{"operation":"outer"}"#;
+                command
+                    .env(chrono_bulk::ENV, parent)
+                    .env("CHRONO_BULK_DATA_SHA256", digest(parent.as_bytes()));
+            }
             command
         };
         if let PushCase::Template(case) = scenario {
