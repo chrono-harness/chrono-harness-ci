@@ -1,20 +1,60 @@
-name: Inspect branch creation inputs for CI issue 464
+name: Verify native branch checkout for CI issue 464
 on:
   push:
     branches:
-      - integration/branch-inventory-464
-      - integration/branch-inventory-464-existing
-      - integration/branch-inventory-464-range
-permissions: {}
+      - integration/checkout-464-single
+      - integration/checkout-464-existing
+      - integration/checkout-464-range
+permissions:
+  contents: read
 jobs:
-  inventory:
+  select:
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 8
     steps:
-      - name: Record only public comparison fields
-        shell: bash
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /.github/workflows/branch-inventory-464.yml
+          persist-credentials: false
+      - name: Verify the published Linux executable
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          jq -c --arg candidate "$GITHUB_SHA" --arg branch "$GITHUB_REF" '{candidate:$candidate,branch:$branch,ref,before,after,created,deleted,forced,compare,has_commits:has("commits"),has_head_commit:has("head_commit"),
-            size,has_size:has("size"),distinct_size,has_distinct_size:has("distinct_size"),
-            commits:[.commits[]|{id,distinct}],
-            head_commit:(.head_commit|if .==null then null else {id,distinct} end)}' "$GITHUB_EVENT_PATH"
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          gh release download v0.2.3 -R "$GITHUB_REPOSITORY" -p chrono-ci-linux-x86_64
+          echo 'f850f547df36bf980b5393d03383cd03d47e99a2c27091c932a8005c632530c5  chrono-ci-linux-x86_64' | sha256sum -c -
+          chmod 700 chrono-ci-linux-x86_64
+      - name: Select the base and check the manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          jq -c '{ref,before,after,created,forced,deleted,compare,commits:[.commits[]|{id,distinct}],head_commit:(.head_commit|{id,distinct}),has_size:has("size"),has_distinct_size:has("distinct_size")}' "$GITHUB_EVENT_PATH"
+          manifest="$RUNNER_TEMP/changes"
+          "$RUNNER_TEMP/chrono-ci-linux-x86_64" isolate-required-job push "$GITHUB_SHA" "$BEFORE" "$manifest" | tee "$RUNNER_TEMP/selected"
+          case "$GITHUB_REF_NAME" in
+            integration/checkout-464-existing)
+              expected="$GITHUB_SHA"
+              : >"$RUNNER_TEMP/want"
+              hit=false ;;
+            *)
+              if [[ "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+                expected="$BEFORE"
+              else
+                first=$(jq -er '.commits[0].id' "$GITHUB_EVENT_PATH")
+                expected=$(git cat-file commit "$first" | sed -n '/^$/q;s/^parent //p' | head -1)
+              fi
+              printf '.github/workflows/branch-inventory-464.yml\0' >"$RUNNER_TEMP/want"
+              hit=true ;;
+          esac
+          printf 'hit=%s\nbase=%s\n' "$hit" "$expected" | cmp - "$RUNNER_TEMP/selected"
+          test -z "$(git remote)"
+          test -z "$(git for-each-ref --format='%(refname)' refs/remotes)"
+          cmp "$RUNNER_TEMP/want" "$manifest"
+          sha256sum "$manifest"
