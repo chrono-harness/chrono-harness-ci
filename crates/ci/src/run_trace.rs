@@ -266,6 +266,172 @@ pub(crate) fn admitted_report<'a,T,F,G>(
     Err(("conflict","judge report binding".to_string()))
 }
 
+/// Scoped evidence requires a digest. Full completions may omit the field, but
+/// a present null or non-string is never a match.
+pub(crate) fn completion_digest(required:bool, source:Option<Option<&str>>, digest:&str)
+    -> (out:Result<(),(&'static str,String)>)
+    ensures match out {
+        Ok(()) => (!required && source is None) ||
+            (source matches Some(Some(s)) && s@ == digest@),
+        Err((kind,detail)) => kind@ == "conflict"@ && detail@ == "judgment manifest digest"@ &&
+            (required || source is Some) && !(source matches Some(Some(s)) && s@ == digest@),
+    },
+{
+    match source {
+        None if !required => Ok(()),
+        Some(value) if original_field(value,digest) => Ok(()),
+        _ => Err(("conflict","judgment manifest digest".to_string())),
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn no_completion<'a,T,F:Fn(&'a T)->Option<&'a T>>(
+    judges:&'a [T], read:F, start:int,
+) -> bool {
+    forall|j:int| start <= j < judges.len() ==>
+        read.ensures((&(#[trigger] judges[j]),),None)
+}
+
+/// Later judges supersede earlier ones. Check only the selected source.
+pub(crate) fn last_completion<'a,T,F,G>(
+    judges:&'a [T], digest:&str, read:F, source:G,
+) -> (out:Result<Option<(usize,&'a T)>,(&'static str,String)>)
+    where F:Fn(&'a T)->Option<&'a T>, G:FnOnce(&'a T)->Option<Option<&'a str>>,
+    requires forall|r:&'a T| read.requires((r,)) && source.requires((r,)),
+    ensures match out {
+        Ok(None) => no_completion(judges,read,0),
+        Ok(Some((i,row))) => i < judges.len() && no_completion(judges,read,i+1) &&
+            read.ensures((&judges[i as int],),Some(row)) &&
+            (source.ensures((row,),None) || exists|s:&str|
+                #[trigger] source.ensures((row,),Some(Some(s))) && s@ == digest@),
+        Err((kind,detail)) => kind@ == "conflict"@ && detail@ == "judgment manifest digest"@ &&
+            exists|i:int,row:&T,value:Option<&str>| 0 <= i < judges.len() &&
+                no_completion(judges,read,i+1) && #[trigger] read.ensures((&judges[i],),Some(row)) &&
+                #[trigger] source.ensures((row,),Some(value)) &&
+                !(value matches Some(s) && s@ == digest@),
+    },
+{
+    let mut end = judges.len();
+    while end > 0
+        invariant end <= judges.len(), no_completion(judges,read,end as int),
+            forall|r:&'a T| read.requires((r,)) && source.requires((r,)),
+        decreases end,
+    {
+        end -= 1;
+        let next = read(&judges[end]);
+        assert(read.ensures((&judges[end as int],),next));
+        if let Some(row) = next {
+            let field = source(row);
+            assert(source.ensures((row,),field));
+            completion_digest(false,field,digest)?;
+            return Ok(Some((end,row)));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) type FailureFields<'a> = (Option<&'a str>,Option<&'a str>,Option<&'a str>);
+
+pub(crate) open spec fn failure_hit(scoped:bool, key:&str, fields:FailureFields) -> bool {
+    let id = fields.0 matches Some(s) && s@ == key@;
+    if scoped { id && (fields.2 matches Some(s) && s@ == "failed"@) }
+    else { id || (fields.1 matches Some(s) && s@ == key@) }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn failure_row<'a,T,F:Fn(&'a T)->FailureFields<'a>>(
+    row:&'a T, read:F, scoped:bool, key:&str, hit:bool,
+) -> bool {
+    exists|fields:FailureFields| #[trigger] read.ensures((row,),fields) &&
+        hit == failure_hit(scoped,key,fields)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn failure_prefix<'a,T,F:Fn(&'a T)->FailureFields<'a>>(
+    rows:&'a [T], read:F, scoped:bool, key:&str, end:int,
+) -> bool {
+    forall|j:int| 0 <= j < end ==> failure_row(&(#[trigger] rows[j]),read,scoped,key,false)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn failure_search<'a,T,F:Fn(&'a T)->FailureFields<'a>>(
+    rows:&'a [T], read:F, scoped:bool, key:&str, out:Option<&str>,
+) -> bool {
+    match out {
+        Some(left) => left == key && failure_prefix(rows,read,scoped,key,rows.len() as int),
+        None => exists|i:int| 0 <= i < rows.len() &&
+            #[trigger] failure_prefix(rows,read,scoped,key,i) &&
+            failure_row(&rows[i],read,scoped,key,true),
+    }
+}
+
+/// Carry only a still-unmatched filter into the selected units.
+pub(crate) fn pending_failure<'a,'k,T,F:Fn(&'a T)->FailureFields<'a>>(
+    filter:Option<&'k str>, scoped:bool, findings:&'a [T], results:&'a [T], read:F,
+) -> (out:Option<&'k str>)
+    requires forall|r:&'a T| read.requires((r,)),
+    ensures match filter {
+        None => out is None,
+        Some(key) => failure_search(if scoped { results } else { findings },read,scoped,key,out),
+    },
+{
+    let key = match filter { Some(key) => key, None => return None };
+    let rows = if scoped { results } else { findings };
+    let mut i = 0;
+    while i < rows.len()
+        invariant i <= rows.len(), failure_prefix(rows,read,scoped,key,i as int),
+            filter == Some(key), rows == (if scoped { results } else { findings }),
+            forall|r:&'a T| read.requires((r,)),
+        decreases rows.len()-i,
+    {
+        let fields = read(&rows[i]);
+        assert(read.ensures((&rows[i as int],),fields));
+        let id = original_field(fields.0,key);
+        let hit = if scoped { id && original_field(fields.2,"failed") }
+            else { id || original_field(fields.1,key) };
+        if hit {
+            assert(failure_row(&rows[i as int],read,scoped,key,true));
+            assert(failure_search(rows,read,scoped,key,None));
+            return None;
+        }
+        assert(failure_row(&rows[i as int],read,scoped,key,false));
+        i += 1;
+    }
+    Some(key)
+}
+
+pub(crate) fn after_operation<'a>(pending:Option<&'a str>, op:Option<&str>, status:Option<&str>)
+    -> (left:Option<&'a str>)
+    ensures left == if (pending matches Some(key) && op matches Some(name) && name@ == key@)
+        && !(status matches Some(s) && s@ == "passed"@) { None } else { pending },
+{
+    match pending {
+        Some(key) if original_field(op,key) && !original_field(status,"passed") => None,
+        _ => pending,
+    }
+}
+
+pub(crate) fn trace_result<T>(unit:Option<&str>, job:Option<u64>, units:&[T], pending:Option<&str>)
+    -> (out:Result<(),(&'static str,String)>)
+    ensures ({
+        let missing = (unit is Some || job is Some) && units.len() == 0;
+        match out {
+            Ok(()) => !missing && pending is None,
+            Err((kind,detail)) => kind@ == "missing"@ && if missing {
+                detail@ == "requested unit or job"@
+            } else { pending is Some && detail@ == "failure_id"@ },
+        }
+    }),
+{
+    if (unit.is_some() || job.is_some()) && units.is_empty() {
+        Err(("missing","requested unit or job".to_string()))
+    } else if pending.is_some() {
+        Err(("missing","failure_id".to_string()))
+    } else {
+        Ok(())
+    }
+}
+
 pub fn replace_status(resolved:bool, conflict:bool) -> (replace:bool)
     ensures replace == (resolved || conflict),
 { resolved || conflict }
@@ -805,7 +971,7 @@ mod native {
         )
     }
 
-    // verus-boundary f6b6a31a1f5cf55ca2d5e321c598aec77bafc7084b49ebe22b46612ae05a6d44 Projects full and scoped JSON, including ordered manifest and admission rows, their unit keys and original path and digest fields.
+    // verus-boundary 0eef0ff7fae92c96a3cb8abb83a2cb94be07187f6de4cee4c06be5969ebfa27d Projects ordered JSON rows, completion and failure fields, operation results and delivered units for trace selection.
     fn locate(
         request: &Request,
         read: &mut ReadGh<'_>,
@@ -921,45 +1087,57 @@ mod native {
         let status = verdict["status"]
             .as_str()
             .ok_or_else(|| missing("check.json#/status"))?;
-        let mut completion = &Value::Null;
-        let mut completion_index = 0;
+        let (completion_index, completion) = if scoped {
+            super::completion_digest(
+                true,
+                check.get("manifest_sha256").map(Value::as_str),
+                &digest,
+            )?;
+            (0, &Value::Null)
+        } else {
+            super::last_completion(
+                check["judges"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+                &digest,
+                |judge| {
+                    let row = &judge["response"]["outputs"]["collected_completion"];
+                    (!row.is_null()).then_some(row)
+                },
+                |row| row.get("source_sha256").map(Value::as_str),
+            )?
+            .unwrap_or((0, &Value::Null))
+        };
         output["judgment"] = if scoped {
-            if check["manifest_sha256"] != digest {
-                return Err(conflict("judgment manifest digest"));
-            }
             json!({"status":status,"sha256":sha,"candidate":check["candidate"],"base":check["base"],"exit_code":check_doc["judge"]["exit_code"],"results":verdict["results"],"source":"check.json#/response"})
         } else {
             let mut judgments = vec![];
             for (index, judge) in check["judges"].as_array().into_iter().flatten().enumerate() {
                 let response = &judge["response"];
-                if !response["outputs"]["collected_completion"].is_null() {
-                    completion = &response["outputs"]["collected_completion"];
-                    completion_index = index;
-                }
                 judgments.push(json!({"judge":judge["id"],"status":response["status"],"source":format!("check.json#/judges/{index}/response"),"error":judge["error"]}));
-            }
-            if completion
-                .get("source_sha256")
-                .is_some_and(|v| *v != digest)
-            {
-                return Err(conflict("judgment manifest digest"));
             }
             json!({"status":status,"sha256":sha,"candidate":check["candidate"],"base":check["base"],"judges":judgments,"completion":completion["status"],"findings":check["findings"],"unresolved":check["unresolved"],"unit_evidence":check["unit_evidence"]})
         };
-        let mut matched = request.failure_id.as_ref().is_none_or(|key| {
-            if scoped {
-                return verdict["results"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|row| row["id"] == *key && row["status"] == "failed");
-            }
+        let mut pending = super::pending_failure(
+            request.failure_id.as_deref(),
+            scoped,
             check["findings"]
                 .as_array()
-                .into_iter()
-                .flatten()
-                .any(|r| r["code"] == *key || r["id"] == *key)
-        });
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            verdict["results"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            |row| {
+                (
+                    row["id"].as_str(),
+                    row["code"].as_str(),
+                    row["status"].as_str(),
+                )
+            },
+        );
         let reports = manifest["reports"]
             .as_array()
             .ok_or_else(|| missing("manifest reports"))?;
@@ -1056,13 +1234,11 @@ mod native {
                 } else {
                     op
                 };
-                if request
-                    .failure_id
-                    .as_ref()
-                    .is_some_and(|k| op["operation"] == *k && result["status"] != "passed")
-                {
-                    matched = true
-                }
+                pending = super::after_operation(
+                    pending,
+                    op["operation"].as_str(),
+                    result["status"].as_str(),
+                );
                 let process = if op["receipt"]["process"].is_null() {
                     json!({"state":"unknown","gap":"missing"})
                 } else {
@@ -1147,15 +1323,12 @@ mod native {
             item["admission"] = admission;
             output["units"].as_array_mut().unwrap().push(item);
         }
-        if (request.job_id.is_some() || request.unit.is_some())
-            && output["units"].as_array().unwrap().is_empty()
-        {
-            return Err(missing("requested unit or job"));
-        }
-        if !matched {
-            return Err(missing("failure_id"));
-        }
-        Ok(())
+        super::trace_result(
+            request.unit.as_deref(),
+            request.job_id,
+            output["units"].as_array().unwrap(),
+            pending,
+        )
     }
 
     // verus-boundary 5f23132e99c0a0ddb0758f58621059d2eac454476cdb6935d63affb2307110bf Deserializes JSON, checks identifiers through valid_id and lookup, and serializes locate diagnostics.
