@@ -465,6 +465,97 @@ fn two_ended_git_records() {
     assert(renamed == 2 && copied == 2 && removed == 1 && !truncated && !malformed && !linked);
 }
 
+fn activity_cursor_is_not_a_url(repo:&str, branch:&str) {
+    use policy::full_profile::{activity,valid_cursor};
+    let args = activity(repo,branch,Some("A%2B~"));
+    assert(args.len() == 8 && args@[3]@ == "repos/"@ + repo@ + "/activity"@ + "?after="@ + "A%2B~"@);
+    assert(args@[5]@ == "ref=refs/heads/"@ + branch@ && args@[7]@ == "direction=desc"@);
+    proof {
+        reveal_strlit("%+~="); reveal_strlit("/"); reveal_strlit("");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("%+~=") && vstd::string::is_ascii("/") && vstd::string::is_ascii(""));
+        assert("%+~=".spec_bytes() =~= seq![37u8,43,126,61]);
+        assert("/".spec_bytes() =~= seq![47u8]);
+        assert("".spec_bytes().len() == 0);
+    }
+    let opaque = valid_cursor("%+~=");
+    let slash = valid_cursor("/");
+    let empty = valid_cursor("");
+    assert("/".spec_bytes()[0] == 47);
+    assert(!slash && !empty);
+    assert(opaque) by {
+        let b = "%+~=".spec_bytes();
+        assert forall|i:int| 0 <= i < b.len() implies
+            #[trigger] b[i] == 37 || b[i] == 43 || b[i] == 126 || b[i] == 61 by {
+            if i == 0 {} else if i == 1 {} else if i == 2 {} else { assert(i == 3); }
+        }
+    }
+}
+
+fn target_fields<'a,'b>(row:&'a (u8,&'b str,&'b str)) -> (r:(Option<&'a str>,Option<u64>,Option<&'a str>))
+    ensures r == (Some(row.1),Some(2u64),Some(row.2)),
+{ (Some(row.1),Some(2u64),Some(row.2)) }
+
+fn target_window_and_original_row<'a>(branch:&str,name:&'a str,at:&'a str,published:&str)
+    requires name@ == "refs/heads/"@ + branch@, policy::full_profile::valid_time(Some(at)),
+        policy::full_profile::newer(published,at),
+{
+    use policy::full_profile::*;
+    let prior = Target { previous:None, nearest:None };
+    let w = Interval {branch,created:published,published};
+    let row = (42u8,name,at);
+    let pick = target_row(&w,prior,row,&target_fields);
+    assert(pick matches Ok((s,false)) && s.nearest == Some(row) && s.previous.unwrap()@ == at@);
+    let window = Interval {branch,created:at,published};
+    assert(!newer(at,at));
+    assert(!newer(at,published));
+    let start = Target { previous:None, nearest:None };
+    let hit = target_row(&window,start,row,&target_fields);
+    assert(hit matches Err(e) && e@ == "target branch update time is ambiguous"@);
+}
+
+fn activity_transfer_failure(repo:&str, branch:&str, stamp:&str)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),
+{
+    use policy::full_profile::*;
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    let mut used = std::collections::BTreeSet::<String>::new();
+    let start = Target { previous:None, nearest:None };
+    let w = Interval {branch,created:stamp,published:stamp};
+    let out = target_turn(repo,&w,None,start,&mut used,
+        |a:&[String]| -> (r:Result<Vec<u8>,String>)
+            requires a.len() == 11, a@[3]@ == "repos/"@ + repo@ + "/activity"@,
+                a@[5]@ == "ref=refs/heads/"@ + branch@, a@[9]@ == "per_page=100"@, a@[10]@ == "--include"@,
+            ensures r matches Err(e) && e@ == "offline"@,
+            { Err("offline".to_string()) },
+        |_:&[u8]| -> Result<(&str,Vec<u8>),String> { Ok(("",Vec::new())) },
+        |_:&u8| { (None,None,None) }, |_:&str| { None });
+    assert(out matches Err(e) && e@ == "offline"@);
+    assert(used.deep_view() == Set::<Seq<char>>::empty());
+}
+
+fn target_empty_tail_keeps_the_selected_tip(repo:&str, branch:&str, at:&str, stamp:&str)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), policy::full_profile::valid_time(Some(at)),
+        policy::full_profile::newer(stamp,at),
+{
+    use policy::full_profile::*;
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    let mut used = std::collections::BTreeSet::<String>::new();
+    used.insert("next".to_string());
+    let ghost before = used.deep_view();
+    let start = Target { previous:Some(at.to_string()), nearest:Some(7u8) };
+    let w = Interval {branch,created:stamp,published:stamp};
+    let out = target_turn(repo,&w,Some("next"),start,&mut used,
+        |_:&[String]| -> (r:Result<Vec<u8>,String>) ensures r is Ok, { Ok(Vec::new()) },
+        |_:&[u8]| -> (r:Result<(&str,Vec<u8>),String>)
+            ensures r is Ok && r.unwrap().1.len() == 0,
+            { Ok(("",Vec::new())) },
+        |_:&u8| { (None,None,None) },
+        |_:&str| -> (s:Option<Option<&str>>) ensures s is None, { None });
+    assert(out == Ok::<_,String>(TargetPage::Done(Some(7u8))));
+    assert(used.deep_view() == before);
+}
+
 fn digest_error_keeps_bound_head(o:policy::full_profile::WorktreeOrigin)
     requires o.publication is Some, policy::full_profile::fixed_source(o,true,"base","head"),
         o.publication.unwrap().source_ref@ == "topic"@,
@@ -4721,6 +4812,96 @@ fn publication_transport_checks_native_identity_and_cursor_boundaries() {
         ],
     )
     .unwrap();
+    // The nearest row may be the last on page one. Validate the first row
+    // across the seam before accepting the tip or following another Link.
+    let ambiguous = "target branch update time is ambiguous";
+    let unordered = "target activity is not in descending time order";
+    let bad_cursor = "missing or invalid GitHub activity cursor";
+    for (row, error) in [
+        (target(8, "2026-12-03T08:01:09Z"), ambiguous),
+        (target(8, "2026-12-03T08:23:23Z"), unordered),
+        (target(8, "bad"), "invalid branch activity timestamp"),
+        (target(0, "bad"), "GitHub branch activity identity mismatch"),
+    ] {
+        assert_eq!(
+            resolve(
+                &pr,
+                &run,
+                vec![births(), first(), page(true, json!([row, older]))]
+            )
+            .unwrap_err(),
+            error
+        );
+    }
+    for (rows, expected) in [
+        (json!([later]), "no target branch update before publication"),
+        (json!([target(9, "2026-12-03T08:23:23Z")]), ambiguous),
+    ] {
+        assert_eq!(
+            resolve(&pr, &run, vec![births(), page(false, rows)]).unwrap_err(),
+            expected
+        );
+    }
+    assert_eq!(
+        resolve(&pr, &run, vec![births(), first(), page(true, json!([]))]).unwrap_err(),
+        "repeated GitHub activity cursor"
+    );
+    let linked = |query: &str, rows: Value| {
+        format!("HTTP/2 200\nlInK: <x>; rel=\"prev\", <https://elsewhere.invalid/a?{query}>; rel=\"next\"\n\n{rows}").into_bytes()
+    };
+    for query in [
+        "before=a",
+        "after=",
+        "after=a/b",
+        "after=é",
+        "after=&after=ok",
+    ] {
+        assert_eq!(
+            resolve(&pr, &run, vec![births(), linked(query, json!([prior]))]).unwrap_err(),
+            bad_cursor
+        );
+    }
+    let settled = resolve(
+        &pr,
+        &run,
+        vec![
+            births(),
+            linked(
+                "ref=other&after=opaque%2Bcursor&after=unused",
+                json!([later]),
+            ),
+            linked("after=/", json!([prior, older, null])),
+            raw(json!({"base":oid("2"),"fork":oid("3")})),
+        ],
+    )
+    .unwrap();
+    assert_eq!(settled, origin);
+    assert_eq!(
+        resolve(&pr, &run, vec![births(), b"[]".to_vec()]).unwrap_err(),
+        "missing headers on GitHub activity page"
+    );
+    // Only the opaque cursor survives. Preserve the request error at the
+    // fourth call even though an earlier page already supplied a possible tip.
+    let mut calls = 0;
+    let failed = github_pull_publication("owner/book", &pr, &run, |args| {
+        let index = calls;
+        calls += 1;
+        if index < 3 {
+            assert_eq!(args, commands[index]);
+            return Ok(match index {
+                0 => births(),
+                1 => first(),
+                _ => linked("after=Az09%+-._~=", json!([])),
+            });
+        }
+        let mut last = commands[2].to_vec();
+        last[3] = "repos/owner/book/activity?after=Az09%+-._~=";
+        assert_eq!(args, last);
+        Err("activity transport interrupted".into())
+    });
+    assert_eq!(failed.unwrap_err(), "activity transport interrupted");
+    assert_eq!(calls, 4);
+
     let publication = origin.publication.as_ref().unwrap();
     assert_eq!(
         (

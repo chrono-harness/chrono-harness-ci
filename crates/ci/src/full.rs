@@ -561,27 +561,7 @@ pub fn github_pull_publication(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9506b068c271317ac75d00e5ef28fe1b16fbc230995cd2356e790b1642133fac Encodes the fixed GitHub activity query and optional opaque cursor.
-pub(crate) fn activity(repository: &str, branch: &str, cursor: Option<&str>) -> Vec<String> {
-    let mut path = format!("repos/{repository}/activity");
-    if let Some(cursor) = cursor {
-        path.push_str("?after=");
-        path.push_str(cursor);
-    }
-    vec![
-        "api".into(),
-        "--method".into(),
-        "GET".into(),
-        path,
-        "-f".into(),
-        format!("ref=refs/heads/{branch}"),
-        "-f".into(),
-        "direction=desc".into(),
-    ]
-}
-
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary e8c9de37e79f563f83fe61d4cb5c25e30aa723110393db2c087ea6f6bd4173f6 Reads Link headers and JSON pages, preserving cursor uniqueness and applying target_activity to each timestamp.
+// verus-boundary 577814c4f2d5df8b308e1f0ea00f4c97b6bb5987523a822e77f220e3f6f6c372 Drives unbounded GitHub I/O, projecting UTF-8, JSON and Link fields for target_turn.
 pub(crate) fn branch_tip_before(
     repo: &str,
     target_ref: &str,
@@ -589,82 +569,71 @@ pub(crate) fn branch_tip_before(
     published_at: &str,
     mut request: impl FnMut(&[String]) -> Result<Vec<u8>, String>,
 ) -> Result<Option<Value>, String> {
-    // Read descending target events until the first older update is unambiguous.
-    // A second event at the same second may be the first row of the next page.
+    let window = Interval {
+        branch: target_ref,
+        created: created_at,
+        published: published_at,
+    };
     let mut cursor = None;
-    let mut used = std::collections::BTreeSet::new();
-    let mut previous = None;
-    let mut nearest: Option<Value> = None;
-    'pages: loop {
-        let mut args = activity(repo, target_ref, cursor.as_deref());
-        args.extend(["-f".into(), "per_page=100".into(), "--include".into()]);
-        let bytes = request(&args)?;
-        let response = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
-        let (headers, data) = response
-            .split_once("\r\n\r\n")
-            .or_else(|| response.split_once("\n\n"))
-            .ok_or("missing headers on GitHub activity page")?;
-        let rows: Vec<Value> = crate::codec::decode(data.as_bytes())?;
-        for row in rows {
-            let at = activity_time(&row, target_ref)?;
-            match target_activity(
-                previous.as_deref().is_some_and(|last: &str| at > last),
-                created_at <= at && at <= published_at,
-                nearest
-                    .as_ref()
-                    .is_some_and(|prior| prior["timestamp"] == at),
-                nearest.is_some(),
-                at < published_at,
-            ) {
-                Tip::Unordered => {
-                    return Err("target activity is not in descending time order".into());
-                }
-                Tip::Ambiguous => return Err("target branch update time is ambiguous".into()),
-                Tip::Done => break 'pages,
-                Tip::Nearest => {
-                    previous = Some(at.to_owned());
-                    nearest = Some(row);
-                }
-                Tip::Newer => previous = Some(at.to_owned()),
+    let mut used = BTreeSet::new();
+    let mut state = Target {
+        previous: None,
+        nearest: None,
+    };
+    loop {
+        // A tie may begin the next page. Resume with the entire state returned
+        // by the last turn, including across empty pages.
+        match target_turn(
+            repo,
+            &window,
+            cursor.as_deref(),
+            state,
+            &mut used,
+            &mut request,
+            |bytes| {
+                let response = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+                let (headers, data) = response
+                    .split_once("\r\n\r\n")
+                    .or_else(|| response.split_once("\n\n"))
+                    .ok_or("missing headers on GitHub activity page")?;
+                Ok((headers, crate::codec::decode(data.as_bytes())?))
+            },
+            |row: &Value| {
+                (
+                    row["ref"].as_str(),
+                    row["id"].as_u64(),
+                    row["timestamp"].as_str(),
+                )
+            },
+            |headers| {
+                // Project only the first after field of the first next Link.
+                // The endpoint, branch and filters always come from the caller.
+                headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
+                    .flat_map(|(_, value)| value.split(','))
+                    .find(|link| {
+                        link.split(';')
+                            .skip(1)
+                            .any(|param| param.trim() == "rel=\"next\"")
+                    })
+                    .map(|link| {
+                        let (url, _) = link.trim().strip_prefix('<')?.split_once('>')?;
+                        let (_, query) = url.split_once('?')?;
+                        query
+                            .split('&')
+                            .find_map(|field| field.strip_prefix("after="))
+                    })
+            },
+        )? {
+            TargetPage::Done(tip) => return Ok(tip),
+            TargetPage::Next(next, pending) => {
+                cursor = Some(next);
+                state = pending;
             }
         }
-        let link = headers
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
-            .flat_map(|(_, value)| value.split(','))
-            .find(|link| {
-                link.split(';')
-                    .skip(1)
-                    .any(|param| param.trim() == "rel=\"next\"")
-            });
-        let Some(link) = link else { break };
-        // Keep the authenticated endpoint and both ref filters fixed; only pass
-        // through the opaque, URL-encoded cursor returned by GitHub.
-        let next = link
-            .trim()
-            .strip_prefix('<')
-            .and_then(|s| s.split_once('>'))
-            .and_then(|(url, _)| url.split_once('?'))
-            .and_then(|(_, query)| {
-                query
-                    .split('&')
-                    .find_map(|field| field.strip_prefix("after="))
-            })
-            .filter(|s| {
-                !s.is_empty()
-                    && s.bytes().all(|b| {
-                        b.is_ascii_alphanumeric()
-                            || matches!(b, b'%' | b'+' | b'-' | b'.' | b'_' | b'~' | b'=')
-                    })
-            })
-            .ok_or("missing or invalid GitHub activity cursor")?;
-        if !used.insert(next.to_owned()) {
-            return Err("repeated GitHub activity cursor".into());
-        }
-        cursor = Some(next.to_owned());
     }
-    Ok(nearest)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -2432,6 +2401,324 @@ pub fn target_activity(out_of_order:bool,window:bool,tied:bool,found:bool,older:
     if older { Tip::Nearest } else { Tip::Newer }
 }
 
+pub(crate) open spec fn activity_args(args:Seq<String>, repo:&str, branch:&str, cursor:Option<&str>) -> bool {
+    let path = "repos/"@ + repo@ + "/activity"@;
+    &&& args.len() >= 8
+    &&& args[0]@ == "api"@ && args[1]@ == "--method"@ && args[2]@ == "GET"@
+    &&& args[3]@ == match cursor { None => path, Some(c) => path + "?after="@ + c@ }
+    &&& args[4]@ == "-f"@ && args[5]@ == "ref=refs/heads/"@ + branch@
+    &&& args[6]@ == "-f"@ && args[7]@ == "direction=desc"@
+}
+
+pub(crate) fn activity(repository:&str, branch:&str, cursor:Option<&str>) -> (args:Vec<String>)
+    ensures args.len() == 8, activity_args(args@,repository,branch,cursor),
+{
+    let mut path = "repos/".to_string();
+    path.push_str(repository);
+    path.push_str("/activity");
+    if let Some(c) = cursor {
+        path.push_str("?after=");
+        path.push_str(c);
+    }
+    let mut name = "ref=refs/heads/".to_string();
+    name.push_str(branch);
+    let mut args = Vec::new();
+    args.push("api".to_string());
+    args.push("--method".to_string());
+    args.push("GET".to_string());
+    args.push(path);
+    args.push("-f".to_string());
+    args.push(name);
+    args.push("-f".to_string());
+    args.push("direction=desc".to_string());
+    args
+}
+
+pub(crate) open spec fn target_query(args:Seq<String>, repo:&str, branch:&str, cursor:Option<&str>) -> bool {
+    activity_args(args,repo,branch,cursor) && args.len() == 11
+        && args[8]@ == "-f"@ && args[9]@ == "per_page=100"@ && args[10]@ == "--include"@
+}
+
+pub(crate) open spec fn cursor_text(b:Seq<u8>) -> bool {
+    b.len() > 0 && forall|i:int| 0 <= i < b.len() ==> {
+        let c = #[trigger] b[i];
+        identifier_byte(c,false) || c == 37 || c == 43 || c == 126 || c == 61
+    }
+}
+
+pub(crate) fn valid_cursor(text:&str) -> (valid:bool)
+    ensures valid == cursor_text(text.spec_bytes()),
+{
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len()
+        invariant b@ == text.spec_bytes(), i <= b.len(), forall|j:int| 0 <= j < i ==> {
+            let c = #[trigger] b@[j];
+            identifier_byte(c,false) || c == 37 || c == 43 || c == 126 || c == 61
+        },
+        decreases b.len()-i,
+    {
+        let c = b[i];
+        if !(48 <= c && c <= 57 || 65 <= c && c <= 90 || 97 <= c && c <= 122 ||
+            matches!(c,b'%'|b'+'|b'-'|b'.'|b'_'|b'~'|b'=')) {
+            return false;
+        }
+        i += 1;
+    }
+    i > 0
+}
+
+// Until the next older row settles the question, the selected tip (if any)
+// is the last row consumed. Keep its timestamp across page boundaries.
+pub(crate) struct Target<T> {
+    pub previous:Option<String>,
+    pub nearest:Option<T>,
+}
+
+pub(crate) struct Interval<'a> {
+    pub branch:&'a str,
+    pub created:&'a str,
+    pub published:&'a str,
+}
+
+pub(crate) open spec fn target_decision<T>(w:Interval, s:Target<T>, raw:T, name:Option<&str>, id:Option<u64>,
+    time:Option<&str>, prev:Option<&str>, out:Result<(Target<T>,bool),&str>) -> bool {
+    let t = time.unwrap();
+    if !valid_activity(w.branch,name,id) {
+        out matches Err(e) && e@ == "GitHub branch activity identity mismatch"@
+    } else if !valid_time(time) {
+        out matches Err(e) && e@ == "invalid branch activity timestamp"@
+    } else if prev matches Some(last) && newer(t,last) {
+        out matches Err(e) && e@ == "target activity is not in descending time order"@
+    } else if (!newer(w.created,t) && !newer(t,w.published))
+        || (s.nearest is Some && optional_text_is(prev,t)) {
+        out matches Err(e) && e@ == "target branch update time is ambiguous"@
+    } else if s.nearest is Some {
+        out == Ok::<_,&str>((s,true))
+    } else {
+        out matches Ok((n,false)) && n.previous is Some && n.previous.unwrap()@ == t@
+            && n.nearest == if newer(w.published,t) { Some(raw) } else { None }
+    }
+}
+
+pub(crate) open spec fn same_stamp(s:Option<String>, prev:Option<&str>) -> bool {
+    match s { None => prev is None, Some(p) => prev matches Some(last) && last@ == p@ }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn target_step<T,R:Fn(&T)->(Option<&str>,Option<u64>,Option<&str>)>(
+    w:Interval, s:Target<T>, raw:T, read:R, out:Result<(Target<T>,bool),&str>,
+) -> bool {
+    exists|r:(Option<&str>,Option<u64>,Option<&str>),prev:Option<&str>|
+        #[trigger] read.ensures((&raw,),r) && #[trigger] same_stamp(s.previous,prev)
+        && target_decision(w,s,raw,r.0,r.1,r.2,prev,out)
+}
+
+pub(crate) fn target_row<T,R:Fn(&T)->(Option<&str>,Option<u64>,Option<&str>)>(
+    w:&Interval, s:Target<T>, raw:T, read:&R,
+) -> (out:Result<(Target<T>,bool),&'static str>)
+    requires (*read).requires((&raw,)),
+    ensures target_step(*w,s,raw,*read,out),
+{
+    let fields = read(&raw);
+    assert((*read).ensures((&raw,),fields));
+    let prev = match &s.previous { Some(p) => Some(p.as_str()), None => None };
+    assert(same_stamp(s.previous,prev));
+    let t = checked_activity(w.branch,fields.0,fields.1,fields.2)?;
+    let unordered = match prev { Some(last) => later(t,last), None => false };
+    let in_window = !later(w.created,t) && !later(t,w.published);
+    let tied = s.nearest.is_some() && text_is(prev,t);
+    match target_activity(unordered,in_window,tied,s.nearest.is_some(),later(w.published,t)) {
+        Tip::Unordered => Err("target activity is not in descending time order"),
+        Tip::Ambiguous => Err("target branch update time is ambiguous"),
+        Tip::Done => Ok((s,true)),
+        Tip::Nearest => {
+            let previous = Some(t.to_string());
+            Ok((Target { previous, nearest:Some(raw) },false))
+        },
+        Tip::Newer => Ok((Target { previous:Some(t.to_string()), nearest:None },false)),
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn target_prefix<T,R:Fn(&T)->(Option<&str>,Option<u64>,Option<&str>)>(
+    w:Interval, rows:Seq<T>, read:R, start:Target<T>, trace:Seq<Target<T>>,
+) -> bool {
+    &&& 1 <= trace.len() <= rows.len()+1 && trace[0] == start
+    &&& forall|j:int| 0 <= j < trace.len()-1 ==>
+        #[trigger] target_step(w,trace[j],rows[j],read,Ok((trace[j+1],false)))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn target_result<T,R:Fn(&T)->(Option<&str>,Option<u64>,Option<&str>)>(
+    w:Interval, rows:Seq<T>, read:R, start:Target<T>, out:Result<(Target<T>,bool),&str>,
+) -> bool {
+    exists|trace:Seq<Target<T>>| #[trigger] target_prefix(w,rows,read,start,trace) &&
+        if trace.len() == rows.len()+1 { out == Ok::<_,&str>((trace.last(),false)) }
+        else { !(out matches Ok((_,false))) &&
+            target_step(w,trace.last(),rows[trace.len()-1],read,out) }
+}
+
+fn scan_target<T,R:Fn(&T)->(Option<&str>,Option<u64>,Option<&str>)>(
+    w:&Interval, rows:Vec<T>, read:&R, start:Target<T>,
+) -> (out:Result<(Target<T>,bool),&'static str>)
+    requires forall|r:&T| (*read).requires((r,)),
+    ensures target_result(*w,rows@,*read,start,out),
+{
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    let mut iter = rows.into_iter();
+    let mut state = start;
+    let ghost mut trace = seq![start];
+    let ghost mut i = 0int;
+    loop
+        invariant 0 <= i <= rows@.len(), iter.remaining() == rows@.skip(i),
+            trace.len() == i+1, state == trace.last(), target_prefix(*w,rows@,*read,start,trace),
+            forall|r:&T| (*read).requires((r,)),
+        decreases iter.remaining().len(),
+    {
+        let Some(raw) = iter.next() else {
+            assert(target_prefix(*w,rows@,*read,start,trace));
+            return Ok((state,false));
+        };
+        assert(raw == rows@[i]);
+        let step = target_row(w,state,raw,read);
+        match step {
+            Ok((next,false)) => {
+                proof {
+                    let t = trace.push(next);
+                    assert forall|j:int| 0 <= j < t.len()-1 implies
+                        #[trigger] target_step(*w,t[j],rows@[j],*read,Ok((t[j+1],false))) by {
+                        if j < i { assert(target_step(*w,trace[j],rows@[j],*read,Ok((trace[j+1],false)))); }
+                    }
+                    assert(t[0] == start);
+                    trace = t;
+                    i = i+1;
+                    assert(iter.remaining() =~= rows@.skip(i));
+                }
+                state = next;
+            },
+            _ => {
+                assert(target_prefix(*w,rows@,*read,start,trace));
+                return step;
+            },
+        }
+    }
+}
+pub(crate) enum TargetPage<T> {
+    Done(Option<T>),
+    Next(String,Target<T>),
+}
+
+// No next Link ends the search. A next Link without an after field is invalid.
+pub(crate) open spec fn follow_link<T>(s:Target<T>, link:Option<Option<&str>>, before:Set<Seq<char>>,
+    after:Set<Seq<char>>, out:Result<TargetPage<T>,String>) -> bool {
+    match link {
+        None => after == before && out == Ok::<_,String>(TargetPage::Done(s.nearest)),
+        Some(field) => if !(field matches Some(c) && cursor_text(c.spec_bytes())) {
+            after == before && (out matches Err(e) && e@ == "missing or invalid GitHub activity cursor"@)
+        } else {
+            let c = field.unwrap();
+            after == before.insert(c@) && if before.contains(c@) {
+                out matches Err(e) && e@ == "repeated GitHub activity cursor"@
+            } else {
+                out matches Ok(TargetPage::Next(text,state)) && text@ == c@ && state == s
+            }
+        },
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn target_reply<T,R:Fn(&T)->(Option<&str>,Option<u64>,Option<&str>),
+    F:FnOnce(&str)->Option<Option<&str>>>(
+    w:Interval, rows:Seq<T>, read:R, start:Target<T>, headers:&str, link:F, before:Set<Seq<char>>,
+    after:Set<Seq<char>>, out:Result<TargetPage<T>,String>,
+) -> bool {
+    exists|step:Result<(Target<T>,bool),&str>| #[trigger] target_result(w,rows,read,start,step)
+        && match step {
+            Err(e) => after == before && (out matches Err(msg) && msg@ == e@),
+            Ok((s,true)) => after == before && out == Ok::<_,String>(TargetPage::Done(s.nearest)),
+            Ok((s,false)) => exists|next:Option<Option<&str>>| #[trigger] link.ensures((headers,),next)
+                && follow_link(s,next,before,after,out),
+        }
+}
+
+fn target_page<T,R:Fn(&T)->(Option<&str>,Option<u64>,Option<&str>),
+    F:FnOnce(&str)->Option<Option<&str>>>(
+    w:&Interval, rows:Vec<T>, read:R, start:Target<T>, headers:&str, link:F, used:&mut BTreeSet<String>,
+) -> (out:Result<TargetPage<T>,String>)
+    requires forall|r:&T| read.requires((r,)), link.requires((headers,)),
+        vstd::laws_cmp::obeys_cmp::<String>(), btree_set_inv(old(used)),
+    ensures btree_set_inv(final(used)),
+        target_reply(*w,rows@,read,start,headers,link,old(used).deep_view(),final(used).deep_view(),out),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    let step = scan_target(w,rows,&read,start);
+    let (state,done) = match step { Err(e) => return Err(e.to_string()), Ok(pair) => pair };
+    assert(target_result(*w,rows@,read,start,Ok((state,done))));
+    if done { return Ok(TargetPage::Done(state.nearest)); }
+    let field = link(headers);
+    assert(link.ensures((headers,),field));
+    let Some(next) = field else { return Ok(TargetPage::Done(state.nearest)); };
+    let c = match next {
+        Some(c) if valid_cursor(c) => c,
+        _ => return Err("missing or invalid GitHub activity cursor".to_string()),
+    };
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    }
+    if !used.insert(c.to_string()) { return Err("repeated GitHub activity cursor".to_string()); }
+    Ok(TargetPage::Next(c.to_string(),state))
+}
+// One request and one decoded page. Only Next may resume the native driver.
+#[verifier::prophetic]
+pub(crate) open spec fn target_exchange<T,Q:FnOnce(&[String])->Result<Vec<u8>,String>,
+    D:FnOnce(&[u8])->Result<(&str,Vec<T>),String>, R:Fn(&T)->(Option<&str>,Option<u64>,Option<&str>),
+    F:FnOnce(&str)->Option<Option<&str>>>(
+    repo:&str, w:Interval, cursor:Option<&str>, start:Target<T>, request:Q, decode:D,
+    read:R, link:F, before:Set<Seq<char>>, after:Set<Seq<char>>, out:Result<TargetPage<T>,String>,
+) -> bool {
+    exists|args:&[String],reply:Result<Vec<u8>,String>| target_query(args@,repo,w.branch,cursor)
+        && #[trigger] request.ensures((args,),reply) && match reply {
+            Err(e) => out == Err::<TargetPage<T>,_>(e) && after == before,
+            Ok(bytes) => exists|data:&[u8],parsed:Result<(&str,Vec<T>),String>| data@ == bytes@
+                && #[trigger] decode.ensures((data,),parsed) && match parsed {
+                    Err(e) => out == Err::<TargetPage<T>,_>(e) && after == before,
+                    Ok((headers,rows)) => target_reply(w,rows@,read,start,headers,link,before,after,out),
+                },
+        }
+}
+
+pub(crate) fn target_turn<T,Q:FnOnce(&[String])->Result<Vec<u8>,String>,
+    D:FnOnce(&[u8])->Result<(&str,Vec<T>),String>, R:Fn(&T)->(Option<&str>,Option<u64>,Option<&str>),
+    F:FnOnce(&str)->Option<Option<&str>>>(
+    repo:&str, w:&Interval, cursor:Option<&str>, start:Target<T>, used:&mut BTreeSet<String>,
+    request:Q, decode:D, read:R, link:F,
+) -> (out:Result<TargetPage<T>,String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_set_inv(old(used)),
+        forall|args:&[String]| target_query(args@,repo,w.branch,cursor) ==> #[trigger] request.requires((args,)),
+        forall|bytes:&[u8]| decode.requires((bytes,)),
+        forall|r:&T| read.requires((r,)), forall|h:&str| link.requires((h,)),
+    ensures btree_set_inv(final(used)),
+        target_exchange(repo,*w,cursor,start,request,decode,read,link,old(used).deep_view(),final(used).deep_view(),out),
+{
+    let mut args = activity(repo,w.branch,cursor);
+    args.push("-f".to_string());
+    args.push("per_page=100".to_string());
+    args.push("--include".to_string());
+    let query = args.as_slice();
+    assert(target_query(query@,repo,w.branch,cursor));
+    let reply = request(query);
+    assert(request.ensures((query,),reply));
+    let bytes = reply?;
+    let data = bytes.as_slice();
+    let parsed = decode(data);
+    assert(decode.ensures((data,),parsed));
+    let (headers,rows) = parsed?;
+    target_page(w,rows,read,start,headers,link,used)
+}
 struct Activity<'a> {
     name:Option<&'a str>,
     id:Option<u64>,
@@ -2458,7 +2745,7 @@ struct Window<'a> {
     require_force:bool,
 }
 
-spec fn newer(a:&str,b:&str) -> bool {
+pub(crate) open spec fn newer(a:&str,b:&str) -> bool {
     after_time(a.spec_bytes(),b.spec_bytes())
 }
 
