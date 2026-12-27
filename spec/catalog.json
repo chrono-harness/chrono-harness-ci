@@ -5,7 +5,7 @@
     {
       "id": "ci/bulk-queries",
       "title": "Verify bulk requests and replies for each query",
-      "behavior": "CI exchanges requirements, process projections and trace results over pipes or files. The 1 MiB requirements request and 64 KiB trace request limits still apply. Both directions select the file channel independently at 64 MiB or above a smaller pipe budget. The caller supplies a private directory in CHRONO_BULK_V1. Check the operation, length, file identity and SHA-256 before decoding. Only a successful process can return a file. Keep existing validation and never rerun a failed command to switch channels.",
+      "behavior": "CI exchanges requirements, process projections and trace results over pipes or files. The 1 MiB requirements request and 64 KiB trace request limits still apply. Both directions select the file channel independently at 64 MiB or above a smaller pipe budget. The caller supplies a private directory in CHRONO_BULK_V1. Check the operation, length, file identity and SHA-256 before decoding. Only a successful process can return a file. Keep existing validation and never rerun a failed command to switch channels. CI verifies the complete export from capture, capture-delta, pair and compose after the process succeeds. The process receipt keeps the actual stdout bytes, including any file receipt. The snapshot remains at the requested output path.",
       "acceptance": [
         "The same original yields the same content and decision over pipes and files.",
         "Reject a mismatched receipt or trailing bytes and preserve process failures."
@@ -249,6 +249,16 @@
     }
   ],
   "deliveries": [
+    {
+      "requirement": "ci/bulk-queries",
+      "tag": "v0.2.3",
+      "change": "added",
+      "state": "planned",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-ci/issues/508",
+        "https://github.com/chrono-harness/chrono-harness-ci/pull/512"
+      ]
+    },
     {
       "requirement": "ci/collect-original-reports",
       "tag": "v0.1.34",

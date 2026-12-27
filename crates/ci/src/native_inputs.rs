@@ -17,6 +17,14 @@ use vstd::std_specs::btree::btree_map_inv;
 use vstd::std_specs::cmp::OrdSpec;
 
 verus! {
+pub fn snapshot_export(operation: &str) -> (selected: bool)
+    ensures selected == (operation@ == "capture"@ || operation@ == "capture-delta"@
+        || operation@ == "pair"@ || operation@ == "compose"@),
+{
+    str::eq(operation, "capture") || str::eq(operation, "capture-delta")
+        || str::eq(operation, "pair") || str::eq(operation, "compose")
+}
+
 pub fn inherit(name:&str, credential:bool, transport:bool) -> (keep:bool)
     ensures keep == (!credential && !transport && name@ != "GH_TOKEN"@ && name@ != "GITHUB_TOKEN"@),
 {
@@ -616,7 +624,7 @@ mod native {
             )
         }
 
-        // verus-boundary a79364fb613a071ad99409f9e2141e7f001add2392392bd5623b877f069dcaca Runs the observed command and persists original streams, combining query_reply and retention via receipt.
+        // verus-boundary eeb9729fb45865db2d24260688117d5165c763cf316b41a1d1962e8d4ce3417a Runs the observed command and persists original streams, combining query_reply and retention via receipt.
         fn run(
             &self,
             cwd: &Path,
@@ -630,7 +638,7 @@ mod native {
                     "E_NATIVE_INPUTS: {label} acquisition deadline exhausted"
                 ));
             }
-            let command = CommandSpec {
+            let mut command = CommandSpec {
                 program: program
                     .to_str()
                     .ok_or("native input executable path must be UTF-8")?
@@ -640,6 +648,23 @@ mod native {
                 timeout_seconds: self.timeout.as_secs(),
                 output_limit_bytes: self.limit,
             };
+            command.env.remove(chrono_bulk::ENV);
+            let transfer = args
+                .first()
+                .filter(|operation| super::snapshot_export(operation))
+                .map(|operation| {
+                    let call = chrono_bulk::Exchange::new(
+                        operation,
+                        &[],
+                        self.limit as u64,
+                        self.limit as u64,
+                        0,
+                        chrono_bulk::MAX_BYTES,
+                    )?;
+                    call.configure(&mut command.env);
+                    Ok::<_, String>(call)
+                })
+                .transpose()?;
             let report = format!("{}{label}.json", self.evidence);
             let observed = observed::run(
                 cwd,
@@ -677,7 +702,12 @@ mod native {
                     "exited {code}: {}",
                     String::from_utf8_lossy(stderr).trim_end()
                 )),
-                crate::requirements::Reply::Output(_) => Ok(()),
+                // The snapshot itself is published at --output. Validate the
+                // echoed export without replacing the observed stdout receipt.
+                crate::requirements::Reply::Output(bytes) => match transfer {
+                    Some(call) => call.finish(bytes.to_vec()).map(drop),
+                    None => Ok(()),
+                },
             };
             let retain = || -> Result<(), String> {
                 let stdout = format!("{}{label}.stdout", self.evidence);

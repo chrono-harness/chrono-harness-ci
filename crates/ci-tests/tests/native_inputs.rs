@@ -1596,6 +1596,23 @@ mod native {
             }
             other => panic!("unexpected mock command {other}"),
         }
+        let mut handoff = Vec::new();
+        if script.starts_with("snapshot-") && matches!(args[0].as_str(), "capture" | "pair") {
+            let peer = chrono_bulk::Receiver::parse(
+                &args[0],
+                env[chrono_bulk::ENV].as_str().unwrap(),
+                0,
+                chrono_bulk::MAX_BYTES,
+            )
+            .unwrap();
+            assert!(peer.read(&mut input).unwrap().is_empty());
+            peer.write(&mut handoff, &[b'x'; 513]).unwrap();
+            assert_eq!(handoff.len(), 80);
+            if script == "snapshot-wrong" {
+                handoff[16] ^= 1;
+            }
+            stdout = &handoff;
+        }
         let wire =
             args[0] == "capture" && get("--commit") == CANDIDATE && script.starts_with("wire-");
         if wire {
@@ -2008,9 +2025,34 @@ mod native {
             config["full_contexts"]["worktree_origin"]["baseline_unit_originals"] =
                 json!({(unit):baseline_source(commit)});
         }
+        if case.starts_with("snapshot-") {
+            config["gather"]["output_limit_bytes"] = json!(512);
+        }
         let config = serde_json::from_value(config).unwrap();
         let context = json!({"base": BASE, "candidate": CANDIDATE, "native_run": {"repository":"example/project","job":"aggregate"}});
         let path = root.join(PAIR);
+        if case.starts_with("snapshot-") {
+            let result = capture_unit(&root, &config, "ci", &context);
+            if case == "snapshot-ok" {
+                assert!(result.is_ok(), "{result:?}");
+            }
+            let raw =
+                fs::read(root.join(UNIT_OUT).join("capture-candidate-inputs.stdout")).unwrap();
+            assert_eq!(raw.len(), 80);
+            let receipt: Value = serde_json::from_slice(
+                &fs::read(root.join(UNIT_OUT).join("capture-candidate-inputs.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(receipt["stdout"]["sha256"], digest(&raw));
+            if case == "snapshot-wrong" {
+                assert!(result.unwrap_err().contains("receipt mismatch"));
+                assert!(!path.exists());
+            } else {
+                result.unwrap();
+                assert_eq!(fs::read(path).unwrap(), b"unit pair");
+            }
+            return;
+        }
         if case.starts_with("wire-") {
             let result = capture_unit(&root, &config, "ci", &context);
             let report = format!("{UNIT_OUT}/capture-candidate-inputs");
@@ -4861,6 +4903,8 @@ mod native {
                     "capture-failure",
                     "capture-overlap",
                     "capture-incomplete",
+                    "snapshot-ok",
+                    "snapshot-wrong",
                     "wire-good",
                     "wire-tail",
                     "wire-launcher",
