@@ -2677,7 +2677,7 @@ pub fn gathered_unit(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8ff1810b54eab0275e3bfbc1d41781cacb79b45f132c4247705a7275b7307337 Supply the context bytes and report path with their streamed digests to downloaded_original. Forward only bound observations through check_context, job_matches and composition.
+// verus-boundary 542178d943a9f10fa318d4e0c4e10f8549e3a6c5437a629b7da21baafd707d80 Supply the context bytes and report path with their streamed digests to downloaded_original. Forward only bound observations through check_context, job_matches and composition.
 fn inner(
     root: &Path,
     path: &str,
