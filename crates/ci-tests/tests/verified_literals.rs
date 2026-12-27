@@ -3973,6 +3973,8 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
     .unwrap();
     range["compare"] = json!(format!("{url}/compare/{first}^...{short}"));
     for response in [
+        // Git accepts a self-diff. A wrong merge base must fail before it can hide every change.
+        json!({"base":head,"total":2,"commits":[tip,head]}),
         json!({"base":tip,"total":2,"commits":[tip,head]}),
         json!({"base":base,"total":1,"commits":[head]}),
         json!({"base":base,"total":2,"commits":[head]}),
