@@ -29,7 +29,7 @@ jobs:
           gh release download v0.2.3 -R "$GITHUB_REPOSITORY" -p chrono-ci-linux-x86_64
           echo 'f850f547df36bf980b5393d03383cd03d47e99a2c27091c932a8005c632530c5  chrono-ci-linux-x86_64' | sha256sum -c -
           chmod 700 chrono-ci-linux-x86_64
-      - name: Select the base and check the manifest
+      - name: Verify the first parent, path manifest and isolated remotes
         env:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
