@@ -383,6 +383,162 @@ pub fn baseline_result<T,E>(result:Result<T,E>,save:Result<(),E>,closed:Result<(
     }
 }
 
+// Baseline and pull validate the directory before opening the transport.
+// First publication and promotion check it only after recording the observation.
+pub(crate) enum Evidence<'a> {
+    Baseline(&'a str, &'a str),
+    Origin(&'a str),
+    First(Option<&'a str>),
+    Template(&'a str),
+    Promotion(Option<&'a str>),
+}
+
+pub(crate) open spec fn destination(kind:Evidence, route:Result<(String,&str),String>) -> bool {
+    match route {
+        Err(e) => match kind {
+            Evidence::First(None) => e@ == "missing detector evidence directory"@,
+            Evidence::Promotion(None) => e@ == "promotion detector evidence directory missing"@,
+            _ => false,
+        },
+        Ok((path,label)) => match kind {
+            Evidence::Baseline(dir,unit) => path@ == dir@ + "baseline-"@ + unit@ + ".json"@
+                && label@ == "; protected baseline evidence: "@,
+            Evidence::Origin(dir) => path@ == dir@ + "origin-transport.json"@ && label@ == "; origin evidence: "@,
+            Evidence::First(Some(dir)) => path@ == dir@ + "first-publication.json"@ && label@ == "; first publication evidence: "@,
+            Evidence::Template(dir) => path@ == dir@ + "generated-template.json"@ && label@ == "; template evidence: "@,
+            Evidence::Promotion(Some(dir)) => path@ == dir@ + "promotion.json"@ && label@ == "; promotion evidence: "@,
+            _ => false,
+        },
+    }
+}
+
+fn evidence_path(kind:Evidence) -> (route:Result<(String,&'static str),String>)
+    ensures destination(kind,route),
+{
+    let (dir,file,label) = match kind {
+        Evidence::Baseline(dir,unit) => {
+            let mut path = dir.to_string();
+            path.push_str("baseline-");
+            path.push_str(unit);
+            path.push_str(".json");
+            return Ok((path,"; protected baseline evidence: "));
+        },
+        Evidence::Origin(d) => (d,"origin-transport.json","; origin evidence: "),
+        Evidence::First(Some(d)) => (d,"first-publication.json","; first publication evidence: "),
+        Evidence::Template(d) => (d,"generated-template.json","; template evidence: "),
+        Evidence::Promotion(Some(d)) => (d,"promotion.json","; promotion evidence: "),
+        Evidence::First(None) => return Err("missing detector evidence directory".to_string()),
+        Evidence::Promotion(None) => return Err("promotion detector evidence directory missing".to_string()),
+    };
+    let mut path = dir.to_string();
+    path.push_str(file);
+    Ok((path,label))
+}
+
+pub(crate) open spec fn delivered<T>(result:Result<T,String>, save:Result<(),String>,
+    closed:Result<(),String>, label:&str, out:Result<T,String>) -> bool {
+    match (result,save,closed) {
+        (Err(a),Err(b),_) | (Err(a),Ok(()),Err(b)) => out matches Err(e) && e@ == a@ + label@ + b@,
+        (Err(e),Ok(()),Ok(())) | (Ok(_),Err(e),_) | (Ok(_),Ok(()),Err(e)) => out == Err::<T,String>(e),
+        (Ok(value),Ok(()),Ok(())) => out == Ok::<T,String>(value),
+    }
+}
+
+pub(crate) open spec fn report_fields<'a,T,S>(state:&'a S, result:&'a Result<T,String>) -> (&'a S,Option<&'a T>,Option<&'a String>) {
+    match result { Ok(v) => (state,Some(v),None), Err(e) => (state,None,Some(e)) }
+}
+
+// Serialization failures return before writing or explicitly closing. Once
+// serialized, close is attempted even when the write failed.
+pub(crate) fn deliver<T,S,
+    O:FnOnce(S)->(S,Result<T,String>),
+    E:FnOnce(&S,Option<&T>,Option<&String>)->Result<Vec<u8>,String>,
+    W:FnOnce(String,Vec<u8>)->Result<(),String>,
+    C:FnOnce(S)->Result<(),String>,
+>(kind:Evidence, initial:S, observe:O, encode:E, write:W, close:C) -> (out:Result<T,String>)
+    requires
+        observe.requires((initial,)),
+        forall|s:S,r:Result<T,String>| #[trigger] observe.ensures((initial,),(s,r)) ==>
+            encode.requires(report_fields(&s,&r)) && close.requires((s,)),
+        forall|path:String,label:&str,b:Vec<u8>| #[trigger] destination(kind,Ok((path,label))) ==>
+            #[trigger] write.requires((path,b)),
+    ensures
+        exists|s:S,r:Result<T,String>,route:Result<(String,&str),String>|
+            #[trigger] observe.ensures((initial,),(s,r)) && #[trigger] destination(kind,route) &&
+            match route {
+                Err(e) => out == Err::<T,String>(e),
+                Ok((path,label)) => exists|encoded:Result<Vec<u8>,String>|
+                    #[trigger] encode.ensures(report_fields(&s,&r),encoded) &&
+                    match encoded {
+                        Err(e) => out == Err::<T,String>(e),
+                        Ok(bytes) => exists|saved:Result<(),String>,closed:Result<(),String>|
+                            #[trigger] write.ensures((path,bytes),saved) && #[trigger] close.ensures((s,),closed)
+                            && delivered(r,saved,closed,label,out),
+                    },
+            },
+{
+    let (state,result) = observe(initial);
+    assert(observe.ensures((initial,),(state,result)));
+    let route = evidence_path(kind);
+    assert(destination(kind,route));
+    let (path,label) = route?;
+    let (value,error) = match &result { Ok(v) => (Some(v),None), Err(e) => (None,Some(e)) };
+    let encoded = encode(&state,value,error);
+    assert(encode.ensures(report_fields(&state,&result),encoded));
+    let bytes = encoded?;
+    let saved = write(path,bytes);
+    assert(write.ensures((path,bytes),saved));
+    let closed = close(state);
+    assert(close.ensures((state,),closed));
+    match baseline_result(result,saved,closed) {
+        BaselineResult::Both(mut error,retention) => {
+            error.push_str(label);
+            error.push_str(&retention);
+            Err(error)
+        },
+        BaselineResult::Reject(error) => Err(error),
+        BaselineResult::Accept(value) => Ok(value),
+    }
+}
+
+// The same transport accumulates the history and source requests. Even on
+// failure the caller needs that state to publish the original observations.
+pub(crate) fn promotion_observation<S,V,T,
+    H:FnOnce(S,&str,&str,&str)->(S,Result<(),String>),
+    P:FnOnce(&str)->Result<Vec<String>,String>,
+    F:FnOnce(S,&str,&V,&str,&str,&str,&Vec<String>)->(S,Result<T,String>),
+>(initial:S, event:&str, payload:&V, repo:&str, before:&str, after:&str,
+    history:H, parents:P, source:F) -> (out:(S,Result<T,String>))
+    requires
+        history.requires((initial,repo,before,after)),
+        forall|s:S,r:Result<(),String>| #[trigger] history.ensures((initial,repo,before,after),(s,r)) && r is Ok ==>
+            parents.requires((after,)) && forall|p:Vec<String>| #[trigger] parents.ensures((after,),Ok(p))
+                ==> source.requires((s,event,payload,repo,before,after,&p)),
+    ensures
+        exists|s:S,r:Result<(),String>| #[trigger] history.ensures((initial,repo,before,after),(s,r))
+            && match r {
+                Err(e) => out == (s,Err::<T,String>(e)),
+                Ok(()) => exists|p:Result<Vec<String>,String>| #[trigger] parents.ensures((after,),p)
+                    && match p {
+                        Err(e) => out == (s,Err::<T,String>(e)),
+                        Ok(list) => source.ensures((s,event,payload,repo,before,after,&list),out),
+                    },
+            },
+{
+    let (state,check) = history(initial,repo,before,after);
+    assert(history.ensures((initial,repo,before,after),(state,check)));
+    if let Err(error) = check { return (state,Err(error)); }
+    let p = parents(after);
+    assert(parents.ensures((after,),p));
+    match p {
+        Err(error) => (state,Err(error)),
+        Ok(list) => {
+            assert(parents.ensures((after,),Ok(list)));
+            source(state,event,payload,repo,before,after,&list)
+        },
+    }
+}
+
 pub fn producer_matches(schema:&str,repo:&str,expected_repo:&str,run:u64,expected_run:u64,
     job:&str,expected_job:&str,detector:u64,producer:u64,execution:u64,
     artifact:&str,expected_artifact:&str,context_digest:bool,report_digest:bool) -> (ok:bool)
@@ -1205,7 +1361,7 @@ impl Transport<'_> {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9b5e17e503ecea6b8bc22a6523f5be6878be84c5a8ba3c3bafddf762e570ca1c Writes baseline observations and resolves simultaneous qualification and storage errors through baseline_result.
+// verus-boundary a4b1211ec779f460457b60b8ce0cf1cfe0cf88135b9b4bc44332d48715bb5d0b Opens baseline storage and supplies qualification, JSON and file I/O to deliver.
 pub(crate) fn qualify_baseline_unit(
     root: &Path,
     config: &units::Config,
@@ -1220,23 +1376,22 @@ pub(crate) fn qualify_baseline_unit(
         .as_deref()
         .ok_or("protected baseline detector evidence directory missing")?;
     let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
-    let mut transport = Transport::new(&root, &config.collection.runner, &config.gather)?;
-    let result = qualify_baseline_source(&mut transport, config, repository, unit, source);
-    let report = json!({"schema":"chrono-ci-baseline-acquisition/v1","unit":unit,"source":source,
-        "processes":transport.observations,"error":result.as_ref().err()});
-    let saved = write_file(
-        &root,
-        &format!("{directory}baseline-{unit}.json"),
-        &serde_json::to_vec(&report).map_err(|e| e.to_string())?,
-    );
-    let closed = transport.storage.close();
-    match baseline_result(result, saved, closed) {
-        BaselineResult::Both(error, retention) => {
-            Err(format!("{error}; protected baseline evidence: {retention}"))
-        }
-        BaselineResult::Reject(error) => Err(error),
-        BaselineResult::Accept(value) => Ok(value),
-    }
+    let access = Transport::new(&root, &config.collection.runner, &config.gather)?;
+    deliver(
+        Evidence::Baseline(directory, unit),
+        access,
+        |mut access| {
+            let result = qualify_baseline_source(&mut access, config, repository, unit, source);
+            (access, result)
+        },
+        |access, _, error| {
+            let report = json!({"schema":"chrono-ci-baseline-acquisition/v1","unit":unit,"source":source,
+        "processes":access.observations,"error":error});
+            serde_json::to_vec(&report).map_err(|e| e.to_string())
+        },
+        |path, bytes| write_file(&root, &path, &bytes),
+        |access| access.storage.close(),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1408,7 +1563,7 @@ fn qualify_baseline_source(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 65e300740de4cf978b0f252d492c2bf6e22d186a7789734aab76eee78177d7df Records origin transport evidence and resolves errors from observation, saving and closing via baseline_result.
+// verus-boundary da3d238e93e4404110f8b19fed54d99360c77ce123e76f217aa586a7419cb05c Supplies Git/API origin observation and transport JSON I/O to deliver.
 pub(crate) fn pull_observation(
     root: &Path,
     c: &units::Config,
@@ -1422,23 +1577,22 @@ pub(crate) fn pull_observation(
         .as_deref()
         .ok_or("worktree origin detector directory missing")?;
     let root = fs::canonicalize(root).map_err(|error| error.to_string())?;
-    let mut access = Transport::new(&root, &c.collection.runner, &c.gather)?;
-    let result = observe_pull(&mut access, c, detection, payload);
-    let report = json!({"repository":detection.repository,"run":detection.run_id,"attempt":detection.run_attempt,
-        "commands":access.observations,"observation":result.as_ref().ok(),"error":result.as_ref().err()});
-    let saved = write_file(
-        &root,
-        &format!("{dir}origin-transport.json"),
-        &serde_json::to_vec(&report).map_err(|error| error.to_string())?,
-    );
-    let closed = access.storage.close();
-    match baseline_result(result, saved, closed) {
-        BaselineResult::Both(error, retention) => {
-            Err(format!("{error}; origin evidence: {retention}"))
-        }
-        BaselineResult::Reject(error) => Err(error),
-        BaselineResult::Accept(value) => Ok(value),
-    }
+    let access = Transport::new(&root, &c.collection.runner, &c.gather)?;
+    deliver(
+        Evidence::Origin(dir),
+        access,
+        |mut access| {
+            let result = observe_pull(&mut access, c, detection, payload);
+            (access, result)
+        },
+        |access, value, error| {
+            let report = json!({"repository":detection.repository,"run":detection.run_id,"attempt":detection.run_attempt,
+        "commands":access.observations,"observation":value,"error":error});
+            serde_json::to_vec(&report).map_err(|e| e.to_string())
+        },
+        |path, bytes| write_file(&root, &path, &bytes),
+        |access| access.storage.close(),
+    )
 }
 
 /// A repository can acquire its first publication before pull requests open. Bind
@@ -1650,7 +1804,7 @@ impl units::InitialPublication {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a26a8c05c6813a5669b4ef33f2c028d0b2f9f4b271908c200066ed6e32d1c0b1 Persists first-publication transport receipts and reports retention failures via baseline_result.
+// verus-boundary a0d971fb88b4fd8938bef2d94b5b1c8955067293a7f224d842de7dff3c554223 Reads the initial policy and supplies its resolver and JSON I/O to deliver.
 pub(crate) fn first_publication(
     root: &Path,
     config: &units::Config,
@@ -1661,44 +1815,37 @@ pub(crate) fn first_publication(
     after: &str,
 ) -> Result<Option<Value>, String> {
     let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
-    let mut access = Transport::new(&root, &config.collection.runner, &config.gather)?;
+    let access = Transport::new(&root, &config.collection.runner, &config.gather)?;
     let policy = config
         .initial_publication()
         .ok_or("missing initial publication selection")?;
-    let result = policy.resolve(
-        repository,
-        payload,
-        before,
-        after,
-        || facts.changed_paths(Some(before), after),
-        |args| crate::event_git::git_text(&root, args),
-        |args| access.run(args),
-    );
-    let dir = config
-        .job_gating
-        .detector
-        .evidence_directory
-        .as_deref()
-        .ok_or("missing detector evidence directory")?;
-    let report = json!({"repository":repository,"base":before,"candidate":after,"commands":access.observations,
-        "source":result.as_ref().ok(),"error":result.as_ref().err()});
-    let saved = write_file(
-        &root,
-        &format!("{dir}first-publication.json"),
-        &serde_json::to_vec(&report).map_err(|e| e.to_string())?,
-    );
-    let closed = access.storage.close();
-    match baseline_result(result, saved, closed) {
-        BaselineResult::Both(error, retention) => {
-            Err(format!("{error}; first publication evidence: {retention}"))
-        }
-        BaselineResult::Reject(error) => Err(error),
-        BaselineResult::Accept(value) => Ok(value),
-    }
+    deliver(
+        Evidence::First(config.job_gating.detector.evidence_directory.as_deref()),
+        access,
+        |mut access| {
+            let result = policy.resolve(
+                repository,
+                payload,
+                before,
+                after,
+                || facts.changed_paths(Some(before), after),
+                |args| crate::event_git::git_text(&root, args),
+                |args| access.run(args),
+            );
+            (access, result)
+        },
+        |access, value, error| {
+            let report = json!({"repository":repository,"base":before,"candidate":after,"commands":access.observations,
+        "source":value,"error":error});
+            serde_json::to_vec(&report).map_err(|e| e.to_string())
+        },
+        |path, bytes| write_file(&root, &path, &bytes),
+        |access| access.storage.close(),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f97262e052f06c6697d64b6faee6ebcf8ea9cd42ac646f452a2b381f13db0bd5 Reads Git trees and persists template provenance using baseline_result for both error sources.
+// verus-boundary 0c495917d12b56ac3fa903429805ed56697e5dfed08c0f39dc980562ff03c588 Supplies native template lookup, fetch and tree comparison and JSON I/O to deliver.
 pub(crate) fn generated_template(
     root: &Path,
     config: &units::Config,
@@ -1707,68 +1854,66 @@ pub(crate) fn generated_template(
     candidate: &str,
     facts: &crate::event_git::EventGit,
 ) -> Result<Option<Value>, String> {
-    let mut access = Transport::new(root, &config.collection.runner, &config.gather)?;
-    let result = (|| {
-        let tree = crate::event_git::git_text(
-            root,
-            &["rev-parse", "--verify", &format!("{candidate}^{{tree}}")],
-        )?;
-        let Some(proof) =
-            config.generated_template_source(repo, event, candidate, tree.trim(), |args| {
-                access.run(args)
-            })?
-        else {
-            return Ok(None);
-        };
-        let base = proof["source_commit"]
-            .as_str()
-            .ok_or("missing template commit")?;
-        let source = proof["source_repository"]
-            .as_str()
-            .ok_or("missing template repository")?;
-        if !facts.available(base)? {
-            crate::event_git::git_text(
-                root,
-                &[
-                    "fetch",
-                    "--no-write-fetch-head",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                    "--depth=1",
-                    &format!("https://github.com/{source}.git"),
-                    base,
-                ],
-            )?;
-        }
-        facts.require_commit(base)?;
-        let fetched = crate::event_git::git_text(
-            root,
-            &["rev-parse", "--verify", &format!("{base}^{{tree}}")],
-        )?;
-        if fetched.trim() != tree.trim() {
-            return Err("fetched template tree differs from the generated root".into());
-        }
-        Ok(Some(proof))
-    })();
-    let report = json!({"repository":repo, "candidate":candidate, "source":result.as_ref().ok(),
-        "error":result.as_ref().err(), "commands":access.observations});
-    let path = format!(
-        "{}generated-template.json",
-        config.collection.artifact_directory
-    );
-    let saved = write_file(
-        root,
-        &path,
-        &serde_json::to_vec(&report).map_err(|e| e.to_string())?,
-    );
-    let closed = access.storage.close();
-    match baseline_result(result, saved, closed) {
-        BaselineResult::Both(error, retention) => {
-            Err(format!("{error}; template evidence: {retention}"))
-        }
-        BaselineResult::Reject(error) => Err(error),
-        BaselineResult::Accept(value) => Ok(value),
-    }
+    let access = Transport::new(root, &config.collection.runner, &config.gather)?;
+    deliver(
+        Evidence::Template(&config.collection.artifact_directory),
+        access,
+        |mut access| {
+            let result = (|| {
+                let tree = crate::event_git::git_text(
+                    root,
+                    &["rev-parse", "--verify", &format!("{candidate}^{{tree}}")],
+                )?;
+                let Some(proof) = config.generated_template_source(
+                    repo,
+                    event,
+                    candidate,
+                    tree.trim(),
+                    |args| access.run(args),
+                )?
+                else {
+                    return Ok(None);
+                };
+                let base = proof["source_commit"]
+                    .as_str()
+                    .ok_or("missing template commit")?;
+                let source = proof["source_repository"]
+                    .as_str()
+                    .ok_or("missing template repository")?;
+                if !facts.available(base)? {
+                    crate::event_git::git_text(
+                        root,
+                        &[
+                            "fetch",
+                            "--no-write-fetch-head",
+                            "--no-tags",
+                            "--no-recurse-submodules",
+                            "--depth=1",
+                            &format!("https://github.com/{source}.git"),
+                            base,
+                        ],
+                    )?;
+                }
+                facts.require_commit(base)?;
+                let fetched = crate::event_git::git_text(
+                    root,
+                    &["rev-parse", "--verify", &format!("{base}^{{tree}}")],
+                )?;
+                if fetched.trim() != tree.trim() {
+                    return Err("fetched template tree differs from the generated root".into());
+                }
+                Ok(Some(proof))
+            })();
+            (access, result)
+        },
+        |access, value, error| {
+            let report = json!({"repository":repo, "candidate":candidate, "source":value,
+        "error":error, "commands":access.observations});
+            serde_json::to_vec(&report).map_err(|e| e.to_string())
+        },
+        |path, bytes| write_file(root, &path, &bytes),
+        |access| access.storage.close(),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1962,7 +2107,7 @@ impl units::Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f08a75d9b103b279a108eea6500ec5d02c7fa6258f157e702ec132269a2b8ecd Records promotion API and Git observations with baseline_result preserving simultaneous failures.
+// verus-boundary d290ee87ae39aabc8a48bf217106d3e607e4fd3ae6c6b1290dfc72eacd2b1c74 Supplies transport, shared history, Git parents and source queries to promotion_observation and JSON I/O to deliver.
 pub(crate) fn promotion(
     root: &Path,
     config: &units::Config,
@@ -1976,41 +2121,45 @@ pub(crate) fn promotion(
     after: &str,
 ) -> Result<Option<Value>, String> {
     let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
-    let mut access = Transport::new(&root, &config.collection.runner, &config.gather)?;
-    let result = (|| {
-        crate::full::shared_history(access.ancestry(repo, before, after))?;
-        let parents = facts.parents(after)?;
-        config.promotion_source(
-            event,
-            payload,
-            repo,
-            before,
-            after,
-            &parents,
-            |endpoint, paginate| access.api(endpoint, paginate),
-        )
-    })();
-    let dir = config
-        .job_gating
-        .detector
-        .evidence_directory
-        .as_deref()
-        .ok_or("promotion detector evidence directory missing")?;
-    let report = json!({"repository":repo,"base":before,"candidate":after,"development":development,"target":target,
-        "commands":access.observations,"source":result.as_ref().ok(),"error":result.as_ref().err()});
-    let saved = write_file(
-        &root,
-        &format!("{dir}promotion.json"),
-        &serde_json::to_vec(&report).map_err(|e| e.to_string())?,
-    );
-    let closed = access.storage.close();
-    match baseline_result(result, saved, closed) {
-        BaselineResult::Both(error, retention) => {
-            Err(format!("{error}; promotion evidence: {retention}"))
-        }
-        BaselineResult::Reject(error) => Err(error),
-        BaselineResult::Accept(value) => Ok(value),
-    }
+    let access = Transport::new(&root, &config.collection.runner, &config.gather)?;
+    deliver(
+        Evidence::Promotion(config.job_gating.detector.evidence_directory.as_deref()),
+        access,
+        |access| {
+            promotion_observation(
+                access,
+                event,
+                payload,
+                repo,
+                before,
+                after,
+                |mut access, repo, base, head| {
+                    let result = crate::full::shared_history(access.ancestry(repo, base, head));
+                    (access, result)
+                },
+                |head| facts.parents(head),
+                |mut access, event, payload, repo, base, head, parents| {
+                    let result = config.promotion_source(
+                        event,
+                        payload,
+                        repo,
+                        base,
+                        head,
+                        parents,
+                        |endpoint, paginate| access.api(endpoint, paginate),
+                    );
+                    (access, result)
+                },
+            )
+        },
+        |access, value, error| {
+            let report = json!({"repository":repo,"base":before,"candidate":after,"development":development,"target":target,
+        "commands":access.observations,"source":value,"error":error});
+            serde_json::to_vec(&report).map_err(|e| e.to_string())
+        },
+        |path, bytes| write_file(&root, &path, &bytes),
+        |access| access.storage.close(),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

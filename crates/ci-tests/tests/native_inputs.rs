@@ -974,6 +974,45 @@ mod native {
         serde_json::to_vec(&row).unwrap()
     }
 
+    fn promotion_reply(args: &[String], unrelated: bool) -> Vec<u8> {
+        let path = args[1].as_str();
+        let row = if path == format!("repos/{REPOSITORY}/compare/{BASE}...{CANDIDATE}?per_page=1") {
+            assert_eq!(
+                &args[2..],
+                [
+                    "--jq",
+                    "{base:.base_commit.sha,merge_base:.merge_base_commit.sha,status}"
+                ]
+            );
+            if unrelated {
+                json!({"base":BASE,"merge_base":FORK,"status":"diverged"})
+            } else {
+                json!({"base":BASE,"merge_base":BASE,"status":"ahead"})
+            }
+        } else {
+            assert!(!unrelated);
+            assert_eq!(&args[2..], ["--paginate", "--slurp"]);
+            if path
+                == format!(
+                    "repos/{REPOSITORY}/actions/workflows/check.yml/runs?branch=main&event=push&head_sha={CANDIDATE}&per_page=100"
+                )
+            {
+                json!([{"total_count":1,"workflow_runs":[{"id":38,"run_attempt":2,
+                    "repository":{"full_name":REPOSITORY},"head_repository":{"full_name":REPOSITORY},
+                    "head_sha":CANDIDATE,"head_branch":"main","path":WORKFLOW,"event":"push",
+                    "status":"completed","conclusion":"success"}]}])
+            } else {
+                assert_eq!(
+                    path,
+                    format!("repos/{REPOSITORY}/actions/runs/38/jobs?filter=all&per_page=100")
+                );
+                json!([{"jobs":[{"id":302,"name":"check","run_id":38,"run_attempt":2,
+                    "head_sha":CANDIDATE,"status":"completed","conclusion":"success"}]}])
+            }
+        };
+        serde_json::to_vec(&row).unwrap()
+    }
+
     fn mock_observed() {
         let mut input = std::io::stdin().lock();
         let mut line = String::new();
@@ -1091,6 +1130,12 @@ mod native {
                 response = serde_json::to_vec(&json!({"required_units":selected,
                     "global_selected":selected,"changed_paths":["src/lib.rs"]}))
                 .unwrap();
+                stdout = &response;
+            }
+            "api" if env.contains_key("PROMOTION_HISTORY") => {
+                assert!(command["program"].as_str().unwrap().ends_with("/gh"));
+                assert_eq!(input.read(&mut [0]).unwrap(), 0);
+                response = promotion_reply(&args, env["PROMOTION_HISTORY"] == "unrelated");
                 stdout = &response;
             }
             "api" if env.contains_key("PULL_HISTORY") => {
@@ -3228,6 +3273,8 @@ mod native {
 
     #[derive(Clone, Copy)]
     enum PushCase {
+        Promotion(bool),
+        PullWrite(bool),
         PullHistory(bool),
         Storage(&'static str),
         Judge(&'static str),
@@ -3325,8 +3372,15 @@ mod native {
             "collection":".chrono-harness/state/collection/full.json",
             "units":{"ci":".chrono-harness/state/ci/full.json"}
         });
-        let pull = matches!(scenario, PushCase::PullHistory(_));
-        if let PushCase::PullHistory(rewritten) = scenario {
+        let promotion = matches!(scenario, PushCase::Promotion(_));
+        if let PushCase::Promotion(unrelated) = scenario {
+            config["standalone_profile"] = json!(".chrono-harness/ci/promotion.json");
+            config["full_contexts"]["worktree_origin"]["promotions"] = json!({"dev":"main"});
+            config["gather"]["environment"]["PROMOTION_HISTORY"] =
+                json!(if unrelated { "unrelated" } else { "accepted" });
+        }
+        let pull = matches!(scenario, PushCase::PullHistory(_) | PushCase::PullWrite(_));
+        if let PushCase::PullHistory(rewritten) | PushCase::PullWrite(rewritten) = scenario {
             config["full_contexts"]["worktree_origin"]["source"] =
                 json!("github-branch-publication");
             config["gather"]["environment"]["PULL_HISTORY"] =
@@ -3388,7 +3442,13 @@ mod native {
             json!({"before":BASE,"after":CANDIDATE,"repository":{"full_name":REPOSITORY},
                 "ref":"refs/heads/dev","created":false,"deleted":false,"forced":false})
         };
-        let payload_path = if pull { "pull.json" } else { "push.json" };
+        let payload_path = if pull {
+            "pull.json"
+        } else if promotion {
+            "target.json"
+        } else {
+            "push.json"
+        };
         publish(&root.join(payload_path), payload.to_string().as_bytes());
         let command = |job: &str| {
             let mut command = Command::new(env::var_os("CHRONO_TEST_CI").unwrap());
@@ -3410,6 +3470,11 @@ mod native {
                 .env("GITHUB_JOB", job);
             command
         };
+        let origin_path = root.join(DETECTOR).join("origin-transport.json");
+        if matches!(scenario, PushCase::PullWrite(_)) {
+            fs::create_dir_all(root.join(DETECTOR)).unwrap();
+            symlink("missing-target", &origin_path).unwrap();
+        }
         let detect = command("detect")
             .args([
                 "detect",
@@ -3422,6 +3487,77 @@ mod native {
             ])
             .output()
             .unwrap();
+        if let PushCase::PullWrite(rewritten) = scenario {
+            let expected = format!("symlink path is not allowed: {}", origin_path.display());
+            let message = if rewritten {
+                format!(
+                    "worktree origin is outside the native Git history; origin evidence: {expected}"
+                )
+            } else {
+                expected
+            };
+            assert_eq!(detect.status.code(), Some(1));
+            assert_eq!(
+                String::from_utf8_lossy(&detect.stderr),
+                format!("E_CI: {message}\n")
+            );
+            assert!(detect.stdout.is_empty() && !root.join("detector-output").exists());
+            assert!(origin_path.is_symlink());
+            return Ok(Value::Null);
+        }
+        if let PushCase::Promotion(unrelated) = scenario {
+            let bytes = fs::read(root.join(DETECTOR).join("promotion.json"))
+                .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&detect.stderr)));
+            let original: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(original["repository"], REPOSITORY);
+            assert_eq!(original["base"], BASE);
+            assert_eq!(original["candidate"], CANDIDATE);
+            assert_eq!(original["target"], "dev");
+            assert_eq!(original["development"], "main");
+            let queries = original["commands"].as_array().unwrap();
+            assert_eq!(queries.len(), if unrelated { 1 } else { 3 });
+            assert_eq!(
+                queries[0]["argv"][1],
+                format!("repos/{REPOSITORY}/compare/{BASE}...{CANDIDATE}?per_page=1")
+            );
+            if unrelated {
+                let error = "worktree origin is outside the native Git history";
+                assert_eq!(detect.status.code(), Some(1));
+                assert_eq!(
+                    String::from_utf8_lossy(&detect.stderr),
+                    format!("E_CI: {error}\n")
+                );
+                assert!(detect.stdout.is_empty() && !root.join("detector-output").exists());
+                assert!(!root.join("read-parents").exists());
+                assert_eq!(original["error"], error);
+                assert!(original["source"].is_null());
+            } else {
+                assert!(
+                    detect.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&detect.stderr)
+                );
+                assert!(detect.stderr.is_empty());
+                assert_eq!(
+                    fs::read_to_string(root.join("read-parents")).unwrap(),
+                    CANDIDATE
+                );
+                let source = json!({"kind":"fast_forward","development":{"branch":"main","head":CANDIDATE,
+                    "run":38,"attempt":2,"workflow":WORKFLOW,"aggregate_job":302}});
+                assert!(original["error"].is_null());
+                assert_eq!(original["source"], source);
+                let receipt: Value = serde_json::from_slice(&detect.stdout).unwrap();
+                assert_eq!(receipt["source"], source);
+                assert_eq!(receipt["target"], "dev");
+                assert_eq!(receipt["development"], "main");
+                assert_eq!(receipt["candidate"], CANDIDATE);
+                assert_eq!(
+                    fs::read_to_string(root.join("detector-output")).unwrap(),
+                    format!("promotion={receipt}\n")
+                );
+            }
+            return Ok(original);
+        }
         if let PushCase::PullHistory(rewritten) = scenario {
             let bytes = fs::read(root.join(DETECTOR).join("origin-transport.json"))
                 .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&detect.stderr)));
@@ -3837,6 +3973,11 @@ mod native {
                     json!({"effective_path":PROFILE,"values":{(PROFILE):configuration(true)}})
                 }
                 Some("head") => json!(CANDIDATE),
+                Some("parents") if Path::new("target.json").is_file() => {
+                    assert_eq!(query["commit"], CANDIDATE);
+                    fs::write("read-parents", CANDIDATE).unwrap();
+                    json!([BASE])
+                }
                 Some("parents") if Path::new("pull.json").is_file() => {
                     assert_eq!(query["commit"], CANDIDATE);
                     json!([BASE, HEAD])
@@ -4314,6 +4455,15 @@ mod native {
         assert!(root.join(WORKFLOW).is_file());
     }
 
+    fn scoped_check_profile() -> Value {
+        json!({
+            "schema":"chrono-ci-check/v3",
+            "judge":{"program":"judge","timeout_seconds":60,"output_limit_bytes":4096},
+            "units":{"ci":{"tests":["ci"],"report_path":".chrono-harness/state/ci/check.json"}},
+            "report_path":".chrono-harness/state/collection/check.json","retained_reference":false
+        })
+    }
+
     fn profile_reply(args: &[String], case: &str) {
         let runner = env::current_dir()
             .unwrap()
@@ -4334,12 +4484,7 @@ mod native {
             serde_json::from_str::<Value>(&request).unwrap(),
             json!({"operation":"scoped-check-profile","path":PROFILE})
         );
-        let profile = json!({"Ok":{
-            "schema":"chrono-ci-check/v3",
-            "judge":{"program":"judge","timeout_seconds":60,"output_limit_bytes":4096},
-            "units":{"ci":{"tests":["ci"],"report_path":".chrono-harness/state/ci/check.json"}},
-            "report_path":".chrono-harness/state/collection/check.json","retained_reference":false
-        }});
+        let profile = json!({"Ok":scoped_check_profile()});
         match case {
             "empty" => return,
             "cut" => {
@@ -4505,6 +4650,13 @@ mod native {
                                 publish(Path::new(&path), bytes);
                                 json!({"path":path,"sha256":sha})
                             }
+                            Some("scoped-check-profile") if Path::new("target.json").is_file() => {
+                                assert_eq!(
+                                    q,
+                                    json!({"operation":"scoped-check-profile","path":".chrono-harness/ci/promotion.json"})
+                                );
+                                scoped_check_profile()
+                            }
                             Some("scoped-descriptors") => json!(0),
                             Some("inventory") => {
                                 assert_eq!(q["fact"]["action"], "adoption");
@@ -4640,6 +4792,10 @@ mod native {
                 protected_registration_qualifies_only_its_declared_default_baseline();
                 check_native_inputs(PushCase::PullHistory(false)).unwrap();
                 check_native_inputs(PushCase::PullHistory(true)).unwrap();
+                for fail in [false, true] {
+                    check_native_inputs(PushCase::PullWrite(fail)).unwrap();
+                    check_native_inputs(PushCase::Promotion(fail)).unwrap();
+                }
                 check_traced_report_boundary();
                 cross_platform_judges();
                 let executable = env::current_exe().unwrap();
