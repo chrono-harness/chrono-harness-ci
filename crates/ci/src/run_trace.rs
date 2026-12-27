@@ -109,6 +109,26 @@ pub fn bound_report(format_or_digest:bool, request_or_digest:bool, identity:bool
     format_or_digest && request_or_digest && identity && subject && head && base
 }
 
+/// A scoped response can supply execution evidence only for its own request.
+pub(crate) fn scoped_binding(
+    schema:&str, request:&str, response:&str, id:&str, echoed:&str,
+    head:bool, base:bool, scope:bool,
+) -> (ok:bool)
+    ensures ok == (schema@ == "chrono-check-report/v1"@ &&
+        request@ == "chrono-ci-judge/v2"@ && response@ == request@ &&
+        id@ != ""@ && id@ == echoed@ && head && base && scope),
+{
+    str::eq(schema,"chrono-check-report/v1") &&
+        str::eq(request,"chrono-ci-judge/v2") && str::eq(response,request) &&
+        !str::eq(id,"") && str::eq(id,echoed) && head && base && scope
+}
+
+pub(crate) fn unique_operation(another:bool, receipt_matches:bool) -> (ok:bool)
+    ensures ok == (!another && receipt_matches),
+{
+    !another && receipt_matches
+}
+
 pub fn replace_status(resolved:bool, conflict:bool) -> (replace:bool)
     ensures replace == (resolved || conflict),
 { resolved || conflict }
@@ -443,7 +463,7 @@ mod native {
         Ok(temp)
     }
 
-    // verus-boundary 1314be0cff21671cd144dc285a34df15cbf836522c516773c1130e4670317d4c Projects workflow YAML and job times after required_pages validates every job list.
+    // verus-boundary 03f907a1c840bf3245f8fefa9b9a3693162c9e627c9d1fbaf28bb8872b0ffcb1 Projects workflow YAML and job times after required_pages validates every job list.
     fn single(
         request: &Request,
         read: &mut ReadGh<'_>,
@@ -583,15 +603,7 @@ mod native {
                 .as_str()
                 .ok_or_else(|| missing("operation"))?;
             let receipt = &execution["receipt"];
-            let mut rows = response["results"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|r| r["id"] == op);
-            let row = rows.next().ok_or_else(|| missing(op))?;
-            if rows.next().is_some() || receipt["operation"] != op {
-                return Err(conflict("operation identity"));
-            }
+            let row = operation_result(response, op, receipt)?;
             if request
                 .failure_id
                 .as_ref()
@@ -621,7 +633,45 @@ mod native {
         Ok(())
     }
 
-    // verus-boundary 25f1bdaa57bd69b5f572bf548449155e98ee1ac487b8cec4cf81e32c37dda3ee Projects gathered JSON into required_pages, artifact_match, from_gather and observe_original, keeping the verdict separate.
+    // verus-boundary 817a0d2c5fe021e62fe5c8bba6a4e3a53218912f5590d88a079c9e12f4bb9aba Project matching result rows and the receipt's operation into unique_operation.
+    fn operation_result<'a>(
+        response: &'a Value,
+        operation: &str,
+        receipt: &Value,
+    ) -> Result<&'a Value> {
+        let mut rows = response["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["id"] == operation);
+        let row = rows.next().ok_or_else(|| missing(operation))?;
+        if !super::unique_operation(rows.next().is_some(), receipt["operation"] == operation) {
+            return Err(conflict("operation identity"));
+        }
+        Ok(row)
+    }
+
+    // verus-boundary 128f295858ae41c3c4c14567b2999d24aa0024c2ab9b35aa18ba590c1d83307c Borrow the JSON protocol and identity fields for scoped_binding before exposing response evidence.
+    fn scoped_evidence(doc: &Value) -> Result<&Value> {
+        let req = &doc["request"];
+        let resp = &doc["response"];
+        let evidence = &resp["evidence"];
+        if !super::scoped_binding(
+            doc["schema"].as_str().unwrap_or_default(),
+            req["protocol"].as_str().unwrap_or_default(),
+            resp["protocol"].as_str().unwrap_or_default(),
+            req["request_id"].as_str().unwrap_or_default(),
+            resp["request_id"].as_str().unwrap_or_default(),
+            req["candidate"] == evidence["candidate"],
+            req["base"] == evidence["base"],
+            req["scope"] == evidence["execution_scope"],
+        ) {
+            return Err(conflict("scoped report identity"));
+        }
+        Ok(evidence)
+    }
+
+    // verus-boundary 549015a4447126fffdffa6a1ee4d49300eb05fb4b62dbb8dab02628578ab4100 Projects gathered JSON into required_pages, artifact_match, scoped_binding, from_gather and observe_original, keeping the verdict separate.
     fn locate(
         request: &Request,
         read: &mut ReadGh<'_>,
@@ -714,7 +764,13 @@ mod native {
             return Err(conflict("manifest digest"));
         }
         output["manifest"] = json!({"path":manifest_path,"sha256":digest});
-        let (check, sha) = document(root, "check.json")?;
+        let (check_doc, sha) = document(root, "check.json")?;
+        let scoped = manifest["schema"] == "chrono-ci-collection/v1";
+        let check = if scoped {
+            scoped_evidence(&check_doc)?
+        } else {
+            &check_doc
+        };
         if check["execution_scope"]["kind"] != "collect"
             || check["execution_scope"]["manifest"] != manifest_path
             || check["candidate"].as_str().is_none_or(str::is_empty)
@@ -723,28 +779,47 @@ mod native {
         {
             return Err(conflict("check identity"));
         }
-        let status = check["status"]
+        let verdict = if scoped {
+            &check_doc["response"]
+        } else {
+            check
+        };
+        let status = verdict["status"]
             .as_str()
             .ok_or_else(|| missing("check.json#/status"))?;
-        let mut judgments = vec![];
         let mut completion = &Value::Null;
         let mut completion_index = 0;
-        for (index, judge) in check["judges"].as_array().into_iter().flatten().enumerate() {
-            let response = &judge["response"];
-            if !response["outputs"]["collected_completion"].is_null() {
-                completion = &response["outputs"]["collected_completion"];
-                completion_index = index;
+        output["judgment"] = if scoped {
+            if check["manifest_sha256"] != digest {
+                return Err(conflict("judgment manifest digest"));
             }
-            judgments.push(json!({"judge":judge["id"],"status":response["status"],"source":format!("check.json#/judges/{index}/response"),"error":judge["error"]}));
-        }
-        if completion
-            .get("source_sha256")
-            .is_some_and(|v| *v != digest)
-        {
-            return Err(conflict("judgment manifest digest"));
-        }
-        output["judgment"] = json!({"status":status,"sha256":sha,"candidate":check["candidate"],"base":check["base"],"judges":judgments,"completion":completion["status"],"findings":check["findings"],"unresolved":check["unresolved"],"unit_evidence":check["unit_evidence"]});
+            json!({"status":status,"sha256":sha,"candidate":check["candidate"],"base":check["base"],"exit_code":check_doc["judge"]["exit_code"],"results":verdict["results"],"source":"check.json#/response"})
+        } else {
+            let mut judgments = vec![];
+            for (index, judge) in check["judges"].as_array().into_iter().flatten().enumerate() {
+                let response = &judge["response"];
+                if !response["outputs"]["collected_completion"].is_null() {
+                    completion = &response["outputs"]["collected_completion"];
+                    completion_index = index;
+                }
+                judgments.push(json!({"judge":judge["id"],"status":response["status"],"source":format!("check.json#/judges/{index}/response"),"error":judge["error"]}));
+            }
+            if completion
+                .get("source_sha256")
+                .is_some_and(|v| *v != digest)
+            {
+                return Err(conflict("judgment manifest digest"));
+            }
+            json!({"status":status,"sha256":sha,"candidate":check["candidate"],"base":check["base"],"judges":judgments,"completion":completion["status"],"findings":check["findings"],"unresolved":check["unresolved"],"unit_evidence":check["unit_evidence"]})
+        };
         let mut matched = request.failure_id.as_ref().is_none_or(|key| {
+            if scoped {
+                return verdict["results"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|row| row["id"] == *key && row["status"] == "failed");
+            }
             check["findings"]
                 .as_array()
                 .into_iter()
@@ -820,7 +895,12 @@ mod native {
                 .as_str()
                 .and_then(|p| p.strip_prefix(&format!("{prefix}/")))
                 .ok_or_else(|| conflict("report path"))?;
-            let (report, hash) = document(root, path)?;
+            let (unit_doc, hash) = document(root, path)?;
+            let report = if scoped {
+                scoped_evidence(&unit_doc)?
+            } else {
+                &unit_doc
+            };
             if !super::bound_report(
                 row["sha256"] == hash,
                 identity.get("report_sha256").is_none_or(|v| *v == hash),
@@ -832,16 +912,24 @@ mod native {
                 return Err(conflict(&format!("{unit} report identity or digest")));
             }
             let mut operations = vec![];
-            for (i, op) in report["tests"]["executed"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .enumerate()
-            {
+            let (executions, source) = if scoped {
+                (&report["executed"], "response/evidence/executed")
+            } else {
+                (&report["tests"]["executed"], "tests/executed")
+            };
+            for (i, op) in executions.as_array().into_iter().flatten().enumerate() {
+                let result = if scoped {
+                    let name = op["operation"]
+                        .as_str()
+                        .ok_or_else(|| missing("operation"))?;
+                    operation_result(&unit_doc["response"], name, &op["receipt"])?
+                } else {
+                    op
+                };
                 if request
                     .failure_id
                     .as_ref()
-                    .is_some_and(|k| op["operation"] == *k && op["status"] != "passed")
+                    .is_some_and(|k| op["operation"] == *k && result["status"] != "passed")
                 {
                     matched = true
                 }
@@ -851,10 +939,16 @@ mod native {
                     project(&op["receipt"]["process"])
                         .unwrap_or_else(|e| json!({"state":"unknown","gap":e}))
                 };
-                operations.push(json!({"operation":op["operation"],"status":op["status"],"error":op["error"],"receipt":op["receipt"]["digest"],"plan":op["receipt"]["plan"],"process":process,"source":format!("{path}#/tests/executed/{i}")}));
+                let mut projected = json!({"operation":op["operation"],"status":result["status"],"error":op["error"],"receipt":op["receipt"]["digest"],"plan":op["receipt"]["plan"],"process":process,"source":format!("{path}#/{source}/{i}")});
+                if scoped {
+                    projected["cause"] = result["cause"].clone();
+                    projected["exit_code"] = result["exit_code"].clone();
+                }
+                operations.push(projected);
             }
             let mut admission = Value::Null;
-            if let Some(used) = completion["reports"].as_array() {
+            let accepted_reports = if scoped { check } else { completion };
+            if let Some(used) = accepted_reports["reports"].as_array() {
                 let mut accepted = used
                     .iter()
                     .enumerate()
@@ -866,7 +960,14 @@ mod native {
                     {
                         return Err(conflict("judge report binding"));
                     }
-                    admission = json!({"status":admitted["status"],"source":format!("check.json#/judges/{completion_index}/response/outputs/collected_completion/reports/{i}")});
+                    let source = if scoped {
+                        format!("check.json#/response/evidence/reports/{i}")
+                    } else {
+                        format!(
+                            "check.json#/judges/{completion_index}/response/outputs/collected_completion/reports/{i}"
+                        )
+                    };
+                    admission = json!({"status":admitted["status"],"source":source});
                 }
             }
             let observed =
@@ -907,8 +1008,13 @@ mod native {
             item["report"] = json!(path);
             item["gather"] = json!(format!("gather.json#/result/units/{index}"));
             item["manifest"] = json!(format!("{leaf}#/reports/{report_index}"));
-            item["status"] = report["status"].clone();
-            item["inputs"] = json!({"identity":report["effective_inputs"]["identity"],"request_digest":report["request_digest"],"source":format!("{path}#/effective_inputs")});
+            if scoped {
+                item["status"] = unit_doc["response"]["status"].clone();
+                item["inputs"] = json!({"request_id":unit_doc["request"]["request_id"],"source":format!("{path}#/request")});
+            } else {
+                item["status"] = report["status"].clone();
+                item["inputs"] = json!({"identity":report["effective_inputs"]["identity"],"request_digest":report["request_digest"],"source":format!("{path}#/effective_inputs")});
+            }
             item["operations"] = json!(operations);
             item["admission"] = admission;
             output["units"].as_array_mut().unwrap().push(item);

@@ -482,6 +482,118 @@ mod native {
     }
 
     #[test]
+    fn scoped_trace_uses_the_reported_verdict_and_rejects_conflicts() {
+        for (change, status, downloads) in [
+            ("", "resolved", 2),
+            ("failed", "resolved", 2),
+            ("wrong-request", "conflict", 1),
+            ("scope", "conflict", 1),
+            ("base", "conflict", 1),
+            ("digest", "conflict", 1),
+            ("admission", "conflict", 1),
+            ("operation", "conflict", 1),
+            ("duplicate", "conflict", 1),
+            ("missing", "missing", 1),
+            ("layout", "conflict", 1),
+            ("producer", "conflict", 2),
+        ] {
+            let mut req = request();
+            req["verify_originals"] = json!(true);
+            let rejected = change == "failed";
+            if rejected {
+                req["failure_id"] = json!("build");
+            }
+            let verdict = if rejected { "failed" } else { "passed" };
+            let exit = if rejected { 7 } else { 0 };
+            let protocol = "chrono-ci-judge/v2";
+            let envelope = |scope: Value| {
+                json!({
+                    "schema":"chrono-check-report/v1",
+                    "request":{"protocol":protocol,"request_id":"a","base":"b","candidate":"c","scope":scope},
+                    "response":{"protocol":protocol,"request_id":"a","status":verdict,
+                      "evidence":{"base":"b","candidate":"c","execution_scope":scope}},
+                    "judge":{"exit_code":if rejected {1} else {0}}
+                })
+            };
+            let mut unit = envelope(json!({"kind":"unit","unit":"ui"}));
+            let operation = json!({"id":"build","status":verdict,"exit_code":exit});
+            unit["response"]["results"] = match change {
+                "duplicate" => json!([operation, operation]),
+                "missing" => json!([]),
+                _ => json!([operation]),
+            };
+            unit["response"]["evidence"]["executed"] = json!([{
+                "operation":"build","receipt":{"operation":"build","process":{"exit_code":exit}}
+            }]);
+            match change {
+                "scope" => unit["request"]["scope"]["unit"] = json!("other"),
+                "operation" => {
+                    unit["response"]["evidence"]["executed"][0]["receipt"]["operation"] =
+                        json!("other")
+                }
+                _ => {}
+            }
+            let mut calls = 0;
+            let answer = query(&req.to_string(), |args| {
+                calls += 1;
+                if calls == 1 {
+                    assert_eq!(args, ["api","repos/org/host/actions/runs/92/artifacts?per_page=100","--paginate","--slurp"]);
+                    return Ok(serde_json::to_vec(&json!([{"artifacts":[
+                        {"name":"chrono-collection-92-3","id":11,"expired":false,"workflow_run":{"id":92}},
+                        {"name":"chrono-unit-ui-92-1","id":12,"expired":false,"workflow_run":{"id":92}}
+                    ]}])).unwrap());
+                }
+                let name = if calls == 2 {"chrono-collection-92-3"} else {"chrono-unit-ui-92-1"};
+                assert_eq!(args.len(),9);
+                assert_eq!(args[..8], ["run","download","92","--repo","org/host","--name",name,"--dir"]);
+                let root = Path::new(&args[8]);
+                if calls == 3 {
+                    write(root, "check.json", if change=="producer" {json!({})} else {unit.clone()});
+                    return Ok(vec![]);
+                }
+                let hash = write(root,"ui.json",unit.clone());
+                let row = json!({"unit":"ui","path":"state/ui.json","sha256":hash});
+                let manifest = write(root,"manifest.json",json!({"schema":"chrono-ci-collection/v1","reports":[row]}));
+                write(root,"gather.json",json!({"schema":"chrono-ci-gather/v1","repository":"org/host",
+                    "result":{"base":"b","candidate":"c","status":"gathered-unjudged","run_attempt":3,
+                    "manifest_path":"state/manifest.json","manifest_sha256":manifest,
+                    "units":[{"unit":"ui","run":92,"attempt":1,"latest_job_attempt":2,"job_id":231,"report_sha256":hash}]}}));
+                let mut check = envelope(json!({"kind":"collect","manifest":"state/manifest.json"}));
+                let evidence = &mut check["response"]["evidence"];
+                evidence["manifest_sha256"] = json!(manifest);
+                evidence["reports"] = json!([row]);
+                evidence["reports"][0]["status"] = json!("verified");
+                match change {
+                    "wrong-request" => check["response"]["request_id"] = json!("other"),
+                    "base" => check["request"]["base"] = json!("different"),
+                    "digest" => evidence["manifest_sha256"] = json!("wrong"),
+                    "admission" => evidence["reports"][0]["path"] = json!("state/other.json"),
+                    "layout" => check = json!({"candidate":"c","base":"b","execution_scope":{"kind":"collect","manifest":"state/manifest.json"},"status":"passed"}),
+                    _ => {}
+                }
+                write(root,"check.json",check);
+                Ok(vec![])
+            }, |p|Ok(p.clone())).unwrap();
+            assert_eq!(answer["status"], status, "{change} {answer}");
+            assert_eq!(calls, 1 + downloads, "{change}");
+            if status == "resolved" {
+                assert_eq!(answer["judgment"]["status"], verdict);
+                let found = &answer["units"][0];
+                assert_eq!(found["attempt"], 1);
+                assert_eq!(found["latest_job_attempt"], 2);
+                assert_eq!(found["report_bytes_equal"], true);
+                assert_eq!(found["admission"]["status"], "verified");
+                assert_eq!(found["operations"][0]["status"], verdict);
+                assert_eq!(found["operations"][0]["exit_code"], exit);
+                assert_eq!(
+                    found["operations"][0]["source"],
+                    "ui.json#/response/evidence/executed/0"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn producer_observations_never_come_from_gather_fields() {
         let name = "chrono-unit-ui-92-1";
         let doc =
