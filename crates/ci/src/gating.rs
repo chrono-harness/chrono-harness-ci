@@ -2005,7 +2005,7 @@ pub(crate) fn number(key: &str) -> Result<u64, String> {
     binding_number(key, env(key), |text| text.parse::<u64>().ok())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 82960bf09dece73e5532cd4b333072e13c3abdb6b40af6c76e052d807173de0f Submits the verified schedule choice and fixed endpoints to the requirements program.
+// verus-boundary 98a897faf65d8a95549a40c12daf55f4b5c48ee6d1cb551aa155bf3e525914d8 Submits the verified schedule choice and fixed endpoints to the requirements program.
 pub(crate) fn requirements(
     root: &Path,
     c: &units::Config,
@@ -2014,7 +2014,7 @@ pub(crate) fn requirements(
     initial: bool,
 ) -> Result<Value, String> {
     let query = if schedule(c.schema == units::FULL_SCHEMA, initial, base.is_some())? {
-        json!({"operation":"full-schedule","base":base.ok_or("full scheduling base missing")?,"candidate":candidate})
+        json!({"operation":"full-schedule","base":base,"candidate":candidate})
     } else {
         json!({"operation":"schedule","base":base,"candidate":candidate,"initial":initial})
     };

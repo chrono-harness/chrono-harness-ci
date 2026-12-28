@@ -6,6 +6,93 @@ use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn git_stop_before_fetch(oid:&str,error:String) {
+    use super::policy::event_inputs::{ensure_available,after_check};
+    let no_fetch = |_:&str,_:bool| -> Result<String,String> requires false, { Ok(String::new()) };
+    let no_read = |_:&str| -> Result<bool,String> requires false, { Ok(true) };
+    let cached = ensure_available(oid,true,Ok(true),no_fetch,no_read);
+    assert(cached is Ok);
+    let refused = ensure_available(oid,false,Err(error),no_fetch,no_read);
+    assert(refused == Err::<(),String>(error));
+    let blocked = after_check(oid,refused,no_read);
+    assert(blocked == Err::<bool,String>(error));
+    let repeated = ensure_available(oid,false,Ok(true),no_fetch,
+        |s:&str| -> (r:Result<bool,String>) requires s == oid, ensures r == Ok::<_,String>(false),
+            { Ok(false) });
+    assert(repeated matches Err(e) && e@ == "full CI fixed commit remains missing"@);
+}
+
+fn git_same_commit(oid:&str,shallow:bool,error:String) {
+    use super::policy::event_inputs::ensure_available;
+    let failed = ensure_available(oid,shallow,Ok(false),
+        |s:&str,b:bool| -> (r:Result<String,String>) requires s == oid && b == shallow,
+            ensures r == Err::<String,_>(error), { Err(error.clone()) },
+        |_:&str| -> Result<bool,String> requires false, { Ok(true) });
+    assert(failed == Err::<(),String>(error));
+    let fetch = |s:&str,b:bool| -> (r:Result<String,String>) requires s == oid && b == shallow,
+        ensures r is Ok, { Ok(String::new()) };
+    let refused = ensure_available(oid,shallow,Ok(false),fetch,
+        |s:&str| -> (r:Result<bool,String>) requires s == oid,
+            ensures r == Err::<bool,_>(error), { Err(error.clone()) });
+    assert(refused == Err::<(),String>(error));
+    let missing = ensure_available(oid,shallow,Ok(false),fetch,
+        |s:&str| -> (r:Result<bool,String>) requires s == oid,
+            ensures r == Ok::<_,String>(false), { Ok(false) });
+    if shallow { assert(missing matches Err(e) && e@ == "fetched commit remains missing"@); }
+    else { assert(missing matches Err(e) && e@ == "full CI fixed commit remains missing"@); }
+    let found = ensure_available(oid,shallow,Ok(false),fetch,
+        |s:&str| -> (r:Result<bool,String>) requires s == oid,
+            ensures r == Ok::<_,String>(true), { Ok(true) });
+    assert(found is Ok);
+}
+
+fn git_remote(oid:&str, reference:&str, other:&str, original:String)
+    requires super::policy::object_id(oid.spec_bytes()), reference@ != other@,
+{
+    use super::policy::event_inputs::{after_check,checked_base,identity};
+    let same = identity(oid,oid);
+    let resolved = after_check(oid,same,
+        |s:&str| -> (r:Result<String,String>) requires s == oid,
+            ensures r matches Ok(v) && v@ == oid@, { Ok(s.to_owned()) });
+    assert(resolved matches Ok(s) && s@ == oid@);
+    let different = identity(reference,other);
+    assert(different matches Err(e) && e@ == "commit identity mismatch"@);
+    let fields = [oid,reference];
+    let wrong = checked_base(&fields,other,|_:&str| -> Result<(),String> requires false, { Ok(()) });
+    assert(wrong matches Err(e) && e@ == "missing or ambiguous remote baseline ref: "@ + other@);
+    let missing = checked_base(&fields,reference,
+        |s:&str| -> (r:Result<(),String>) requires s == oid,
+            ensures r == Err::<(),_>(original), { Err(original.clone()) });
+    assert(missing == Err::<String,String>(original));
+    let accepted = checked_base(&fields,reference,
+        |s:&str| -> (r:Result<(),String>) requires s == oid, ensures r is Ok, { Ok(()) });
+    assert(accepted matches Ok(base) && base@ == oid@);
+}
+
+fn git_observation(original:String,detail:String) {
+    use super::policy::event_inputs::failure_fields;
+    let (first,key,bytes) = failure_fields(original.clone(),Ok(17u8),
+        |_:String| -> u8 requires false, { 0 });
+    assert(first == original && key@ == "git_facts"@ && bytes == 17);
+    let (message,field,error) = failure_fields(original,Err(detail),
+        |e:String| -> (s:String) requires e == detail, ensures s == detail, { e });
+    assert(message == original && field@ == "observation_error"@ && error == detail);
+}
+
+fn schedule_before_serialization(initial:bool,base:bool) {
+    use super::policy::gating::schedule;
+    let ordinary = schedule(false,initial,base);
+    assert(ordinary == Ok::<bool,&str>(false));
+    let full = schedule(true,initial,base);
+    if initial {
+        assert(full matches Err(e) && e@ == "full scheduling requires DELTA endpoints; full initial inventory is a separate contract"@);
+    } else if !base {
+        assert(full matches Err(e) && e@ == "full scheduling base missing"@);
+    } else {
+        assert(full == Ok::<bool,&str>(true));
+    }
+}
+
 
 fn command_values(args:&[String])
     requires args.len() == 9, args@[1]@ == "--github-output"@, args@[3]@ == "--unit"@,
@@ -2820,12 +2907,10 @@ mod native {
                 )
                 .unwrap();
                 let raw = peer.read(&mut input).unwrap();
+                let expected = json!({"operation":"full-schedule","base":BASE,"candidate":CANDIDATE,"profile":PROFILE});
                 let query: Value = serde_json::from_slice(&raw).unwrap();
-                assert_eq!(
-                    query,
-                    json!({"operation":"full-schedule","base":BASE,
-                    "candidate":CANDIDATE,"profile":PROFILE})
-                );
+                assert_eq!(query, expected);
+                assert_eq!(raw, serde_json::to_vec(&expected).unwrap());
                 let selected = if script == "ordinary" {
                     vec!["ci"]
                 } else {
@@ -5295,6 +5380,7 @@ mod native {
 
     #[derive(Clone, Copy)]
     enum PushCase {
+        Git(&'static str),
         Transfer(&'static str),
         Identity(&'static str),
         Fixed(&'static str),
@@ -5419,10 +5505,302 @@ mod native {
         assert_eq!(originals, &expected);
     }
 
-    fn check_template(case: &str, root: &Path, config: &[u8], mut command: Command) -> Value {
+    fn full_config(directory: &str) -> Value {
+        let runner = ".chrono-harness/bin/chrono-harness";
+        json!({
+            "schema":"chrono-github-full-ci/v2","workflow_path":".github/workflows/check.yml",
+            "name":"check","runs_on":"macos-15","timeout_minutes":15,
+            "checkout_action":format!("actions/checkout@{BASE}"),
+            "upload_artifact_action":format!("actions/upload-artifact@{CANDIDATE}"),
+            "bootstrap":["setup"],"runner":runner,"check_config":PROFILE,
+            "context_path":format!("{directory}context.json"),
+            "preparation_path":format!("{directory}full.json"),"artifact_directory":directory,
+        })
+    }
+    // Reply by position, never by accepting a production request as the oracle.
+    // Record even unexpected calls so that the parent checks the terminal prefix.
+    fn git_script() {
+        let answers: Vec<Value> =
+            serde_json::from_slice(&fs::read("git-replies").unwrap()).unwrap();
+        let mut calls = fs::File::create("git-calls").unwrap();
+        for (i, line) in std::io::stdin().lock().lines().enumerate() {
+            writeln!(calls, "{}", line.unwrap()).unwrap();
+            match answers.get(i) {
+                Some(answer) => println!("{answer}"),
+                None => println!(r#"{{"Err":"unexpected extra request"}}"#),
+            }
+        }
+    }
+
+    fn git_probe(case: &str, root: &Path, config: &[u8], command: impl Fn(&str) -> Command) {
+        let full = case.starts_with("full-");
+        let remote = case.starts_with("remote-");
+        let mut requests = Vec::new();
+        let mut answers = Vec::new();
+        let mut issue = |request: Value, reply: Value| {
+            requests.push(request);
+            answers.push(reply);
+        };
+        let yes = json!({"Ok":true});
+        let no = json!({"Ok":false});
+        let unit = json!({"Ok":null});
+        let probe = |commit: &str| json!({"op":"commit-available","commit":commit});
+        let fetch = |shallow| json!({"op":"fetch-commit","commit":BASE,"shallow":shallow});
+        let resolve = |commit: &str| json!({"op":"resolve-commit","commit":commit});
+        let check = |reference: &str| json!({"op":"check-reference","reference":reference});
+        let head = json!({"op":"head"});
+        let contents = if full {
+            serde_json::to_vec(&full_config(COLLECTION)).unwrap()
+        } else {
+            config.to_vec()
+        };
+        let profile = if full { PROFILE } else { FACTS };
+        issue(
+            json!({"mode":"config","config":profile,"base":CANDIDATE,"candidate":CANDIDATE,
+            "observe_failure":full}),
+            json!({"Ok":{"bound":true}}),
+        );
+        issue(
+            json!({"op":"verify-config","candidate":CANDIDATE}),
+            unit.clone(),
+        );
+        issue(head.clone(), json!({"Ok":format!("{CANDIDATE}\n")}));
+        let missing = "fetched commit remains missing";
+        let unresolved = "missing or ambiguous remote baseline ref: refs/heads/dev";
+        let error = if full {
+            issue(
+                json!({"op":"blob-bytes","commit":CANDIDATE,"path":PROVIDER}),
+                json!({"Ok":contents}),
+            );
+            match case {
+                "full-present" => {
+                    issue(probe(BASE), yes.clone());
+                    issue(probe(BASE), no.clone());
+                    "full CI fixed commit remains missing"
+                }
+                "full-miss" | "full-observation" => {
+                    issue(probe(BASE), no.clone());
+                    issue(fetch(false), json!({"Ok":"done"}));
+                    issue(probe(BASE), no.clone());
+                    "full CI fixed commit remains missing"
+                }
+                "full-order" => {
+                    issue(probe(BASE), no.clone());
+                    issue(fetch(false), json!({"Ok":"done"}));
+                    issue(probe(BASE), yes.clone());
+                    issue(probe(CANDIDATE), yes.clone());
+                    issue(probe(CANDIDATE), json!({"Err":"revision refused"}));
+                    "revision refused"
+                }
+                _ => unreachable!(),
+            }
+        } else if remote {
+            let reference = "refs/heads/dev";
+            issue(check("refs/heads/main"), unit.clone());
+            issue(
+                json!({"op":"parents","commit":CANDIDATE}),
+                json!({"Ok":[BASE]}),
+            );
+            if case == "remote-check" {
+                issue(check(reference), json!({"Err":"invalid branch"}));
+                "invalid branch"
+            } else {
+                issue(check(reference), unit);
+                let lookup = json!({"op":"remote-reference","reference":reference});
+                match case {
+                    "remote-error" => {
+                        issue(lookup, json!({"Err":"lookup refused"}));
+                        "lookup refused"
+                    }
+                    "remote-repeat" => {
+                        issue(lookup, json!({"Ok":format!("{BASE}\t{reference}\n")}));
+                        issue(probe(BASE), yes.clone());
+                        issue(resolve(BASE), json!({"Ok":BASE}));
+                        issue(probe(CANDIDATE), yes.clone());
+                        issue(resolve(CANDIDATE), json!({"Ok":CANDIDATE}));
+                        issue(probe(BASE), json!({"Err":"baseline changed"}));
+                        "baseline changed"
+                    }
+                    "remote-valid" => {
+                        issue(lookup, json!({"Ok":format!("{BASE}\t{reference}\n")}));
+                        issue(probe(BASE), no.clone());
+                        issue(fetch(true), json!({"Ok":"done"}));
+                        issue(probe(BASE), no.clone());
+                        missing
+                    }
+                    _ => {
+                        let text = match case {
+                            "remote-empty" => String::new(),
+                            "remote-alias" => format!("{BASE} refs/heads/main"),
+                            "remote-bad" => format!("bad {reference}"),
+                            "remote-extra" => format!("{BASE} {reference}\n{FORK} {reference}"),
+                            _ => unreachable!(),
+                        };
+                        issue(lookup, json!({"Ok":text}));
+                        unresolved
+                    }
+                }
+            }
+        } else {
+            issue(probe(CANDIDATE), yes.clone());
+            issue(resolve(CANDIDATE), json!({"Ok":CANDIDATE}));
+            match case {
+                "probe-error" => {
+                    issue(probe(BASE), json!({"Err":"wrong object type"}));
+                    "wrong object type"
+                }
+                "bad-probe" => {
+                    issue(probe(BASE), json!({"Ok":"false"}));
+                    "E_PROTOCOL:"
+                }
+                "fetch-error" => {
+                    issue(probe(BASE), no.clone());
+                    issue(fetch(true), json!({"Err":"fetch refused"}));
+                    "fetch refused"
+                }
+                _ => {
+                    issue(probe(BASE), no.clone());
+                    issue(fetch(true), json!({"Ok":"done"}));
+                    match case {
+                        "missing" | "observation" => {
+                            issue(probe(BASE), no);
+                            missing
+                        }
+                        "reprobe-error" => {
+                            issue(probe(BASE), json!({"Err":"recheck refused"}));
+                            "recheck refused"
+                        }
+                        "resolve-error" => {
+                            issue(probe(BASE), yes);
+                            issue(resolve(BASE), json!({"Err":"resolution refused"}));
+                            "resolution refused"
+                        }
+                        "mismatch" => {
+                            issue(probe(BASE), yes);
+                            issue(resolve(BASE), json!({"Ok":FORK}));
+                            "commit identity mismatch"
+                        }
+                        "resolved" => {
+                            issue(probe(BASE), yes);
+                            issue(resolve(BASE), json!({"Ok":format!("{BASE}\n")}));
+                            issue(head, json!({"Ok":CANDIDATE}));
+                            ""
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        };
+        let observation = json!({"source":"original","processes":[{"id":42}]});
+        issue(
+            json!({"op":"observation"}),
+            if matches!(case, "observation" | "full-observation") {
+                json!({"Err":"evidence unavailable"})
+            } else {
+                json!({"Ok":observation})
+            },
+        );
+        publish(
+            &root.join("git-replies"),
+            &serde_json::to_vec(&answers).unwrap(),
+        );
+        let output = if remote || full {
+            let mut cmd = command("standalone");
+            if full {
+                cmd.env("GITHUB_EVENT_NAME", "workflow_dispatch");
+                let context = json!({"schema_version":2,"run_kind":"delivery","base":BASE,"candidate":CANDIDATE});
+                publish(
+                    &root.join("push.json"),
+                    json!({"inputs":{"context":context.to_string()}})
+                        .to_string()
+                        .as_bytes(),
+                );
+                publish(&root.join(PROVIDER), &contents);
+            } else {
+                publish(&root.join("push.json"),json!({"created":true,"before":"0".repeat(40),"after":CANDIDATE,"ref":"refs/heads/main","deleted":false,"repository":{"full_name":REPOSITORY}}).to_string().as_bytes());
+            }
+            all_inputs(
+                root,
+                &contents,
+                if full { PROFILE } else { TEMPLATE_PROFILE },
+                cmd,
+            )
+        } else {
+            command("detect")
+                .args([
+                    "detect",
+                    "--host-root",
+                    ".",
+                    "--config",
+                    PROVIDER,
+                    "--github-output",
+                    "detector-output",
+                ])
+                .output()
+                .unwrap()
+        };
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let calls = fs::read_to_string(root.join("git-calls"))
+            .unwrap_or_else(|e| panic!("{case}: {e}: {stderr}"));
+        let actual: Vec<Value> = calls
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(actual, requests, "{case}: {stderr}");
+        if error.is_empty() {
+            assert!(output.status.success(), "{case}: {stderr}");
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["detection"]["base"], BASE);
+            assert!(root.join("detector-output").is_file());
+            return;
+        }
+        assert_eq!(output.status.code(), Some(1), "{case}: {stderr}");
+        for path in [
+            "validated-result",
+            ".chrono-harness/state/collection/full.json",
+            ".chrono-harness/state/collection/event.json",
+        ] {
+            assert!(!root.join(path).exists(), "{case}: unexpected {path}");
+        }
+        assert!(output.stdout.is_empty() && !root.join("detector-output").exists());
+        let prefix = if full {
+            "E_CI: E_FULL_CI_GIT: "
+        } else {
+            "E_CI: E_CI_GIT: "
+        };
+        let diag: Value = serde_json::from_str(
+            stderr
+                .strip_prefix(prefix)
+                .unwrap_or_else(|| panic!("{case}: {stderr}")),
+        )
+        .unwrap();
+        let message = if case == "bad-probe" {
+            let message = diag["message"].as_str().unwrap();
+            assert!(
+                message.starts_with(error) && message.contains("boolean"),
+                "{message}"
+            );
+            message
+        } else {
+            error
+        };
+        let expected = if matches!(case, "observation" | "full-observation") {
+            json!({"message":message,"observation_error":"evidence unavailable"})
+        } else {
+            json!({"message":message,"git_facts":observation})
+        };
+        assert_eq!(diag, expected, "{case}");
+    }
+
+    fn all_inputs(
+        root: &Path,
+        config: &[u8],
+        profile: &str,
+        mut command: Command,
+    ) -> std::process::Output {
         let request = json!({"schema":"chrono-check-input-request/v1","source":"ci","host_root":root,
             "host_config":FACTS,"effective_config":FACTS,"host_config_sha256":digest(b"{}"),
-            "effective_config_sha256":digest(b"{}"),"profile":TEMPLATE_PROFILE,"profile_sha256":digest(b"{}"),
+            "effective_config_sha256":digest(b"{}"),"profile":profile,"profile_sha256":digest(b"{}"),
             "selection":{"kind":"all"},"prepared":null,
             "native_artifacts":{"config_path":PROVIDER,"config_sha256":digest(config),"directory":COLLECTION}});
         let raw = serde_json::to_vec(&request).unwrap();
@@ -5430,7 +5808,7 @@ mod native {
         let mut stdin = tempfile::tempfile().unwrap();
         stdin.write_all(&raw).unwrap();
         stdin.rewind().unwrap();
-        let output = command
+        command
             .args([
                 "check-inputs",
                 "--config",
@@ -5446,7 +5824,10 @@ mod native {
             ])
             .stdin(Stdio::from(stdin))
             .output()
-            .unwrap();
+            .unwrap()
+    }
+    fn check_template(case: &str, root: &Path, config: &[u8], command: Command) -> Value {
+        let output = all_inputs(root, config, TEMPLATE_PROFILE, command);
         let stderr = String::from_utf8(output.stderr).unwrap();
         let read = |file: &Path| {
             fs::read(file).unwrap_or_else(|e| panic!("{case} {file:?}: {e} {stderr}"))
@@ -5883,6 +6264,13 @@ mod native {
             "units":{"ci":".chrono-harness/state/ci/full.json"}
         });
         let promotion = matches!(scenario, PushCase::Promotion(_));
+        if let PushCase::Git(mode) = scenario {
+            if mode.starts_with("remote-") {
+                config["standalone_profile"] = json!(TEMPLATE_PROFILE);
+                publish(&root.join(TEMPLATE_PROFILE), b"{}");
+                publish(&root.join("template-case"), b"remote");
+            }
+        }
         if let PushCase::Template(case) = scenario {
             config["standalone_profile"] = json!(TEMPLATE_PROFILE);
             config["generated_template_baseline"] = json!(true);
@@ -6006,6 +6394,10 @@ mod native {
             }
             command
         };
+        if let PushCase::Git(mode) = scenario {
+            git_probe(mode, &root, &config_bytes, command);
+            return Ok(Value::Null);
+        }
         if let PushCase::Template(case) = scenario {
             return Ok(check_template(
                 case,
@@ -6786,15 +7178,7 @@ mod native {
             );
             // A matching scope reaches the dispatch check, a wrong scope must fail before it.
             let runner = ".chrono-harness/bin/chrono-harness";
-            let mut full = json!({
-                "schema":"chrono-github-full-ci/v2","workflow_path":".github/workflows/check.yml",
-                "name":"check","runs_on":"macos-15","timeout_minutes":15,
-                "checkout_action":format!("actions/checkout@{BASE}"),
-                "upload_artifact_action":format!("actions/upload-artifact@{CANDIDATE}"),
-                "bootstrap":["setup"],"runner":runner,"check_config":PROFILE,
-                "context_path":format!("{directory}context.json"),
-                "preparation_path":format!("{directory}full.json"),"artifact_directory":directory,
-            });
+            let mut full = full_config(directory);
             let argv = |value: &Value| {
                 chrono_ci::full::argv(&serde_json::from_value(value.clone()).unwrap())
             };
@@ -6841,6 +7225,9 @@ mod native {
     }
 
     fn mock_event_git() {
+        if Path::new("git-replies").is_file() && !Path::new("git-calls").exists() {
+            return git_script();
+        }
         for line in std::io::stdin().lock().lines() {
             let query: Value = serde_json::from_str(&line.unwrap()).unwrap();
             let value = match query["op"].as_str() {
@@ -7790,6 +8177,31 @@ mod native {
             Some("retained-artifacts-v1") if args.len() == 1 => traced_report_runner(),
             Some("case") => run_case(&args[1]),
             None => {
+                for case in [
+                    "missing",
+                    "observation",
+                    "reprobe-error",
+                    "fetch-error",
+                    "probe-error",
+                    "bad-probe",
+                    "resolve-error",
+                    "mismatch",
+                    "resolved",
+                    "remote-repeat",
+                    "remote-valid",
+                    "remote-alias",
+                    "remote-bad",
+                    "remote-extra",
+                    "remote-empty",
+                    "remote-error",
+                    "remote-check",
+                    "full-observation",
+                    "full-miss",
+                    "full-present",
+                    "full-order",
+                ] {
+                    check_native_inputs(PushCase::Git(case)).unwrap();
+                }
                 check_profile_reply();
                 scoped_replies();
                 check_selected_reply();
