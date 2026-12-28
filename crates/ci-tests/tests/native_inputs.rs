@@ -6,6 +6,132 @@ use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn no_event_after_upload_error(error:String, selection:&super::policy::profile_selection::Selection,
+    gather:&super::policy::units::Gather) {
+    let out = super::policy::check_inputs::unit_event(Err::<u8,_>(error),selection,gather,
+        || -> Result<(),String> requires false, { Ok(()) },
+        || -> Result<u8,String> requires false, { Ok(0) },
+        |_:Option<&str>| -> Result<u8,String> requires false, { Ok(0) });
+    assert(out is Err && out->Err_0 == error);
+}
+
+fn aggregate_input_errors(raw:String, error:String) {
+    use super::policy::check_inputs::aggregate_ready;
+    let absent = aggregate_ready(None,
+        |_:&str| -> Result<u8,String> requires false, { Ok(0) },
+        |_:&u8| -> Option<&str> requires false, { None });
+    assert(absent matches Err(e) && e@ == "aggregate needs missing"@);
+    let invalid = aggregate_ready(Some(raw),
+        |s:&str| -> (out:Result<u8,String>) requires s@ == raw@, ensures out == Err::<u8,String>(error),
+            { Err(error) },
+        |_:&u8| -> Option<&str> requires false, { None });
+    assert(invalid == Err::<(),String>(error));
+}
+
+fn aggregate_result(status:Option<&'static str>) {
+    let ready = super::policy::check_inputs::aggregate_ready(Some("needs".to_owned()),
+        |s:&str| -> (out:Result<u8,String>) requires s@ == "needs"@, ensures out == Ok::<u8,String>(7),
+            { Ok(7) },
+        |v:&u8| -> (out:Option<&str>) requires *v == 7, ensures out == status, { status });
+    assert(match status {
+        Some(s) if s@ == "success"@ => ready is Ok,
+        _ => ready matches Err(e) && e@ == "change detection did not succeed"@,
+    });
+}
+
+fn stopped_collection(gather:&super::policy::units::Gather, error:String) {
+    use super::policy::profile_selection::Selection;
+    let out = super::policy::check_inputs::unit_event(Ok(1u8),&Selection::Collect,gather,
+        || -> (r:Result<(),String>) ensures r == Err::<(),String>(error), { Err(error) },
+        || -> Result<u8,String> requires false, { Ok(0) },
+        |_:Option<&str>| -> Result<u8,String> requires false, { Ok(0) });
+    assert(out is Err && out->Err_0 == error);
+}
+
+fn bare_check_event(gather:&super::policy::units::Gather, reply:Result<u8,String>) {
+    use super::policy::{profile_selection::Selection, units::{Scope,bare_event}};
+    let out = super::policy::check_inputs::unit_event(Ok(9u8),&Selection::All,gather,
+        || -> Result<(),String> requires false, { Ok(()) },
+        || -> (r:Result<u8,String>) ensures r == reply, {
+            bare_event(|id:Option<&str>,scope:Option<Scope>| -> (r:Result<u8,String>)
+                requires id is None && scope is None, ensures r == reply, { reply })
+        },
+        |_:Option<&str>| -> Result<u8,String> requires false, { Ok(0) });
+    assert(match reply {
+        Ok(v) => out == Ok::<_,String>((9u8,v,None)),
+        Err(e) => out is Err && out->Err_0 == e,
+    });
+}
+
+fn collection_event(gather:&super::policy::units::Gather, reply:Result<u8,String>) {
+    use super::policy::{profile_selection::Selection, units::{Scope,job_event}};
+    let out = super::policy::check_inputs::unit_event(Ok(7u8),&Selection::Collect,gather,
+        || -> (r:Result<(),String>) ensures r is Ok, { Ok(()) },
+        || -> Result<u8,String> requires false, { Ok(0) },
+        |id:Option<&str>| -> (r:Result<u8,String>) requires id is None, ensures r == reply, {
+            job_event(id,gather,|key:Option<&str>,scope:Option<Scope>| -> (r:Result<u8,String>)
+                requires key is None, scope matches Some(Scope::Collect{manifest:m}) && m@ == gather.manifest_path@,
+                ensures r == reply, { reply })
+        });
+    assert(match reply {
+        Ok(v) => out matches Ok((7,value,Some(Scope::Collect{manifest:m}))) &&
+            value == v && m@ == gather.manifest_path@,
+        Err(e) => out is Err && out->Err_0 == e,
+    });
+}
+
+fn single_unit_event(gather:&super::policy::units::Gather, unit:String, reply:Result<u8,String>) {
+    use super::policy::{profile_selection::Selection, units::{Scope,job_event}};
+    let selection = Selection::Unit{unit};
+    let out = super::policy::check_inputs::unit_event(Ok(3u8),&selection,gather,
+        || -> Result<(),String> requires false, { Ok(()) },
+        || -> Result<u8,String> requires false, { Ok(0) },
+        |id:Option<&str>| -> (r:Result<u8,String>) requires id matches Some(s) && s@ == unit@,
+            ensures r == reply, {
+            job_event(id,gather,|key:Option<&str>,scope:Option<Scope>| -> (r:Result<u8,String>)
+                requires key matches Some(s) && s@ == unit@,
+                    scope matches Some(Scope::Unit{unit:name}) && name@ == unit@,
+                ensures r == reply, { reply })
+        });
+    assert(match reply {
+        Ok(v) => out matches Ok((3,value,Some(Scope::Unit{unit:name}))) &&
+            value == v && name@ == unit@,
+        Err(e) => out is Err && out->Err_0 == e,
+    });
+}
+
+fn publication_stops_retention(selection:&super::policy::profile_selection::Selection,error:String) {
+    let result = super::policy::check_inputs::published_event(Err(error),selection,
+        || -> bool requires false, { true },
+        |_:&str| -> Result<(),String> requires false, { Ok(()) });
+    assert(result == Err::<bool,String>(error));
+}
+
+fn collection_after_publication(registered:bool) {
+    use super::policy::{profile_selection::Selection, check_inputs::published_event};
+    let bare = published_event(Ok(()),&Selection::All,
+        || -> (r:bool) ensures r == registered, { registered },
+        |_:&str| -> Result<(),String> requires false, { Ok(()) });
+    assert(if registered {
+        bare matches Err(e) && e@ == "native retained inputs require a unit or collection scope"@
+    } else { bare == Ok::<bool,String>(false) });
+    let collect = published_event(Ok(()),&Selection::Collect, || registered,
+        |_:&str| -> Result<(),String> requires false, { Ok(()) });
+    assert(collect == Ok::<bool,String>(true));
+}
+
+fn capture_after_publication(registered:bool,unit:String,reply:Result<(),String>) {
+    use super::policy::{profile_selection::Selection, check_inputs::published_event};
+    let result = published_event(Ok(()),&Selection::Unit{unit},
+        || -> (r:bool) ensures r == registered, { registered },
+        |id:&str| -> (r:Result<(),String>) requires registered && id@ == unit@,
+            ensures r == reply, { reply });
+    assert(match reply {
+        Err(e) if registered => result == Err::<bool,String>(e),
+        _ => result == Ok::<bool,String>(false),
+    });
+}
+
 fn selected_workflow(
     rows:&std::collections::BTreeMap<String,super::policy::units::Workflow>,
     key:&String, id:&str, other:&str,
@@ -4035,6 +4161,10 @@ mod native {
         Judge(&'static str),
         BadUpload(&'static str),
         MissingUnit,
+        BadCollectionUpload,
+        Needs(Option<&'static str>, &'static str),
+        Bare,
+        UnitWithoutNeeds,
         Unit,
         Collect,
         Reject(&'static str, usize, &'static str),
@@ -4308,6 +4438,9 @@ mod native {
         let collect = matches!(
             scenario,
             PushCase::Collect
+                | PushCase::BadCollectionUpload
+                | PushCase::Needs(..)
+                | PushCase::Bare
                 | PushCase::Storage("verify-original" | "verify-composition")
                 | PushCase::Reject(..)
         );
@@ -4626,7 +4759,9 @@ mod native {
         } else {
             ".chrono-harness/state/ci/"
         };
-        let selection = if collect {
+        let selection = if matches!(scenario, PushCase::Bare) {
+            json!({"kind":"all"})
+        } else if collect {
             json!({"kind":"collect"})
         } else if matches!(scenario, PushCase::MissingUnit) {
             json!({"kind":"unit","unit":"absent"})
@@ -4638,6 +4773,9 @@ mod native {
             "effective_config_sha256":digest(b"{}"),"profile":PROFILE,"profile_sha256":digest(b"{}"),
             "selection":selection,"prepared":null,
             "native_artifacts":{"config_path":PROVIDER,"config_sha256":digest(&config_bytes),"directory":directory}});
+        if matches!(scenario, PushCase::BadCollectionUpload) {
+            request["native_artifacts"]["directory"] = json!(".chrono-harness/state/ci/");
+        }
         if let PushCase::BadUpload(field) = scenario {
             request["native_artifacts"][field] = match field {
                 "config_path" => json!(".chrono-harness/ci/other.json"),
@@ -4655,7 +4793,25 @@ mod native {
         stdin.rewind().unwrap();
         let needs = json!({"detect":{"result":"success","outputs":{"detection":detection.to_string(),
             "unit_ci":"false"}},"unit_ci":{"result":"skipped"}});
-        let output = command(if collect { "aggregate" } else { "unit_ci" })
+        let mut check = command(if collect { "aggregate" } else { "unit_ci" });
+        match scenario {
+            PushCase::Needs(raw, _) => {
+                if let Some(value) = raw {
+                    check.env("CHRONO_CI_NEEDS", value);
+                }
+                // A later detection decode would mask the prerequisite failure.
+                check.env("CHRONO_CI_DETECTION", "{");
+            }
+            PushCase::UnitWithoutNeeds | PushCase::Bare | PushCase::BadCollectionUpload => {
+                check.env("CHRONO_CI_DETECTION", detection.to_string());
+            }
+            _ => {
+                check
+                    .env("CHRONO_CI_DETECTION", detection.to_string())
+                    .env("CHRONO_CI_NEEDS", needs.to_string());
+            }
+        }
+        let output = check
             .env(
                 "GITHUB_RUN_ATTEMPT",
                 if matches!(scenario, PushCase::Reject("newer-failure", ..)) {
@@ -4664,8 +4820,6 @@ mod native {
                     "1"
                 },
             )
-            .env("CHRONO_CI_DETECTION", detection.to_string())
-            .env("CHRONO_CI_NEEDS", needs.to_string())
             .args([
                 "check-inputs",
                 "--config",
@@ -4682,9 +4836,43 @@ mod native {
             .stdin(Stdio::from(stdin))
             .output()
             .unwrap();
-        if matches!(scenario, PushCase::MissingUnit | PushCase::BadUpload(_)) {
+        if matches!(scenario, PushCase::Bare) {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                error,
+                "E_CI: native retained inputs require a unit or collection scope\n"
+            );
+            let event: Value = serde_json::from_slice(
+                &fs::read(root.join(".chrono-harness/state/collection/event.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(event.get("scope"), Some(&Value::Null));
+            assert_eq!(
+                event["canonical_argv"],
+                json!([".chrono-harness/bin/chrono-harness", "check"])
+            );
+            assert_eq!(event["native_run"]["job"], "aggregate");
+            for path in [
+                "validated-result",
+                PAIR,
+                ".chrono-harness/state/collection/gather.json",
+            ] {
+                assert!(!root.join(path).exists(), "unexpected output {path}");
+            }
+            return Err(error);
+        }
+        if matches!(
+            scenario,
+            PushCase::MissingUnit
+                | PushCase::BadUpload(_)
+                | PushCase::Needs(..)
+                | PushCase::BadCollectionUpload
+        ) {
             let expected = match scenario {
                 PushCase::MissingUnit => "unregistered workflow unit",
+                PushCase::Needs(_, error) => error,
                 _ => "unit producer/upload contract mismatch",
             };
             assert_eq!(output.status.code(), Some(1));
@@ -4694,6 +4882,8 @@ mod native {
             for path in [
                 ".chrono-harness/state/ci/event.json",
                 ".chrono-harness/state/collection/event.json",
+                ".chrono-harness/state/collection/full.json",
+                ".chrono-harness/state/collection/gather.json",
                 "validated-result",
                 PAIR,
             ] {
@@ -5841,6 +6031,23 @@ mod native {
                 runner_lookup();
                 trace_replies();
                 registered_workflow();
+                check_native_inputs(PushCase::BadCollectionUpload).unwrap_err();
+                for (raw, error) in [
+                    (None, "aggregate needs missing"),
+                    (Some("!"), "expected value at line 1 column 1"),
+                    (
+                        Some(r#"{"detect":{"result":"failure"}}"#),
+                        "change detection did not succeed",
+                    ),
+                    (
+                        Some(r#"{"detect":{"result":true}}"#),
+                        "change detection did not succeed",
+                    ),
+                ] {
+                    check_native_inputs(PushCase::Needs(raw, error)).unwrap_err();
+                }
+                check_native_inputs(PushCase::Bare).unwrap_err();
+                check_native_inputs(PushCase::UnitWithoutNeeds).unwrap();
                 check_native_inputs(PushCase::MissingUnit).unwrap_err();
                 for field in ["config_path", "config_sha256", "directory"] {
                     check_native_inputs(PushCase::BadUpload(field)).unwrap_err();
