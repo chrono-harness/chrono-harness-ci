@@ -1300,8 +1300,142 @@ pub(crate) fn read_lock(root: &Path, path: &str) -> Result<Vec<u8>, String> {
     fs::read(no_symlink_parents(root, path)?).map_err(|e| format!("{path}: {e}"))
 }
 
+#[cfg(verus_keep_ghost)]
+use super::single_projection::{OutputChange, output_change};
+use vstd::string::StringExecFns;
+
+verus! {
+pub(crate) type WorkflowOutput = (String,String);
+
+/// Profile and cache policy must both succeed before consuming any lock input.
+pub(crate) fn checked_render<P,T,C:FnOnce()->Result<(),String>,R:FnOnce()->Result<T,String>>(
+    profile:Result<P,String>, cache:C, render:R,
+) -> (out:Result<T,String>)
+    requires profile is Ok ==> cache.requires(()),
+        profile is Ok && cache.ensures((),Ok(())) ==> render.requires(()),
+    ensures match profile {
+        Err(e) => out == Err::<T,String>(e),
+        Ok(_) => (out matches Err(e) && cache.ensures((),Err(e))) ||
+            (cache.ensures((),Ok(())) && render.ensures((),out)),
+    },
+{
+    profile?;
+    cache()?;
+    render()
+}
+
+/// The native iterator supplies the next owned path and contents, never a write decision.
+pub(crate) fn queue_output<F:FnOnce(&WorkflowOutput)->Result<bool,String>>(
+    mut writes:Vec<WorkflowOutput>, item:Option<WorkflowOutput>, verify:bool, inspect:F,
+) -> (out:Result<Vec<WorkflowOutput>,String>)
+    requires item is Some ==> inspect.requires((&item.unwrap(),)),
+    ensures match item {
+        None => out matches Err(e) && e@ == "projection output missing"@,
+        Some(row) =>
+            (out matches Err(e) && inspect.ensures((&row,),Err(e))) ||
+            (inspect.ensures((&row,),Ok(true)) && out == Ok::<_,String>(writes)) ||
+            (inspect.ensures((&row,),Ok(false)) && if verify {
+                out matches Err(e) && e@ == "generated unit workflow drift: "@ + row.0@
+            } else { out matches Ok(next) && next@ == writes@.push(row) }),
+    },
+{
+    let Some(row) = item else { return Err("projection output missing".to_owned()); };
+    let seen = inspect(&row);
+    assert(inspect.ensures((&row,),seen));
+    match output_change(seen?,verify) {
+        OutputChange::Keep => {},
+        OutputChange::Drift => return Err(String::from_str("generated unit workflow drift: ").concat(row.0.as_str())),
+        OutputChange::Write => writes.push(row),
+    }
+    Ok(writes)
+}
+
+/// The detector has no publication step. Bind its fixed reader to verification.
+pub(crate) fn fixed_projection<F:FnOnce(bool)->Result<Vec<WorkflowOutput>,String>>(
+    plan:F,
+) -> (out:Result<(),String>)
+    requires plan.requires((true,)),
+    ensures match out {
+        Err(e) => plan.ensures((true,),Err(e)),
+        Ok(()) => exists|rows:Vec<WorkflowOutput>| #[trigger] plan.ensures((true,),Ok(rows)),
+    },
+{
+    let checked = plan(true);
+    assert(plan.ensures((true,),checked));
+    checked?;
+    Ok(())
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn wrote<F:Fn(&WorkflowOutput)->Result<(),String>>(
+    row:WorkflowOutput, write:F,
+) -> bool {
+    exists|u:()| #[trigger] write.ensures((&row,),Ok(u))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn written<F:Fn(&WorkflowOutput)->Result<(),String>>(
+    rows:Seq<WorkflowOutput>, write:F, n:int,
+) -> bool {
+    0 <= n <= rows.len() &&
+        forall|j:int| 0 <= j < n ==> #[trigger] wrote(rows[j],write)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn failed_write<F:Fn(&WorkflowOutput)->Result<(),String>>(
+    rows:Seq<WorkflowOutput>, write:F, error:String,
+) -> bool {
+    exists|i:int| 0 <= i < rows.len() && #[trigger] written(rows,write,i)
+        && write.ensures((&rows[i],),Err(error))
+}
+
+/// A failed preflight has no writes. A failed write leaves the prior writes intact.
+pub(crate) fn publish_outputs<F:Fn(&WorkflowOutput)->Result<(),String>>(
+    plan:Result<Vec<WorkflowOutput>,String>, write:F,
+) -> (out:Result<bool,String>)
+    requires forall|i:int| plan is Ok && 0 <= i < plan.unwrap().len()
+        ==> #[trigger] write.requires((&plan.unwrap()@[i],)),
+    ensures match plan {
+        Err(e) => out == Err::<bool,String>(e),
+        Ok(rows) => match out {
+            Ok(changed) => changed == (rows.len() != 0) && written(rows@,write,rows.len() as int),
+            Err(e) => failed_write(rows@,write,e),
+        },
+    },
+{
+    let rows = plan?;
+    let mut i = 0;
+    while i < rows.len()
+        invariant plan == Ok::<_,String>(rows), i <= rows.len(), written(rows@,write,i as int),
+            forall|j:int| 0 <= j < rows.len() ==> #[trigger] write.requires((&rows@[j],)),
+        decreases rows.len()-i,
+    {
+        let result = write(&rows[i]);
+        assert(write.ensures((&rows@[i as int],),result));
+        match result {
+            Err(e) => {
+                assert(write.ensures((&rows@[i as int],),Err(e)));
+                assert(written(rows@,write,i as int));
+                assert(failed_write(rows@,write,e));
+                return Err(e);
+            }
+            Ok(_u) => {
+                assert(write.ensures((&rows@[i as int],),Ok(_u)));
+                assert(wrote(rows@[i as int],write));
+            }
+        }
+        assert forall|j:int| 0 <= j < i+1 implies #[trigger] wrote(rows@[j],write) by {
+            if j<i { assert(wrote(rows@[j],write)); }
+        }
+        assert(written(rows@,write,i+1));
+        i += 1;
+    }
+    Ok(!rows.is_empty())
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1c77b9a18877d37354dc8d04c7fd43b6c3484d726bf05c4acab932c7d5f39375 Visits every generated output for native preflight and output_change before writing.
+// verus-boundary cd2e250c57ca374f1e521ece6005fcfe689c0a588ed4c044b2da5ddcef30e59e Supplies profile/cache/render operations to checked_render and each owned map entry in visit order to queue_output with filesystem preflight.
 fn projection_changes(
     root: &Path,
     path: &str,
@@ -1309,48 +1443,42 @@ fn projection_changes(
     verify: bool,
     read: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<(String, String)>, String> {
-    profile(root, c)?;
-    super::cache::validate_registry(root, c.persistent_cache.as_ref())?;
-    let outputs = render_from(c, path, read)?;
+    let outputs = checked_render(
+        profile(root, c),
+        || super::cache::validate_registry(root, c.persistent_cache.as_ref()),
+        || render_from(c, path, read),
+    )?;
+    let count = outputs.len();
     let (writes, _) = crate::verified_literals::visit(
-        (Vec::new(), outputs.iter()),
-        outputs.len(),
-        |(mut writes, mut outputs), _| {
-            let (path, bytes) = outputs.next().ok_or("projection output missing")?;
-            let same = output_preflight(root, path, bytes, super::gating::MARKER)?;
-            match output_change(same, verify) {
-                OutputChange::Keep => {}
-                OutputChange::Drift => {
-                    return Err(format!("generated unit workflow drift: {path}"));
-                }
-                OutputChange::Write => writes.push((path.clone(), bytes.clone())),
-            }
-            Ok((writes, outputs))
+        (Vec::new(), outputs.into_iter()),
+        count,
+        |(writes, mut outputs), _| {
+            let writes = queue_output(writes, outputs.next(), verify, |(path, bytes)| {
+                output_preflight(root, path, bytes, super::gating::MARKER)
+            })?;
+            Ok::<_, String>((writes, outputs))
         },
     )?;
     Ok(writes)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9e789368146443dc9a81d5168fd4cb443b6b41bd48cd01656aa3d86b53fa333c Invokes projection verification with the caller's fixed byte reader.
+// verus-boundary 898ee7c9242e241cfcbed9d4a45ac8b0482127a30f45f23677e86c760ad401b5 Passes fixed_projection's verification mode and the detector's fixed blob reader into projection_changes.
 pub(crate) fn verify_fixed(
     root: &Path,
     path: &str,
     c: &Config,
     read: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
-    projection_changes(root, path, c, true, read).map(|_| ())
+    fixed_projection(|verify| projection_changes(root, path, c, verify, read))
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5f9692ab97263aad64583c702c5731ea8c060afc9ffa1793579f1cb886dce3f6 Writes preflighted workflows in visit order and propagates the first write failure.
+// verus-boundary 2c7ac19f508c37ea180a4305d6c5b18b6bd6a6d8c2cd4160a058ed711e1eedae Supplies the local lock reader and passes each selected path and byte string to the filesystem writer in publish_outputs.
 pub fn generate(root: &Path, path: &str, c: &Config, verify: bool) -> Result<bool, String> {
-    let writes = projection_changes(root, path, c, verify, |input| read_lock(root, input))?;
-    // Preflight every output before modifying any of them; I/O failure is reported, never atomicity claimed.
-    crate::verified_literals::visit((), writes.len(), |(), i| {
-        let (path, bytes) = &writes[i];
+    let writes = projection_changes(root, path, c, verify, |input| read_lock(root, input));
+    publish_outputs(writes, |(path, bytes)| {
         write_file(root, path, bytes.as_bytes())
-    })?;
-    Ok(!writes.is_empty())
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
