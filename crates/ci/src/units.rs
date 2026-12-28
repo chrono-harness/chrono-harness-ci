@@ -1374,8 +1374,38 @@ pub fn init(root: &Path, incoming: Config) -> Result<bool, String> {
     Ok(generate(root, path, &c, false)? || !existing)
 }
 
+verus! {
+/// A missing job ID here means collection. A bare check has no scope at all.
+pub(crate) fn job_event<'a,T,F>(unit:Option<&'a str>, gather:&Gather, produce:F)
+    -> (out:Result<T,String>)
+    where F:FnOnce(Option<&'a str>,Option<Scope>)->Result<T,String>,
+    requires forall|scope:Scope| (match unit {
+            Some(id) => scope matches Scope::Unit{unit:name} && name@ == id@,
+            None => scope matches Scope::Collect{manifest:path} && path@ == gather.manifest_path@,
+        }) ==> #[trigger] produce.requires((unit,Some(scope))),
+    ensures exists|scope:Scope| #[trigger] produce.ensures((unit,Some(scope)),out)
+        && match unit {
+            Some(id) => scope matches Scope::Unit{unit:name} && name@ == id@,
+            None => scope matches Scope::Collect{manifest:path} && path@ == gather.manifest_path@,
+        },
+{
+    let scope = Scope::for_job(unit,gather);
+    let out = produce(unit,Some(scope));
+    assert(produce.ensures((unit,Some(scope)),out));
+    out
+}
+
+pub(crate) fn bare_event<T,F:FnOnce(Option<&str>,Option<Scope>)->Result<T,String>>(produce:F)
+    -> (out:Result<T,String>)
+    requires produce.requires((None,None)),
+    ensures produce.ensures((None,None),out),
+{
+    produce(None,None)
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c9028e4b23d3ec43c40eddf1f3e80029a74b945be349e88bd6e2c9717eeb3fb4 Binds a native unit or collection scope to the event input producer.
+// verus-boundary 0bb85fb40d1cccc884c3ee980fd7bcaa45704ed17aa6dee900bf0d2e39077ac7 Supplies native event inputs and forwards the job_event pair unchanged to prepare_scope.
 pub fn prepare(
     root: &Path,
     path: &str,
@@ -1385,19 +1415,12 @@ pub fn prepare(
     payload: &Value,
     revision: &str,
 ) -> Result<Value, String> {
-    prepare_scope(
-        root,
-        path,
-        c,
-        unit,
-        Some(c.scope(unit)),
-        event,
-        payload,
-        revision,
-    )
+    job_event(unit, &c.gather, |id, scope| {
+        prepare_scope(root, path, c, id, scope, event, payload, revision)
+    })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2239ab240267532ddbf01481e19a2ed3804fac6f853dc1d96c74b5612f289e98 Binds the bare check to the same fixed event producer without a unit scope.
+// verus-boundary 1858aa11923668423809efaf5fb98dd980804f164a9fe397c92f4f6496cb7d61 Supplies native event inputs and forwards the bare_event pair unchanged to prepare_scope.
 pub(crate) fn prepare_all(
     root: &Path,
     path: &str,
@@ -1406,7 +1429,7 @@ pub(crate) fn prepare_all(
     payload: &Value,
     revision: &str,
 ) -> Result<Value, String> {
-    prepare_scope(root, path, c, None, None, event, payload, revision)
+    bare_event(|id, scope| prepare_scope(root, path, c, id, scope, event, payload, revision))
 }
 #[cfg(not(verus_keep_ghost))]
 #[allow(clippy::too_many_arguments)]

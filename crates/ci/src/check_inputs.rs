@@ -1,8 +1,11 @@
 //! The existing CI producer owns event preparation and declared local collection.
+#[cfg(verus_keep_ghost)]
+use super::profile_selection::Selection;
+use super::units::{Gather, Scope};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 verus! {
 /// A lookup failure takes precedence over every upload mismatch. Hash the
@@ -44,6 +47,133 @@ pub(crate) fn unit_upload<T,H:FnOnce()->String,D:FnOnce(&T)->&str>(
         }
     }
     Err("unit producer/upload contract mismatch".to_owned())
+}
+
+pub(crate) fn unit_id(selection:&Selection) -> (out:Option<&str>)
+    ensures match selection {
+        Selection::Unit{unit} => out matches Some(id) && id@ == unit@,
+        _ => out is None,
+    },
+{
+    match selection {
+        Selection::Unit{unit} => Some(unit.as_str()),
+        _ => None,
+    }
+}
+
+/// Only the aggregate reads needs. Preserve the first missing, malformed or
+/// unsuccessful detector reply before any event preparation can write files.
+pub(crate) fn aggregate_ready<T,P,D>(raw:Option<String>, parse:P, result:D)
+    -> (out:Result<(),String>)
+    where P:FnOnce(&str)->Result<T,String>, D:FnOnce(&T)->Option<&str>,
+    requires forall|s:&str| raw is Some && s@ == raw.unwrap()@ ==> #[trigger] parse.requires((s,)),
+        forall|s:&str,v:T| raw is Some && s@ == raw.unwrap()@ &&
+            #[trigger] parse.ensures((s,),Ok(v)) ==> result.requires((&v,)),
+    ensures match raw {
+        None => out matches Err(e) && e@ == "aggregate needs missing"@,
+        Some(text) => exists|s:&str| s@ == text@ && (
+            (out matches Err(e) && parse.ensures((s,),Err(e))) ||
+            exists|v:T,r:Option<&str>| #[trigger] parse.ensures((s,),Ok(v)) &&
+                #[trigger] result.ensures((&v,),r) &&
+                if r matches Some(status) && status@ == "success"@ {
+                    out == Ok::<(),String>(())
+                } else { out matches Err(e) && e@ == "change detection did not succeed"@ }
+        ),
+    },
+{
+    let Some(text) = raw else { return Err("aggregate needs missing".to_owned()); };
+    let s = text.as_str();
+    let decoded = parse(s);
+    assert(parse.ensures((s,),decoded));
+    let needs = decoded?;
+    let status = result(&needs);
+    assert(result.ensures((&needs,),status));
+    if super::gating::detector_succeeded(status) { Ok(()) }
+    else { Err("change detection did not succeed".to_owned()) }
+}
+
+/// Select one producer. A bare check and collection both lack a unit ID, but
+/// only the latter requires the detector and carries a manifest in its reply.
+pub(crate) fn unit_event<W,T,N,A,J>(upload:Result<W,String>, selection:&Selection, gather:&Gather,
+    ready:N, all:A, job:J)
+    -> (out:Result<(W,T,Option<Scope>),String>)
+    where N:FnOnce()->Result<(),String>, A:FnOnce()->Result<T,String>,
+        J:FnOnce(Option<&str>)->Result<T,String>,
+    requires upload is Ok && selection is All ==> all.requires(()),
+        upload is Ok && selection is Collect ==> ready.requires(()),
+        upload is Ok && selection is Collect && ready.ensures((),Ok(())) ==> job.requires((None,)),
+        forall|id:&str| upload is Ok && selection is Unit && id@ == (selection->Unit_unit)@
+            ==> #[trigger] job.requires((Some(id),)),
+    ensures upload is Err ==> out == Err::<(W,T,Option<Scope>),String>(upload->Err_0),
+        out is Ok ==> upload == Ok::<W,String>(out.unwrap().0),
+        upload is Ok ==> match selection {
+            Selection::All => match out {
+                Err(e) => all.ensures((),Err(e)),
+                Ok((_,value,scope)) => scope is None && all.ensures((),Ok(value)),
+            },
+            Selection::Unit{unit} => exists|id:&str| id@ == unit@ && match out {
+                Err(e) => job.ensures((Some(id),),Err(e)),
+                Ok((_,value,scope)) => job.ensures((Some(id),),Ok(value)) &&
+                    (scope matches Some(Scope::Unit{unit:name}) && name@ == unit@),
+            },
+            Selection::Collect =>
+                (out matches Err(e) && ready.ensures((),Err(e))) ||
+                (ready.ensures((),Ok(())) && match out {
+                    Err(e) => job.ensures((None,),Err(e)),
+                    Ok((_,value,scope)) => job.ensures((None,),Ok(value)) &&
+                        (scope matches Some(Scope::Collect{manifest:path}) && path@ == gather.manifest_path@),
+                }),
+        },
+{
+    let workflow = upload?;
+    match selection {
+        Selection::All => return Ok((workflow,all()?,None)),
+        Selection::Collect => ready()?,
+        Selection::Unit{..} => {},
+    }
+    let id = unit_id(selection);
+    let event = job(id);
+    assert(job.ensures((id,),event));
+    Ok((workflow,event?,Some(Scope::for_job(id,gather))))
+}
+
+/// Once the event is published, capture a registered unit or signal that the
+/// caller must gather. Collection is independent of the optional pair output.
+pub(crate) fn published_event<R:FnOnce()->bool,F:FnOnce(&str)->Result<(),String>>(
+    publication:Result<(),String>, selection:&Selection, output:R, capture:F,
+) -> (gather:Result<bool,String>)
+    requires publication is Ok ==> output.requires(()),
+        forall|id:&str| publication is Ok && output.ensures((),true) && selection is Unit &&
+        id@ == (selection->Unit_unit)@ ==> #[trigger] capture.requires((id,)),
+    ensures match publication {
+        Err(e) => gather == Err::<bool,String>(e),
+        Ok(()) => exists|registered:bool| #[trigger] output.ensures((),registered) && match selection {
+            Selection::All => if registered {
+                gather matches Err(e) && e@ == "native retained inputs require a unit or collection scope"@
+            } else { gather == Ok::<bool,String>(false) },
+            Selection::Collect => gather == Ok::<bool,String>(true),
+            Selection::Unit{unit} => if registered {
+                exists|id:&str| id@ == unit@ && match gather {
+                    Err(e) => capture.ensures((id,),Err(e)),
+                    Ok(collect) => !collect && capture.ensures((id,),Ok(())),
+                }
+            } else { gather == Ok::<bool,String>(false) },
+        },
+    },
+{
+    publication?;
+    let registered = output();
+    assert(output.ensures((),registered));
+    match selection {
+        Selection::All if registered =>
+            Err("native retained inputs require a unit or collection scope".to_owned()),
+        Selection::Unit{unit} if registered => {
+            capture(unit.as_str())?;
+            Ok(false)
+        },
+        Selection::Collect => Ok(true),
+        _ => Ok(false),
+    }
 }
 
 pub enum Provider { Full, Standalone, Units, Short }
@@ -129,8 +259,6 @@ use crate::files::{file_identity, sha256};
 use crate::preparation::{
     self as prepared, Context, InputRequest, Originals, PreparedCheck, Selection,
 };
-#[cfg(not(verus_keep_ghost))]
-use crate::units::Scope;
 #[cfg(not(verus_keep_ghost))]
 use std::{collections::BTreeMap, io::Read};
 
@@ -256,7 +384,7 @@ fn named_env(opts: &BTreeMap<&str, &str>, flag: &str) -> Result<String, String> 
     std::env::var(key).map_err(|_| format!("missing/non-UTF8 native input {key}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2eb4dd446b9161a8ed47a924c6df3f0523a3ba320211811aaae85f56aa965fee Adapts stdin, Git and runner originals to provider, unit_upload, detector_receipt and detector_succeeded, preserving supplied contexts and endpoint evidence.
+// verus-boundary bedff759aefb24f10dbb6de6dc3040a8903519346ce2ab92eb1b67093c43aaee Supplies stdin, Git, runner originals, environment and decoded fields to provider, unit_upload, unit_event, aggregate_ready published_event and detector_receipt. Publishes native contexts and endpoint evidence.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let mut opts = BTreeMap::new();
     if !paired_arguments(args.len()) {
@@ -529,12 +657,9 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             {
                 return Err("native short source/profile/facts binding mismatch".into());
             }
-            let unit = match &req.selection {
-                Selection::Unit { unit } => Some(unit.as_str()),
-                _ => None,
-            };
+            let unit = unit_id(&req.selection);
             units::profile(root, &c)?;
-            let w = unit_upload(
+            let upload = unit_upload(
                 c.workflow(unit),
                 req.native_artifacts.as_ref().map(|a| {
                     (
@@ -546,52 +671,38 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 path,
                 || sha256(&config_bytes),
                 |w| w.artifact_directory.as_str(),
+            );
+            let (w, mut evidence, scope) = unit_event(
+                upload,
+                &req.selection,
+                &c.gather,
+                || {
+                    aggregate_ready(
+                        std::env::var(super::gating::NEEDS_ENV).ok(),
+                        |s| decode::<Value>(s.as_bytes()),
+                        |needs| needs["detect"]["result"].as_str(),
+                    )
+                },
+                || units::prepare_all(root, path, &c, &event, &payload, &revision),
+                |id| units::prepare(root, path, &c, id, &event, &payload, &revision),
             )?;
-            if req.selection == Selection::Collect {
-                let needs: Value = decode(
-                    std::env::var(super::gating::NEEDS_ENV)
-                        .map_err(|_| "aggregate needs missing")?
-                        .as_bytes(),
-                )?;
-                if !crate::gating::detector_succeeded(needs["detect"]["result"].as_str()) {
-                    return Err("change detection did not succeed".into());
-                }
-            }
-            let mut evidence = if req.selection == Selection::All {
-                units::prepare_all(root, path, &c, &event, &payload, &revision)?
-            } else {
-                units::prepare(root, path, &c, unit, &event, &payload, &revision)?
-            };
-            let scope = if req.selection == Selection::All {
-                None
-            } else {
-                Some(c.scope(unit))
-            };
             evidence["canonical_argv"] = json!(
                 std::iter::once(c.collection.runner.clone())
                     .chain(std::iter::once("check".into()))
                     .chain(req.selection.argv())
                     .collect::<Vec<_>>()
             );
-            publish(
+            let publication = publish(
                 root,
                 &w.context_path,
                 &serde_json::to_vec_pretty(&evidence).map_err(|e| e.to_string())?,
-            )?;
-            if crate::native_inputs::registered_output(&c).is_some() {
-                match &req.selection {
-                    Selection::Unit { unit } => {
-                        crate::native_inputs::capture_unit(root, &c, unit, &evidence)?;
-                    }
-                    Selection::Collect => {}
-                    Selection::All => {
-                        return Err(
-                            "native retained inputs require a unit or collection scope".into()
-                        );
-                    }
-                }
-            }
-            if matches!(req.selection, Selection::Collect) {
+            );
+            if published_event(
+                publication,
+                &req.selection,
+                || crate::native_inputs::registered_output(&c).is_some(),
+                |id| crate::native_inputs::capture_unit(root, &c, id, &evidence),
+            )? {
                 let repository = named_env(&opts, "--repository-env")?;
                 let gathered = super::gather::gather(root, path, &c, &repository)?;
                 let gathered: Value = decode(gathered.as_bytes())?;
