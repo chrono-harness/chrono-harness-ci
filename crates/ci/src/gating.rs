@@ -128,13 +128,18 @@ pub fn schedule(full:bool,initial:bool,base:bool) -> (out:Result<bool,&'static s
     Ok(full)
 }
 
-pub fn event_inputs<'a>(event:&str,after:Option<&'a str>,head:Option<&'a str>,revision:&'a str)
-    -> (pair:Option<(&'a str,&'a str)>)
-    ensures pair == if event@ == "push"@ {
+pub open spec fn observed_heads<'a>(event:&str, after:Option<&'a str>,
+    head:Option<&'a str>, revision:&'a str) -> Option<(&'a str,&'a str)> {
+    if event@ == "push"@ {
         match after { Some(a) => Some((a,a)),None => None }
     } else if event@ == "pull_request"@ {
         match head { Some(h) => Some((h,revision)),None => None }
-    } else { None },
+    } else { None }
+}
+
+pub fn event_inputs<'a>(event:&str,after:Option<&'a str>,head:Option<&'a str>,revision:&'a str)
+    -> (pair:Option<(&'a str,&'a str)>)
+    ensures pair == observed_heads(event,after,head,revision),
 {
     if event == "push" {
         if let Some(a) = after { return Some((a,a)); }
@@ -1251,15 +1256,19 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
     Ok(BTreeMap::from([(c.collection.workflow_path.clone(), text)]))
 }
 
+#[cfg(verus_keep_ghost)]
+use super::full_profile as full;
 #[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+use crate::full;
+
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize, PartialEq), serde(deny_unknown_fields))]
 pub struct Detection {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree_observation: Option<crate::full::OriginObservation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_original: Option<crate::preparation::Original>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(not(verus_keep_ghost), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub worktree_observation: Option<full::OriginObservation>,
+    #[cfg_attr(not(verus_keep_ghost), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub input_original: Option<Original>,
+    #[cfg_attr(not(verus_keep_ghost), serde(default, skip_serializing_if = "BTreeMap::is_empty"))]
     pub shared_blobs: BTreeMap<String, u64>,
     pub schema: String,
     pub repository: String,
@@ -1280,19 +1289,328 @@ pub struct Detection {
     pub required_units: Vec<String>,
     pub selection_sha256: String,
 }
+
+/// A full context without a worktree source does not request publication.
+pub(crate) fn publication<T>(event:&str, origin:Option<Option<&T>>) -> (required:bool)
+    ensures required == (event@ == "pull_request"@ && origin is Some && origin.unwrap() is Some),
+{
+    policy::needs_pull_publication(event, matches!(origin,Some(Some(_))))
+}
+
+pub(crate) open spec fn members(names:Set<Seq<char>>, required:Seq<String>) -> bool {
+    forall|i:int| 0 <= i < required.len() ==> names.contains(#[trigger] required[i]@)
+}
+
+/// Both the producer and consumer require registered units. Only the consumer
+/// checks the order of the received names.
+pub(crate) fn registered_units<V>(units:&BTreeMap<String,V>, required:&[String]) -> (ok:bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(units),
+    ensures ok == members(super::selected_jobs::key_texts(units@), required@),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::Set::lemma_map_contains;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    }
+    let ghost names = super::selected_jobs::key_texts(units@);
+    let mut i = 0;
+    while i < required.len()
+        invariant names == super::selected_jobs::key_texts(units@), i <= required.len(), vstd::laws_cmp::obeys_cmp::<String>(),
+            vstd::laws_cmp::obeys_cmp_deep_eq::<String>(), vstd::std_specs::btree::btree_map_inv(units),
+            forall|j:int| 0 <= j < i ==> names.contains(#[trigger] required@[j]@),
+        decreases required.len()-i,
+    {
+        let found = units.contains_key(&required[i]);
+        assert(found == names.contains(required@[i as int]@));
+        if !found { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) open spec fn ordered_at(rows:Seq<String>,i:int) -> bool
+    recommends 0 < i < rows.len(),
+{
+    full::after_time(vstd::utf8::encode_utf8(rows[i]@),vstd::utf8::encode_utf8(rows[i-1]@))
+}
+
+pub(crate) fn strict_units(required:&[String]) -> (ok:bool)
+    ensures ok == (forall|i:int| 0 < i < required.len() ==> #[trigger] ordered_at(required@,i)),
+{
+    let mut i = 1;
+    while i < required.len()
+        invariant 1 <= i, i <= required.len() + 1,
+            forall|j:int| 0 < j < i ==> #[trigger] ordered_at(required@,j),
+        decreases required.len()-i,
+    {
+        if !full::later(required[i].as_str(),required[i-1].as_str()) {
+            assert(!ordered_at(required@,i as int));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Keep the first observation error. A valid detection may come from an
+/// earlier attempt of the same run, never an unnumbered or later one.
+pub(crate) fn detector_run<R:FnOnce(&str)->Result<String,String>,N:Fn(&str)->Result<u64,String>>(
+    d:&Detection, publication:bool, read:R, number:N,
+) -> (out:Result<bool,String>)
+    requires d.schema@ == "chrono-ci-detection/v2"@ && d.worktree_observation.is_some() == publication
+            ==> (read.requires(("GITHUB_REPOSITORY",)) &&
+                ((exists|repo:String| #[trigger] read.ensures(("GITHUB_REPOSITORY",),Ok(repo)) &&
+                    repo@ == d.repository@) ==> (number.requires(("GITHUB_RUN_ID",)) &&
+                    (d.run_attempt > 0 && number.ensures(("GITHUB_RUN_ID",),Ok(d.run_id))
+                        ==> number.requires(("GITHUB_RUN_ATTEMPT",)))))),
+    ensures if d.schema@ != "chrono-ci-detection/v2"@ || d.worktree_observation.is_some() != publication {
+        out == Ok::<_,String>(false)
+    } else {
+        (out matches Err(e) && read.ensures(("GITHUB_REPOSITORY",),Err(e))) ||
+        (exists|repo:String| #[trigger] read.ensures(("GITHUB_REPOSITORY",),Ok(repo)) &&
+            if repo@ != d.repository@ { out == Ok::<_,String>(false) } else {
+                (out matches Err(e) && number.ensures(("GITHUB_RUN_ID",),Err(e))) ||
+                (exists|id:u64| #[trigger] number.ensures(("GITHUB_RUN_ID",),Ok(id)) &&
+                    if id != d.run_id || d.run_attempt == 0 { out == Ok::<_,String>(false) } else {
+                        (out matches Err(e) && number.ensures(("GITHUB_RUN_ATTEMPT",),Err(e))) ||
+                        (exists|now:u64| #[trigger] number.ensures(("GITHUB_RUN_ATTEMPT",),Ok(now))
+                            && out == Ok::<_,String>(d.run_attempt <= now))
+                    })
+            })
+    },
+{
+    Ok(d.schema.as_str() == "chrono-ci-detection/v2"
+        && d.worktree_observation.is_some() == publication
+        && d.repository.as_str() == read("GITHUB_REPOSITORY")?.as_str()
+        && d.run_id == number("GITHUB_RUN_ID")?
+        && d.run_attempt != 0
+        && d.run_attempt <= number("GITHUB_RUN_ATTEMPT")?)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn read_matches<F:Fn(&str)->Result<String,String>>(
+    read:F, path:&str, expected:&String,
+) -> bool {
+    exists|s:String| #[trigger] read.ensures((path,),Ok(s)) && s@ == expected@
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn read_stopped<F:Fn(&str)->Result<String,String>>(
+    read:F, path:&str, expected:&String, out:Result<bool,String>,
+) -> bool {
+    (out matches Err(e) && read.ensures((path,),Err(e))) ||
+    (out == Ok::<_,String>(false) && exists|s:String| #[trigger] read.ensures((path,),Ok(s)) && s@ != expected@)
+}
+
+/// Compare each live file only after all earlier checks agree.
+pub(crate) fn detector_files<F:Fn(&str)->Result<String,String>>(
+    d:&Detection, provider:&str, config:&str, workflow:&str, read:F,
+) -> (out:Result<bool,String>)
+    requires read.requires((provider,)),
+        read_matches(read,provider,&d.provider_sha256) ==> read.requires((config,)),
+        read_matches(read,provider,&d.provider_sha256) && read_matches(read,config,&d.check_config_sha256)
+            ==> read.requires((workflow,)),
+    ensures ({
+        let p = read_matches(read,provider,&d.provider_sha256);
+        let c = read_matches(read,config,&d.check_config_sha256);
+        if out == Ok::<_,String>(true) { p && c && read_matches(read,workflow,&d.workflow_sha256) }
+        else {
+            read_stopped(read,provider,&d.provider_sha256,out)
+                || p && read_stopped(read,config,&d.check_config_sha256,out)
+                || p && c && read_stopped(read,workflow,&d.workflow_sha256,out)
+        }
+    }),
+{
+    Ok(d.provider_sha256.as_str() == read(provider)?.as_str()
+        && d.check_config_sha256.as_str() == read(config)?.as_str()
+        && d.workflow_sha256.as_str() == read(workflow)?.as_str())
+}
+
+pub(crate) open spec fn detector_endpoints(d:&Detection) -> bool {
+    &&& policy::object_id(vstd::utf8::encode_utf8(d.candidate@))
+    &&& policy::object_id(vstd::utf8::encode_utf8(d.event_head@))
+    &&& policy::object_id(vstd::utf8::encode_utf8(d.workflow_source_revision@))
+    &&& match d.base {
+        None => d.initial,
+        Some(b) => !d.initial && policy::object_id(vstd::utf8::encode_utf8(b@)),
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn source_agrees<H:FnOnce()->Result<String,String>>(
+    d:&Detection, heads:Option<(&str,&str)>, revision:&str, hash:H,
+) -> bool {
+    &&& exists|s:String| #[trigger] hash.ensures((),Ok(s)) && s@ == d.event_sha256@
+    &&& d.workflow_source_revision@ == revision@
+    &&& heads matches Some((h,c)) && h@ == d.event_head@ && c@ == d.candidate@
+}
+
+pub(crate) open spec fn detected_units<V>(d:&Detection, units:Map<String,V>) -> bool {
+    &&& members(super::selected_jobs::key_texts(units), d.required_units@)
+    &&& forall|i:int| 0 < i < d.required_units.len() ==> #[trigger] ordered_at(d.required_units@,i)
+}
+
+/// Consume the decoded receipt in order. No later read can replace an
+/// earlier mismatch, and only the checked receipt can reach original evidence.
+pub(crate) fn checked_detection<'a,'b,V,R,H,F,O>(
+    d:&'a Detection, event:&str, after:Option<&'b str>, head:Option<&'b str>, revision:&'b str,
+    units:&BTreeMap<String,V>, run:R, hash:H, files:F, original:O,
+) -> (out:Result<(),String>)
+    where R:FnOnce(&'a Detection)->Result<bool,String>, H:FnOnce()->Result<String,String>,
+        F:FnOnce(&'a Detection)->Result<bool,String>, O:FnOnce(&'a Detection)->Result<(),String>,
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(units),
+        observed_heads(event,after,head,revision).is_some() ==> (run.requires((d,)) &&
+            (run.ensures((d,),Ok(true)) && d.event@ == event@ ==> (hash.requires(()) &&
+                (source_agrees(d,observed_heads(event,after,head,revision),revision,hash)
+                    ==> (files.requires((d,)) && (files.ensures((d,),Ok(true))
+                        && detected_units(d,units@) && detector_endpoints(d) ==> original.requires((d,)))))))),
+    ensures ({
+        let heads = observed_heads(event,after,head,revision);
+        let mismatch = out matches Err(e) &&
+            e@ == "detector repository/run/attempt/event/source/profile binding mismatch"@;
+        if heads is None {
+            out matches Err(e) && e@ == "gated native event has no candidate"@
+        } else {
+            ||| out matches Err(e) && run.ensures((d,),Err(e))
+            ||| run.ensures((d,),Ok(false)) && mismatch
+            ||| run.ensures((d,),Ok(true)) && (if d.event@ != event@ { mismatch } else {
+                ||| out matches Err(e) && hash.ensures((),Err(e))
+                ||| (exists|s:String| #[trigger] hash.ensures((),Ok(s)) &&
+                    (s@ != d.event_sha256@ || d.workflow_source_revision@ != revision@
+                        || d.candidate@ != heads.unwrap().1@ || d.event_head@ != heads.unwrap().0@)) && mismatch
+                ||| source_agrees(d,heads,revision,hash) && (
+                    (out matches Err(e) && files.ensures((d,),Err(e))) ||
+                    (files.ensures((d,),Ok(false)) && mismatch) ||
+                    (files.ensures((d,),Ok(true)) && if !detected_units(d,units@) { mismatch }
+                        else if !detector_endpoints(d) {
+                            out matches Err(e) && e@ == "invalid detector endpoints"@
+                        } else { original.ensures((d,),out) }))
+            })
+        }
+    }),
+{
+    let Some((event_head,candidate)) = event_inputs(event,after,head,revision) else {
+        return Err("gated native event has no candidate".to_owned());
+    };
+    if !run(d)?
+        || d.event.as_str() != event
+        || d.event_sha256.as_str() != hash()?.as_str()
+        || d.workflow_source_revision.as_str() != revision
+        || d.candidate.as_str() != candidate
+        || d.event_head.as_str() != event_head
+        || !files(d)?
+        || !registered_units(units, &d.required_units)
+        || !strict_units(&d.required_units)
+    {
+        return Err("detector repository/run/attempt/event/source/profile binding mismatch".to_owned());
+    }
+    let base = match &d.base { Some(b) => Some(b.as_str()), None => None };
+    if !endpoints(d.candidate.as_str(),d.event_head.as_str(),d.workflow_source_revision.as_str(),base,d.initial) {
+        return Err("invalid detector endpoints".to_owned());
+    }
+    original(d)
+}
+
+/// The OS supplies the value or a read error. Empty UTF-8 values remain present.
+pub(crate) fn binding<E>(key:&str, value:Result<String,E>) -> (out:Result<String,String>)
+    ensures match value {
+        Ok(s) => out == Ok::<_,String>(s),
+        Err(_) => out matches Err(e) && e@ == "missing native job binding "@ + key@,
+    },
+{
+    match value {
+        Ok(text) => Ok(text),
+        Err(_) => Err("missing native job binding ".to_owned().concat(key)),
+    }
+}
+
+pub(crate) fn binding_number<P:FnOnce(String)->Option<u64>>(
+    key:&str, value:Result<String,String>, parse:P,
+) -> (out:Result<u64,String>)
+    requires value is Ok ==> parse.requires((value.unwrap(),)),
+    ensures match value {
+        Err(e) => out == Err::<u64,_>(e),
+        Ok(text) => exists|n:Option<u64>| #[trigger] parse.ensures((text,),n) &&
+            if n is Some && n.unwrap() > 0 { out == Ok::<_,String>(n.unwrap()) }
+            else { out matches Err(e) && e@ == "invalid native job binding "@ + key@ },
+    },
+{
+    let text = value?;
+    let n = parse(text);
+    assert(parse.ensures((text,),n));
+    if let Some(id) = n {
+        if id > 0 { return Ok(id); }
+    }
+    Err("invalid native job binding ".to_owned().concat(key))
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize, PartialEq), serde(deny_unknown_fields))]
+pub struct NativeRun {
+    pub repository: String,
+    pub run_id: u64,
+    pub run_attempt: u64,
+    pub job: String,
+}
+
+pub(crate) open spec fn expected_job(unit: Option<&str>) -> Seq<char> {
+    match unit {
+        Some(name) => job_prefix(name.spec_bytes(),name.spec_bytes().len() as int),
+        None => "aggregate"@,
+    }
+}
+
+/// A wrong job must win over a missing repository. Read the attempt only
+/// after a successful run ID, and return the same observations to the writer.
+pub(crate) fn checked_run<R:Fn(&str)->Result<String,String>,N:Fn(&str)->Result<u64,String>>(
+    unit:Option<&str>, read:R, number:N,
+) -> (out:Result<NativeRun,String>)
+    requires read.requires(("GITHUB_JOB",)),
+        (exists|job:String| #[trigger] read.ensures(("GITHUB_JOB",),Ok(job))
+            && job@ == expected_job(unit)) ==> (read.requires(("GITHUB_REPOSITORY",)) &&
+                ((exists|repo:String| #[trigger] read.ensures(("GITHUB_REPOSITORY",),Ok(repo)))
+                    ==> (number.requires(("GITHUB_RUN_ID",)) &&
+                        ((exists|id:u64| #[trigger] number.ensures(("GITHUB_RUN_ID",),Ok(id)))
+                            ==> number.requires(("GITHUB_RUN_ATTEMPT",)))))),
+    ensures
+        (out matches Err(e) && read.ensures(("GITHUB_JOB",),Err(e))) ||
+        (exists|job:String| #[trigger] read.ensures(("GITHUB_JOB",),Ok(job)) &&
+            if job@ != expected_job(unit) {
+                out matches Err(e) && e@ == "native unit/aggregate job identity mismatch"@
+            } else {
+                (out matches Err(e) && read.ensures(("GITHUB_REPOSITORY",),Err(e))) ||
+                (exists|repo:String| #[trigger] read.ensures(("GITHUB_REPOSITORY",),Ok(repo)) && (
+                    (out matches Err(e) && number.ensures(("GITHUB_RUN_ID",),Err(e))) ||
+                    (exists|id:u64| #[trigger] number.ensures(("GITHUB_RUN_ID",),Ok(id)) &&
+                        match out {
+                            Err(e) => number.ensures(("GITHUB_RUN_ATTEMPT",),Err(e)),
+                            Ok(run) => run.job@ == job@ && run.repository == repo && run.run_id == id
+                                && number.ensures(("GITHUB_RUN_ATTEMPT",),Ok(run.run_attempt)),
+                        })))
+            }),
+{
+    let job = match unit { Some(name) => job_id(name), None => "aggregate".to_owned() };
+    let observed = read("GITHUB_JOB")?;
+    if observed.as_str() != job.as_str() {
+        return Err("native unit/aggregate job identity mismatch".to_owned());
+    }
+    let repository = read("GITHUB_REPOSITORY")?;
+    let run_id = number("GITHUB_RUN_ID")?;
+    let run_attempt = number("GITHUB_RUN_ATTEMPT")?;
+    Ok(NativeRun { repository,run_id,run_attempt,job })
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 78046d735650d28a7ebfb0888e1cc8337b70ac3dd45e5d17bc7f8c59b3cefade Reads a named environment binding and maps OS errors.
+// verus-boundary deda16ec5f77f2dcfee96a950646dcfd24e3cc5f4a3f2abe437050c35260e8fa Supplies the OS result for the requested key to binding.
 pub(crate) fn env(key: &str) -> Result<String, String> {
-    std::env::var(key).map_err(|_| format!("missing native job binding {key}"))
+    binding(key, std::env::var(key))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 03d659b41f043ee8341b181badf6c576d926b24b4aaf74c672967df41ea52945 Parses a positive integer from the GitHub job environment.
+// verus-boundary c4d899a674c742ccbed0db67c069e6d3641f1c762ab8259ef7ce531c2173ec5a Supplies env and Rust u64 parsing to binding_number, retaining its positive filter.
 pub(crate) fn number(key: &str) -> Result<u64, String> {
-    env(key)?
-        .parse::<u64>()
-        .ok()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| format!("invalid native job binding {key}"))
+    binding_number(key, env(key), |text| text.parse::<u64>().ok())
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 82960bf09dece73e5532cd4b333072e13c3abdb6b40af6c76e052d807173de0f Submits the verified schedule choice and fixed endpoints to the requirements program.
@@ -1312,7 +1630,7 @@ pub(crate) fn requirements(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 11eb77a7a884aeb4eba4a392d563235e6b7b91c38a857025df08589c8f7635ee Provides renderer_input and candidate_inputs reads, checks workflow revision and adjudicator DELTA, visits selected baselines and writes capture and preserve_detection outputs.
+// verus-boundary 48ed60b5d424434a34248ec73eabe5c1dfb628e9d1d9d0849daab8a57aa2b169 Provides renderer_input and candidate_inputs reads, checks workflow revision and adjudicator DELTA, visits selected baselines and writes capture and preserve_detection outputs.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let mut opts = BTreeMap::new();
     if args.len() != 7 {
@@ -1460,7 +1778,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     }
     let required: Vec<String> =
         serde_json::from_value(selected["required_units"].clone()).map_err(|e| e.to_string())?;
-    if required.iter().any(|u| !c.units.contains_key(u)) {
+    if !registered_units(&c.units, &required) {
         return Err("detector selection not registered by provider".into());
     }
     let mut detection = Detection {
@@ -1560,18 +1878,18 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f10c84a1ef3b0f36ce3fd395b3b60271977562c97748d392965b9128e53c9970 Supplies the native worktree origin setting to needs_pull_publication.
+// verus-boundary 856b8b3f5cec255e8e0028c3db7d475955efdcac3c20f065279443a846b5b441 Projects the optional origin from the full context for publication.
 fn requires_publication(c: &units::Config, event: &str) -> bool {
-    crate::verified_literals::needs_pull_publication(
+    publication(
         event,
         c.full_contexts
             .as_ref()
-            .is_some_and(|ctx| ctx.worktree_origin.is_some()),
+            .map(|ctx| ctx.worktree_origin.as_ref()),
     )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 21cbd299d9d5e1d072378537094d75b61983d8609c35c83f3c6e3d2917ba0314 Reads the native event, run and file identities for event_inputs and endpoints, retaining the detector's original binding.
+// verus-boundary 98a7851f44e3415e10defe121e5989f6d270e7a29e10144f8fba3c6bdc3404ad Supplies JSON fields, detector_run, payload and detector_files observations and original evidence to checked_detection.
 pub(crate) fn native_detection(
     root: &Path,
     path: &str,
@@ -1581,42 +1899,26 @@ pub(crate) fn native_detection(
     revision: &str,
 ) -> Result<Value, String> {
     let d: Detection = decode(env(DETECTION_ENV)?.as_bytes())?;
-    let (event_head, candidate) = event_inputs(
+    checked_detection(
+        &d,
         event,
         payload["after"].as_str(),
         payload["pull_request"]["head"]["sha"].as_str(),
         revision,
-    )
-    .ok_or("gated native event has no candidate")?;
-    if d.schema != "chrono-ci-detection/v2"
-        || d.worktree_observation.is_some() != requires_publication(c, event)
-        || d.repository != env("GITHUB_REPOSITORY")?
-        || d.run_id != number("GITHUB_RUN_ID")?
-        || d.run_attempt == 0
-        || d.run_attempt > number("GITHUB_RUN_ATTEMPT")?
-        || d.event != event
-        || d.event_sha256 != crate::value_digest(payload)?
-        || d.workflow_source_revision != revision
-        || d.candidate != candidate
-        || d.event_head != event_head
-        || d.provider_sha256 != file_identity(&root.join(path))?.0
-        || d.check_config_sha256 != file_identity(&root.join(&c.collection.check_config))?.0
-        || d.workflow_sha256 != file_identity(&root.join(&c.collection.workflow_path))?.0
-        || d.required_units.iter().any(|u| !c.units.contains_key(u))
-        || d.required_units.windows(2).any(|w| w[0] >= w[1])
-    {
-        return Err("detector repository/run/attempt/event/source/profile binding mismatch".into());
-    }
-    if !endpoints(
-        &d.candidate,
-        &d.event_head,
-        &d.workflow_source_revision,
-        d.base.as_deref(),
-        d.initial,
-    ) {
-        return Err("invalid detector endpoints".into());
-    }
-    detector_input_original(c, &d)?;
+        &c.units,
+        |receipt| detector_run(receipt, requires_publication(c, event), env, number),
+        || crate::value_digest(payload),
+        |receipt| {
+            detector_files(
+                receipt,
+                path,
+                &c.collection.check_config,
+                &c.collection.workflow_path,
+                |name| Ok(file_identity(&root.join(name))?.0),
+            )
+        },
+        |receipt| detector_input_original(c, receipt).map(|_| ()),
+    )?;
     Ok(serde_json::to_value(d).map_err(|e| e.to_string())?)
 }
 
@@ -1656,15 +1958,6 @@ pub(crate) fn detector_input_original<'a>(
     .map_err(str::to_owned)
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct NativeRun {
-    pub repository: String,
-    pub run_id: u64,
-    pub run_attempt: u64,
-    pub job: String,
-}
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1786,18 +2079,9 @@ pub(crate) fn production(args: &[String]) -> Result<String, String> {
     Ok(raw + "\n")
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7f2b0e2a8f25e4065eb194237a2708e916037a8b11776ed004df13b2e12bd403 Reads the current run ID and attempt with the expected job environment.
+// verus-boundary a0c6b947cf88022c7ca1ae23c1a812896cdb35f2b6d82f7144db2f7e673a5f8a Supplies environment and positive number reads to checked_run.
 pub(crate) fn native_run(unit: Option<&str>) -> Result<NativeRun, String> {
-    let job = unit.map(job_id).unwrap_or("aggregate".into());
-    if env("GITHUB_JOB")? != job {
-        return Err("native unit/aggregate job identity mismatch".into());
-    }
-    Ok(NativeRun {
-        repository: env("GITHUB_REPOSITORY")?,
-        run_id: number("GITHUB_RUN_ID")?,
-        run_attempt: number("GITHUB_RUN_ATTEMPT")?,
-        job,
-    })
+    checked_run(unit, env, number)
 }
 
 /// Native status is a necessary transport gate. The final check still judges originals.
