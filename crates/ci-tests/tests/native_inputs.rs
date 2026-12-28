@@ -7,6 +7,126 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn command_values(args:&[String])
+    requires args.len() == 9, args@[1]@ == "--github-output"@, args@[3]@ == "--unit"@,
+        args@[5]@ == "--config"@, args@[7]@ == "--host-root"@,
+{
+    use super::policy::gating::command_options;
+    let actual = command_options(args,true);
+    assert(actual == Ok::<_,&str>((&args@[8],&args@[6],Some(&args@[4]),&args@[2])));
+    let too_many = command_options(args,false);
+    assert(too_many matches Err(e) && e@ == "detect requires fixed host-root, config and github-output"@);
+}
+
+fn detector_names(args:&[String])
+    requires args.len() == 7, args@[1]@ == "--config"@, args@[3]@ == "--github-output"@,
+{
+    let actual = super::policy::gating::command_options(args,false);
+    if args[5].as_str() == "--host-root" {
+        assert(actual == Ok::<_,&str>((&args@[6],&args@[2],None,&args@[4])));
+    } else {
+        assert(actual matches Err(e) && e@ == "unknown/duplicate detector option"@);
+    }
+}
+
+fn incomplete_unit_records()
+    requires vstd::laws_cmp::obeys_cmp::<String>(),
+{
+    use super::policy::{gating::scan_shared,native_inputs::Descriptor};
+    let select = |_:Descriptor<'static>| -> (r:Result<Option<&'static str>,String>)
+        ensures r == Ok::<_,String>(None), { Ok(None) };
+    let extra = scan_shared(0u8,0,
+        |s:u8| -> (r:(u8,Option<Descriptor<'static>>)) ensures r.1 is Some, {
+            (s,Some(Descriptor{digest:None,length:None,storage:None,schema:None}))
+        },select);
+    assert(extra matches Err(e) && e@ == "unit artifacts missing"@);
+    let empty = |s:u8| -> (r:(u8,Option<Descriptor<'static>>)) ensures r.1 is None, { (s,None) };
+    let short = scan_shared(0u8,1,empty,select);
+    proof {
+        use super::policy::gating::{scan_end,exclusion_advanced,exclusion_step};
+        let (t,s,item) = choose|t:Seq<(u8,Set<Seq<char>>)>,s:u8,item:Option<Descriptor<'static>>|
+            #[trigger] scan_end(0u8,1,empty,select,t,s,item,short);
+        if t.len() == 2 {
+            assert(exclusion_advanced(empty,select,t[0],t[1]));
+            let (row,key) = choose|row:Descriptor<'static>,key:Option<&'static str>|
+                #[trigger] exclusion_step(empty,select,t[0],t[1],row,key);
+            assert(empty.ensures((t[0].0,),(t[1].0,Some(row))));
+            assert(false);
+        }
+        assert(item is None);
+    }
+    assert(short matches Err(e) && e@ == "unit artifacts missing"@);
+}
+
+fn exclusion_line(key:&String) {
+    use super::policy::gating::{OutputLine,output_parts};
+    let (a,b,c,d) = output_parts(OutputLine::Exclude("u/",key));
+    proof {
+        reveal_strlit("!"); reveal_strlit("u/"); reveal_strlit("blobs/"); reveal_strlit("!u/blobs/");
+        assert("!"@ + "u/"@ + "blobs/"@ =~= "!u/blobs/"@);
+    }
+    assert(a@ + b@ + c@ + d@ == "!u/blobs/"@ + key@);
+}
+
+fn endpoint_precedence(error:String) {
+    use super::policy::native_inputs::{stage_endpoints,detector_blob,staged_link};
+    let stopped = stage_endpoints(1u8,"old","new",(Some("old"),Some(2u8)),(None,None),
+        |s:u8,t:u8| -> (r:Result<u8,String>) ensures r == Err::<u8,_>(error), { Err(error.clone()) });
+    assert(stopped == Err::<u8,_>(error));
+    let staged = stage_endpoints(0u8,"old","new",(Some("old"),Some(2u8)),(Some("new"),Some(3u8)),
+        |s:u8,t:u8| -> (r:Result<u8,String>) ensures r == Ok::<u8,String>(if s == 0 && t == 2 { 4u8 }
+            else if s == 4 && t == 3 { 9u8 } else { 0u8 }), {
+            Ok(if s == 0 && t == 2 { 4 } else if s == 4 && t == 3 { 9 } else { 0 })
+        });
+    assert(staged == Ok::<u8,String>(9));
+    let absent = detector_blob(true,None,None,None);
+    assert(absent == Ok::<_,&str>(None));
+    let invalid = detector_blob(false,None,None,None);
+    assert(invalid matches Err(e) && e@ == "E_NATIVE_INPUTS: invalid detector blob digest"@);
+    let refused = staged_link(false,"x",1,
+        || -> Result<(String,u64),String> requires false, { Err(String::new()) });
+    assert(refused == Ok::<bool,String>(false));
+}
+
+fn archive_read_order() {
+    use super::policy::native_inputs::{archive_sources,archive_member,Descriptor,archive_snapshot,archive_input};
+    let none = archive_sources(None,
+        |_:u64| -> Result<std::collections::BTreeMap<String,u8>,String> requires false, { Err(String::new()) });
+    assert(none matches Ok(m) && m@.len() == 0);
+    let row = Descriptor{digest:None,length:None,storage:None,schema:None};
+    let bad = archive_member(row,"dir/","pair");
+    assert(bad matches Err(e) && e@ == "invalid protected baseline member digest"@);
+    let never = || -> Result<bool,String> requires false, { Ok(true) };
+    let empty = archive_snapshot(Some(""),false,None,false,never,never);
+    proof { reveal_strlit(""); }
+    assert(empty matches Err(e) && e@ == "current unit platform selection missing"@);
+    proof { reveal_strlit("arm"); }
+    let before = archive_snapshot(Some("arm"),true,Some("other"),true,never,never);
+    assert(before matches Err(e) && e@ == "protected baseline snapshot commit or effective profile differs"@);
+    let changed = archive_snapshot(Some("arm"),true,Some("arm"),true,
+        || -> (r:Result<bool,String>) ensures r == Ok::<bool,String>(true), { Ok(true) },
+        || -> (r:Result<bool,String>) ensures r == Ok::<bool,String>(false), { Ok(false) });
+    assert(changed matches Err(e) && e@ == "protected unit pair differs from its original candidate capture"@);
+    let missing = archive_input(false,None,None,None,|_:&str,_:&str| -> bool requires false, { false });
+    assert(missing matches Err(e) && e@ == "missing protected baseline blob"@);
+}
+
+fn restored_once<'a>(seen:&mut std::collections::BTreeSet<&'a str>,name:&'a str)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::std_specs::btree::btree_set_inv(old(seen)),
+        !old(seen).deep_view().contains(name@),
+{
+    use super::policy::native_inputs::{copy_fallback,retain_once};
+    let first = retain_once(seen,name,
+        |key:&str| -> (r:Result<(),String>) requires key == name, ensures r is Ok, { Ok(()) });
+    assert(first is Ok);
+    let again = retain_once(seen,name,|_:&str| -> Result<(),String> requires false, { Ok(()) });
+    assert(again is Ok);
+    let link = copy_fallback(false,4u8,|| -> Result<(),u8> requires false, { Ok(()) });
+    assert(link == Err::<(),u8>(4));
+    let copy = copy_fallback(true,4u8,|| -> (r:Result<(),u8>) ensures r == Err::<(),u8>(9), { Err(9) });
+    assert(copy == Err::<(),u8>(9));
+}
+
 fn carried_detail(attempt:u64) {
     use super::policy::{NativeJobState, gating::{confirmed_job, job_fields}};
     let fields = job_fields();
@@ -3021,6 +3141,11 @@ mod native {
                     );
                     let bytes = if script == "collection-utf8" {
                         b"a\xffb".to_vec()
+                    } else if script == "detector-endpoint" {
+                        let mut candidate = snapshot(BASE);
+                        candidate["files"] = Value::Null;
+                        serde_json::to_vec(&json!({"base":snapshot(BASE),"candidate":candidate}))
+                            .unwrap()
                     } else if script == "detector-conflict" {
                         let mut conflict = snapshot(CANDIDATE);
                         conflict["files"]["judge"]["length"] = json!(BLOB.len() + 1);
@@ -3275,6 +3400,9 @@ mod native {
             original["config_digest"] = json!(digest(b"other platform"));
         }
         let pair = serde_json::to_vec(&json!({"base":{},"candidate":original})).unwrap();
+        if case == "archive-capture" {
+            original["commit"] = json!(CANDIDATE);
+        }
         let pair_digest = digest(&pair);
         let record = |sha: &str, len: usize| {
             json!({"schema":"chrono-retained-blob/v1","length":len,"sha256":sha,
@@ -3304,6 +3432,10 @@ mod native {
             if matches!(case, "archive-shared-attempt" | "archive-shared-failed") {
                 event["detection"]["run_attempt"] = json!(2);
                 event["detection"]["input_original"] = json!(null);
+            }
+            if case == "archive-shared-event" {
+                event["detection"]["event"] = json!("pull_request");
+                event["detection"]["input_original"] = Value::Null;
             }
             if case == "archive-shared-prefix" {
                 event["detection"]["input_original"]["path"] =
@@ -3946,6 +4078,13 @@ mod native {
             if !matches!(case, "detector" | "detector-shared") {
                 let error = original.unwrap_err();
                 assert!(!manifest_path.exists());
+                if case == "detector-endpoint" {
+                    assert_eq!(
+                        error,
+                        "E_NATIVE_INPUTS: detector pair has a different candidate"
+                    );
+                    return;
+                }
                 if case == "detector-conflict" {
                     assert_eq!(
                         error,
@@ -4061,7 +4200,14 @@ mod native {
                     result.unwrap_err(),
                     "protected baseline unit report lacks a successful candidate"
                 ),
-                "archive-shared-attempt" => assert_eq!(
+                "archive-capture" => {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        "protected unit pair differs from its original candidate capture"
+                    );
+                    assert!(!path.exists());
+                }
+                "archive-shared-event" | "archive-shared-attempt" => assert_eq!(
                     result.unwrap_err(),
                     "protected baseline detector run identity differs"
                 ),
@@ -5441,6 +5587,43 @@ mod native {
         use std::os::unix::ffi::OsStrExt;
 
         let output = root.join("job-output");
+        // Reject a dangling argument even when all required options are present.
+        // Parsing errors must precede the absent job and any file operation.
+        let arguments = [
+            "production",
+            "--github-output",
+            "job-output",
+            "--unit",
+            "ci",
+            "--config",
+            PROVIDER,
+            "--host-root",
+            ".",
+        ];
+        for (pos, key, error) in [
+            (
+                9,
+                "--extra",
+                "production requires host-root, config, unit and github-output",
+            ),
+            (7, "--unit", "unknown/duplicate production option"),
+            (1, "--unknown", "unknown/duplicate production option"),
+        ] {
+            let mut args = arguments.to_vec();
+            if pos == args.len() {
+                args.push(key);
+            } else {
+                args[pos] = key;
+            }
+            let refused = command("unit_ci")
+                .env_remove("GITHUB_JOB")
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(refused.status.code(), Some(1));
+            assert_eq!(refused.stderr, format!("E_CI: {error}\n").as_bytes());
+            assert!(refused.stdout.is_empty() && !output.exists());
+        }
         let run = |cmd: &mut Command| {
             cmd.args([
                 "production",
@@ -5569,9 +5752,17 @@ mod native {
             &mut command("unit_ci"),
             &format!("not a regular input file: ./{}", storage(&absent)),
         );
+        // The last row alone can veto publication. Keep every field from
+        // its own row, even when an earlier row has the same digest.
+        let last = json!({"artifacts":{"a":descriptor(&absent,2),"b":descriptor(&absent,1)}});
+        publish(&report_path, &serde_json::to_vec(&last).unwrap());
+        reject(
+            &mut command("unit_ci"),
+            &format!("not a regular input file: ./{}", storage(&absent)),
+        );
         let report = serde_json::to_vec(&json!({"artifacts":rows})).unwrap();
         publish(&report_path, &report);
-        let shared = run(&mut command("unit_ci"));
+        let shared = command("unit_ci").args(arguments).output().unwrap();
         assert_eq!(
             shared.status.code(),
             Some(0),
@@ -5837,6 +6028,23 @@ mod native {
         ) = scenario
         {
             fs::write(root.join("fixed-case"), case).unwrap();
+        }
+        if matches!(scenario, PushCase::Collect) {
+            let refused = command("detect")
+                .args([
+                    "detect",
+                    "--config",
+                    PROVIDER,
+                    "--unit",
+                    "ci",
+                    "--host-root",
+                    ".",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(refused.status.code(), Some(1));
+            assert_eq!(refused.stderr, b"E_CI: unknown/duplicate detector option\n");
+            assert!(refused.stdout.is_empty() && !root.join("detector-output").exists());
         }
         let detect = command("detect")
             .args([
@@ -7761,6 +7969,8 @@ mod native {
                     "archive-shared-prefix",
                     "archive-shared-failed",
                     "archive-shared-attempt",
+                    "archive-shared-event",
+                    "archive-capture",
                     "archive-shared-run",
                     "archive-attempt",
                     "archive-profile",
@@ -7810,6 +8020,7 @@ mod native {
                     "wire-exit",
                     "detector",
                     "detector-shared",
+                    "detector-endpoint",
                     "detector-conflict",
                     "detector-corrupt",
                     "detector-install-mismatch",

@@ -167,6 +167,74 @@ pub fn declared_option(name:&str,production:bool,duplicate:bool) -> (ok:bool)
         production && name == "--unit")
 }
 
+/// Borrow values by flag, never by their position in a particular workflow.
+type Slots<'a> = (Option<&'a String>,Option<&'a String>,Option<&'a String>,Option<&'a String>);
+
+pub(crate) open spec fn with_pair<'a>(slots:Option<Slots<'a>>,production:bool,
+    key:Seq<char>,value:&'a String) -> Option<Slots<'a>> {
+    match slots {
+        None => None,
+        Some((root,config,unit,output)) =>
+            if key == "--host-root"@ && root.is_none() { Some((Some(value),config,unit,output)) }
+            else if key == "--config"@ && config.is_none() { Some((root,Some(value),unit,output)) }
+            else if production && key == "--unit"@ && unit.is_none() { Some((root,config,Some(value),output)) }
+            else if key == "--github-output"@ && output.is_none() { Some((root,config,unit,Some(value))) }
+            else { None },
+    }
+}
+
+fn bind_pair<'a>(slots:Option<Slots<'a>>,production:bool,key:&str,value:&'a String)
+    -> (out:Option<Slots<'a>>)
+    ensures out == with_pair(slots,production,key@,value),
+{
+    let (root,config,unit,output) = slots?;
+    let (previous,next) = if key == "--host-root" { (root,(Some(value),config,unit,output)) }
+        else if key == "--config" { (config,(root,Some(value),unit,output)) }
+        else if key == "--unit" { (unit,(root,config,Some(value),output)) }
+        else { (output,(root,config,unit,Some(value))) };
+    if declared_option(key,production,previous.is_some()) { Some(next) } else { None }
+}
+
+pub(crate) open spec fn bound_args(args:&[String],production:bool) -> Option<Slots> {
+    let a = with_pair(Some((None,None,None,None)),production,args@[1]@,&args@[2]);
+    let b = with_pair(a,production,args@[3]@,&args@[4]);
+    let c = with_pair(b,production,args@[5]@,&args@[6]);
+    if production { with_pair(c,true,args@[7]@,&args@[8]) } else { c }
+}
+
+/// The fixed arity is checked before looking at names. Only production has a unit.
+pub(crate) fn command_options(args:&[String],production:bool)
+    -> (out:Result<(&String,&String,Option<&String>,&String),&'static str>)
+    ensures if args.len() != (if production {9int} else {7int}) {
+        out matches Err(e) && e@ == if production {
+            "production requires host-root, config, unit and github-output"@
+        } else { "detect requires fixed host-root, config and github-output"@ }
+    } else {
+        match bound_args(args,production) {
+            Some((Some(r),Some(c),u,Some(o))) if u.is_some() == production =>
+                out == Ok::<_,&str>((r,c,u,o)),
+            _ => out matches Err(e) && e@ == if production {
+                "unknown/duplicate production option"@
+            } else { "unknown/duplicate detector option"@ },
+        }
+    },
+{
+    if args.len() != (if production {9} else {7}) {
+        return Err(if production { "production requires host-root, config, unit and github-output" }
+            else { "detect requires fixed host-root, config and github-output" });
+    }
+    let a = bind_pair(Some((None,None,None,None)),production,args[1].as_str(),&args[2]);
+    let b = bind_pair(a,production,args[3].as_str(),&args[4]);
+    let c = bind_pair(b,production,args[5].as_str(),&args[6]);
+    let flags = if production { bind_pair(c,true,args[7].as_str(),&args[8]) } else { c };
+    match flags {
+        Some((Some(root),Some(path),unit,Some(output))) if unit.is_some() == production =>
+            Ok((root,path,unit,output)),
+        _ => Err(if production { "unknown/duplicate production option" }
+            else { "unknown/duplicate detector option" }),
+    }
+}
+
 pub fn share_inputs(has_base:bool,original:bool,count:usize,selected:bool) -> (share:bool)
     ensures share == (has_base && !original && count > 1 && selected),
 {
@@ -403,11 +471,129 @@ pub(crate) fn include_shared(keys:&mut BTreeSet<String>, selected:Option<&str>)
     if let Some(key) = selected { keys.insert(key.to_owned()); }
 }
 
+#[verifier::prophetic]
+pub(crate) open spec fn exclusion_step<'a,S,N:Fn(S)->(S,Option<super::native_inputs::Descriptor<'a>>),
+    F:Fn(super::native_inputs::Descriptor<'a>)->Result<Option<&'a str>,String>>(
+    next:N,select:F,before:(S,Set<Seq<char>>),after:(S,Set<Seq<char>>),
+    row:super::native_inputs::Descriptor<'a>,key:Option<&'a str>,
+) -> bool {
+    next.ensures((before.0,),(after.0,Some(row))) &&
+    select.ensures((row,),Ok(key)) &&
+    after.1 == match key { None => before.1, Some(d) => before.1.insert(d@) }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn exclusion_advanced<'a,S,N:Fn(S)->(S,Option<super::native_inputs::Descriptor<'a>>),
+    F:Fn(super::native_inputs::Descriptor<'a>)->Result<Option<&'a str>,String>>(
+    next:N,select:F,before:(S,Set<Seq<char>>),after:(S,Set<Seq<char>>),
+) -> bool {
+    exists|row:super::native_inputs::Descriptor<'a>,key:Option<&'a str>|
+        #[trigger] exclusion_step(next,select,before,after,row,key)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn scan_end<'a,S,N:Fn(S)->(S,Option<super::native_inputs::Descriptor<'a>>),
+    F:Fn(super::native_inputs::Descriptor<'a>)->Result<Option<&'a str>,String>>(
+    start:S,count:usize,next:N,select:F,trace:Seq<(S,Set<Seq<char>>)>,end:S,
+    item:Option<super::native_inputs::Descriptor<'a>>,out:Result<BTreeSet<String>,String>,
+) -> bool {
+    &&& trace.len() > 0 && trace.len() <= count+1 && trace[0] == (start,Set::<Seq<char>>::empty())
+    &&& forall|i:int| 0 <= i && i+1 < trace.len() ==>
+        #[trigger] exclusion_advanced(next,select,trace[i],trace[i+1])
+    &&& next.ensures((trace.last().0,),(end,item))
+    &&& match item {
+        None if trace.len() == count+1 => out matches Ok(keys) &&
+            vstd::std_specs::btree::btree_set_inv(&keys) && keys.deep_view() == trace.last().1,
+        Some(row) if trace.len() <= count => out matches Err(e) && select.ensures((row,),Err(e)),
+        _ => out matches Err(e) && e@ == "unit artifacts missing"@,
+    }
+}
+
+/// Scan the actual iterator through EOF. The report count bounds the loop but
+/// never authorizes publishing a prefix. A read error stops at that row.
+pub(crate) fn scan_shared<'a,S,N,F>(start:S,count:usize,next:N,select:F)
+    -> (out:Result<BTreeSet<String>,String>)
+    where N:Fn(S)->(S,Option<super::native_inputs::Descriptor<'a>>),
+        F:Fn(super::native_inputs::Descriptor<'a>)->Result<Option<&'a str>,String>,
+    requires vstd::laws_cmp::obeys_cmp::<String>(), forall|s:S| next.requires((s,)),
+        forall|row:super::native_inputs::Descriptor<'a>| select.requires((row,)),
+    ensures exists|trace:Seq<(S,Set<Seq<char>>)>,end:S,item:Option<super::native_inputs::Descriptor<'a>>|
+        #[trigger] scan_end(start,count,next,select,trace,end,item,out),
+{
+    let mut keys = BTreeSet::<String>::new();
+    let mut state = start;
+    let mut i = 0usize;
+    let ghost mut trace = seq![(start,keys.deep_view())];
+    loop
+        invariant i <= count, trace.len() == i+1, trace.last() == (state,keys.deep_view()),
+            trace[0] == (start,Set::<Seq<char>>::empty()),
+            vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_set_inv(&keys),
+            forall|s:S| next.requires((s,)),
+            forall|row:super::native_inputs::Descriptor<'a>| select.requires((row,)),
+            forall|j:int| 0 <= j && j+1 < trace.len() ==>
+                #[trigger] exclusion_advanced(next,select,trace[j],trace[j+1]),
+        decreases count-i,
+    {
+        let (after,item) = next(state);
+        assert(next.ensures((state,),(after,item)));
+        match item {
+            None if i == count => {
+                assert(scan_end(start,count,next,select,trace,after,item,Ok(keys)));
+                return Ok(keys);
+            },
+            Some(row) if i < count => {
+                let result = select(row);
+                assert(select.ensures((row,),result));
+                if let Err(e) = result {
+                    assert(scan_end(start,count,next,select,trace,after,item,Err(e)));
+                    return Err(e);
+                }
+                let selected = result.unwrap();
+                include_shared(&mut keys,selected);
+                proof {
+                    assert(next.ensures((trace.last().0,),(after,Some(row))));
+                    assert(select.ensures((row,),Ok(selected)));
+                    assert(keys.deep_view() == match selected { None => trace.last().1,
+                        Some(d) => trace.last().1.insert(d@) });
+                    assert(exclusion_step(next,select,trace.last(),(after,keys.deep_view()),row,selected));
+                    assert(exclusion_advanced(next,select,trace.last(),(after,keys.deep_view())));
+                    trace = trace.push((after,keys.deep_view()));
+                }
+                state = after;
+                i += 1;
+            },
+            _ => {
+                let e = "unit artifacts missing".to_owned();
+                assert(scan_end(start,count,next,select,trace,after,item,Err(e)));
+                return Err(e);
+            },
+        }
+    }
+}
+
 pub(crate) enum OutputLine<'a> {
     Begin(&'a str),
     Exclude(&'a str,&'a String),
     End,
     Receipt(&'a str),
+}
+
+/// Keep the upload record streamed, including the directory on its own line.
+pub(crate) fn output_parts<'a>(line:OutputLine<'a>) -> (p:(&'a str,&'a str,&'a str,&'a str))
+    ensures p.0@ + p.1@ + p.2@ + p.3@ == match line {
+        OutputLine::Begin(dir) => "upload_paths<<CHRONO_SHARED_INPUTS\n"@ + dir@,
+        OutputLine::Exclude(dir,key) => "!"@ + dir@ + "blobs/"@ + key@,
+        OutputLine::End => "CHRONO_SHARED_INPUTS"@,
+        OutputLine::Receipt(raw) => "production="@ + raw@,
+    },
+{
+    proof { reveal_strlit(""); }
+    match line {
+        OutputLine::Begin(dir) => ("upload_paths<<CHRONO_SHARED_INPUTS\n",dir,"",""),
+        OutputLine::Exclude(dir,key) => ("!",dir,"blobs/",key.as_str()),
+        OutputLine::End => ("CHRONO_SHARED_INPUTS","","",""),
+        OutputLine::Receipt(text) => ("production=",text,"",""),
+    }
 }
 
 #[verifier::prophetic]
@@ -1836,30 +2022,11 @@ pub(crate) fn requirements(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 48ed60b5d424434a34248ec73eabe5c1dfb628e9d1d9d0849daab8a57aa2b169 Provides renderer_input and candidate_inputs reads, checks workflow revision and adjudicator DELTA, visits selected baselines and writes capture and preserve_detection outputs.
+// verus-boundary bc72064475cf180ab7440a883cfc2f30dad2279c9071d9d5686607c9a9580f1f Projects command_options and provides renderer_input and candidate_inputs reads, checks workflow revision and adjudicator DELTA, visits selected baselines and writes capture and preserve_detection outputs.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
-    let mut opts = BTreeMap::new();
-    if args.len() != 7 {
-        return Err("detect requires fixed host-root, config and github-output".into());
-    }
-    for pair in args[1..].chunks_exact(2) {
-        if !declared_option(
-            &pair[0],
-            false,
-            opts.insert(pair[0].as_str(), pair[1].as_str()).is_some(),
-        ) {
-            return Err("unknown/duplicate detector option".into());
-        }
-    }
-    let root = Path::new(
-        *opts
-            .get("--host-root")
-            .ok_or("detector host-root missing")?,
-    );
-    let path = *opts.get("--config").ok_or("detector config missing")?;
-    let output = *opts
-        .get("--github-output")
-        .ok_or("detector github-output missing")?;
+    let (root, path, _, output) = command_options(args, false)?;
+    let root = Path::new(root);
+    let path = path.as_str();
     let Projection::Units(c) = load_projection(&no_symlink_parents(root, path)?)? else {
         return Err("detect requires registered unit provider".into());
     };
@@ -2210,24 +2377,12 @@ pub(crate) fn production_receipt<P,R,A,H,F>(matches:bool, run:NativeRun,
 }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5552558f3b35a6726362b7974a63029cab7f1f939e99a3e9a8e772838f5daffa Projects JSON into unit_exclusions and shared_member, binds native observations and writes each send_output line.
+// verus-boundary 30de1f0b7e98e98e4feb1259effc136bbb947930c29624ef77404500af6d5272 Supplies workflow, report iterator and file identities to scan_shared and writes output_parts to the job output.
 pub(crate) fn production(args: &[String]) -> Result<String, String> {
-    if args.len() != 9 {
-        return Err("production requires host-root, config, unit and github-output".into());
-    }
-    let mut opts = BTreeMap::new();
-    for pair in args[1..].chunks_exact(2) {
-        if !declared_option(
-            &pair[0],
-            true,
-            opts.insert(pair[0].as_str(), pair[1].as_str()).is_some(),
-        ) {
-            return Err("unknown/duplicate production option".into());
-        }
-    }
-    let root = Path::new(*opts.get("--host-root").ok_or("production root missing")?);
-    let path = *opts.get("--config").ok_or("production config missing")?;
-    let unit = *opts.get("--unit").ok_or("production unit missing")?;
+    let (root, path, unit, output) = command_options(args, true)?;
+    let root = Path::new(root);
+    let path = path.as_str();
+    let unit = unit.ok_or("production unit missing")?.as_str();
     let Projection::Units(c) = load_projection(&no_symlink_parents(root, path)?)? else {
         return Err("production requires units".into());
     };
@@ -2257,28 +2412,27 @@ pub(crate) fn production(args: &[String]) -> Result<String, String> {
                     let rows = result["artifacts"]
                         .as_object()
                         .ok_or("unit artifacts missing")?;
-                    let (_, shared) = policy::visit(
-                        (rows.values(), BTreeSet::new()),
+                    scan_shared(
+                        rows.values(),
                         rows.len(),
-                        |(mut values, mut shared), _| {
-                            let row = values.next().ok_or("unit artifacts missing")?;
-                            let descriptor = super::native_inputs::Descriptor {
+                        |mut values| {
+                            let item = values.next().map(|row| super::native_inputs::Descriptor {
                                 digest: row["sha256"].as_str(),
                                 length: row["length"].as_u64(),
                                 schema: row["schema"].as_str(),
                                 storage: row["storage"].as_str(),
-                            };
-                            let selected = shared_member(
-                                descriptor,
+                            });
+                            (values, item)
+                        },
+                        |row| {
+                            shared_member(
+                                row,
                                 &w.artifact_directory,
                                 |key| declared.get(key).copied(),
                                 |path| file_identity(&no_symlink_parents(root, path)?),
-                            )?;
-                            include_shared(&mut shared, selected);
-                            Ok::<_, String>((values, shared))
+                            )
                         },
-                    )?;
-                    Ok(shared)
+                    )
                 },
             )?;
             Ok((report_path, shared_blobs))
@@ -2293,11 +2447,7 @@ pub(crate) fn production(args: &[String]) -> Result<String, String> {
     let mut output = fs::OpenOptions::new()
         .append(true)
         .create(true)
-        .open(
-            *opts
-                .get("--github-output")
-                .ok_or("production output missing")?,
-        )
+        .open(output)
         .map_err(|e| e.to_string())?;
     send_output(
         &mut output,
@@ -2305,15 +2455,8 @@ pub(crate) fn production(args: &[String]) -> Result<String, String> {
         &w.artifact_directory,
         &raw,
         |out, line| {
-            match line {
-                OutputLine::Begin(dir) => {
-                    writeln!(out, "upload_paths<<CHRONO_SHARED_INPUTS\n{dir}")
-                }
-                OutputLine::Exclude(dir, digest) => writeln!(out, "!{dir}blobs/{digest}"),
-                OutputLine::End => writeln!(out, "CHRONO_SHARED_INPUTS"),
-                OutputLine::Receipt(text) => writeln!(out, "production={text}"),
-            }
-            .map_err(|e| e.to_string())?;
+            let (a, b, c, d) = output_parts(line);
+            writeln!(out, "{a}{b}{c}{d}").map_err(|e| e.to_string())?;
             Ok(out)
         },
     )?;
