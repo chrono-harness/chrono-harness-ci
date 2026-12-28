@@ -102,6 +102,86 @@ pub(crate) fn transfer_block<W:FnOnce(&[u8])->Result<(),String>,H:FnOnce(&[u8])>
     }
 }
 
+/// The unwritten tail still contains bytes from older reads. It must
+/// never reach either consumer, especially on the final short block.
+pub(crate) fn transfer_read<W:FnOnce(&[u8])->Result<(),String>,H:FnOnce(&[u8])>(
+    total:u64, buffer:&[u8], n:usize, write:W, update:H,
+) -> (out:Result<Option<u64>,String>)
+    requires n <= buffer.len(),
+        forall|b:&[u8]| n != 0 && b@ == buffer@.take(n as int) ==> #[trigger] write.requires((b,)),
+        forall|b:&[u8]| n != 0 && b@ == buffer@.take(n as int)
+            && #[trigger] write.ensures((b,),Ok(())) ==> update.requires((b,)),
+    ensures if n == 0 { out == Ok::<_,String>(None) }
+        else { exists|b:&[u8]| #[trigger] b@ == buffer@.take(n as int) && (
+            (out matches Err(e) && write.ensures((b,),Err(e))) ||
+            (write.ensures((b,),Ok(())) && update.ensures((b,),()) &&
+                if total + n > u64::MAX { out matches Err(e) && e@ == "stream size overflow"@ }
+                else { out matches Ok(Some(count)) && count == total + n })) },
+        out matches Ok(Some(next)) ==> next > total,
+{
+    let bytes = buffer.split_at(n).0;
+    assert(bytes@ =~= buffer@.take(n as int));
+    transfer_block(total,bytes,write,update)
+}
+
+/// A successful nonempty transfer advances the running byte count. Each
+/// read starts with the state returned by the immediately preceding block.
+#[verifier::prophetic]
+pub(crate) open spec fn transferred<S,F:Fn(S,u64)->Result<(S,Option<u64>),String>>(
+    start:S, step:F, trace:Seq<(S,u64)>,
+) -> bool {
+    trace.len() > 0 && trace[0] == (start,0u64) &&
+        forall|i:int| 0 <= i && i+1 < trace.len() ==>
+            #[trigger] step.ensures(trace[i],Ok((trace[i+1].0,Some(trace[i+1].1)))) &&
+            trace[i].1 < trace[i+1].1
+}
+
+/// The reader supplies a single transfer_block result per call, including
+/// EOF. Keep the state from that last read, or return the first failure.
+pub(crate) fn copy_stream<S,F:Fn(S,u64)->Result<(S,Option<u64>),String>>(start:S,step:F)
+    -> (out:Result<(S,u64),String>)
+    requires forall|s:S,n:u64| #[trigger] step.requires((s,n)),
+        forall|s:S,n:u64,next:S,count:u64| #[trigger] step.ensures((s,n),Ok((next,Some(count))))
+            ==> n < count,
+    ensures exists|trace:Seq<(S,u64)>| #[trigger] transferred(start,step,trace) && match out {
+        Err(e) => step.ensures(trace.last(),Err(e)),
+        Ok((end,n)) => trace.last().1 == n && step.ensures(trace.last(),Ok((end,None))),
+    },
+{
+    let mut state = start;
+    let mut total = 0u64;
+    let ghost mut trace = seq![(start,0u64)];
+    loop
+        invariant transferred(start,step,trace), trace.last() == (state,total),
+            forall|s:S,n:u64| #[trigger] step.requires((s,n)),
+            forall|s:S,n:u64,next:S,count:u64| #[trigger] step.ensures((s,n),Ok((next,Some(count))))
+                ==> n < count,
+        decreases u64::MAX - total,
+    {
+        let block = step(state,total);
+        assert(step.ensures((state,total),block));
+        match block {
+            Err(e) => { assert(transferred(start,step,trace)); return Err(e); },
+            Ok((end,None)) => { assert(transferred(start,step,trace)); return Ok((end,total)); },
+            Ok((next,Some(count))) => {
+                proof {
+                    let after = trace.push((next,count));
+                    assert forall|i:int| 0 <= i && i+1 < after.len() implies
+                        #[trigger] step.ensures(after[i],Ok((after[i+1].0,Some(after[i+1].1)))) &&
+                        after[i].1 < after[i+1].1 by {
+                        if i+1 < trace.len() {
+                            assert(step.ensures(trace[i],Ok((trace[i+1].0,Some(trace[i+1].1)))));
+                        }
+                    }
+                    trace = after;
+                }
+                state = next;
+                total = count;
+            },
+        }
+    }
+}
+
 /// Check the path before open, then check the opened object and pass
 /// that exact handle on. Format the path only for a non-regular input.
 pub(crate) fn regular_input<T,U,O,I,F,D>(path:Result<bool,String>, open:O, inspect:I,
@@ -161,27 +241,27 @@ pub fn sha256(data: &[u8]) -> String {
     digest_text(Sha256::digest(data).into())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3e59aa81cca71f298ed94c66f9a406ae518c0c39c419010c9f299206ee33cba4 Streams native Read and Write into sha2 using stream_total for checked byte accounting.
+// verus-boundary e835689e0c6eaf4352358ea4cebb5cc4ff462b03d8e2cbbf1555ecf251e4fa85 Supplies copy_stream with one native read and transfer_block per step, then finalizes sha2 on EOF.
 pub(crate) fn copy_hashed(
     mut input: impl Read,
     mut output: impl Write,
 ) -> Result<(String, u64), String> {
     let mut buffer = [0; 65536];
     let mut hash = Sha256::new();
-    let mut total = 0u64;
-    loop {
-        let n = input.read(&mut buffer).map_err(|e| e.to_string())?;
-        let Some(next) = transfer_block(
-            total,
-            &buffer[..n],
-            |bytes| output.write_all(bytes).map_err(|e| e.to_string()),
-            |bytes| hash.update(bytes),
-        )?
-        else {
-            break;
-        };
-        total = next;
-    }
+    let (_, total) = copy_stream(
+        (&mut input, &mut output, &mut hash, &mut buffer),
+        |(input, output, hash, buffer), total| {
+            let n = input.read(buffer).map_err(|e| e.to_string())?;
+            let next = transfer_read(
+                total,
+                buffer,
+                n,
+                |bytes| output.write_all(bytes).map_err(|e| e.to_string()),
+                |bytes| hash.update(bytes),
+            )?;
+            Ok(((input, output, hash, buffer), next))
+        },
+    )?;
     Ok((digest_text(hash.finalize().into()), total))
 }
 #[cfg(not(verus_keep_ghost))]

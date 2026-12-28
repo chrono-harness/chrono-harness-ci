@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use vstd::std_specs::btree::btree_map_inv;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::cmp::OrdSpec;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 pub fn snapshot_export(operation: &str) -> (selected: bool)
@@ -42,6 +44,152 @@ pub fn successful_baseline(candidate:bool, status:Option<&str>) -> (valid:bool)
         Some(s) => s@ == "pass"@ || s@ == "warn"@, None => false }),
 {
     candidate && match status { Some(s) => str::eq(s,"pass") || str::eq(s,"warn"), None => false }
+}
+
+/// Validate both identities before decoding a manifest or looking up a
+/// member. The archived detector can run on a different attempt than the
+/// current collection, but must agree with the recorded baseline attempt.
+pub(crate) fn baseline_detector<T,F:FnOnce()->Result<T,String>>(
+    run:Option<u64>, attempt:Option<u64>, expected_run:u64, expected_attempt:u64,
+    repository:bool, event:Option<&str>, head:bool, candidate:bool, load:F,
+) -> (out:Result<T,String>)
+    requires run == Some(expected_run) && attempt == Some(expected_attempt) && repository &&
+        policy::optional_text_is(event,"push") && head && candidate ==> load.requires(()),
+    ensures if run == Some(expected_run) && attempt == Some(expected_attempt) && repository &&
+        policy::optional_text_is(event,"push") && head && candidate { load.ensures((),out) }
+        else { out matches Err(e) && e@ == "protected baseline detector run identity differs"@ },
+{
+    if let Err(e) = policy::require_all(&[run == Some(expected_run), attempt == Some(expected_attempt),
+        repository,policy::text_is(event,"push"),head,candidate],
+        "protected baseline detector run identity differs") { return Err(e.to_owned()); }
+    load()
+}
+
+/// An invalid event cannot read the report. A failed report must stop
+/// before selecting the detector or opening any retained member.
+pub(crate) fn baseline_report<R,F:FnOnce()->Result<R,String>,V:FnOnce(&R)->(bool,Option<&str>)>(
+    push:bool, candidate:bool, revision:bool, job:bool, scope:bool, read:F, fields:V,
+) -> (out:Result<R,String>)
+    requires push && candidate && revision && job && scope ==> read.requires(()),
+        forall|r:R| push && candidate && revision && job && scope && #[trigger] read.ensures((),Ok(r)) ==> fields.requires((&r,)),
+    ensures if !push || !candidate || !revision || !job || !scope {
+        out matches Err(e) && e@ == "protected baseline artifact event or unit differs"@
+    } else {
+        (out matches Err(e) && read.ensures((),Err(e))) ||
+        (exists|report:R,same:bool,status:Option<&str>|
+            read.ensures((),Ok(report)) && #[trigger] fields.ensures((&report,),(same,status)) &&
+            if same && (status matches Some(s) && (s@ == "pass"@ || s@ == "warn"@)) {
+                out == Ok::<R,String>(report)
+            } else { out matches Err(e) && e@ == "protected baseline unit report lacks a successful candidate"@ })
+    },
+{
+    if let Err(e) = policy::require_all(&[push,candidate,revision,job,scope],"protected baseline artifact event or unit differs") { return Err(e.to_owned()); }
+    let observed = read();
+    assert(read.ensures((),observed));
+    let report = observed?;
+    let (same,text) = fields(&report);
+    assert(fields.ensures((&report,),(same,text)));
+    if !successful_baseline(same,text) {
+        return Err("protected baseline unit report lacks a successful candidate".to_owned());
+    }
+    Ok(report)
+}
+
+/// Validate the first occurrence before staging. Aliases with exactly the
+/// same record are already staged. A conflict precedes any second read.
+pub(crate) fn stage_input<P,R:FnOnce()->Result<(P,String,u64),String>,L:FnOnce(P)->Result<(),String>>(
+    logical:&str, digest:&str, length:u64, existing:Option<bool>, read:R, link:L,
+) -> (out:Result<bool,String>)
+    requires existing.is_none() ==> read.requires(()),
+        forall|p:P,hash:String| existing.is_none() && hash@ == digest@ &&
+            #[trigger] read.ensures((),Ok((p,hash,length))) ==> link.requires((p,)),
+    ensures match existing {
+        Some(true) => out == Ok::<bool,String>(false),
+        Some(false) => out matches Err(e) && e@ == "E_NATIVE_INPUTS: conflicting detector blob "@ + logical@,
+        None => (out matches Err(e) && read.ensures((),Err(e))) ||
+            (exists|p:P,hash:String,len:u64| #[trigger] read.ensures((),Ok((p,hash,len))) &&
+                if hash@ != digest@ || len != length {
+                    out matches Err(e) && e@ == "E_NATIVE_INPUTS: detector blob differs from pair: "@ + logical@
+                } else {
+                    (out matches Err(e) && link.ensures((p,),Err(e))) ||
+                    (link.ensures((p,),Ok(())) && out == Ok::<bool,String>(true))
+                }),
+    },
+{
+    match stage_blob(existing) {
+        Err(()) => return Err(joined("E_NATIVE_INPUTS: conflicting detector blob ",logical)),
+        Ok(false) => return Ok(false),
+        Ok(true) => {},
+    }
+    let observed = read();
+    assert(read.ensures((),observed));
+    let (p,hash,len) = observed?;
+    if !str::eq(hash.as_str(),digest) || len != length {
+        return Err(joined("E_NATIVE_INPUTS: detector blob differs from pair: ",logical));
+    }
+    link(p)?;
+    Ok(true)
+}
+
+/// Restrict the check to the part of the detector manifest consumed by
+/// this unit. Extra detector blobs belong to other units.
+pub(crate) fn referenced(keys:&BTreeSet<&str>, digest:&str) -> (keep:bool)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::std_specs::btree::btree_set_inv(keys),
+    ensures keep == keys.deep_view().contains(digest@),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<&str>());
+    }
+    keys.contains(&digest)
+}
+
+/// strip_suffix supplies a candidate directory. A bare member name or
+/// a suffix in the middle of a component is not a manifest path.
+pub(crate) fn manifest_directory(prefix:Option<&str>) -> (out:Result<&str,&'static str>)
+    ensures if prefix matches Some(dir) && dir.spec_bytes().len() > 0 && dir.spec_bytes().last() == 47 {
+        out == Ok::<_,&str>(prefix.unwrap())
+    } else { out matches Err(e) && e@ == "unexpected protected baseline detector manifest path"@ },
+{
+    if let Some(dir) = prefix {
+        let bytes = dir.as_bytes();
+        if !bytes.is_empty() && bytes[bytes.len()-1] == b'/' { return Ok(dir); }
+    }
+    Err("unexpected protected baseline detector manifest path")
+}
+
+/// Shared originals take precedence. Do not fall back to a local copy on
+/// any read error or identity mismatch.
+pub(crate) fn archived_copy<P,L:FnOnce()->Result<P,String>,R:FnOnce(&P)->Result<(String,u64),String>>(
+    logical:&str, digest:&str, length:u64, shared:Option<P>, local:L, read:R,
+) -> (out:Result<P,String>)
+    requires shared.is_none() ==> local.requires(()),
+        forall|p:P| shared == Some(p) || shared.is_none() && local.ensures((),Ok(p)) ==> #[trigger] read.requires((&p,)),
+    ensures (shared.is_none() && (out matches Err(e) && local.ensures((),Err(e)))) ||
+        (exists|p:P,r:Result<(String,u64),String>| #[trigger] read.ensures((&p,),r) &&
+            (shared == Some(p) || shared.is_none() && local.ensures((),Ok(p))) && match r {
+                Err(e) => out == Err::<P,String>(e),
+                Ok((hash,len)) => if hash@ == digest@ && len == length { out == Ok::<P,String>(p) }
+                    else { out matches Err(e) && e@ == "protected baseline blob differs: "@ + logical@ },
+            }),
+{
+    let path = match shared {
+        Some(p) => p,
+        None => {
+            let found = local();
+            assert(local.ensures((),found));
+            found?
+        },
+    };
+    let result = read(&path);
+    assert(read.ensures((&path,),result));
+    let (hash,len) = result?;
+    if !str::eq(hash.as_str(),digest) || len != length {
+        return Err(joined("protected baseline blob differs: ",logical));
+    }
+    Ok(path)
 }
 
 pub fn composition_receipt(schema:bool, base:bool, candidate:bool, output:bool, digest:bool)
@@ -1145,7 +1293,7 @@ mod native {
         capture_detector_unit(root, c, context, None).map(|(original, _)| original)
     }
 
-    // verus-boundary f8da74587c96c6350eb82319a0628b81f7f6015a4cbe8c496cc5a7e405f32c93 Stages the two snapshot file lists using stage_blob to reject conflicting descriptors and file_identity to bind bytes.
+    // verus-boundary 7dbd494305fe34340a6c0df47a667aa057679dc1a4b751101785c35fd9cd9acf Projects detector pair rows and binds stage_input to the original source, descriptor comparison and hard link.
     pub fn capture_detector_unit(
         root: &Path,
         c: &Config,
@@ -1188,25 +1336,32 @@ mod native {
                 units::artifact_path(blob)?;
                 let storage = format!("{directory}native-inputs/blobs/{digest}");
                 let fact = retained_blob(&storage, digest, length);
-                if !super::stage_blob(artifacts.get(blob).map(|prior| prior == &fact))
-                    .map_err(|()| format!("E_NATIVE_INPUTS: conflicting detector blob {blob}"))?
-                {
+                if !super::stage_input(
+                    blob,
+                    digest,
+                    length,
+                    artifacts.get(blob).map(|prior| prior == &fact),
+                    || {
+                        let source = no_symlink_parents(root, blob)?;
+                        let (hash, len) = file_identity(&source)?;
+                        Ok((source, hash, len))
+                    },
+                    |source| {
+                        output_parent(root, &storage)?;
+                        let dest = no_symlink_parents(root, &storage)?;
+                        if let Err(e) = fs::hard_link(source, &dest) {
+                            if e.kind() != std::io::ErrorKind::AlreadyExists
+                                || file_identity(&dest)? != (digest.into(), length)
+                            {
+                                return Err(format!(
+                                    "E_NATIVE_INPUTS: stage detector blob {blob}: {e}"
+                                ));
+                            }
+                        }
+                        Ok(())
+                    },
+                )? {
                     continue;
-                }
-                let source = no_symlink_parents(root, blob)?;
-                if file_identity(&source)? != (digest.into(), length) {
-                    return Err(format!(
-                        "E_NATIVE_INPUTS: detector blob differs from pair: {blob}"
-                    ));
-                }
-                output_parent(root, &storage)?;
-                let dest = no_symlink_parents(root, &storage)?;
-                if let Err(e) = fs::hard_link(source, &dest) {
-                    if e.kind() != std::io::ErrorKind::AlreadyExists
-                        || file_identity(&dest)? != (digest.into(), length)
-                    {
-                        return Err(format!("E_NATIVE_INPUTS: stage detector blob {blob}: {e}"));
-                    }
                 }
                 shared.insert(digest.to_owned(), length);
                 artifacts.insert(blob.to_owned(), fact);
@@ -1327,7 +1482,7 @@ mod native {
         )
     }
 
-    // verus-boundary 8f9a7c93a7dad427ead73379d19fdc621c9aec45aa47ee8eaacb124bc811ab9f Checks original detector push metadata with require_all and resolves the retained manifest and its files.
+    // verus-boundary bd15ddd3837ddae63233727d8f4e7a4dd6dbc068a4963b68029e8e4e37c750a8 Projects baseline_detector identity fields before reading the manifest and resolving the unit subset.
     fn baseline_detector_files(
         temp: &Path,
         event: &Value,
@@ -1338,49 +1493,47 @@ mod native {
             return Ok(BTreeMap::new());
         };
         let observed = &event["detection"];
-        crate::verified_literals::require_all(
-            &[
-                observed["run_id"] == source.run,
-                observed["run_attempt"] == source.attempt,
-                observed["repository"] == event["native_run"]["repository"],
-                observed["event"] == "push",
-                observed["event_head"] == source.commit,
-                observed["candidate"] == source.commit,
-            ],
-            "protected baseline detector run identity differs",
-        )?;
-        let original: Original = serde_json::from_value(observed["input_original"].clone())
-            .map_err(|error| format!("protected baseline detector manifest: {error}"))?;
-        units::artifact_path(&original.path)?;
-        let member = "native-inputs/manifest.json";
-        let prefix = original
-            .path
-            .strip_suffix(member)
-            .filter(|directory| directory.ends_with('/'))
-            .ok_or("unexpected protected baseline detector manifest path")?;
-        let directory = format!("chrono-baseline-{}/", detector.artifact_id);
-        let path = no_symlink_parents(temp, &format!("{directory}{member}"))?;
-        let manifest =
-            fs::read_to_string(path).map_err(|e| format!("baseline detector manifest: {e}"))?;
-        let composition = detector_composition_source(
-            &original,
-            &manifest,
-            &json!({"source_directory":prefix,"directory":directory}),
-        )?;
-        let mut shared: BTreeMap<String, u64> =
-            serde_json::from_value(observed["shared_blobs"].clone())
-                .map_err(|e| format!("protected baseline detector blob declarations: {e}"))?;
-        let unit_blobs = report["artifacts"]
-            .as_object()
-            .ok_or("protected baseline unit artifacts missing")?
-            .values()
-            .filter_map(|value| value["sha256"].as_str())
-            .collect::<BTreeSet<_>>();
-        shared.retain(|digest, _| unit_blobs.contains(digest.as_str()));
-        shared_detector_files(temp, &shared, &composition)
+        super::baseline_detector(
+            observed["run_id"].as_u64(),
+            observed["run_attempt"].as_u64(),
+            source.run,
+            source.attempt,
+            observed["repository"] == event["native_run"]["repository"],
+            observed["event"].as_str(),
+            observed["event_head"] == source.commit,
+            observed["candidate"] == source.commit,
+            || {
+                let original: Original = serde_json::from_value(observed["input_original"].clone())
+                    .map_err(|error| format!("protected baseline detector manifest: {error}"))?;
+                units::artifact_path(&original.path)?;
+                let member = "native-inputs/manifest.json";
+                let prefix = super::manifest_directory(original.path.strip_suffix(member))?;
+                let directory = format!("chrono-baseline-{}/", detector.artifact_id);
+                let path = no_symlink_parents(temp, &format!("{directory}{member}"))?;
+                let manifest = fs::read_to_string(path)
+                    .map_err(|e| format!("baseline detector manifest: {e}"))?;
+                let composition = detector_composition_source(
+                    &original,
+                    &manifest,
+                    &json!({"source_directory":prefix,"directory":directory}),
+                )?;
+                let mut shared: BTreeMap<String, u64> =
+                    serde_json::from_value(observed["shared_blobs"].clone()).map_err(|e| {
+                        format!("protected baseline detector blob declarations: {e}")
+                    })?;
+                let unit_blobs = report["artifacts"]
+                    .as_object()
+                    .ok_or("protected baseline unit artifacts missing")?
+                    .values()
+                    .filter_map(|value| value["sha256"].as_str())
+                    .collect::<BTreeSet<_>>();
+                shared.retain(|digest, _| super::referenced(&unit_blobs, digest.as_str()));
+                shared_detector_files(temp, &shared, &composition)
+            },
+        )
     }
 
-    // verus-boundary 8c8a8494b23175f457c07f62da43d1c2fd65833dd3f67b7218842036a6adb442 Reads original unit artifacts through require_all and successful_baseline, checking snapshot and blob identities before copying.
+    // verus-boundary 539de713f74ed3cad2d4cb6eaf688ec4d97d066b8784891aac7fb9c5d339fd32 Supplies baseline_report event and report observations, then checks the retained snapshot and copies the original members.
     fn restore_baseline_unit(
         base_root: &Path,
         baseline: &Value,
@@ -1408,27 +1561,26 @@ mod native {
         let event = read(event_member)?;
         let previous_run = json!({"repository":context["native_run"]["repository"],
             "run_id":source.run,"run_attempt":source.attempt,"job":crate::gating::job_id(unit)});
-        crate::verified_literals::require_all(
-            &[
-                event["source"] == "push-before-after",
-                event["candidate"] == source.commit,
-                event["workflow_source_revision"] == source.commit,
-                event["native_run"] == previous_run,
-                event["scope"] == json!({"kind":"unit","unit":unit}),
-            ],
-            "protected baseline artifact event or unit differs",
+        let report = super::baseline_report(
+            event["source"] == "push-before-after",
+            event["candidate"] == source.commit,
+            event["workflow_source_revision"] == source.commit,
+            event["native_run"] == previous_run,
+            event["scope"] == json!({"kind":"unit","unit":unit}),
+            || {
+                let report_path = baseline["execution_units"]["units"][unit]["report_path"]
+                    .as_str()
+                    .and_then(|path| path.strip_prefix(&workflow.artifact_directory))
+                    .ok_or("baseline unit report outside registered artifact")?;
+                read(report_path)
+            },
+            |report| {
+                (
+                    report["candidate"] == source.commit,
+                    report["status"].as_str(),
+                )
+            },
         )?;
-        let report_path = baseline["execution_units"]["units"][unit]["report_path"]
-            .as_str()
-            .and_then(|path| path.strip_prefix(&workflow.artifact_directory))
-            .ok_or("baseline unit report outside registered artifact")?;
-        let report = read(report_path)?;
-        if !super::successful_baseline(
-            report["candidate"] == source.commit,
-            report["status"].as_str(),
-        ) {
-            return Err("protected baseline unit report lacks a successful candidate".into());
-        }
         let origin = c
             .full_contexts
             .as_ref()
@@ -1450,13 +1602,14 @@ mod native {
             {
                 return Err(format!("protected baseline storage differs for {logical}"));
             }
-            let path = match shared.get(digest) {
-                Some(file) => file.clone(),
-                None => no_symlink_parents(&archive, &member)?,
-            };
-            if file_identity(&path)? != (digest.to_string(), length) {
-                return Err(format!("protected baseline blob differs: {logical}"));
-            }
+            let path = super::archived_copy(
+                logical,
+                digest,
+                length,
+                shared.get(digest).cloned(),
+                || no_symlink_parents(&archive, &member),
+                |file| file_identity(file),
+            )?;
             Ok((path, digest.into(), length))
         };
         let (pair_path, _, _) = artifact(&origin.retained_inputs)?;
