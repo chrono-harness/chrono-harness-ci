@@ -5,6 +5,47 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+/// A lookup failure takes precedence over every upload mismatch. Hash the
+/// provider only for a matching path and inspect the directory last.
+pub(crate) fn unit_upload<T,H:FnOnce()->String,D:FnOnce(&T)->&str>(
+    workflow:Result<T,String>, upload:Option<(&str,&str,&str)>, path:&str, hash:H, directory:D,
+) -> (out:Result<T,String>)
+    requires
+        workflow is Ok && upload is Some && upload.unwrap().0@ == path@ ==> hash.requires(()),
+        forall|digest:String| workflow is Ok && upload is Some && upload.unwrap().0@ == path@
+            && #[trigger] hash.ensures((),digest) && digest@ == upload.unwrap().1@
+            ==> directory.requires((&workflow.unwrap(),)),
+    ensures match workflow {
+        Err(e) => out == Err::<T,String>(e),
+        Ok(w) => {
+            let mismatch = out matches Err(e) && e@ == "unit producer/upload contract mismatch"@;
+            match upload {
+                Some((source,expected,dir)) if source@ == path@ =>
+                    exists|digest:String| #[trigger] hash.ensures((),digest) &&
+                        if digest@ != expected@ { mismatch } else {
+                            exists|actual:&str| #[trigger] directory.ensures((&w,),actual)
+                                && if actual@ == dir@ { out == Ok::<T,String>(w) } else { mismatch }
+                        },
+                _ => mismatch,
+            }
+        },
+    },
+{
+    let w = workflow?;
+    if let Some((source,expected,dir)) = upload {
+        if source == path {
+            let digest = hash();
+            assert(hash.ensures((),digest));
+            if expected == digest.as_str() {
+                let actual = directory(&w);
+                assert(directory.ensures((&w,),actual));
+                if dir == actual { return Ok(w); }
+            }
+        }
+    }
+    Err("unit producer/upload contract mismatch".to_owned())
+}
+
 pub enum Provider { Full, Standalone, Units, Short }
 pub fn provider(full:bool, unit_schema:bool, full_units:bool, standalone:bool, all:bool)
     -> (route:Provider)
@@ -215,7 +256,7 @@ fn named_env(opts: &BTreeMap<&str, &str>, flag: &str) -> Result<String, String> 
     std::env::var(key).map_err(|_| format!("missing/non-UTF8 native input {key}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 687e9e7cefabd7215795caae572579a604c6fbd9189f900c6092382f9153f1a3 Adapts stdin, Git and runner originals to provider, detector_receipt and detector_succeeded, preserving supplied contexts and endpoint evidence.
+// verus-boundary 2eb4dd446b9161a8ed47a924c6df3f0523a3ba320211811aaae85f56aa965fee Adapts stdin, Git and runner originals to provider, unit_upload, detector_receipt and detector_succeeded, preserving supplied contexts and endpoint evidence.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let mut opts = BTreeMap::new();
     if !paired_arguments(args.len()) {
@@ -493,14 +534,19 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 _ => None,
             };
             units::profile(root, &c)?;
-            let w = c.workflow(unit)?;
-            if req.native_artifacts.as_ref().is_none_or(|a| {
-                a.config_path != path
-                    || a.config_sha256 != sha256(&config_bytes)
-                    || a.directory != w.artifact_directory
-            }) {
-                return Err("unit producer/upload contract mismatch".into());
-            }
+            let w = unit_upload(
+                c.workflow(unit),
+                req.native_artifacts.as_ref().map(|a| {
+                    (
+                        a.config_path.as_str(),
+                        a.config_sha256.as_str(),
+                        a.directory.as_str(),
+                    )
+                }),
+                path,
+                || sha256(&config_bytes),
+                |w| w.artifact_directory.as_str(),
+            )?;
             if req.selection == Selection::Collect {
                 let needs: Value = decode(
                     std::env::var(super::gating::NEEDS_ENV)
