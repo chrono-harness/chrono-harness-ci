@@ -191,6 +191,71 @@ pub fn loaded_output(current: Result<Option<&str>, ()>, expected: &str, marker: 
     }
 }
 
+// Missing is distinct from failed I/O and from a file that could not be decoded.
+pub(crate) type OutputRead = Result<Result<Option<String>, ()>, String>;
+
+pub(crate) open spec fn output_observed(path:&str, expected:&str, marker:&str,
+    observed:OutputRead, out:Result<bool,String>) -> bool {
+    match observed {
+        Err(e) => out == Err::<bool,String>(e),
+        Ok(Err(())) => out matches Err(e) && e@ == "owned output is not UTF-8"@,
+        Ok(Ok(None)) => out == Ok::<bool,String>(false),
+        Ok(Ok(Some(text))) =>
+            if cache_action::path_part(vstd::utf8::encode_utf8(text@),0,marker.spec_bytes()) {
+                out == Ok::<bool,String>(vstd::utf8::encode_utf8(text@) == expected.spec_bytes())
+            } else { out matches Err(e) && e@ == "unowned workflow collision: "@ + path@ },
+    }
+}
+
+/// Apply the byte limit before reading the destination, even on collision.
+pub(crate) fn check_output<'a,R:FnOnce(&'a str)->OutputRead,L:FnOnce(&'a str,usize)->String>(
+    path:&'a str, expected:&str, marker:&str, read:R, limit_error:L,
+) -> (out:Result<bool,String>)
+    requires (expected.spec_bytes().len() <= 500_000 ||
+        !cache_action::path_part(path.spec_bytes(),0,".github/workflows/".spec_bytes()))
+        ==> read.requires((path,)),
+        forall|size:usize| size == expected.spec_bytes().len() && size > 500_000
+            && cache_action::path_part(path.spec_bytes(),0,".github/workflows/".spec_bytes())
+            ==> #[trigger] limit_error.requires((path,size)),
+    ensures if expected.spec_bytes().len() > 500_000 &&
+        cache_action::path_part(path.spec_bytes(),0,".github/workflows/".spec_bytes()) {
+        out is Err && limit_error.ensures((path,expected.spec_bytes().len() as usize),out->Err_0)
+    } else {
+        exists|seen:OutputRead| #[trigger] read.ensures((path,),seen)
+            && output_observed(path,expected,marker,seen,out)
+    },
+{
+    let size = expected.as_bytes().len();
+    assert(size == expected.spec_bytes().len());
+    if !workflow_size_allowed(path,size) {
+        let message = limit_error(path,size);
+        assert(limit_error.ensures((path,size),message));
+        return Err(message);
+    }
+    let seen = read(path);
+    assert(read.ensures((path,),seen));
+    let contents = match seen {
+        Err(e) => {
+            assert(read.ensures((path,),Err(e)));
+            assert(output_observed(path,expected,marker,seen,Err(e)));
+            return Err(e);
+        },
+        Ok(value) => value,
+    };
+    let current = match &contents {
+        Err(()) => Err(()),
+        Ok(None) => Ok(None),
+        Ok(Some(text)) => Ok(Some(text.as_str())),
+    };
+    let result = match loaded_output(current,expected,marker) {
+        Ok(same) => Ok(same),
+        Err(OutputError::InvalidUtf8) => Err("owned output is not UTF-8".to_owned()),
+        Err(OutputError::Collision) => Err(String::from_str("unowned workflow collision: ").concat(path)),
+    };
+    assert(output_observed(path,expected,marker,seen,result));
+    result
+}
+
 pub enum OutputChange { Keep, Drift, Write }
 
 pub fn output_change(matches: bool, verify: bool) -> (change: OutputChange)
@@ -862,33 +927,23 @@ fn render_job(
     Ok(rendered)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4506ae0bb98fd8c05f28a50a020558d8159d0c92249c7ea0d5a9162ae1b4811d Reads generated file contents and supplies workflow_size_allowed and loaded_output with the expected bytes and marker.
+// verus-boundary af138b2e617e67d3a5f591fc823e9f217ed40d715a2e58118f2688998ba2074b Projects checked filesystem reads, NotFound and UTF-8 decoding into check_output and formats its size diagnostic.
 fn output_preflight(root: &Path, path: &str, expected: &str, marker: &str) -> Result<bool, String> {
-    if !workflow_size_allowed(path, expected.len()) {
-        return Err(format!(
-            "GitHub workflow exceeds 500 KB: {path} ({} bytes); split the registered workflow",
-            expected.len()
-        ));
-    }
-    let target = no_symlink_parents(root, path)?;
-    let bytes = match fs::read(target) {
-        Ok(bytes) => Some(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.to_string()),
-    };
-    match loaded_output(
-        bytes
-            .as_deref()
-            .map(std::str::from_utf8)
-            .transpose()
-            .map_err(|_| ()),
+    check_output(
+        path,
         expected,
         marker,
-    ) {
-        Ok(same) => Ok(same),
-        Err(OutputError::InvalidUtf8) => Err("owned output is not UTF-8".into()),
-        Err(OutputError::Collision) => Err(format!("unowned workflow collision: {path}")),
-    }
+        |path| match fs::read(no_symlink_parents(root, path)?) {
+            Ok(bytes) => Ok(String::from_utf8(bytes).map(Some).map_err(|_| ())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ok(None)),
+            Err(e) => Err(e.to_string()),
+        },
+        |path, bytes| {
+            format!(
+                "GitHub workflow exceeds 500 KB: {path} ({bytes} bytes); split the registered workflow"
+            )
+        },
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 11cece5142570aa55a7c760ddd0697d725a58766ac622b60d025892c7e28f2c4 Stages output bytes under checked parents and publishes a generated file by rename.

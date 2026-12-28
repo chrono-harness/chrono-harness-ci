@@ -6,6 +6,129 @@ use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn oversize_before_destination(expected:&str)
+    requires expected.spec_bytes().len() == 500_001,
+{
+    use super::policy::single_projection::{check_output,OutputRead};
+    let path = ".github/workflows/";
+    let out = check_output(path,expected,"owned",
+        |_:&str| -> OutputRead requires false, { Ok(Ok(None)) },
+        |p:&str,n:usize| -> (r:String) requires p@ == path@ && n == 500_001,
+            ensures r@ == "size"@, { "size".to_owned() });
+    assert(out matches Err(e) && e@ == "size"@);
+    // The same byte count is legal for an action outside workflows.
+    proof {
+        reveal_strlit("action.yml"); reveal_strlit(".github/workflows/");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("action.yml") && vstd::string::is_ascii(".github/workflows/"));
+        assert("action.yml".spec_bytes().len() < ".github/workflows/".spec_bytes().len());
+    }
+    let action = check_output("action.yml",expected,"owned",
+        |p:&str| -> (r:OutputRead) requires p@ == "action.yml"@,
+            ensures r matches Ok(Ok(None)), { Ok(Ok(None)) },
+        |_:&str,_:usize| -> String requires false, { String::new() });
+    assert(action == Ok::<bool,String>(false));
+}
+
+fn destination_observations(error:String) {
+    use super::policy::single_projection::{check_output,OutputRead};
+    proof {
+        reveal_strlit(""); reveal_strlit("owned");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("") && vstd::string::is_ascii("owned"));
+        assert("".spec_bytes().len() == 0 && "owned".spec_bytes().len() == 5);
+    }
+    let limit = |_:&str,_:usize| -> String requires false, { String::new() };
+    let io = check_output("wf","","owned",
+        |p:&str| -> (r:OutputRead) requires p@ == "wf"@, ensures r == Err::<_,String>(error),
+            { Err(error) },limit);
+    assert(io == Err::<bool,String>(error));
+    let missing = check_output("wf","","owned",
+        |_:&str| -> (r:OutputRead) ensures r matches Ok(Ok(None)), { Ok(Ok(None)) },limit);
+    assert(missing == Ok::<bool,String>(false));
+    let invalid = check_output("wf","","owned",
+        |_:&str| -> (r:OutputRead) ensures r matches Ok(Err(_)), { Ok(Err(())) },limit);
+    assert(invalid matches Err(e) && e@ == "owned output is not UTF-8"@);
+    let manual = check_output("wf","","owned",
+        |_:&str| -> (r:OutputRead) ensures r matches Ok(Ok(Some(s))) && s@ == ""@,
+            { Ok(Ok(Some("".to_owned()))) },limit);
+    assert(manual matches Err(e) && e@ == "unowned workflow collision: "@ + "wf"@);
+}
+
+fn render_sequence(profile:String,cache:String,reply:Result<u8,String>) {
+    use super::policy::units::checked_render;
+    let stopped = checked_render(Err::<u8,_>(profile),
+        || -> Result<(),String> requires false, { Ok(()) },
+        || -> Result<u8,String> requires false, { Ok(0) });
+    assert(stopped == Err::<u8,String>(profile));
+    let refused = checked_render(Ok(1u8),
+        || -> (r:Result<(),String>) ensures r == Err::<(),String>(cache), { Err(cache) },
+        || -> Result<u8,String> requires false, { Ok(0) });
+    assert(refused == Err::<u8,String>(cache));
+    let rendered = checked_render(Ok(1u8),
+        || -> (r:Result<(),String>) ensures r is Ok, { Ok(()) },
+        || -> (r:Result<u8,String>) ensures r == reply, { reply });
+    assert(rendered == reply);
+}
+
+fn fixed_reader_verifies(error:String) {
+    use super::policy::units::{fixed_projection,WorkflowOutput};
+    let out = fixed_projection(|verify:bool| -> (r:Result<Vec<WorkflowOutput>,String>)
+        requires verify, ensures r == Err::<_,String>(error), { Err(error) });
+    assert(out == Err::<(),String>(error));
+    let pass = fixed_projection(|verify:bool| -> (r:Result<Vec<WorkflowOutput>,String>)
+        requires verify, ensures r is Ok, { Ok(Vec::new()) });
+    assert(pass is Ok);
+}
+
+fn queue_after_inspection(path:String,bytes:String,verify:bool,prior:Vec<(String,String)>,
+    observed:Result<bool,String>) {
+    use super::policy::units::{queue_output,WorkflowOutput};
+    let row = (path,bytes);
+    let out = queue_output(prior,Some(row),verify,
+        |item:&WorkflowOutput| -> (r:Result<bool,String>)
+            requires *item == row, ensures r == observed, { observed });
+    assert(match observed {
+        Err(e) => out == Err::<_,String>(e),
+        Ok(true) => out == Ok::<_,String>(prior),
+        Ok(false) if verify => out matches Err(e) && e@ == "generated unit workflow drift: "@ + path@,
+        Ok(false) => out matches Ok(rows) && rows@ == prior@.push((path,bytes)),
+    });
+}
+
+fn stopped_before_write(error:String) {
+    use super::policy::units::{queue_output,publish_outputs,WorkflowOutput};
+    let absent = queue_output(Vec::new(),None,false,
+        |_:&WorkflowOutput| -> Result<bool,String> requires false, { Ok(false) });
+    let no_write = |_:&WorkflowOutput| -> Result<(),String> requires false, { Ok(()) };
+    let missing = publish_outputs(absent,no_write);
+    assert(missing matches Err(e) && e@ == "projection output missing"@);
+    let stopped = publish_outputs(Err(error),no_write);
+    assert(stopped == Err::<bool,String>(error));
+    let unchanged = publish_outputs(Ok(Vec::new()),no_write);
+    assert(unchanged == Ok::<bool,String>(false));
+}
+
+fn first_write_error() {
+    use super::policy::units::{publish_outputs,WorkflowOutput,wrote};
+    proof { reveal_strlit("a"); reveal_strlit("b"); reveal_strlit("c"); }
+    let rows = vec![("a".to_owned(),String::new()), ("b".to_owned(),String::new()),
+        ("c".to_owned(),String::new())];
+    let write = |row:&WorkflowOutput| -> (r:Result<(),String>)
+        ensures if row.0@ == "a"@ { r is Ok } else { r matches Err(e) && e@ == row.0@ },
+        { if str::eq(row.0.as_str(),"a") { Ok(()) } else { Err(row.0.clone()) } };
+    let out = publish_outputs(Ok(rows),write);
+    assert(!wrote(rows@[1],write));
+    assert(out matches Err(e) && e@ == "b"@);
+}
+
+fn complete_write(row:(String,String)) {
+    use super::policy::units::{publish_outputs,WorkflowOutput};
+    let out = publish_outputs(Ok(vec![row]),|item:&WorkflowOutput| -> (r:Result<(),String>)
+        requires *item == row, ensures r is Ok, { Ok(()) });
+    assert(out == Ok::<bool,String>(true));
+}
+
 fn no_event_after_upload_error(error:String, selection:&super::policy::profile_selection::Selection,
     gather:&super::policy::units::Gather) {
     let out = super::policy::check_inputs::unit_event(Err::<u8,_>(error),selection,gather,
@@ -4161,6 +4284,8 @@ mod native {
         Judge(&'static str),
         BadUpload(&'static str),
         MissingUnit,
+        DetectorDrift,
+        UnitDrift,
         BadCollectionUpload,
         Needs(Option<&'static str>, &'static str),
         Bare,
@@ -4610,6 +4735,10 @@ mod native {
             fs::create_dir_all(root.join(DETECTOR)).unwrap();
             symlink("missing-target", &origin_path).unwrap();
         }
+        let drift = b"# chrono-ci: owned github-job-gating/v1\n# edited\n";
+        if matches!(scenario, PushCase::DetectorDrift) {
+            fs::write(root.join(WORKFLOW), drift).unwrap();
+        }
         let detect = command("detect")
             .args([
                 "detect",
@@ -4622,6 +4751,18 @@ mod native {
             ])
             .output()
             .unwrap();
+        if matches!(scenario, PushCase::DetectorDrift) {
+            assert_eq!(detect.status.code(), Some(1));
+            assert_eq!(
+                detect.stderr,
+                format!("E_CI: generated unit workflow drift: {WORKFLOW}\n").as_bytes()
+            );
+            assert!(detect.stdout.is_empty());
+            assert_eq!(fs::read(root.join(WORKFLOW)).unwrap(), drift);
+            assert!(!root.join("detector-output").exists());
+            assert!(!root.join(DETECTOR).join("detection.json").exists());
+            return Err(String::from_utf8(detect.stderr).unwrap());
+        }
         if let PushCase::PullWrite(rewritten) = scenario {
             let expected = format!("symlink path is not allowed: {}", origin_path.display());
             let message = if rewritten {
@@ -4811,6 +4952,11 @@ mod native {
                     .env("CHRONO_CI_NEEDS", needs.to_string());
             }
         }
+        if matches!(scenario, PushCase::UnitDrift) {
+            // Drift must precede the later failure decoding detection.
+            fs::write(root.join(WORKFLOW), drift).unwrap();
+            check.env("CHRONO_CI_DETECTION", "{");
+        }
         let output = check
             .env(
                 "GITHUB_RUN_ATTEMPT",
@@ -4836,6 +4982,18 @@ mod native {
             .stdin(Stdio::from(stdin))
             .output()
             .unwrap();
+        if matches!(scenario, PushCase::UnitDrift) {
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(
+                output.stderr,
+                format!("E_CI: generated unit workflow drift: {WORKFLOW}\n").as_bytes()
+            );
+            assert!(output.stdout.is_empty());
+            assert_eq!(fs::read(root.join(WORKFLOW)).unwrap(), drift);
+            assert!(!root.join(directory).join("event.json").exists());
+            assert!(!root.join("validated-result").exists() && !root.join(PAIR).exists());
+            return Err(String::from_utf8(output.stderr).unwrap());
+        }
         if matches!(scenario, PushCase::Bare) {
             assert_eq!(output.status.code(), Some(1));
             assert!(output.stdout.is_empty());
@@ -5707,11 +5865,64 @@ mod native {
             assert!(!root.join(WORKFLOW).exists());
         }
         fs::write(root.join("profile-reply"), "accept").unwrap();
+        let workflow = root.join(WORKFLOW);
+        let generate = |verify| chrono_ci::units::generate(&root, PROVIDER, &config, verify);
+        let drift = format!("generated unit workflow drift: {WORKFLOW}");
+        assert_eq!(generate(true), Err(drift.clone()));
+        assert!(!workflow.exists());
         assert_eq!(
             chrono_ci::units::generate(&root, PROVIDER, &config, false),
             Ok(true)
         );
         assert!(root.join(WORKFLOW).is_file());
+        let original = fs::read(&workflow).unwrap();
+        assert!(original.starts_with(b"# chrono-ci: owned github-job-gating/v1\n"));
+        assert_eq!(generate(false), Ok(false));
+        assert_eq!(generate(true), Ok(false));
+
+        // Same bytes must not trigger a write. Force a real staging failure
+        // only when an owned edit has actually selected the output.
+        let occupied = workflow.with_file_name(format!(".chrono-ci-{}.tmp", std::process::id()));
+        fs::write(&occupied, b"busy").unwrap();
+        assert_eq!(generate(false), Ok(false));
+        let edited = b"# chrono-ci: owned github-job-gating/v1\n# edited\n";
+        fs::write(&workflow, edited).unwrap();
+        assert_eq!(generate(true), Err(drift));
+        let blocked = fs::File::create_new(&occupied).unwrap_err().to_string();
+        assert_eq!(generate(false), Err(blocked));
+        assert_eq!(fs::read(&occupied).unwrap(), b"busy");
+        assert_eq!(fs::read(&workflow).unwrap(), edited);
+        fs::remove_file(occupied).unwrap();
+        assert_eq!(generate(false), Ok(true));
+        assert_eq!(fs::read(&workflow).unwrap(), original);
+
+        for (bytes, message) in [
+            (b"\xff".as_slice(), "owned output is not UTF-8".to_owned()),
+            (b"manual", format!("unowned workflow collision: {WORKFLOW}")),
+        ] {
+            fs::write(&workflow, bytes).unwrap();
+            for verify in [false, true] {
+                assert_eq!(generate(verify), Err(message.clone()));
+                assert_eq!(fs::read(&workflow).unwrap(), bytes);
+            }
+        }
+
+        // A manual file is already present. Size must fail before ownership.
+        let mut large = config.clone();
+        large.collection.name = "台".repeat(166_667);
+        let rendered = chrono_ci::units::render_from(&large, PROVIDER, |_| {
+            Ok(include_bytes!("fixtures/github-actions.lock").to_vec())
+        })
+        .unwrap();
+        let size = rendered[WORKFLOW].len();
+        assert!(size > 500_000 && rendered[WORKFLOW].chars().count() < 500_000);
+        assert_eq!(
+            chrono_ci::units::generate(&root, PROVIDER, &large, false),
+            Err(format!(
+                "GitHub workflow exceeds 500 KB: {WORKFLOW} ({size} bytes); split the registered workflow"
+            ))
+        );
+        assert_eq!(fs::read(&workflow).unwrap(), b"manual");
     }
 
     fn scoped_check_profile() -> Value {
@@ -6031,6 +6242,8 @@ mod native {
                 runner_lookup();
                 trace_replies();
                 registered_workflow();
+                check_native_inputs(PushCase::DetectorDrift).unwrap_err();
+                check_native_inputs(PushCase::UnitDrift).unwrap_err();
                 check_native_inputs(PushCase::BadCollectionUpload).unwrap_err();
                 for (raw, error) in [
                     (None, "aggregate needs missing"),
