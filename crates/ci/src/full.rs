@@ -912,7 +912,7 @@ pub(crate) fn executable_pins(root: &Path, config: &str, runner: &str) -> Result
 }
 /// Preserve caller context bytes separately from transport observations. Does not judge its policy.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c23475ed97a6ff08e3e6b045dc54207ee9a999f99b30d49602dcb87b211cc87e Reads fixed Git inputs in visit order, compares projected workflow bytes and retains the original context.
+// verus-boundary a77b51c39af8376850649632714a5ce0b088e140b6512eed785df658bc112381 Reads fixed Git inputs in visit order, compares projected workflow bytes and retains the original context.
 pub fn prepare(
     root: &Path,
     path: &str,
@@ -949,13 +949,13 @@ pub fn prepare(
         // Acquisition never replaces or derives caller context fields.
         crate::verified_literals::visit((), 2, |(), i| {
             let oid = [base, workflow_revision][i];
-            if !facts.available(oid)? {
-                facts.fetch(oid, false)?;
-            }
-            if !facts.available(oid)? {
-                return Err("full CI fixed commit remains missing".into());
-            }
-            Ok::<_, String>(())
+            crate::event_git::ensure_available(
+                oid,
+                false,
+                facts.available(oid),
+                |id, shallow| facts.fetch(id, shallow),
+                |id| facts.available(id),
+            )
         })?;
         if !crate::incremental_receipts::equal_bytes(
             &facts.blob(workflow_revision, &c.workflow_path)?,
@@ -969,15 +969,7 @@ pub fn prepare(
             "canonical_argv":argv(c),"governance":"not-evaluated","parity":"unestablished"});
         Ok(report)
     })();
-    let mut report: Value = result.map_err(|message: String| {
-        format!(
-            "E_FULL_CI_GIT: {}",
-            match facts.observation() {
-                Ok(observation) => json!({"message":message,"git_facts":observation}),
-                Err(error) => json!({"message":message,"observation_error":error}),
-            }
-        )
-    })?;
+    let mut report: Value = result.map_err(|message| facts.error("E_FULL_CI_GIT", message))?;
     let mut retained = crate::preparation::Originals::open(root, &c.runner)?;
     let original = retained.retain(
         &format!("{}preparation/", c.artifact_directory),

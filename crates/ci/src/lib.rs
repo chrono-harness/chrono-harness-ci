@@ -1109,7 +1109,7 @@ fn prepare_policy(
 }
 #[allow(clippy::too_many_arguments)]
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 01266210552c40b5d15b284b7c47c3cebaa5303a2cfb964c86335eb7644687cc Reads Git commits, refs and parents for full_oid, initial_branch and manual_base and retains the observed check range.
+// verus-boundary e5b7698272ca0dbcb356423040722baf25f2ea9cedca9a2e4b96bd68a25fcf2a Reads Git commits, refs and parents for full_oid, initial_branch and manual_base and retains the observed check range.
 fn prepare_policy_fixed(
     root: &Path,
     c: &Config,
@@ -1257,7 +1257,7 @@ fn prepare_policy_fixed(
             facts.close()?;
             Ok(context)
         }
-        Err(error) => Err(facts.error(error)),
+        Err(error) => Err(facts.error("E_CI_GIT", error)),
     }
 }
 #[cfg(not(verus_keep_ghost))]
