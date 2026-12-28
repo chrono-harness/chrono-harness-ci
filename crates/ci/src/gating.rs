@@ -311,6 +311,175 @@ pub fn share_blob<E,F:FnOnce()->Result<bool,E>>(storage:bool,length:Option<u64>,
     if storage && length == Some(expected) && schema { identity() } else { Ok(false) }
 }
 
+/// A disabled provider never reads detection. An enabled provider must
+/// validate its original even if it ultimately needs no exclusions.
+pub(crate) fn unit_exclusions<D,R>(enabled:bool, detection:D, scan:R)
+    -> (out:Result<BTreeSet<String>,String>)
+    where D:FnOnce()->Result<BTreeMap<String,u64>,String>,
+        R:FnOnce(BTreeMap<String,u64>)->Result<BTreeSet<String>,String>,
+    requires enabled ==> detection.requires(()),
+        forall|table:BTreeMap<String,u64>| enabled && #[trigger] detection.ensures((),Ok(table)) ==>
+            vstd::std_specs::btree::btree_map_inv(&table) &&
+            (table@.dom().len() != 0 ==> scan.requires((table,))),
+    ensures if !enabled { out matches Ok(keys) && keys@ == Set::<String>::empty() } else {
+        (out matches Err(e) && detection.ensures((),Err(e))) ||
+        (exists|table:BTreeMap<String,u64>| #[trigger] detection.ensures((),Ok(table)) &&
+            if table@.dom().len() == 0 { out matches Ok(keys) && keys@ == Set::<String>::empty() }
+            else { scan.ensures((table,),out) })
+    },
+{
+    if !enabled { return Ok(BTreeSet::new()); }
+    let result = detection();
+    assert(detection.ensures((),result));
+    let table = result?;
+    if table.is_empty() { return Ok(BTreeSet::new()); }
+    scan(table)
+}
+
+/// A unit may omit a blob only when the detector declares the same key
+/// and the unit copy is present and identical. Metadata mismatches keep
+/// the local copy. A failed observation must instead abort publication.
+pub(crate) fn shared_member<'a,L,R>(
+    row:super::native_inputs::Descriptor<'a>, directory:&str, declared:L, identify:R,
+) -> (out:Result<Option<&'a str>,String>)
+    where L:FnOnce(&'a str)->Option<u64>, R:FnOnce(&str)->Result<(String,u64),String>,
+    requires forall|d:&'a str| row.digest == Some(d) ==> #[trigger] declared.requires((d,)),
+        forall|p:&str| identify.requires((p,)),
+    ensures match row.digest {
+        None => out == Ok::<_,String>(None),
+        Some(d) => declared.ensures((d,),None) && out == Ok::<_,String>(None) ||
+            exists|n:u64| #[trigger] declared.ensures((d,),Some(n)) && (
+                if row.length != Some(n) || !policy::optional_text_is(row.schema,"chrono-retained-blob/v1")
+                    || !(row.storage matches Some(s) && s@ == directory@ + "blobs/"@ + d@) {
+                    out == Ok::<_,String>(None)
+                } else {
+                    exists|p:&str,r:Result<(String,u64),String>| #[trigger] identify.ensures((p,),r) &&
+                        p@ == directory@ + "blobs/"@ + d@ && out == match r {
+                            Err(e) => Err(e),
+                            Ok((hash,len)) => Ok(if hash@ == d@ && len == n { Some(d) } else { None }),
+                        }
+                }
+            ),
+    },
+{
+    let Some(digest) = row.digest else { return Ok(None); };
+    let Some(expected) = declared(digest) else { return Ok(None); };
+    let mut storage = directory.to_owned(); storage.push_str("blobs/");
+    storage.push_str(digest);
+    let path = storage.as_str();
+    let matches = share_blob(policy::text_is(row.storage,storage.as_str()),
+        row.length,expected,policy::text_is(row.schema,"chrono-retained-blob/v1"),
+        || -> (r:Result<bool,String>)
+            ensures exists|res:Result<(String,u64),String>| #[trigger] identify.ensures((path,),res)
+                && r == match res {
+                    Err(e) => Err(e),
+                    Ok((hash,len)) => Ok(hash@ == digest@ && len == expected),
+                },
+        {
+            let observed = identify(path);
+            assert(identify.ensures((path,),observed));
+            let (hash,len) = observed?;
+            Ok(str::eq(hash.as_str(),digest) && len == expected)
+        })?;
+    Ok(if matches { Some(digest) } else { None })
+}
+
+/// Only a match adds a key. Duplicate report entries and skipped rows
+/// preserve the already validated exclusions.
+pub(crate) fn include_shared(keys:&mut BTreeSet<String>, selected:Option<&str>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_set_inv(old(keys)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(keys)),
+        final(keys).deep_view() == match selected {
+            Some(key) => old(keys).deep_view().insert(key@),
+            None => old(keys).deep_view(),
+        },
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    }
+    if let Some(key) = selected { keys.insert(key.to_owned()); }
+}
+
+pub(crate) enum OutputLine<'a> {
+    Begin(&'a str),
+    Exclude(&'a str,&'a String),
+    End,
+    Receipt(&'a str),
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn sent<'a,S,W:Fn(S,OutputLine<'a>)->Result<S,String>>(
+    write:W, dir:&'a str, keys:Seq<&'a String>, start:S, states:Seq<S>,
+) -> bool {
+    &&& states.len() > 0 && states.len() <= keys.len()+1
+    &&& write.ensures((start,OutputLine::Begin(dir)),Ok(states[0]))
+    &&& forall|i:int| 0 <= i && i+1 < states.len() ==>
+        #[trigger] write.ensures((states[i],OutputLine::Exclude(dir,keys[i])),Ok(states[i+1]))
+}
+
+/// Stream a single upload_paths record in the set's order. Never close a
+/// partial record or emit a production receipt after a failed write.
+pub(crate) fn send_output<'a,S,W:Fn(S,OutputLine<'a>)->Result<S,String>>(
+    start:S, shared:&'a BTreeSet<String>, dir:&'a str, raw:&'a str, write:W,
+) -> (out:Result<S,String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_set_inv(shared),
+        forall|s:S,line:OutputLine<'a>| #[trigger] write.requires((s,line)),
+    ensures if shared@.len() == 0 { write.ensures((start,OutputLine::Receipt(raw)),out) } else {
+        (out matches Err(e) && write.ensures((start,OutputLine::Begin(dir)),Err(e))) ||
+        (exists|keys:Seq<&'a String>,states:Seq<S>|
+            super::selected_jobs::required_entries(shared@,keys) &&
+            #[trigger] sent(write,dir,keys,start,states) && (
+                if states.len() <= keys.len() {
+                    out matches Err(e) && write.ensures((states.last(),OutputLine::Exclude(dir,keys[states.len()-1])),Err(e))
+                } else {
+                    (out matches Err(e) && write.ensures((states.last(),OutputLine::End),Err(e))) ||
+                    (exists|end:S| #[trigger] write.ensures((states.last(),OutputLine::End),Ok(end)) &&
+                        write.ensures((end,OutputLine::Receipt(raw)),out))
+                }))
+    },
+{
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    if shared.is_empty() { return write(start,OutputLine::Receipt(raw)); }
+    let mut sink = write(start,OutputLine::Begin(dir))?;
+    let mut iter = shared.iter();
+    let ghost keys = iter.remaining();
+    let ghost mut states = seq![sink];
+    loop
+        invariant shared@.len() > 0, super::selected_jobs::required_entries(shared@,keys),
+            sent(write,dir,keys,start,states), sink == states.last(),
+            iter.remaining() == keys.skip((states.len()-1) as int),
+            forall|s:S,line:OutputLine<'a>| #[trigger] write.requires((s,line)),
+        decreases iter.remaining().len(),
+    {
+        let ghost index = states.len()-1;
+        let Some(key) = iter.next() else {
+            assert(sent(write,dir,keys,start,states));
+            let closed = write(sink,OutputLine::End);
+            assert(write.ensures((sink,OutputLine::End),closed));
+            let end = closed?;
+            return write(end,OutputLine::Receipt(raw));
+        };
+        assert(key == keys[index]);
+        let result = write(sink,OutputLine::Exclude(dir,key));
+        assert(write.ensures((sink,OutputLine::Exclude(dir,key)),result));
+        assert(sent(write,dir,keys,start,states));
+        sink = result?;
+        proof {
+            let after = states.push(sink);
+            assert forall|i:int| 0 <= i && i+1 < after.len() implies
+                #[trigger] write.ensures((after[i],OutputLine::Exclude(dir,keys[i])),Ok(after[i+1])) by {
+                if i < index { assert(write.ensures((states[i],OutputLine::Exclude(dir,keys[i])),Ok(states[i+1]))); }
+            }
+            states = after;
+            assert(iter.remaining() =~= keys.skip(index+1));
+        }
+    }
+}
+
 pub fn job_byte(raw:u8) -> (plain:bool)
     ensures plain == (48 <= raw <= 57 || 65 <= raw <= 90 || 97 <= raw <= 122 || raw == 45),
 {
@@ -2041,7 +2210,7 @@ pub(crate) fn production_receipt<P,R,A,H,F>(matches:bool, run:NativeRun,
 }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c8214ac5122a82a417b94851f6c46c9e75cf63da67e1d6f312d66ef0c34b88ec Reads original report metadata for share_blob and writes the serialized unit binding to the GitHub output file.
+// verus-boundary 5552558f3b35a6726362b7974a63029cab7f1f939e99a3e9a8e772838f5daffa Projects JSON into unit_exclusions and shared_member, binds native observations and writes each send_output line.
 pub(crate) fn production(args: &[String]) -> Result<String, String> {
     if args.len() != 9 {
         return Err("production requires host-root, config, unit and github-output".into());
@@ -2074,43 +2243,44 @@ pub(crate) fn production(args: &[String]) -> Result<String, String> {
         || {
             let report = units.get(unit).ok_or("production unit unregistered")?;
             let report_path = no_symlink_parents(root, &report.report_path)?;
-            let mut shared_blobs = BTreeSet::new();
-            if c.job_gating.detector.shared_input_unit.is_some() {
-                let detection: Detection = serde_json::from_value(context["detection"].clone())
-                    .map_err(|e| e.to_string())?;
-                detector_input_original(&c, &detection)?;
-                if !detection.shared_blobs.is_empty() {
+            let shared_blobs = unit_exclusions(
+                c.job_gating.detector.shared_input_unit.is_some(),
+                || {
+                    let detection: Detection = serde_json::from_value(context["detection"].clone())
+                        .map_err(|e| e.to_string())?;
+                    detector_input_original(&c, &detection)?;
+                    Ok(detection.shared_blobs)
+                },
+                |declared| {
                     let raw = fs::read(&report_path).map_err(|e| e.to_string())?;
                     let result: Value = decode(&raw)?;
-                    for descriptor in result["artifacts"]
+                    let rows = result["artifacts"]
                         .as_object()
-                        .ok_or("unit artifacts missing")?
-                        .values()
-                    {
-                        let Some(digest) = descriptor["sha256"].as_str() else {
-                            continue;
-                        };
-                        let Some(length) = detection.shared_blobs.get(digest) else {
-                            continue;
-                        };
-                        let storage = format!("{}blobs/{digest}", w.artifact_directory);
-                        if share_blob(
-                            descriptor["storage"] == storage,
-                            descriptor["length"].as_u64(),
-                            *length,
-                            descriptor["schema"] == "chrono-retained-blob/v1",
-                            || {
-                                Ok::<_, String>(
-                                    file_identity(&no_symlink_parents(root, &storage)?)?
-                                        == (digest.to_owned(), *length),
-                                )
-                            },
-                        )? {
-                            shared_blobs.insert(digest.to_owned());
-                        }
-                    }
-                }
-            }
+                        .ok_or("unit artifacts missing")?;
+                    let (_, shared) = policy::visit(
+                        (rows.values(), BTreeSet::new()),
+                        rows.len(),
+                        |(mut values, mut shared), _| {
+                            let row = values.next().ok_or("unit artifacts missing")?;
+                            let descriptor = super::native_inputs::Descriptor {
+                                digest: row["sha256"].as_str(),
+                                length: row["length"].as_u64(),
+                                schema: row["schema"].as_str(),
+                                storage: row["storage"].as_str(),
+                            };
+                            let selected = shared_member(
+                                descriptor,
+                                &w.artifact_directory,
+                                |key| declared.get(key).copied(),
+                                |path| file_identity(&no_symlink_parents(root, path)?),
+                            )?;
+                            include_shared(&mut shared, selected);
+                            Ok::<_, String>((values, shared))
+                        },
+                    )?;
+                    Ok(shared)
+                },
+            )?;
             Ok((report_path, shared_blobs))
         },
         |run| format!("chrono-unit-{unit}-{}-{}", run.run_id, run.run_attempt),
@@ -2129,20 +2299,24 @@ pub(crate) fn production(args: &[String]) -> Result<String, String> {
                 .ok_or("production output missing")?,
         )
         .map_err(|e| e.to_string())?;
-    if !production.shared_blobs.is_empty() {
-        writeln!(
-            output,
-            "upload_paths<<CHRONO_SHARED_INPUTS\n{}",
-            w.artifact_directory
-        )
-        .map_err(|e| e.to_string())?;
-        for digest in &production.shared_blobs {
-            writeln!(output, "!{}blobs/{digest}", w.artifact_directory)
-                .map_err(|e| e.to_string())?;
-        }
-        writeln!(output, "CHRONO_SHARED_INPUTS").map_err(|e| e.to_string())?;
-    }
-    writeln!(output, "production={raw}").map_err(|e| e.to_string())?;
+    send_output(
+        &mut output,
+        &production.shared_blobs,
+        &w.artifact_directory,
+        &raw,
+        |out, line| {
+            match line {
+                OutputLine::Begin(dir) => {
+                    writeln!(out, "upload_paths<<CHRONO_SHARED_INPUTS\n{dir}")
+                }
+                OutputLine::Exclude(dir, digest) => writeln!(out, "!{dir}blobs/{digest}"),
+                OutputLine::End => writeln!(out, "CHRONO_SHARED_INPUTS"),
+                OutputLine::Receipt(text) => writeln!(out, "production={text}"),
+            }
+            .map_err(|e| e.to_string())?;
+            Ok(out)
+        },
+    )?;
     Ok(raw + "\n")
 }
 #[cfg(not(verus_keep_ghost))]

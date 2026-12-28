@@ -77,6 +77,124 @@ fn production_stops(run:super::policy::gating::NativeRun, raw:&[u8], same:bool) 
         else { "original production identity differs from executing unit"@ });
 }
 
+fn archived_read() {
+    use super::policy::native_inputs::{archived_copy,manifest_directory};
+    let absent = manifest_directory(None);
+    let wrong = manifest_directory(Some("other"));
+    let right = manifest_directory(Some("d/"));
+    proof {
+        reveal_strlit("other"); reveal_strlit("d/");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("other") && vstd::string::is_ascii("d/"));
+        assert("other".spec_bytes().len() == 5 && "other".spec_bytes()[4] == 114);
+        assert("d/".spec_bytes().len() == 2 && "d/".spec_bytes()[1] == 47);
+    }
+    assert(absent is Err && wrong is Err);
+    assert(right matches Ok(s) && s@ == "d/"@);
+    let shared = archived_copy("item","d",2,Some(4u8),
+        || -> Result<u8,String> requires false, { Ok(1) },
+        |p:&u8| -> (r:Result<(String,u64),String>) requires *p == 4,
+            ensures r matches Err(e) && e@ == "archive"@, { Err("archive".to_owned()) });
+    assert(shared matches Err(e) && e@ == "archive"@);
+    let local = archived_copy("item","d",2,None,
+        || -> (r:Result<u8,String>) ensures r == Ok::<_,String>(1), { Ok(1) },
+        |p:&u8| -> (r:Result<(String,u64),String>) requires *p == 1,
+            ensures r matches Ok((hash,n)) && hash@ == "d"@ && n == 2, { Ok(("d".to_owned(),2)) });
+    assert(local == Ok::<_,String>(1));
+}
+
+fn first_stream_failure() {
+    use super::policy::files::{copy_stream,transferred};
+    let step = |s:u8,n:u64| -> (r:Result<(u8,Option<u64>),String>)
+        ensures if s == 0 && n == 0 { r == Ok::<_,String>((1u8,Some(65536u64))) }
+            else { r matches Err(e) && e@ == "second read"@ },
+    {
+        if s == 0 && n == 0 { Ok((1,Some(65536))) } else { Err("second read".to_owned()) }
+    };
+    let got = copy_stream(0u8,step);
+    proof {
+        let trace = choose|trace:Seq<(u8,u64)>| transferred(0u8,step,trace) && match got {
+            Err(e) => step.ensures(trace.last(),Err(e)),
+            Ok((end,n)) => trace.last().1 == n && step.ensures(trace.last(),Ok((end,None))),
+        };
+        assert(got matches Err(e) && e@ == "second read"@);
+    }
+}
+
+fn detector_and_archive_order() {
+    use super::policy::native_inputs::{stage_input,baseline_detector,baseline_report};
+    let unread = || -> Result<(u8,String,u64),String> requires false, { Err(String::new()) };
+    let unused = |_:u8| -> Result<(),String> requires false, { Ok(()) };
+    let duplicate = stage_input("item","d",3,Some(true),unread,unused);
+    assert(duplicate == Ok::<_,String>(false));
+    let conflict = stage_input("item","d",3,Some(false),unread,unused);
+    assert(conflict matches Err(e) && e@ == "E_NATIVE_INPUTS: conflicting detector blob "@ + "item"@);
+    let different = stage_input("item","d",3,None,
+        || -> (r:Result<(u8,String,u64),String>) ensures r matches Ok((_,hash,n)) && hash@ == "d"@ && n == 2,
+            { Ok((4,"d".to_owned(),2)) },unused);
+    assert(different matches Err(e) && e@ == "E_NATIVE_INPUTS: detector blob differs from pair: "@ + "item"@);
+    let no_read = || -> Result<u8,String> requires false, { Ok(1) };
+    let wrong = baseline_detector(Some(4),Some(2),4,1,true,Some("push"),true,true,no_read);
+    assert(wrong matches Err(e) && e@ == "protected baseline detector run identity differs"@);
+    let event = baseline_report(true,true,true,false,true,no_read,
+        |_:&u8| -> (bool,Option<&str>) requires false, { (false,None) });
+    assert(event matches Err(e) && e@ == "protected baseline artifact event or unit differs"@);
+    let failed = baseline_report(true,true,true,true,true,
+        || -> (r:Result<u8,String>) ensures r == Ok::<_,String>(5), { Ok(5) },
+        |v:&u8| -> (f:(bool,Option<&str>)) requires *v == 5,
+            ensures f.0 && (f.1 matches Some(s) && s@ == "fail"@), { (true,Some("fail")) });
+    assert(failed matches Err(e) && e@ == "protected baseline unit report lacks a successful candidate"@);
+}
+
+fn production_exclusions() {
+    use super::policy::gating::{unit_exclusions,shared_member};
+    use super::policy::native_inputs::Descriptor;
+    use std::collections::{BTreeSet,BTreeMap};
+    let disabled = unit_exclusions(false,
+        || -> Result<BTreeMap<String,u64>,String> requires false, { Err(String::new()) },
+        |_:BTreeMap<String,u64>| -> Result<BTreeSet<String>,String> requires false, { Err(String::new()) });
+    assert(disabled matches Ok(keys) && keys@.len() == 0);
+    proof {
+        reveal_strlit("abc"); reveal_strlit("d/"); reveal_strlit("blobs/"); reveal_strlit("d/blobs/abc");
+        assert("d/"@ + "blobs/"@ + "abc"@ =~= "d/blobs/abc"@);
+    }
+    let row = Descriptor{digest:Some("abc"),storage:Some("d/blobs/abc"),
+        length:Some(4),schema:Some("chrono-retained-blob/v1")};
+    let found = shared_member(row,"d/",
+        |k:&str| -> (n:Option<u64>) requires k@ == "abc"@, ensures n == Some(4), { Some(4) },
+        |p:&str| -> (r:Result<(String,u64),String>) ensures r matches Ok((hash,n)) &&
+            hash@ == "abc"@ && n == 4, { Ok(("abc".to_owned(),4)) });
+    assert(found matches Ok(Some(s)) && s@ == "abc"@);
+}
+
+fn record_boundaries(shared:&std::collections::BTreeSet<String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_set_inv(shared),
+{
+    use super::policy::gating::{OutputLine,send_output};
+    let writer = |s:(),line:OutputLine| -> (r:Result<(),String>)
+        ensures (line is Begin ==> (r matches Err(e) && e@ == "header"@)),
+            (line is Receipt ==> (r matches Err(e) && e@ == "report"@)),
+    {
+        match line {
+            OutputLine::Begin(_) => Err("header".to_owned()),
+            OutputLine::Receipt(_) => Err("report".to_owned()),
+            _ => Ok(()),
+        }
+    };
+    let result = send_output((),shared,"dir/","raw",writer);
+    assert(result matches Err(e) && e@ == if shared@.len() == 0 { "report"@ } else { "header"@ });
+}
+
+fn short_last_block(bytes:&[u8], n:usize)
+    requires n < bytes.len(), n > 0,
+{
+    let count = super::policy::files::transfer_read(1,bytes,n,
+        |p:&[u8]| -> (r:Result<(),String>) requires p@ == bytes@.take(n as int),
+            ensures r.is_ok(), { Ok(()) },
+        |p:&[u8]| -> () requires p@ == bytes@.take(n as int), {});
+    assert(count matches Ok(Some(total)) && total == 1+n);
+}
+
 fn stream_delivery(raw:&[u8], total:u64) {
     use super::policy::files::transfer_block;
     let next = transfer_block(total,raw,
@@ -2903,6 +3021,11 @@ mod native {
                     );
                     let bytes = if script == "collection-utf8" {
                         b"a\xffb".to_vec()
+                    } else if script == "detector-conflict" {
+                        let mut conflict = snapshot(CANDIDATE);
+                        conflict["files"]["judge"]["length"] = json!(BLOB.len() + 1);
+                        serde_json::to_vec(&json!({"base":snapshot(BASE),"candidate":conflict}))
+                            .unwrap()
                     } else {
                         serde_json::to_vec(
                             &json!({"base":snapshot(BASE),"candidate":snapshot(CANDIDATE)}),
@@ -3158,7 +3281,7 @@ mod native {
             "storage":format!(".chrono-harness/state/ci/blobs/{sha}")})
         };
         let logical = original["files"]["judge"]["blob"].as_str().unwrap();
-        let report = json!({"candidate":BASE,"status":"warn","artifacts":{
+        let report = json!({"candidate":BASE,"status":if case == "archive-shared-failed" {"fail"} else {"warn"},"artifacts":{
             (logical):record(&blob,BLOB.len()),(PAIR):record(&pair_digest,pair.len())}});
         let mut event = json!({"source":"push-before-after","candidate":BASE,"workflow_source_revision":BASE,
             "scope":{"kind":"unit","unit":"ci"},"native_run":{"repository":repository,"run_id":4,"run_attempt":
@@ -3178,6 +3301,17 @@ mod native {
                 "candidate":BASE,"event":"push","event_head":BASE,
                 "input_original":{"path":format!("{DETECTOR}native-inputs/manifest.json"),"sha256":digest(&manifest)},
                 "shared_blobs":{(blob.clone()):BLOB.len()}});
+            if matches!(case, "archive-shared-attempt" | "archive-shared-failed") {
+                event["detection"]["run_attempt"] = json!(2);
+                event["detection"]["input_original"] = json!(null);
+            }
+            if case == "archive-shared-prefix" {
+                event["detection"]["input_original"]["path"] =
+                    json!(format!("{DETECTOR}othernative-inputs/manifest.json"));
+            }
+            if case == "archive-shared-extra" {
+                event["detection"]["shared_blobs"][digest(b"unused")] = json!(6);
+            }
             if case == "archive-shared-run" {
                 event["detection"]["run_id"] = json!(5);
             }
@@ -3812,6 +3946,16 @@ mod native {
             if !matches!(case, "detector" | "detector-shared") {
                 let error = original.unwrap_err();
                 assert!(!manifest_path.exists());
+                if case == "detector-conflict" {
+                    assert_eq!(
+                        error,
+                        format!(
+                            "E_NATIVE_INPUTS: conflicting detector blob .chrono-harness/state/inputs/blobs/{}",
+                            digest(BLOB)
+                        )
+                    );
+                    return;
+                }
                 if case == "detector-install-mismatch" {
                     assert!(error.contains("exited 2: installed digest differs"));
                     assert_eq!(
@@ -3896,7 +4040,7 @@ mod native {
         if case.starts_with("archive-") {
             let result = capture_unit(&root, &config, "ci", &context);
             match case {
-                "archive-good" | "archive-shared-good" => {
+                "archive-good" | "archive-shared-good" | "archive-shared-extra" => {
                     result.unwrap();
                     assert_eq!(fs::read(path).unwrap(), b"unit pair");
                 }
@@ -3909,6 +4053,18 @@ mod native {
                 "archive-shared-manifest" => {
                     assert!(result.unwrap_err().contains("detector manifest differs"))
                 }
+                "archive-shared-prefix" => assert_eq!(
+                    result.unwrap_err(),
+                    "unexpected protected baseline detector manifest path"
+                ),
+                "archive-shared-failed" => assert_eq!(
+                    result.unwrap_err(),
+                    "protected baseline unit report lacks a successful candidate"
+                ),
+                "archive-shared-attempt" => assert_eq!(
+                    result.unwrap_err(),
+                    "protected baseline detector run identity differs"
+                ),
                 "archive-shared-run" => assert!(
                     result
                         .unwrap_err()
@@ -5353,6 +5509,110 @@ mod native {
             );
         }
         let context = fs::read(root.join(".chrono-harness/state/ci/event.json")).unwrap();
+        // Reuse the actual unit job. The detector allows these keys, but only
+        // matching descriptors backed by the exact bytes may be excluded.
+        let provider = root.join(PROVIDER);
+        let original = fs::read(&provider).unwrap();
+        let mut cfg: Value = serde_json::from_slice(&original).unwrap();
+        cfg["job_gating"]["detector"]["shared_input_unit"] = json!("ci");
+        publish(&provider, &serde_json::to_vec(&cfg).unwrap());
+        let mut event: Value = serde_json::from_slice(&context).unwrap();
+        let directory = ".chrono-harness/state/ci/";
+        let event_path = root.join(directory).join("event.json");
+        let report_path = root.join(directory).join("check.json");
+        let data = [vec![3u8; 65536], vec![4u8; 19]].concat();
+        let a = digest(&data);
+        let b = digest(b"B");
+        let bad = digest(b"Z");
+        let absent = digest(b"X");
+        let other = digest(b"Q");
+        let storage = |key: &str| format!("{directory}blobs/{key}");
+        let descriptor = |key: &str, len: usize| {
+            json!({"sha256":key, "length":len,
+            "schema":"chrono-retained-blob/v1","storage":storage(key)})
+        };
+        let detection = &mut event["detection"];
+        detection["required_units"] = json!(["ci", "second"]);
+        detection["base"] = json!(BASE);
+        detection["input_original"] = json!({"path":format!("{DETECTOR}native-inputs/manifest.json"),"sha256":digest(b"manifest")});
+        detection["shared_blobs"] =
+            json!({(a.clone()):data.len(),(b.clone()):1,(bad.clone()):1,(absent.clone()):1});
+        let bound = serde_json::to_vec(&event).unwrap();
+        publish(&event_path, &bound);
+        publish(&root.join(storage(&a)), &data);
+        publish(&root.join(storage(&b)), b"B");
+        publish(&root.join(storage(&bad)), b"Y");
+        let mut rows = json!({
+            "1":descriptor(&b,1),"2":descriptor(&a,data.len()),"3":descriptor(&b,1),
+            "4":descriptor(&bad,1),"5":descriptor(&absent,1),"6":descriptor(&absent,2),
+            "7":descriptor(&absent,1),"8":descriptor(&other,1),"9":{}
+        });
+        rows["5"]["schema"] = json!("wrong");
+        rows["7"]["storage"] = json!("wrong");
+        publish(&report_path, b"{}");
+        reject(&mut command("unit_ci"), "unit artifacts missing");
+        // Wrong original wins over the missing artifact table. Even after
+        // one valid row, stop on the first required observation failure.
+        event["detection"]["input_original"] = Value::Null;
+        publish(&event_path, &serde_json::to_vec(&event).unwrap());
+        reject(
+            &mut command("unit_ci"),
+            "E_NATIVE_INPUTS: missing or invalid detector original binding",
+        );
+        publish(&event_path, &bound);
+        let missing = root.join(storage(&absent));
+        fs::create_dir(&missing).unwrap();
+        let required = json!({"artifacts":{"1":descriptor(&a,data.len()),
+            "2":descriptor(&absent,1),"3":descriptor(&b,1)}});
+        publish(&report_path, &serde_json::to_vec(&required).unwrap());
+        reject(
+            &mut command("unit_ci"),
+            &format!("not a regular input file: ./{}", storage(&absent)),
+        );
+        let report = serde_json::to_vec(&json!({"artifacts":rows})).unwrap();
+        publish(&report_path, &report);
+        let shared = run(&mut command("unit_ci"));
+        assert_eq!(
+            shared.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&shared.stderr)
+        );
+        assert!(shared.stderr.is_empty());
+        let mut keys = [a, b];
+        keys.sort();
+        let payload = String::from_utf8(shared.stdout).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&payload).unwrap(),
+            json!({
+                "schema":"chrono-ci-production/v1","artifact":"chrono-unit-ci-41-1",
+                "native_run":{"repository":REPOSITORY,"run_id":41,"run_attempt":1,"job":"unit_ci"},
+                "context_sha256":digest(&bound),"report_sha256":digest(&report),"shared_blobs":keys
+            })
+        );
+        let export = format!(
+            "upload_paths<<CHRONO_SHARED_INPUTS\n{directory}\n!{}\n!{}\nCHRONO_SHARED_INPUTS\nproduction={payload}",
+            storage(&keys[0]),
+            storage(&keys[1])
+        );
+        assert_eq!(fs::read_to_string(&output).unwrap(), export);
+        // Use the actual command receipt to restore the two excluded
+        // originals, without linking an unselected local artifact.
+        let selected: Value = serde_json::from_str(&payload).unwrap();
+        let originals = keys
+            .iter()
+            .map(|key| (key.clone(), root.join(storage(key))))
+            .collect();
+        let dest = ".chrono-harness/state/collection/downloads/ci/41/1";
+        chrono_ci::native_inputs::restore_shared_files(root, dest, &selected, &originals).unwrap();
+        for key in &keys {
+            let restored = root.join(dest).join("blobs").join(key);
+            assert_eq!(digest(&fs::read(restored).unwrap()), *key);
+        }
+        assert!(!root.join(dest).join("blobs").join(&bad).exists());
+        publish(&provider, &original);
+        publish(&event_path, &context);
+        fs::rename(&output, root.join("shared-output")).unwrap();
         let bytes = b"unit report";
         publish(&root.join(".chrono-harness/state/ci/check.json"), bytes);
         let result = run(command("unit_ci")
@@ -7497,6 +7757,10 @@ mod native {
                     "archive-shared-corrupt",
                     "archive-shared-missing",
                     "archive-shared-manifest",
+                    "archive-shared-extra",
+                    "archive-shared-prefix",
+                    "archive-shared-failed",
+                    "archive-shared-attempt",
                     "archive-shared-run",
                     "archive-attempt",
                     "archive-profile",
@@ -7546,6 +7810,7 @@ mod native {
                     "wire-exit",
                     "detector",
                     "detector-shared",
+                    "detector-conflict",
                     "detector-corrupt",
                     "detector-install-mismatch",
                     "collection",
