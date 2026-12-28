@@ -7,6 +7,146 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn missing_and_invalid_binding(key:&str, value:String) {
+    use super::policy::gating::{binding,binding_number};
+    let empty = binding::<()>(key,Ok("".to_owned()));
+    assert(empty matches Ok(s) && s@ == ""@);
+    let absent = binding(key,Err(()));
+    let missing = binding_number(key,absent,
+        |_:String| -> Option<u64> requires false, { None });
+    assert(missing matches Err(e) && e@ == "missing native job binding "@ + key@);
+    let zero = binding_number(key,Ok(value),
+        |s:String| -> (n:Option<u64>) requires s == value, ensures n == Some(0u64), { Some(0) });
+    assert(zero matches Err(e) && e@ == "invalid native job binding "@ + key@);
+    let max = binding_number(key,Ok("+18446744073709551615".to_owned()),
+        |s:String| -> (n:Option<u64>) requires s@ == "+18446744073709551615"@,
+            ensures n == Some(u64::MAX), { Some(u64::MAX) });
+    assert(max == Ok::<_,String>(u64::MAX));
+}
+
+fn job_before_repository() {
+    use super::policy::gating::checked_run;
+    let wrong = checked_run(None,
+        |k:&str| -> (out:Result<String,String>) requires k@ == "GITHUB_JOB"@,
+            ensures out matches Ok(job) && job@ == "unit_ci"@, { Ok("unit_ci".to_owned()) },
+        |_:&str| -> Result<u64,String> requires false, { Ok(0) });
+    assert(wrong matches Err(e) && e@ == "native unit/aggregate job identity mismatch"@);
+}
+
+fn aggregate_identity() {
+    use super::policy::gating::checked_run;
+    let got = checked_run(None,
+        |k:&str| -> (s:Result<String,String>) requires k@ == "GITHUB_JOB"@ || k@ == "GITHUB_REPOSITORY"@,
+            ensures s matches Ok(text) && text@ == if k@ == "GITHUB_JOB"@ { "aggregate"@ } else { "owner/repo"@ },
+        { if k == "GITHUB_JOB" { Ok("aggregate".to_owned()) } else { Ok("owner/repo".to_owned()) } },
+        |k:&str| -> (id:Result<u64,String>) requires k@ == "GITHUB_RUN_ID"@ || k@ == "GITHUB_RUN_ATTEMPT"@,
+            ensures id == Ok::<u64,String>(if k@ == "GITHUB_RUN_ID"@ { 41 } else { 2 }),
+        { if k == "GITHUB_RUN_ID" { Ok(41) } else { Ok(2) } });
+    assert(got matches Ok(run) && run.job@ == "aggregate"@ && run.repository@ == "owner/repo"@
+        && run.run_id == 41 && run.run_attempt == 2);
+}
+
+fn publication_requires_origin() {
+    use super::policy::gating::publication;
+    let absent = publication::<u8>("pull_request",None);
+    let configured = publication::<u8>("pull_request",Some(None));
+    let active = publication("pull_request",Some(Some(&1u8)));
+    let push = publication("push",Some(Some(&1u8)));
+    assert(!absent && !configured && active && !push);
+}
+
+fn original_attempt(d:&super::policy::gating::Detection)
+    requires d.schema@ == "chrono-ci-detection/v2"@, d.worktree_observation is None,
+        d.repository@ == "owner/repo"@, d.run_id == 41,
+{
+    use super::policy::gating::detector_run;
+    let active = detector_run(d,false,
+        |k:&str| -> (s:Result<String,String>) requires k@ == "GITHUB_REPOSITORY"@,
+            ensures s matches Ok(t) && t@ == "owner/repo"@, { Ok("owner/repo".to_owned()) },
+        |k:&str| -> (n:Result<u64,String>) requires k@ == "GITHUB_RUN_ID"@ ||
+                (d.run_attempt != 0 && k@ == "GITHUB_RUN_ATTEMPT"@),
+            ensures n == Ok::<u64,String>(if k@ == "GITHUB_RUN_ID"@ { 41 } else { 2 }),
+        { if k == "GITHUB_RUN_ID" { Ok(41) } else { Ok(2) } });
+    assert(active == Ok::<_,String>(d.run_attempt == 1 || d.run_attempt == 2));
+}
+
+fn wrong_origin_precedes_repository(d:&super::policy::gating::Detection)
+    requires d.worktree_observation is None,
+{
+    let refused = super::policy::gating::detector_run(d,true,
+        |_:&str| -> Result<String,String> requires false, { Ok(String::new()) },
+        |_:&str| -> Result<u64,String> requires false, { Ok(0) });
+    assert(refused == Ok::<_,String>(false));
+}
+
+fn profile_before_workflow(d:&super::policy::gating::Detection)
+    requires d.provider_sha256@ == "fixed"@,
+{
+    let verdict = super::policy::gating::detector_files(d,"provider","profile","workflow",
+        |p:&str| -> (r:Result<String,String>) requires p@ == "provider"@ || p@ == "profile"@,
+            ensures if p@ == "provider"@ { r matches Ok(s) && s@ == "fixed"@ }
+            else { r matches Err(e) && e@ == "read profile"@ },
+            { if p == "provider" { Ok("fixed".to_owned()) } else { Err("read profile".to_owned()) } });
+    assert(verdict matches Err(e) && e@ == "read profile"@);
+}
+
+fn adjacent_unit_names(required:&[String], a:&str, b:&str)
+    requires required.len() == 2, required@[0]@ == a@, required@[1]@ == b@,
+        a.spec_bytes().len() == b.spec_bytes().len() == 1,
+{
+    use super::policy::gating::{strict_units,ordered_at};
+    let ok = strict_units(required);
+    proof {
+        if b.spec_bytes()[0] > a.spec_bytes()[0] {
+            assert(ordered_at(required@,1));
+            assert(ok);
+        } else {
+            assert(!ordered_at(required@,1));
+            assert(!ok);
+        }
+    }
+}
+
+fn absent_pull_head(d:&super::policy::gating::Detection, units:&std::collections::BTreeMap<String,u8>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(units),
+{
+    use super::policy::gating::{checked_detection, Detection};
+    let never = |_:&Detection| -> Result<bool,String> requires false, { Ok(true) };
+    let got = checked_detection(d,"pull_request",Some("push"),None,"revision",units,never,
+        || -> Result<String,String> requires false, { Ok(String::new()) },never,
+        |_:&Detection| -> Result<(),String> requires false, { Ok(()) });
+    assert(got matches Err(e) && e@ == "gated native event has no candidate"@);
+}
+
+fn original_is_last(d:&super::policy::gating::Detection, units:&std::collections::BTreeMap<String,u8>,
+    head:&str, response:Result<(),String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(units),
+        d.event@ == "push"@, d.candidate@ == head@, d.workflow_source_revision@ == head@,
+        d.event_head@ == head@, d.required_units.len() == 0, d.event_sha256@ == "fixed"@,
+        d.initial, d.base is None, super::policy::object_id(head.spec_bytes()),
+{
+    use super::policy::gating::{checked_detection, Detection};
+    let pass = |row:&Detection| -> (r:Result<bool,String>) requires row == d,
+        ensures r == Ok::<_,String>(true), { Ok(true) };
+    let got = checked_detection(d,"push",Some(head),None,head,units,pass,
+        || -> (s:Result<String,String>) ensures s matches Ok(t) && t@ == "fixed"@, { Ok("fixed".to_owned()) },
+        pass,|row:&Detection| -> (r:Result<(),String>) requires row == d, ensures r == response, { response });
+    assert(got == response);
+}
+
+fn mismatch_stops_before_payload(d:&super::policy::gating::Detection, units:&std::collections::BTreeMap<String,u8>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(units),
+{
+    use super::policy::gating::{checked_detection, Detection};
+    let got = checked_detection(d,"push",Some("head"),None,"head",units,
+        |row:&Detection| -> (r:Result<bool,String>) requires row == d,
+            ensures r == Ok::<_,String>(false), { Ok(false) },
+        || -> Result<String,String> requires false, { Ok(String::new()) },
+        |_:&Detection| -> Result<bool,String> requires false, { Ok(true) },
+        |_:&Detection| -> Result<(),String> requires false, { Ok(()) });
+    assert(got matches Err(e) && e@ == "detector repository/run/attempt/event/source/profile binding mismatch"@);
+}
+
 fn exact_context(path:&str, digest:&str, semantic:&str, raw:&[u8], other:&str, receipt:Result<u8,String>)
     requires other@ != path@, other@ != digest@, other@ != semantic@,
 {
@@ -4471,6 +4611,7 @@ mod native {
 
     #[derive(Clone, Copy)]
     enum PushCase {
+        Identity(&'static str),
         Fixed(&'static str),
         Template(&'static str),
         Promotion(bool),
@@ -4755,10 +4896,112 @@ mod native {
         evidence
     }
 
+    // Observe the actual production command after the unit left its original context.
+    fn production_bindings(root: &Path, command: impl Fn(&str) -> Command) {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let output = root.join("job-output");
+        let run = |cmd: &mut Command| {
+            cmd.args([
+                "production",
+                "--host-root",
+                ".",
+                "--config",
+                PROVIDER,
+                "--unit",
+                "ci",
+                "--github-output",
+                "job-output",
+            ])
+            .output()
+            .unwrap()
+        };
+        let reject = |cmd: &mut Command, error: &str| {
+            let result = run(cmd);
+            assert_eq!(result.status.code(), Some(1), "{error}");
+            assert!(result.stdout.is_empty() && !output.exists());
+            assert_eq!(
+                String::from_utf8_lossy(&result.stderr),
+                format!("E_CI: {error}\n")
+            );
+        };
+        reject(
+            command("aggregate").env_remove("GITHUB_REPOSITORY"),
+            "native unit/aggregate job identity mismatch",
+        );
+        reject(
+            command("unit_ci").env_remove("GITHUB_JOB"),
+            "missing native job binding GITHUB_JOB",
+        );
+        reject(
+            command("unit_ci")
+                .env_remove("GITHUB_REPOSITORY")
+                .env_remove("GITHUB_RUN_ID"),
+            "missing native job binding GITHUB_REPOSITORY",
+        );
+        for key in ["GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"] {
+            let missing = format!("missing native job binding {key}");
+            reject(command("unit_ci").env_remove(key), &missing);
+            reject(
+                command("unit_ci").env(key, OsStr::from_bytes(&[0xff])),
+                &missing,
+            );
+            for bad in ["0", "", "-1", "1 ", "18446744073709551616"] {
+                let mut cmd = command("unit_ci");
+                if key == "GITHUB_RUN_ID" {
+                    cmd.env_remove("GITHUB_RUN_ATTEMPT");
+                }
+                reject(
+                    cmd.env(key, bad),
+                    &format!("invalid native job binding {key}"),
+                );
+            }
+        }
+        for (key, different) in [
+            ("GITHUB_REPOSITORY", "example/fork"),
+            ("GITHUB_RUN_ID", "42"),
+            ("GITHUB_RUN_ATTEMPT", "2"),
+            ("GITHUB_RUN_ID", "18446744073709551615"),
+        ] {
+            reject(
+                command("unit_ci").env(key, different),
+                "original production identity differs from executing unit",
+            );
+        }
+        let context = fs::read(root.join(".chrono-harness/state/ci/event.json")).unwrap();
+        let bytes = b"unit report";
+        publish(&root.join(".chrono-harness/state/ci/check.json"), bytes);
+        let result = run(command("unit_ci")
+            .env("GITHUB_RUN_ID", "041")
+            .env("GITHUB_RUN_ATTEMPT", "+1"));
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(result.stderr.is_empty());
+        let produced: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(
+            produced,
+            json!({"schema":"chrono-ci-production/v1",
+            "artifact":"chrono-unit-ci-41-1",
+            "native_run":{"repository":REPOSITORY,"run_id":41,"run_attempt":1,"job":"unit_ci"},
+            "context_sha256":digest(&context), "report_sha256":digest(bytes)})
+        );
+        let line = fs::read_to_string(output).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(line.trim_end().strip_prefix("production=").unwrap())
+                .unwrap(),
+            produced
+        );
+    }
+
     fn check_native_inputs(scenario: PushCase) -> Result<Value, String> {
         let collect = matches!(
             scenario,
             PushCase::Collect
+                | PushCase::Identity("aggregate-job")
                 | PushCase::Fixed("lock")
                 | PushCase::BadCollectionUpload
                 | PushCase::Needs(..)
@@ -5138,6 +5381,9 @@ mod native {
         let detected: Value = serde_json::from_slice(&detect.stdout).unwrap();
         let mut submitted = detected["detection"].clone();
         let detection = &submitted;
+        assert_eq!(detection["run_id"], RUN_ID);
+        assert_eq!(detection["run_attempt"], 1);
+        assert_eq!(detection["repository"], REPOSITORY);
         assert_eq!(detection["base"], BASE);
         assert_eq!(detection["candidate"], CANDIDATE);
         assert_eq!(detection["source"], "push-before-after");
@@ -5153,6 +5399,28 @@ mod native {
         }
         if wrong_base {
             submitted["base"] = json!(CANDIDATE);
+        }
+        if let PushCase::Identity(case) = scenario {
+            match case {
+                "zero" | "zero-only" => submitted["run_attempt"] = json!(0),
+                "future" => submitted["run_attempt"] = json!(2),
+                "foreign" => submitted["repository"] = json!("example/other"),
+                "run" => submitted["run_id"] = json!(42),
+                "unknown" => submitted["required_units"] = json!(["absent"]),
+                "duplicate" => submitted["required_units"] = json!(["ci", "ci"]),
+                "invalid-base" => submitted["base"] = json!("invalid"),
+                "schema"
+                | "event"
+                | "event_sha256"
+                | "workflow_source_revision"
+                | "candidate"
+                | "event_head"
+                | "provider_sha256"
+                | "workflow_sha256"
+                | "check_config_sha256" => submitted[case] = json!("changed"),
+                "reuse" | "unit-job" | "aggregate-job" => {}
+                _ => unreachable!(),
+            }
         }
         let detection = &submitted;
         let directory = if collect {
@@ -5226,15 +5494,35 @@ mod native {
             fs::write(root.join(WORKFLOW), drift).unwrap();
             check.env("CHRONO_CI_DETECTION", "{");
         }
+        check.env(
+            "GITHUB_RUN_ATTEMPT",
+            if matches!(scenario, PushCase::Reject("newer-failure", ..)) {
+                "2"
+            } else {
+                "1"
+            },
+        );
+        if let PushCase::Identity(case) = scenario {
+            match case {
+                "zero" => {
+                    check.env_remove("GITHUB_RUN_ATTEMPT");
+                }
+                "foreign" => {
+                    check.env_remove("GITHUB_RUN_ID");
+                }
+                "reuse" => {
+                    check.env("GITHUB_RUN_ATTEMPT", "2");
+                }
+                "unit-job" => {
+                    check.env("GITHUB_JOB", "aggregate");
+                }
+                "aggregate-job" => {
+                    check.env("GITHUB_JOB", "unit_ci");
+                }
+                _ => {}
+            }
+        }
         let output = check
-            .env(
-                "GITHUB_RUN_ATTEMPT",
-                if matches!(scenario, PushCase::Reject("newer-failure", ..)) {
-                    "2"
-                } else {
-                    "1"
-                },
-            )
             .args([
                 "check-inputs",
                 "--config",
@@ -5251,6 +5539,25 @@ mod native {
             .stdin(Stdio::from(stdin))
             .output()
             .unwrap();
+        if let PushCase::Identity(case) = scenario {
+            if case != "reuse" {
+                let message = match case {
+                    "unit-job" | "aggregate-job" => "native unit/aggregate job identity mismatch",
+                    "invalid-base" => "invalid detector endpoints",
+                    _ => "detector repository/run/attempt/event/source/profile binding mismatch",
+                };
+                assert_eq!(output.status.code(), Some(1), "{case}");
+                assert!(output.stdout.is_empty(), "{case}");
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stderr),
+                    format!("E_CI: {message}\n"),
+                    "{case}"
+                );
+                assert!(!root.join(directory).join("event.json").exists(), "{case}");
+                assert!(!root.join("validated-result").exists(), "{case}");
+                return Err(message.into());
+            }
+        }
         if let PushCase::Fixed(case) = scenario {
             let (message, reads) = match case {
                 "profile" | "host_config" => (
@@ -5556,6 +5863,10 @@ mod native {
         let evidence = &prepared["evidence"];
         let report_raw = fs::read(root.join(evidence["report_path"].as_str().unwrap())).unwrap();
         let report: Value = serde_json::from_slice(&report_raw).unwrap();
+        assert_eq!(
+            report["native_run"],
+            json!({"repository":REPOSITORY,"job":if collect {"aggregate"}else{"unit_ci"},"run_id":RUN_ID,"run_attempt":if matches!(scenario, PushCase::Identity("reuse")){2}else{1}})
+        );
         assert_eq!(evidence["report_sha256"], digest(&report_raw));
         assert_eq!(evidence["event"], "push");
         assert_eq!(evidence["source"], "push-before-after");
@@ -5612,6 +5923,7 @@ mod native {
             );
         }
         if matches!(scenario, PushCase::Unit) {
+            production_bindings(&root, command);
             let pins = order.map(|id| json!({"id":id,"sha256":digest(id.as_bytes())}));
             assert_eq!(report["executables"]["judges"], json!(pins));
             assert_eq!(
@@ -6643,6 +6955,30 @@ mod native {
                     "lock",
                 ] {
                     check_native_inputs(PushCase::Fixed(case)).unwrap_err();
+                }
+                check_native_inputs(PushCase::Identity("reuse")).unwrap();
+                for case in [
+                    "zero",
+                    "zero-only",
+                    "future",
+                    "foreign",
+                    "run",
+                    "unknown",
+                    "duplicate",
+                    "invalid-base",
+                    "schema",
+                    "event",
+                    "event_sha256",
+                    "workflow_source_revision",
+                    "candidate",
+                    "event_head",
+                    "provider_sha256",
+                    "workflow_sha256",
+                    "check_config_sha256",
+                    "unit-job",
+                    "aggregate-job",
+                ] {
+                    check_native_inputs(PushCase::Identity(case)).unwrap_err();
                 }
                 check_native_inputs(PushCase::DetectorDrift).unwrap_err();
                 check_native_inputs(PushCase::UnitDrift).unwrap_err();
