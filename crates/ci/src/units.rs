@@ -1503,6 +1503,190 @@ pub fn init(root: &Path, incoming: Config) -> Result<bool, String> {
 }
 
 verus! {
+/// A detector checks its lock through the fixed renderer. Jobs must also
+/// compare the optional lock in their own checkout, after the workflow.
+pub(crate) enum CandidateInputs<'a> { Detector, Job(Option<&'a str>) }
+
+#[derive(Clone, Copy)]
+pub(crate) enum InputCheck { Detector, Provider, Revision }
+
+#[verifier::prophetic]
+pub(crate) open spec fn file_result<F:Fn(&str,&str)->Result<String,String>,R:Fn(&str)->Result<Vec<u8>,String>>(
+    commit:&str, path:&str, check:InputCheck, show:F, read:R, out:Result<String,String>,
+) -> bool {
+    (out matches Err(e) && show.ensures((commit,path),Err(e))) ||
+    (exists|text:String| #[trigger] show.ensures((commit,path),Ok(text)) && (
+        (out matches Err(e) && read.ensures((path,),Err(e))) ||
+        (exists|bytes:Vec<u8>| #[trigger] read.ensures((path,),Ok(bytes)) &&
+            if vstd::utf8::encode_utf8(text@) == bytes@ { out == Ok::<String,String>(text) }
+            else { out matches Err(e) && e@ == match check {
+                InputCheck::Detector => "detector input differs from fixed candidate: "@ + path@,
+                InputCheck::Provider => "unit provider input differs from fixed candidate: "@ + path@,
+                InputCheck::Revision => "detector executed a different workflow source"@,
+            } })
+    ))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn same_file<F:Fn(&str,&str)->Result<String,String>,R:Fn(&str)->Result<Vec<u8>,String>>(
+    commit:&str, path:&str, show:F, read:R,
+) -> bool {
+    exists|text:String| #[trigger] show.ensures((commit,path),Ok(text))
+        && exists|bytes:Vec<u8>| #[trigger] read.ensures((path,),Ok(bytes))
+            && vstd::utf8::encode_utf8(text@) == bytes@
+}
+
+pub(crate) fn fixed_file<F:Fn(&str,&str)->Result<String,String>,R:Fn(&str)->Result<Vec<u8>,String>>(
+    commit:&str, path:&str, check:InputCheck, show:&F, read:&R,
+) -> (out:Result<String,String>)
+    requires (*show).requires((commit,path)),
+        forall|t:String| #[trigger] (*show).ensures((commit,path),Ok(t)) ==> (*read).requires((path,)),
+    ensures file_result(commit,path,check,*show,*read,out),
+        out is Ok ==> same_file(commit,path,*show,*read),
+{
+    let fixed = (*show)(commit,path);
+    assert((*show).ensures((commit,path),fixed));
+    let text = fixed?;
+    let local = (*read)(path);
+    assert((*read).ensures((path,),local));
+    let bytes = local?;
+    if super::incremental_receipts::equal_bytes(text.as_str().as_bytes(),&bytes) {
+        Ok(text)
+    } else {
+        let prefix = match check {
+            InputCheck::Detector => "detector input differs from fixed candidate: ",
+            InputCheck::Provider => "unit provider input differs from fixed candidate: ",
+            InputCheck::Revision => return Err("detector executed a different workflow source".to_owned()),
+        };
+        Err(String::from_str(prefix).concat(path))
+    }
+}
+
+/// Both routes stop at the first failed file. Never synthesize a lock
+/// for an unlocked provider, or use the executed revision as the candidate.
+pub(crate) fn candidate_inputs<F:Fn(&str,&str)->Result<String,String>,R:Fn(&str)->Result<Vec<u8>,String>>(
+    candidate:&str, provider:&str, profile:&str, workflow:&str, job:CandidateInputs, show:F, read:R,
+) -> (out:Result<(),String>)
+    requires show.requires((candidate,provider)),
+        same_file(candidate,provider,show,read)
+            ==> show.requires((candidate,profile)),
+        same_file(candidate,provider,show,read) && same_file(candidate,profile,show,read)
+            ==> show.requires((candidate,workflow)),
+        forall|lock:&str| job == CandidateInputs::Job(Some(lock))
+            && same_file(candidate,provider,show,read) && same_file(candidate,profile,show,read) && same_file(candidate,workflow,show,read)
+            ==> #[trigger] show.requires((candidate,lock)),
+        forall|p:&str,t:String| (p == provider || p == profile || p == workflow ||
+            (job matches CandidateInputs::Job(Some(lock)) && p == lock))
+            && #[trigger] show.ensures((candidate,p),Ok(t)) ==> read.requires((p,)),
+    ensures ({
+        let d = if job is Detector { InputCheck::Detector } else { InputCheck::Provider };
+        let a = same_file(candidate,provider,show,read);
+        let b = same_file(candidate,profile,show,read);
+        let c = same_file(candidate,workflow,show,read);
+        match out {
+            Ok(()) => a && b && c && match job {
+                CandidateInputs::Job(Some(lock)) => same_file(candidate,lock,show,read),
+                _ => true,
+            },
+            Err(e) => file_result(candidate,provider,d,show,read,Err(e))
+                || (a && file_result(candidate,profile,d,show,read,Err(e)))
+                || (a && b && file_result(candidate,workflow,d,show,read,Err(e)))
+                || (a && b && c && match job {
+                    CandidateInputs::Job(Some(lock)) => file_result(candidate,lock,d,show,read,Err(e)),
+                    _ => false,
+                }),
+        }
+    }),
+{
+    let check = if matches!(job,CandidateInputs::Detector) { InputCheck::Detector } else { InputCheck::Provider };
+    fixed_file(candidate,provider,check,&show,&read)?;
+    fixed_file(candidate,profile,check,&show,&read)?;
+    fixed_file(candidate,workflow,check,&show,&read)?;
+    if let CandidateInputs::Job(Some(lock)) = job {
+        fixed_file(candidate,lock,check,&show,&read)?;
+    }
+    Ok(())
+}
+
+/// Only a fully matched job may resolve executables. The scoped profile
+/// supplies one judge, while a full profile uses the registered schedule.
+pub(crate) fn job_pins<J,T,S:FnOnce(J)->Result<T,String>,F:FnOnce()->Result<T,String>>(
+    checked:Result<(),String>, judge:Option<J>, scoped:S, full:F,
+) -> (out:Result<T,String>)
+    requires checked is Ok && judge is Some ==> scoped.requires((judge.unwrap(),)),
+        checked is Ok && judge is None ==> full.requires(()),
+    ensures match checked {
+        Err(e) => out == Err::<T,String>(e),
+        Ok(()) => match judge {
+            Some(j) => scoped.ensures((j,),out),
+            None => full.ensures((),out),
+        },
+    },
+{
+    checked?;
+    match judge { Some(j) => scoped(j), None => full() }
+}
+
+/// Preparation and retention must choose from the same scope. Validation
+/// establishes that every registered unit has a path in the supplied map.
+pub(crate) fn context_path<'a,'b,F:FnOnce(&'a str)->&'b String>(
+    unit:Option<&'a str>, collection:&'b String, lookup:F,
+) -> (path:&'b String)
+    requires unit is Some ==> lookup.requires((unit.unwrap(),)),
+    ensures match unit {
+        None => path == collection,
+        Some(id) => lookup.ensures((id,),path),
+    },
+{
+    match unit { Some(id) => lookup(id), None => collection }
+}
+
+/// A push projects its native endpoints. Only a pull consumes the
+/// publication observation, and neither route can run without a base.
+pub(crate) fn automatic_round<'a,T,P:FnOnce(&'a str,&'a str)->T,R:FnOnce(&'a str,&'a str)->Result<T,String>>(
+    event:&str, base:Option<&'a str>, candidate:&'a str, push:P, pull:R,
+) -> (out:Result<T,String>)
+    requires base is Some && event@ == "push"@ ==> push.requires((base.unwrap(),candidate)),
+        base is Some && event@ == "pull_request"@ ==> pull.requires((base.unwrap(),candidate)),
+    ensures match base {
+        None => out matches Err(e) && e@ == "full automatic round requires a base"@,
+        Some(b) => if event@ == "push"@ {
+            out is Ok && push.ensures((b,candidate),out.unwrap())
+        } else if event@ == "pull_request"@ { pull.ensures((b,candidate),out) }
+        else { out matches Err(e) && e@ == "unsupported automatic context event"@ },
+    },
+{
+    let Some(b) = base else { return Err("full automatic round requires a base".to_owned()); };
+    if event == "push" { Ok(push(b,candidate)) }
+    else if event == "pull_request" { pull(b,candidate) }
+    else { Err("unsupported automatic context event".to_owned()) }
+}
+
+/// A supplied exact context is read directly. An automatic context must
+/// first be published, then read back from the same registered path.
+pub(crate) fn context_bytes<'a,W:FnOnce(&'a str,Vec<u8>)->Result<(),String>,R:FnOnce(&'a str)->Result<Vec<u8>,String>>(
+    path:&'a str, generated:Result<Option<Vec<u8>>,String>, write:W, read:R,
+) -> (out:Result<Vec<u8>,String>)
+    requires forall|raw:Vec<u8>| generated == Ok::<_,String>(Some(raw))
+            ==> #[trigger] write.requires((path,raw)),
+        generated == Ok::<_,String>(None) ==> read.requires((path,)),
+        forall|raw:Vec<u8>| generated == Ok::<_,String>(Some(raw))
+            && #[trigger] write.ensures((path,raw),Ok(())) ==> read.requires((path,)),
+    ensures match generated {
+        Err(e) => out == Err::<Vec<u8>,String>(e),
+        Ok(None) => read.ensures((path,),out),
+        Ok(Some(raw)) => (out matches Err(e) && write.ensures((path,raw),Err(e))) ||
+            (write.ensures((path,raw),Ok(())) && read.ensures((path,),out)),
+    },
+{
+    if let Some(raw) = generated? {
+        let saved = write(path,raw);
+        assert(write.ensures((path,raw),saved));
+        saved?;
+    }
+    read(path)
+}
+
 /// A missing job ID here means collection. A bare check has no scope at all.
 pub(crate) fn job_event<'a,T,F>(unit:Option<&'a str>, gather:&Gather, produce:F)
     -> (out:Result<T,String>)
@@ -1561,7 +1745,7 @@ pub(crate) fn prepare_all(
 }
 #[cfg(not(verus_keep_ghost))]
 #[allow(clippy::too_many_arguments)]
-// verus-boundary d108de8778e59d7f8ef38cf1c38c5dcd4093bd86925406b370172c69a2101843 Reads fixed Git blobs in visit order, compares checkout bytes with equal_bytes and serializes the scope and its verified short_argv.
+// verus-boundary 0404c45f5710e39cc509afe654430fad9b4e3507fa306f066fdfa31c6fa2a9a0 Supplies Git and checkout observations to candidate_inputs, resolves the job_pins selection and serializes scope and full context.
 fn prepare_scope(
     root: &Path,
     path: &str,
@@ -1604,57 +1788,61 @@ fn prepare_scope(
         .to_string();
     let candidate = candidate_owned.as_str();
     let facts = event_git::EventGit::new(root, &w, candidate)?;
-    let inputs = [path, w.check_config.as_str(), w.workflow_path.as_str()]
-        .into_iter()
-        .chain(c.actions_lock.as_deref());
-    crate::verified_literals::visit(inputs.clone(), inputs.count(), |mut inputs, _| {
-        let input = inputs.next().ok_or("missing provider input")?;
-        if !crate::incremental_receipts::equal_bytes(
-            facts.show(candidate, input)?.as_bytes(),
-            &fs::read(root.join(input)).map_err(|e| e.to_string())?,
-        ) {
-            return Err(format!(
-                "unit provider input differs from fixed candidate: {input}"
-            ));
-        }
-        Ok(inputs)
-    })?;
-    let pins = if let Some(judge) = &profile.judge {
-        let judge = crate::files::resolve_program(root, &judge.program, None)?;
-        json!({"runner_sha256":installed_runner_sha256(root, &w.runner)?,"judge_sha256":file_identity(&judge)?.0})
-    } else {
-        super::full::executable_pins(root, &w.check_config, &w.runner)?
-    };
+    let checked = candidate_inputs(
+        candidate,
+        path,
+        &w.check_config,
+        &w.workflow_path,
+        CandidateInputs::Job(c.actions_lock.as_deref()),
+        |commit, input| facts.show(commit, input),
+        |input| fs::read(root.join(input)).map_err(|e| e.to_string()),
+    );
+    let pins = job_pins(
+        checked,
+        profile.judge.as_ref(),
+        |judge| {
+            let judge = crate::files::resolve_program(root, &judge.program, None)?;
+            Ok(
+                json!({"runner_sha256":installed_runner_sha256(root, &w.runner)?,"judge_sha256":file_identity(&judge)?.0}),
+            )
+        },
+        || super::full::executable_pins(root, &w.check_config, &w.runner),
+    )?;
     context["executables"] = pins;
     if let Some(contexts) = &c.full_contexts {
-        let path = match unit {
-            Some(unit) => &contexts.units[unit],
-            None => &contexts.collection,
-        };
-        if let Some(inputs) = &contexts.worktree_origin {
-            let base = context["base"]
-                .as_str()
-                .ok_or("full automatic round requires a base")?;
-            let round = match event {
-                "push" => json!({
-                    "schema_version":2, "run_kind":"push", "operation":"validate.delta",
-                    "base":base, "dev_tip":base, "candidate":candidate,
-                    "retained_inputs":inputs.retained_inputs
-                }),
-                "pull_request" => {
-                    let observation: super::full::OriginObservation = serde_json::from_value(
-                        context["detection"]["worktree_observation"].clone(),
-                    )
-                    .map_err(|error| format!("missing GitHub publication: {error}"))?;
-                    observation.context(base, candidate, inputs)?
-                }
-                _ => return Err("unsupported automatic context event".into()),
-            };
-            let raw = serde_json::to_vec(&round).map_err(|error| error.to_string())?;
-            write_file(root, path, &raw)?;
-        }
-        let raw = fs::read(no_symlink_parents(root, path)?)
-            .map_err(|e| format!("missing registered exact full context {path}: {e}"))?;
+        let path = context_path(unit, &contexts.collection, |id| &contexts.units[id]);
+        let generated =
+            crate::verified_literals::optional(contexts.worktree_origin.as_ref(), |inputs| {
+                let round = automatic_round(
+                    event,
+                    context["base"].as_str(),
+                    candidate,
+                    |base, candidate| {
+                        json!({
+                            "schema_version":2, "run_kind":"push", "operation":"validate.delta",
+                            "base":base, "dev_tip":base, "candidate":candidate,
+                            "retained_inputs":inputs.retained_inputs
+                        })
+                    },
+                    |base, candidate| {
+                        let observation: super::full::OriginObservation = serde_json::from_value(
+                            context["detection"]["worktree_observation"].clone(),
+                        )
+                        .map_err(|error| format!("missing GitHub publication: {error}"))?;
+                        observation.context(base, candidate, inputs)
+                    },
+                )?;
+                serde_json::to_vec(&round).map_err(|error| error.to_string())
+            });
+        let raw = context_bytes(
+            path,
+            generated,
+            |path, raw| write_file(root, path, &raw),
+            |path| {
+                fs::read(no_symlink_parents(root, path)?)
+                    .map_err(|e| format!("missing registered exact full context {path}: {e}"))
+            },
+        )?;
         let ctx = super::full::automatic_context(&raw, event, payload, &context)?;
         context["full_context"] = json!({"path":path,"sha256":crate::files::sha256(&raw),"semantic_digest":crate::value_digest(&ctx)?});
     }

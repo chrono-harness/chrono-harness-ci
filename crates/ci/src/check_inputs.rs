@@ -8,6 +8,39 @@ use verus_builtin_macros::verus;
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 verus! {
+/// Bind the native source and both profile paths before accepting any upload.
+pub(crate) fn unit_request(schema:&str, profile:&str, facts:Option<&str>, requested:&str, host:&str)
+    -> (out:Result<(),String>)
+    ensures if schema@ == "chrono-github-ci/v4"@ && profile@ == requested@
+        && (facts matches Some(p) && p@ == host@) { out is Ok }
+        else { out matches Err(e) && e@ == "native short source/profile/facts binding mismatch"@ },
+{
+    if schema == "chrono-github-ci/v4" && profile == requested {
+        if let Some(p) = facts {
+            if p == host { return Ok(()); }
+        }
+    }
+    Err("native short source/profile/facts binding mismatch".to_owned())
+}
+
+/// The raw bytes and the decoded meaning are independent observations.
+/// Pass the very bytes just checked to storage, only for the selected path.
+pub(crate) fn unit_context<'a,T,F:FnOnce(&'a [u8])->Result<T,String>>(
+    binding:(Option<&str>,Option<&str>,Option<&str>),
+    path:&str, digest:&str, semantic:&str, raw:&'a [u8], retain:F,
+) -> (out:Result<T,String>)
+    requires (binding matches (Some(p),Some(d),Some(s)) && p@ == path@ && d@ == digest@ && s@ == semantic@) ==> retain.requires((raw,)),
+    ensures if (binding matches (Some(p),Some(d),Some(s)) && p@ == path@ && d@ == digest@ && s@ == semantic@) { retain.ensures((raw,),out) }
+        else { out matches Err(e) && e@ == "full context differs from prepared unit or collection input"@ },
+{
+    if let (Some(p),Some(d),Some(s)) = binding {
+        if p == path && d == digest && s == semantic {
+            return retain(raw);
+        }
+    }
+    Err("full context differs from prepared unit or collection input".to_owned())
+}
+
 /// A lookup failure takes precedence over every upload mismatch. Hash the
 /// provider only for a matching path and inspect the directory last.
 pub(crate) fn unit_upload<T,H:FnOnce()->String,D:FnOnce(&T)->&str>(
@@ -384,7 +417,7 @@ fn named_env(opts: &BTreeMap<&str, &str>, flag: &str) -> Result<String, String> 
     std::env::var(key).map_err(|_| format!("missing/non-UTF8 native input {key}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary bedff759aefb24f10dbb6de6dc3040a8903519346ce2ab92eb1b67093c43aaee Supplies stdin, Git, runner originals, environment and decoded fields to provider, unit_upload, unit_event, aggregate_ready published_event and detector_receipt. Publishes native contexts and endpoint evidence.
+// verus-boundary 19e684bd776fda9cf115e50a98ad7aa327f94e21c4d162e72b416047d5a95b16 Supplies stdin, Git, runner originals, environment and decoded fields to provider, unit_request, unit_context, unit_upload, unit_event, aggregate_ready published_event and detector_receipt. Publishes native contexts and endpoint evidence.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let mut opts = BTreeMap::new();
     if !paired_arguments(args.len()) {
@@ -651,12 +684,13 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         } else if matches!(route, Provider::Units) {
             let c: units::Config = decode(&config_bytes)?;
             units::validate(&c)?;
-            if c.collection.schema != "chrono-github-ci/v4"
-                || c.collection.check_config != req.profile
-                || c.collection.facts_config.as_deref() != Some(&req.host_config)
-            {
-                return Err("native short source/profile/facts binding mismatch".into());
-            }
+            unit_request(
+                &c.collection.schema,
+                &c.collection.check_config,
+                c.collection.facts_config.as_deref(),
+                &req.profile,
+                &req.host_config,
+            )?;
             let unit = unit_id(&req.selection);
             units::profile(root, &c)?;
             let upload = unit_upload(
@@ -732,24 +766,25 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             evidence["context_original"] = json!(o);
             originals.push(o);
             let context = if let Some(contexts) = &c.full_contexts {
-                let path = match unit {
-                    Some(id) => &contexts.units[id],
-                    None => &contexts.collection,
-                };
+                let path =
+                    units::context_path(unit, &contexts.collection, |id| &contexts.units[id]);
                 let raw = fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?;
                 let ctx = full::automatic_context(&raw, &event, &payload, &evidence)?;
                 let digest = sha256(&raw);
                 let semantic_digest = crate::value_digest(&ctx)?;
                 let binding = &evidence["full_context"];
-                crate::verified_literals::require_all(
-                    &[
-                        binding["path"] == path.as_str(),
-                        binding["sha256"] == digest,
-                        binding["semantic_digest"] == semantic_digest,
-                    ],
-                    "full context differs from prepared unit or collection input",
+                let original = unit_context(
+                    (
+                        binding["path"].as_str(),
+                        binding["sha256"].as_str(),
+                        binding["semantic_digest"].as_str(),
+                    ),
+                    path,
+                    &digest,
+                    &semantic_digest,
+                    &raw,
+                    |bytes| retained_originals.retain(&dir, "full-context", bytes),
                 )?;
-                let original = retained_originals.retain(&dir, "full-context", &raw)?;
                 Some(Context {
                     path: original.path,
                     sha256: digest,

@@ -6,6 +6,200 @@ use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+
+fn exact_context(path:&str, digest:&str, semantic:&str, raw:&[u8], other:&str, receipt:Result<u8,String>)
+    requires other@ != path@, other@ != digest@, other@ != semantic@,
+{
+    use super::policy::check_inputs::unit_context;
+    let correct = (Some(path),Some(digest),Some(semantic));
+    let retained = unit_context(correct,path,digest,semantic,raw,
+        |input:&[u8]| -> (r:Result<u8,String>) requires input@ == raw@,
+            ensures r == receipt, { receipt });
+    assert(retained == receipt);
+    let never = |_:&[u8]| -> Result<u8,String> requires false, { Ok(0) };
+    let moved = unit_context(correct,other,digest,semantic,raw,never);
+    let changed = unit_context(correct,path,other,semantic,raw,never);
+    let decoded = unit_context(correct,path,digest,other,raw,never);
+    let missing = unit_context((Some(path),None,Some(semantic)),path,digest,semantic,raw,never);
+    assert(moved is Err && changed is Err && decoded is Err);
+    assert(missing matches Err(e) && e@ == "full context differs from prepared unit or collection input"@);
+}
+
+fn separate_revisions(head:&str, revision:&str, path:&str, data:&Vec<u8>, other:&Vec<u8>)
+    requires head@ != revision@,
+{
+    use super::policy::gating::renderer_input;
+    let same = renderer_input(head,head,path,
+        |c:&str,p:&str| -> (r:Result<Vec<u8>,String>) requires c == head && p == path,
+            ensures r matches Ok(v) && v@ == data@, { Ok(data.clone()) });
+    assert(same matches Ok(v) && v@ == data@);
+    let first = renderer_input(head,revision,path,
+        |c:&str,p:&str| -> (r:Result<Vec<u8>,String>) requires c == head && p == path,
+            ensures r matches Err(e) && e@ == "first"@, { Err("first".to_owned()) });
+    assert(first matches Err(e) && e@ == "first"@);
+    let compare = renderer_input(head,revision,path,
+        |c:&str,p:&str| -> (r:Result<Vec<u8>,String>) requires (c == head || c == revision) && p == path,
+            ensures r matches Ok(v) && v@ == (if c == head { data@ } else { other@ }),
+            { if c == head { Ok(data.clone()) } else { Ok(other.clone()) } });
+    assert(if data@ == other@ { compare matches Ok(v) && v@ == data@ }
+        else { compare matches Err(e) && e@ == "detector workflow revision differs from candidate lock: "@ + path@ });
+    let failed = renderer_input(head,revision,path,
+        |c:&str,p:&str| -> (r:Result<Vec<u8>,String>) requires (c == head || c == revision) && p == path,
+            ensures if c == head { r is Ok } else { r matches Err(e) && e@ == "revision"@ },
+            { if c == head { Ok(data.clone()) } else { Err("revision".to_owned()) } });
+    assert(failed matches Err(e) && e@ == "revision"@);
+}
+
+fn native_request_fields(profile:&str, host:&str, other:&str)
+    requires other@ != profile@, other@ != host@,
+{
+    use super::policy::check_inputs::unit_request;
+    let schema = "chrono-github-ci/v4";
+    let request = unit_request(schema,profile,Some(host),profile,host);
+    assert(request is Ok);
+    let missing = unit_request(schema,profile,None,profile,host);
+    assert(missing matches Err(e) && e@ == "native short source/profile/facts binding mismatch"@);
+    let request = unit_request(schema,profile,Some(host),other,host);
+    assert(request is Err);
+    let request = unit_request(schema,profile,Some(host),profile,other);
+    assert(request is Err);
+    proof { reveal_strlit("chrono-github-ci/v4"); reveal_strlit("chrono-github-ci/v3"); }
+    let request = unit_request("chrono-github-ci/v3",profile,Some(host),profile,host);
+    assert(request is Err);
+}
+
+fn fixed_read_failures(head:&str, input:&str) {
+    use super::policy::units::{fixed_file,InputCheck};
+    let first = fixed_file(head,input,InputCheck::Detector,
+        &|c:&str,p:&str| -> (r:Result<String,String>) requires c == head && p == input,
+            ensures r matches Err(e) && e@ == "git"@, { Err("git".to_owned()) },
+        &|_:&str| -> Result<Vec<u8>,String> requires false, { Ok(Vec::new()) });
+    assert(first matches Err(e) && e@ == "git"@);
+    let second = fixed_file(head,input,InputCheck::Provider,
+        &|_:&str,_:&str| -> (r:Result<String,String>) ensures r is Ok, { Ok(String::new()) },
+        &|p:&str| -> (r:Result<Vec<u8>,String>) requires p == input,
+            ensures r matches Err(e) && e@ == "checkout"@, { Err("checkout".to_owned()) });
+    assert(second matches Err(e) && e@ == "checkout"@);
+}
+
+fn revision_source(revision:&str, path:&str, text:&str, bytes:&Vec<u8>) {
+    use super::policy::units::{fixed_file,InputCheck};
+    let out = fixed_file(revision,path,InputCheck::Revision,
+        &|c:&str,p:&str| -> (r:Result<String,String>) requires c == revision && p == path,
+            ensures r matches Ok(s) && s@ == text@, { Ok(text.to_owned()) },
+        &|p:&str| -> (r:Result<Vec<u8>,String>) requires p == path,
+            ensures r matches Ok(v) && v@ == bytes@, { Ok(bytes.clone()) });
+    proof {
+        if text.spec_bytes() == bytes@ {
+            assert(out matches Ok(source) && source@ == text@);
+        } else {
+            assert(out matches Err(e) && e@ == "detector executed a different workflow source"@);
+        }
+    }
+}
+
+fn candidate_first_error(candidate:&str) {
+    use super::policy::units::{candidate_inputs,CandidateInputs};
+    let git = |c:&str,p:&str| -> (r:Result<String,String>)
+        requires c == candidate && p@ == "provider"@,
+        ensures r matches Err(e) && e@ == p@,
+        { Err(p.to_owned()) };
+    let out = candidate_inputs(candidate,"provider","profile","workflow",CandidateInputs::Job(Some("lock")),
+        git,|_:&str| -> Result<Vec<u8>,String> requires false, { Ok(Vec::new()) });
+    assert(out matches Err(e) && e@ == "provider"@);
+}
+
+fn locked_and_unlocked_jobs(candidate:&str) {
+    use super::policy::units::{candidate_inputs,CandidateInputs};
+    proof {
+        reveal_strlit(""); reveal_strlit("p"); reveal_strlit("c"); reveal_strlit("w"); reveal_strlit("l");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("") && "".spec_bytes().len() == 0);
+    }
+    let git = |c:&str,p:&str| -> (r:Result<String,String>) requires c == candidate,
+        ensures if p@ == "l"@ { r matches Err(e) && e@ == "lock"@ }
+            else { r matches Ok(text) && text@ == ""@ },
+        { if p == "l" { Err("lock".to_owned()) } else { Ok("".to_owned()) } };
+    let read = |p:&str| -> (r:Result<Vec<u8>,String>) requires p@ != "l"@,
+        ensures r matches Ok(b) && b@ == vstd::utf8::encode_utf8(""@),
+        {
+            proof { assert(vstd::utf8::encode_utf8(""@) =~= Seq::<u8>::empty()); }
+            Ok(Vec::new())
+        };
+    let locked = candidate_inputs(candidate,"p","c","w",CandidateInputs::Job(Some("l")),git,read);
+    assert(locked matches Err(e) && e@ == "lock"@);
+    let unlocked = candidate_inputs(candidate,"p","c","w",CandidateInputs::Job(None),git,read);
+    assert(unlocked is Ok);
+    let detector = candidate_inputs(candidate,"p","c","w",CandidateInputs::Detector,git,read);
+    assert(detector is Ok);
+}
+
+fn confirmed_pins(error:String, id:u8, observed:Result<u8,String>) {
+    use super::policy::units::job_pins;
+    let no_full = || -> Result<u8,String> requires false, { Ok(0) };
+    let no_judge = |_:u8| -> Result<u8,String> requires false, { Ok(0) };
+    let aborted = job_pins(Err(error),Some(id),no_judge,no_full);
+    assert(aborted == Err::<u8,String>(error));
+    let one = job_pins(Ok(()),Some(id),|j:u8| -> (r:Result<u8,String>) requires j == id,
+        ensures r == Ok::<u8,String>(id), { Ok(j) },no_full);
+    assert(one == Ok::<u8,String>(id));
+    let full = job_pins(Ok(()),None,no_judge,
+        || -> (r:Result<u8,String>) ensures r == observed, { observed });
+    assert(full == observed);
+}
+
+fn context_scope<'a>(unit:&str, collection:&'a String, target:&'a String) {
+    use super::policy::units::context_path;
+    let all = context_path(None,collection,|_:&str| -> &'a String requires false, { target });
+    assert(all == collection);
+    let path = context_path(Some(unit),collection,|id:&str| -> (r:&'a String)
+        requires id == unit, ensures r == target, { target });
+    assert(path == target);
+}
+
+fn round_dispatch(base:&str, candidate:&str, reply:Result<u8,String>) {
+    use super::policy::units::automatic_round;
+    proof { reveal_strlit("push"); reveal_strlit("pull_request"); reveal_strlit("other"); }
+    let no_push = |_:&str,_:&str| -> u8 requires false, { 0 };
+    let no_pull = |_:&str,_:&str| -> Result<u8,String> requires false, { Ok(0) };
+    let absent = automatic_round("other",None,candidate,no_push,no_pull);
+    assert(absent matches Err(e) && e@ == "full automatic round requires a base"@);
+    let unsupported = automatic_round("other",Some(base),candidate,no_push,no_pull);
+    assert(unsupported matches Err(e) && e@ == "unsupported automatic context event"@);
+    let push = automatic_round("push",Some(base),candidate,
+        |b:&str,c:&str| -> (r:u8) requires b == base && c == candidate, ensures r == 7, { 7 },no_pull);
+    assert(push == Ok::<u8,String>(7));
+    let pull = automatic_round("pull_request",Some(base),candidate,no_push,
+        |b:&str,c:&str| -> (r:Result<u8,String>) requires b == base && c == candidate,
+            ensures r == reply, { reply });
+    assert(pull == reply);
+}
+
+fn context_failure(path:&str, raw:Vec<u8>, error:String) {
+    use super::policy::units::context_bytes;
+    let no_read = |_:&str| -> Result<Vec<u8>,String> requires false, { Ok(Vec::new()) };
+    let stopped = context_bytes(path,Err("render".to_owned()),
+        |_:&str,_:Vec<u8>| -> Result<(),String> requires false, { Ok(()) },no_read);
+    assert(stopped matches Err(e) && e@ == "render"@);
+    let failed = context_bytes(path,Ok(Some(raw)),
+        |p:&str,v:Vec<u8>| -> (r:Result<(),String>) requires p == path && v == raw,
+            ensures r == Err::<(),String>(error), { Err(error) },no_read);
+    assert(failed == Err::<_,String>(error));
+}
+
+fn context_readback(path:&str, raw:Vec<u8>, actual:Result<Vec<u8>,String>) {
+    use super::policy::units::context_bytes;
+    let read = |p:&str| -> (r:Result<Vec<u8>,String>) requires p == path, ensures r == actual, { actual };
+    let out = context_bytes(path,Ok(Some(raw)),
+        |p:&str,v:Vec<u8>| -> (r:Result<(),String>) requires p == path && v == raw,
+            ensures r is Ok, { Ok(()) },read);
+    assert(out == actual);
+    let direct = context_bytes(path,Ok(None),
+        |_:&str,_:Vec<u8>| -> Result<(),String> requires false, { Ok(()) },
+        |p:&str| -> (r:Result<Vec<u8>,String>) requires p == path, ensures r is Err, { Err(String::new()) });
+    assert(direct is Err);
+}
+
 fn oversize_before_destination(expected:&str)
     requires expected.spec_bytes().len() == 500_001,
 {
@@ -1122,6 +1316,7 @@ mod native {
     const PROFILE: &str = ".chrono-harness/ci/check.json";
     const FACTS: &str = ".chrono-harness/config.json";
     const WORKFLOW: &str = ".github/workflows/check.yml";
+    const LOCK: &str = ".github/workflows/actions.lock";
     const REPOSITORY: &str = "example/project";
     const RUN_ID: u64 = 41;
     const DETECTOR_ARTIFACT: &str = "chrono-detector-evidence-41-1";
@@ -4276,6 +4471,7 @@ mod native {
 
     #[derive(Clone, Copy)]
     enum PushCase {
+        Fixed(&'static str),
         Template(&'static str),
         Promotion(bool),
         PullWrite(bool),
@@ -4563,6 +4759,7 @@ mod native {
         let collect = matches!(
             scenario,
             PushCase::Collect
+                | PushCase::Fixed("lock")
                 | PushCase::BadCollectionUpload
                 | PushCase::Needs(..)
                 | PushCase::Bare
@@ -4710,7 +4907,17 @@ mod native {
                 )
                 .env("GITHUB_EVENT_PATH", payload_path)
                 .env("GITHUB_REPOSITORY", REPOSITORY)
-                .env("CHRONO_WORKFLOW_REVISION", CANDIDATE)
+                .env(
+                    "CHRONO_WORKFLOW_REVISION",
+                    if matches!(
+                        scenario,
+                        PushCase::Fixed("revision-lock" | "revision-source")
+                    ) {
+                        BASE
+                    } else {
+                        CANDIDATE
+                    },
+                )
                 .env("GITHUB_RUN_ID", RUN_ID.to_string())
                 .env("GITHUB_RUN_ATTEMPT", "1")
                 .env("GITHUB_JOB", job);
@@ -4739,6 +4946,12 @@ mod native {
         if matches!(scenario, PushCase::DetectorDrift) {
             fs::write(root.join(WORKFLOW), drift).unwrap();
         }
+        if let PushCase::Fixed(
+            case @ ("detector" | "revision" | "revision-lock" | "revision-source"),
+        ) = scenario
+        {
+            fs::write(root.join("fixed-case"), case).unwrap();
+        }
         let detect = command("detect")
             .args([
                 "detect",
@@ -4751,6 +4964,49 @@ mod native {
             ])
             .output()
             .unwrap();
+        if let PushCase::Fixed(
+            case @ ("detector" | "revision" | "revision-lock" | "revision-source"),
+        ) = scenario
+        {
+            if matches!(case, "revision-lock" | "revision-source") {
+                assert_eq!(
+                    fs::read_to_string(root.join("fixed-blobs")).unwrap(),
+                    format!("{CANDIDATE} {LOCK}\n{BASE} {LOCK}\n")
+                );
+            }
+            let (message, reads) = if case == "detector" {
+                (
+                    format!("detector input differs from fixed candidate: {PROFILE}"),
+                    vec![PROVIDER, PROFILE],
+                )
+            } else if case == "revision-lock" {
+                (
+                    format!("detector workflow revision differs from candidate lock: {LOCK}"),
+                    vec![],
+                )
+            } else {
+                (
+                    "detector executed a different workflow source".to_owned(),
+                    vec![PROVIDER, PROFILE, WORKFLOW, WORKFLOW],
+                )
+            };
+            assert_eq!(detect.status.code(), Some(1), "{case}");
+            assert_eq!(detect.stderr, format!("E_CI: {message}\n").as_bytes());
+            assert!(detect.stdout.is_empty() && !root.join("detector-output").exists());
+            assert!(!root.join(DETECTOR).join("detection.json").exists());
+            if reads.is_empty() {
+                assert!(!root.join("fixed-reads").exists());
+                return Err(message);
+            }
+            assert_eq!(
+                fs::read_to_string(root.join("fixed-reads"))
+                    .unwrap()
+                    .lines()
+                    .collect::<Vec<_>>(),
+                reads
+            );
+            return Err(message);
+        }
         if matches!(scenario, PushCase::DetectorDrift) {
             assert_eq!(detect.status.code(), Some(1));
             assert_eq!(
@@ -4886,6 +5142,10 @@ mod native {
         assert_eq!(detection["candidate"], CANDIDATE);
         assert_eq!(detection["source"], "push-before-after");
         assert_eq!(detection["changed_paths_count"], 1);
+        assert_eq!(
+            detection["workflow_sha256"],
+            digest(&fs::read(root.join(WORKFLOW)).unwrap())
+        );
         assert!(detection.get("worktree_observation").is_none());
         if !collect {
             let saved = fs::read(root.join(DETECTOR).join("detection.json")).unwrap();
@@ -4914,6 +5174,15 @@ mod native {
             "effective_config_sha256":digest(b"{}"),"profile":PROFILE,"profile_sha256":digest(b"{}"),
             "selection":selection,"prepared":null,
             "native_artifacts":{"config_path":PROVIDER,"config_sha256":digest(&config_bytes),"directory":directory}});
+        if let PushCase::Fixed(case) = scenario {
+            fs::write(root.join("fixed-case"), case).unwrap();
+            if matches!(case, "host_config" | "profile") {
+                request[case] = json!(".chrono-harness/other.json");
+                // An upload error must not hide a request binding failure.
+                request["native_artifacts"]["directory"] =
+                    json!(".chrono-harness/state/elsewhere/");
+            }
+        }
         if matches!(scenario, PushCase::BadCollectionUpload) {
             request["native_artifacts"]["directory"] = json!(".chrono-harness/state/ci/");
         }
@@ -4982,6 +5251,59 @@ mod native {
             .stdin(Stdio::from(stdin))
             .output()
             .unwrap();
+        if let PushCase::Fixed(case) = scenario {
+            let (message, reads) = match case {
+                "profile" | "host_config" => (
+                    "native short source/profile/facts binding mismatch".to_owned(),
+                    vec![],
+                ),
+                "first" => (
+                    format!("unit provider input differs from fixed candidate: {PROVIDER}"),
+                    vec![PROVIDER],
+                ),
+                "workflow" => (
+                    format!("unit provider input differs from fixed candidate: {WORKFLOW}"),
+                    vec![PROVIDER, PROFILE, WORKFLOW],
+                ),
+                "lock" => (
+                    format!("unit provider input differs from fixed candidate: {LOCK}"),
+                    vec![PROVIDER, PROFILE, WORKFLOW, LOCK],
+                ),
+                "refused" => (
+                    "candidate profile refused".to_owned(),
+                    vec![PROVIDER, PROFILE],
+                ),
+                _ => unreachable!(),
+            };
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(1), "{case}: {error}");
+            assert_eq!(error, format!("E_CI: {message}\n"), "{case}");
+            assert!(output.stdout.is_empty());
+            if reads.is_empty() {
+                assert!(!root.join("fixed-reads").exists());
+            } else {
+                assert_eq!(
+                    fs::read_to_string(root.join("fixed-reads"))
+                        .unwrap()
+                        .lines()
+                        .collect::<Vec<_>>(),
+                    reads
+                );
+            }
+            for path in [
+                "judge-calls",
+                "validated-result",
+                PAIR,
+                ".chrono-harness/state/ci/full.json",
+                ".chrono-harness/state/ci/event.json",
+                ".chrono-harness/state/collection/full.json",
+                ".chrono-harness/state/collection/event.json",
+                ".chrono-harness/state/collection/gather.json",
+            ] {
+                assert!(!root.join(path).exists(), "{case}: unexpected {path}");
+            }
+            return Err(error);
+        }
         if matches!(scenario, PushCase::UnitDrift) {
             assert_eq!(output.status.code(), Some(1));
             assert_eq!(
@@ -5193,6 +5515,12 @@ mod native {
             assert_eq!(output.status.code(), Some(1));
             assert!(output.stdout.is_empty());
             let mut diagnostic = String::from_utf8(output.stderr).unwrap();
+            if matches!(scenario, PushCase::RewrittenContext) {
+                let calls = fs::read_to_string(root.join("calls")).unwrap();
+                assert_eq!(calls.lines().last(), Some("native-context"));
+                assert!(!calls.lines().any(|step| step == "full-context"));
+                assert!(!root.join("validated-result").exists());
+            }
             if let Ok(raw) = fs::read(root.join(".chrono-harness/state/collection/gather.json")) {
                 let gathered: Value = serde_json::from_slice(&raw).unwrap();
                 if let Some(error) = gathered["error"].as_str() {
@@ -5247,6 +5575,10 @@ mod native {
         ] {
             assert_eq!(report[field], detection[field], "{field}");
         }
+        assert_eq!(
+            report["full_context"]["path"],
+            format!("{directory}full.json")
+        );
         assert_eq!(report["full_context"]["sha256"], context["sha256"]);
         assert_eq!(
             report["full_context"]["semantic_digest"],
@@ -5408,7 +5740,6 @@ mod native {
                     Value::Null
                 }
                 Some("show-text" | "blob-bytes") => {
-                    assert_eq!(query["commit"], CANDIDATE);
                     let path = query["path"].as_str().unwrap();
                     assert!(matches!(
                         path,
@@ -5418,8 +5749,65 @@ mod native {
                             | TEMPLATE_PROFILE
                             | ".github/workflows/actions.lock"
                     ));
-                    let raw = fs::read(path).unwrap();
+                    let mut raw = fs::read(path).unwrap();
+                    let case = fs::read_to_string("fixed-case").ok();
+                    if matches!(case.as_deref(), Some("revision-lock" | "revision-source"))
+                        && query["op"] == "blob-bytes"
+                    {
+                        assert_eq!(path, LOCK);
+                        let commit = query["commit"].as_str().unwrap();
+                        assert!(matches!(commit, CANDIDATE | BASE));
+                        let mut calls = fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open("fixed-blobs")
+                            .unwrap();
+                        writeln!(calls, "{commit} {path}").unwrap();
+                        if commit == BASE && case.as_deref() == Some("revision-lock") {
+                            *raw.last_mut().unwrap() ^= 1;
+                        }
+                    } else if query["commit"] == BASE && case.as_deref() == Some("revision-source")
+                    {
+                        assert_eq!(path, WORKFLOW);
+                    } else {
+                        assert_eq!(query["commit"], CANDIDATE);
+                    }
                     if query["op"] == "show-text" {
+                        if let Some(case) = case {
+                            let mut calls = fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open("fixed-reads")
+                                .unwrap();
+                            writeln!(calls, "{path}").unwrap();
+                            let mismatch = match case.as_str() {
+                                "detector" => path == PROFILE,
+                                "revision-source" => query["commit"] == BASE,
+                                "revision" => {
+                                    path == WORKFLOW
+                                        && fs::read_to_string("fixed-reads")
+                                            .unwrap()
+                                            .lines()
+                                            .filter(|p| *p == WORKFLOW)
+                                            .count()
+                                            == 2
+                                }
+                                "first" => matches!(path, PROVIDER | PROFILE),
+                                "lock" => path == LOCK,
+                                "workflow" => path == WORKFLOW,
+                                "refused" if path == PROFILE => {
+                                    println!("{}", json!({"Err":"candidate profile refused"}));
+                                    continue;
+                                }
+                                _ => false,
+                            };
+                            if mismatch {
+                                let mut changed = raw;
+                                *changed.last_mut().unwrap() ^= 1;
+                                println!("{}", json!({"Ok":String::from_utf8(changed).unwrap()}));
+                                continue;
+                            }
+                        }
                         json!(String::from_utf8(raw).unwrap())
                     } else {
                         json!(raw)
@@ -6094,7 +6482,7 @@ mod native {
                                 "retain-original-text" => q["prefix"].as_str().unwrap(),
                                 _ => op,
                             };
-                            if !fault.is_empty() {
+                            if !fault.is_empty() || Path::new("rewrite-context").exists() {
                                 let mut history = fs::OpenOptions::new()
                                     .create(true)
                                     .append(true)
@@ -6242,6 +6630,20 @@ mod native {
                 runner_lookup();
                 trace_replies();
                 registered_workflow();
+                for case in [
+                    "detector",
+                    "revision",
+                    "revision-lock",
+                    "revision-source",
+                    "host_config",
+                    "profile",
+                    "first",
+                    "workflow",
+                    "refused",
+                    "lock",
+                ] {
+                    check_native_inputs(PushCase::Fixed(case)).unwrap_err();
+                }
                 check_native_inputs(PushCase::DetectorDrift).unwrap_err();
                 check_native_inputs(PushCase::UnitDrift).unwrap_err();
                 check_native_inputs(PushCase::BadCollectionUpload).unwrap_err();
