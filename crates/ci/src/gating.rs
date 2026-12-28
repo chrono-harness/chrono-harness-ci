@@ -661,7 +661,6 @@ pub(crate) fn unit_uploads(directory: &str, failure: Option<&str>, days: u16, pa
 use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::files::{file_identity, sha256};
-#[cfg(not(verus_keep_ghost))]
 use std::collections::BTreeSet;
 
 #[cfg(not(verus_keep_ghost))]
@@ -673,63 +672,101 @@ pub const DETECTION_ENV: &str = "CHRONO_CI_DETECTION";
 #[cfg(not(verus_keep_ghost))]
 pub const NEEDS_ENV: &str = "CHRONO_CI_NEEDS";
 
+verus! {
+pub(crate) fn job_fields() -> (keys:[&'static str;5])
+    ensures keys[0]@ == "id"@, keys[1]@ == "run_id"@, keys[2]@ == "run_attempt"@,
+        keys[3]@ == "head_sha"@, keys[4]@ == "name"@,
+{
+    ["id", "run_id", "run_attempt", "head_sha", "name"]
+}
+
+/// A completed list entry is authoritative. Only an incomplete entry with
+/// an explicit null conclusion can request the same job's detail.
+pub(crate) fn confirmed_job<T,K,R,B,S>(
+    state:policy::NativeJobState, keep:K, read:R, bound:B, status:S,
+) -> (out:Result<T,String>)
+    where K:FnOnce()->T, R:FnOnce(u64)->Result<T,String>,
+        B:FnOnce(&T)->Result<bool,String>, S:FnOnce(&T)->policy::NativeJobState,
+    requires
+        state is Succeeded ==> keep.requires(()),
+        state is ReadDetail ==> read.requires((state->ReadDetail_id,)),
+        forall|d:T| state is ReadDetail && #[trigger] read.ensures((state->ReadDetail_id,),Ok(d))
+            ==> bound.requires((&d,)) &&
+                (bound.ensures((&d,),Ok(true)) ==> status.requires((&d,))),
+    ensures ({
+        let failed = out matches Err(e) && e@ == "latest native execution did not uniquely succeed"@;
+        match state {
+            policy::NativeJobState::Succeeded => out matches Ok(j) && keep.ensures((),j),
+            policy::NativeJobState::Rejected => failed,
+            policy::NativeJobState::ReadDetail { id } =>
+                (out matches Err(e) && read.ensures((id,),Err(e))) ||
+                (exists|d:T| #[trigger] read.ensures((id,),Ok(d)) && (
+                    (out matches Err(e) && bound.ensures((&d,),Err(e))) ||
+                    (failed && bound.ensures((&d,),Ok(false))) ||
+                    (bound.ensures((&d,),Ok(true)) &&
+                        exists|s:policy::NativeJobState| #[trigger] status.ensures((&d,),s)
+                            && if s is Succeeded {out == Ok::<T,String>(d)} else {failed})
+                )),
+        }
+    }),
+{
+    let id = match state {
+        policy::NativeJobState::Succeeded => return Ok(keep()),
+        policy::NativeJobState::Rejected => return Err("latest native execution did not uniquely succeed".to_owned()),
+        policy::NativeJobState::ReadDetail { id } => id,
+    };
+    let observed = read(id);
+    assert(read.ensures((id,),observed));
+    let detail = observed?;
+    if bound(&detail)? {
+        let s = status(&detail);
+        assert(status.ensures((&detail,),s));
+        if let policy::NativeJobState::Succeeded = s { return Ok(detail); }
+    }
+    Err("latest native execution did not uniquely succeed".to_owned())
+}
+}
+
 /// 已由 needs 确认成功的依赖，继续核对所选原生执行的终态。
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary bb4a818e2acb9fcd2d97266155ae5b88971b4ff2018291b62835c1aec41ae1cb Projects list and detail JSON into native_job_state and native_job_binding, reading details only on ReadDetail.
+// verus-boundary d5f1d873d444b02c2066a3d654634a582f2588f9794d35b3eb8ccfb2e22522d9 Project the Serde status and exact job_fields pairs for confirmed_job, retaining missing separately from null.
 pub fn completed_native_job(
     listed: &Value,
-    mut read: impl FnMut(u64) -> Result<Value, String>,
+    read: impl FnMut(u64) -> Result<Value, String>,
 ) -> Result<Value, String> {
-    let failed = || "latest native execution did not uniquely succeed".to_string();
-    use crate::verified_literals::{self as policy, NativeJobState};
-    let id = match policy::native_job_state(
-        listed["status"].as_str(),
-        listed["conclusion"].as_str(),
-        listed.get("conclusion").map(Value::is_null),
-        listed["id"].as_u64(),
-    ) {
-        NativeJobState::Succeeded => return Ok(listed.clone()),
-        NativeJobState::ReadDetail { id } => id,
-        NativeJobState::Rejected => return Err(failed()),
-    };
-    let detail = read(id)?;
-    // JSON is decoded/encoded by the fixed Serde interface. Preserve missing
-    // separately from a present null, and compare the complete original fields.
-    let fields = ["id", "run_id", "run_attempt", "head_sha", "name"]
-        .map(|field| -> Result<_, String> {
-            Ok((
-                detail
-                    .get(field)
-                    .map(serde_json::to_vec)
-                    .transpose()
-                    .map_err(|e| e.to_string())?,
-                listed
-                    .get(field)
-                    .map(serde_json::to_vec)
-                    .transpose()
-                    .map_err(|e| e.to_string())?,
-            ))
-        })
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?;
-    let observed = fields
-        .iter()
-        .map(|(a, b)| (a.as_deref(), b.as_deref()))
-        .collect::<Vec<_>>();
-    if !policy::native_job_binding(&observed)
-        || !matches!(
-            policy::native_job_state(
-                detail["status"].as_str(),
-                detail["conclusion"].as_str(),
-                detail.get("conclusion").map(Value::is_null),
-                detail["id"].as_u64(),
-            ),
-            NativeJobState::Succeeded
+    let state = |row: &Value| {
+        policy::native_job_state(
+            row["status"].as_str(),
+            row["conclusion"].as_str(),
+            row.get("conclusion").map(Value::is_null),
+            row["id"].as_u64(),
         )
-    {
-        return Err(failed());
-    }
-    Ok(detail)
+    };
+    confirmed_job(
+        state(listed),
+        || listed.clone(),
+        read,
+        |detail| {
+            let fields = job_fields()
+                .map(|field| -> Result<_, String> {
+                    let bytes = |row: &Value| {
+                        row.get(field)
+                            .map(serde_json::to_vec)
+                            .transpose()
+                            .map_err(|e| e.to_string())
+                    };
+                    Ok((bytes(detail)?, bytes(listed)?))
+                })
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+            let observed = fields
+                .iter()
+                .map(|(a, b)| (a.as_deref(), b.as_deref()))
+                .collect::<Vec<_>>();
+            Ok(policy::native_job_binding(&observed))
+        },
+        state,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1958,20 +1995,53 @@ pub(crate) fn detector_input_original<'a>(
     .map_err(str::to_owned)
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize), serde(deny_unknown_fields))]
 pub struct Production {
     pub schema: String,
     pub native_run: NativeRun,
     pub artifact: String,
     pub context_sha256: String,
     pub report_sha256: String,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[cfg_attr(not(verus_keep_ghost), serde(default, skip_serializing_if = "BTreeSet::is_empty"))]
     pub shared_blobs: BTreeSet<String>,
 }
+
+/// A mismatched job cannot consult the report. Keep the selected report
+/// path and shared set together, and bind each digest to its own input.
+pub(crate) fn production_receipt<P,R,A,H,F>(matches:bool, run:NativeRun,
+    lookup:R, name:A, context:&[u8], hash:H, identify:F) -> (out:Result<Production,String>)
+    where R:FnOnce()->Result<(P,BTreeSet<String>),String>, A:FnOnce(&NativeRun)->String,
+        H:FnOnce(&[u8])->String, F:FnOnce(&P)->Result<String,String>,
+    requires forall|p:P,b:BTreeSet<String>| matches && #[trigger] lookup.ensures((),Ok((p,b)))
+        ==> name.requires((&run,)) && hash.requires((context,)) && identify.requires((&p,)),
+        matches ==> lookup.requires(()),
+    ensures if !matches {
+        out matches Err(e) && e@ == "original production identity differs from executing unit"@
+    } else {
+        (out matches Err(e) && lookup.ensures((),Err(e))) ||
+        (exists|p:P,b:BTreeSet<String>| #[trigger] lookup.ensures((),Ok((p,b))) &&
+            match out {
+                Err(e) => identify.ensures((&p,),Err(e)),
+                Ok(v) => v.schema@ == "chrono-ci-production/v1"@ && v.native_run == run &&
+                    v.shared_blobs == b && name.ensures((&run,),v.artifact) &&
+                    hash.ensures((context,),v.context_sha256) && identify.ensures((&p,),Ok(v.report_sha256)),
+            })
+    },
+{
+    if !matches { return Err("original production identity differs from executing unit".to_owned()); }
+    let found = lookup();
+    assert(lookup.ensures((),found));
+    let (path,shared_blobs) = found?;
+    let artifact = name(&run);
+    let context_sha256 = hash(context);
+    let report_sha256 = identify(&path)?;
+    Ok(Production { schema:"chrono-ci-production/v1".to_owned(), native_run:run, artifact,
+        context_sha256, report_sha256, shared_blobs })
+}
+}
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b6b65811af40bd14e8c1c9c01d47a7abf1b586fc73520c32e14727c504c17256 Reads original report metadata for share_blob and writes the serialized unit binding to the GitHub output file.
+// verus-boundary c8214ac5122a82a417b94851f6c46c9e75cf63da67e1d6f312d66ef0c34b88ec Reads original report metadata for share_blob and writes the serialized unit binding to the GitHub output file.
 pub(crate) fn production(args: &[String]) -> Result<String, String> {
     if args.len() != 9 {
         return Err("production requires host-root, config, unit and github-output".into());
@@ -1998,59 +2068,56 @@ pub(crate) fn production(args: &[String]) -> Result<String, String> {
         fs::read(no_symlink_parents(root, &w.context_path)?).map_err(|e| e.to_string())?;
     let context: Value = decode(&context_raw)?;
     let native_run = native_run(Some(unit))?;
-    if context["native_run"] != json!(native_run) {
-        return Err("original production identity differs from executing unit".into());
-    }
-    let report = units.get(unit).ok_or("production unit unregistered")?;
-    let report_path = no_symlink_parents(root, &report.report_path)?;
-    let mut shared_blobs = BTreeSet::new();
-    if c.job_gating.detector.shared_input_unit.is_some() {
-        let detection: Detection =
-            serde_json::from_value(context["detection"].clone()).map_err(|e| e.to_string())?;
-        detector_input_original(&c, &detection)?;
-        if !detection.shared_blobs.is_empty() {
-            let raw = fs::read(&report_path).map_err(|e| e.to_string())?;
-            let result: Value = decode(&raw)?;
-            for descriptor in result["artifacts"]
-                .as_object()
-                .ok_or("unit artifacts missing")?
-                .values()
-            {
-                let Some(digest) = descriptor["sha256"].as_str() else {
-                    continue;
-                };
-                let Some(length) = detection.shared_blobs.get(digest) else {
-                    continue;
-                };
-                let storage = format!("{}blobs/{digest}", w.artifact_directory);
-                if share_blob(
-                    descriptor["storage"] == storage,
-                    descriptor["length"].as_u64(),
-                    *length,
-                    descriptor["schema"] == "chrono-retained-blob/v1",
-                    || {
-                        Ok::<_, String>(
-                            file_identity(&no_symlink_parents(root, &storage)?)?
-                                == (digest.to_owned(), *length),
-                        )
-                    },
-                )? {
-                    shared_blobs.insert(digest.to_owned());
+    let production = production_receipt(
+        context["native_run"] == json!(native_run),
+        native_run,
+        || {
+            let report = units.get(unit).ok_or("production unit unregistered")?;
+            let report_path = no_symlink_parents(root, &report.report_path)?;
+            let mut shared_blobs = BTreeSet::new();
+            if c.job_gating.detector.shared_input_unit.is_some() {
+                let detection: Detection = serde_json::from_value(context["detection"].clone())
+                    .map_err(|e| e.to_string())?;
+                detector_input_original(&c, &detection)?;
+                if !detection.shared_blobs.is_empty() {
+                    let raw = fs::read(&report_path).map_err(|e| e.to_string())?;
+                    let result: Value = decode(&raw)?;
+                    for descriptor in result["artifacts"]
+                        .as_object()
+                        .ok_or("unit artifacts missing")?
+                        .values()
+                    {
+                        let Some(digest) = descriptor["sha256"].as_str() else {
+                            continue;
+                        };
+                        let Some(length) = detection.shared_blobs.get(digest) else {
+                            continue;
+                        };
+                        let storage = format!("{}blobs/{digest}", w.artifact_directory);
+                        if share_blob(
+                            descriptor["storage"] == storage,
+                            descriptor["length"].as_u64(),
+                            *length,
+                            descriptor["schema"] == "chrono-retained-blob/v1",
+                            || {
+                                Ok::<_, String>(
+                                    file_identity(&no_symlink_parents(root, &storage)?)?
+                                        == (digest.to_owned(), *length),
+                                )
+                            },
+                        )? {
+                            shared_blobs.insert(digest.to_owned());
+                        }
+                    }
                 }
             }
-        }
-    }
-    let production = Production {
-        shared_blobs,
-        schema: "chrono-ci-production/v1".into(),
-        artifact: format!(
-            "chrono-unit-{unit}-{}-{}",
-            native_run.run_id, native_run.run_attempt
-        ),
-        native_run,
-        context_sha256: sha256(&context_raw),
-        report_sha256: file_identity(&report_path)?.0,
-    };
+            Ok((report_path, shared_blobs))
+        },
+        |run| format!("chrono-unit-{unit}-{}-{}", run.run_id, run.run_attempt),
+        &context_raw,
+        sha256,
+        |path| Ok(file_identity(path)?.0),
+    )?;
     let raw = serde_json::to_string(&production).map_err(|e| e.to_string())?;
     use std::io::Write;
     let mut output = fs::OpenOptions::new()

@@ -78,7 +78,68 @@ pub fn digest_ascii(digest: &[u8; 32]) -> (text: [u8; 64])
     }
     text
 }
+
+/// A zero-length read ends the stream. On each other read first write the
+/// complete block, then hash that same slice and account for its bytes.
+pub(crate) fn transfer_block<W:FnOnce(&[u8])->Result<(),String>,H:FnOnce(&[u8])>(
+    total:u64, bytes:&[u8], write:W, update:H,
+) -> (out:Result<Option<u64>,String>)
+    requires bytes.len() != 0 ==> write.requires((bytes,)),
+        bytes.len() != 0 && write.ensures((bytes,),Ok(())) ==> update.requires((bytes,)),
+    ensures if bytes.len() == 0 { out == Ok::<_,String>(None) } else {
+        (out matches Err(e) && write.ensures((bytes,),Err(e))) ||
+        (write.ensures((bytes,),Ok(())) && update.ensures((bytes,),()) &&
+            if total + bytes.len() > u64::MAX { out matches Err(e) && e@ == "stream size overflow"@ }
+            else { out matches Ok(Some(n)) && n == total + bytes.len() })
+    },
+{
+    if bytes.len() == 0 { return Ok(None); }
+    write(bytes)?;
+    update(bytes);
+    match stream_total(total,bytes.len() as u64) {
+        Some(n) => Ok(Some(n)),
+        None => Err("stream size overflow".to_owned()),
+    }
 }
+
+/// Check the path before open, then check the opened object and pass
+/// that exact handle on. Format the path only for a non-regular input.
+pub(crate) fn regular_input<T,U,O,I,F,D>(path:Result<bool,String>, open:O, inspect:I,
+    forward:F, display:D) -> (out:Result<U,String>)
+    where O:FnOnce()->Result<T,String>, I:FnOnce(&T)->Result<bool,String>,
+        F:FnOnce(T)->Result<U,String>, D:FnOnce()->String,
+    requires path == Ok::<_,String>(false) ==> display.requires(()),
+        path == Ok::<_,String>(true) ==> open.requires(()),
+        forall|file:T| path == Ok::<_,String>(true) && #[trigger] open.ensures((),Ok(file))
+            ==> inspect.requires((&file,)) && (inspect.ensures((&file,),Ok(false)) ==> display.requires(()))
+                && (inspect.ensures((&file,),Ok(true)) ==> forward.requires((file,))),
+    ensures match path {
+        Err(e) => out == Err::<U,String>(e),
+        Ok(false) => exists|p:String| #[trigger] display.ensures((),p) &&
+            (out matches Err(e) && e@ == "not a regular input file: "@ + p@),
+        Ok(true) => (out matches Err(e) && open.ensures((),Err(e))) ||
+            (exists|file:T| #[trigger] open.ensures((),Ok(file)) && (
+                (out matches Err(e) && inspect.ensures((&file,),Err(e))) ||
+                (inspect.ensures((&file,),Ok(false)) && exists|p:String| #[trigger] display.ensures((),p) &&
+                    (out matches Err(e) && e@ == "not a regular input file: "@ + p@)) ||
+                (inspect.ensures((&file,),Ok(true)) && forward.ensures((file,),out))
+            )),
+    },
+{
+    if !path? {
+        return Err("not a regular input file: ".to_owned().concat(display().as_str()));
+    }
+    let opened = open();
+    assert(open.ensures((),opened));
+    let file = opened?;
+    if !inspect(&file)? {
+        return Err("not a regular input file: ".to_owned().concat(display().as_str()));
+    }
+    forward(file)
+}
+}
+
+use vstd::string::StringExecFns;
 
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 205a8e16fcf345685ae07af4e84914640abb0ae577812ff04faf1e735ffbfc64 Constructs the native UTF-8 string from digest_ascii bytes.
@@ -100,7 +161,7 @@ pub fn sha256(data: &[u8]) -> String {
     digest_text(Sha256::digest(data).into())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary df2cb319621bbe53e0274ed2866af44b1f71a85e105484ba66bda2d2e1df77b2 Streams native Read and Write into sha2 using stream_total for checked byte accounting.
+// verus-boundary 3e59aa81cca71f298ed94c66f9a406ae518c0c39c419010c9f299206ee33cba4 Streams native Read and Write into sha2 using stream_total for checked byte accounting.
 pub(crate) fn copy_hashed(
     mut input: impl Read,
     mut output: impl Write,
@@ -110,12 +171,16 @@ pub(crate) fn copy_hashed(
     let mut total = 0u64;
     loop {
         let n = input.read(&mut buffer).map_err(|e| e.to_string())?;
-        if n == 0 {
+        let Some(next) = transfer_block(
+            total,
+            &buffer[..n],
+            |bytes| output.write_all(bytes).map_err(|e| e.to_string()),
+            |bytes| hash.update(bytes),
+        )?
+        else {
             break;
-        }
-        output.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
-        hash.update(&buffer[..n]);
-        total = stream_total(total, n as u64).ok_or("stream size overflow")?;
+        };
+        total = next;
     }
     Ok((digest_text(hash.finalize().into()), total))
 }
@@ -126,19 +191,22 @@ pub fn file_identity(path: &Path) -> Result<(String, u64), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 990f5442ea0a2fbd970210781eb05022f3b9300ee7595a0c8034efc1723755d3 Check path and file descriptor metadata before forwarding the same input blocks to the writer and SHA-256.
+// verus-boundary 06f32935a1bc5878b45669f402d0eef63c0549cc3a96128799cd213f4671457e Check path and file descriptor metadata before forwarding the same input blocks to the writer and SHA-256.
 pub(crate) fn read_hashed_file(path: &Path, output: impl Write) -> Result<(String, u64), String> {
-    if !fs::metadata(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .is_file()
-    {
-        return Err(format!("not a regular input file: {}", path.display()));
-    }
-    let input = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !input.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err(format!("not a regular input file: {}", path.display()));
-    }
-    copy_hashed(input, output)
+    regular_input(
+        fs::metadata(path)
+            .map(|m| m.is_file())
+            .map_err(|e| format!("{}: {e}", path.display())),
+        || fs::File::open(path).map_err(|e| format!("{}: {e}", path.display())),
+        |input| {
+            input
+                .metadata()
+                .map(|m| m.is_file())
+                .map_err(|e| e.to_string())
+        },
+        |input| copy_hashed(input, output),
+        || path.display().to_string(),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 85a2c1950337e52cb3b8b4e7d991b8500230e61b01464574b6036cfe9004d4c7 Uses the explicit path or the first regular filesystem entry in the supplied or native PATH.
