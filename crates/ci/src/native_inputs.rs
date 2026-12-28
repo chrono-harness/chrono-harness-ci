@@ -46,6 +46,219 @@ pub fn successful_baseline(candidate:bool, status:Option<&str>) -> (valid:bool)
     candidate && match status { Some(s) => str::eq(s,"pass") || str::eq(s,"warn"), None => false }
 }
 
+
+/// Stage all base files before admitting the candidate. A changed endpoint
+/// takes precedence over a missing file table on that same endpoint.
+pub(crate) fn stage_endpoints<S,T,F:Fn(S,T)->Result<S,String>>(
+    initial:S,base:&str,candidate:&str,left:(Option<&str>,Option<T>),
+    right:(Option<&str>,Option<T>),stage:F,
+) -> (out:Result<S,String>)
+    requires forall|state:S,files:T| stage.requires((state,files)),
+    ensures if !policy::optional_text_is(left.0,base) {
+        out matches Err(e) && e@ == "E_NATIVE_INPUTS: detector pair has a different base"@
+    } else if left.1.is_none() {
+        out matches Err(e) && e@ == "E_NATIVE_INPUTS: detector pair files missing"@
+    } else {
+        (out matches Err(e) && stage.ensures((initial,left.1.unwrap()),Err(e))) ||
+        (exists|s:S| #[trigger] stage.ensures((initial,left.1.unwrap()),Ok(s)) &&
+            if !policy::optional_text_is(right.0,candidate) {
+                out matches Err(e) && e@ == "E_NATIVE_INPUTS: detector pair has a different candidate"@
+            } else if right.1.is_none() {
+                out matches Err(e) && e@ == "E_NATIVE_INPUTS: detector pair files missing"@
+            } else { stage.ensures((s,right.1.unwrap()),out) })
+    },
+{
+    if !policy::text_is(left.0,base) {
+        return Err("E_NATIVE_INPUTS: detector pair has a different base".to_owned());
+    }
+    let Some(files) = left.1 else { return Err("E_NATIVE_INPUTS: detector pair files missing".to_owned()); };
+    let first = stage(initial,files);
+    assert(stage.ensures((initial,files),first));
+    let staged = first?;
+    if !policy::text_is(right.0,candidate) {
+        return Err("E_NATIVE_INPUTS: detector pair has a different candidate".to_owned());
+    }
+    let Some(files) = right.1 else { return Err("E_NATIVE_INPUTS: detector pair files missing".to_owned()); };
+    stage(staged,files)
+}
+
+fn valid_digest(text:Option<&str>) -> (out:Option<&str>)
+    ensures out == match text {
+        Some(s) if super::gating::digest_text(s@) => Some(s), _ => None,
+    },
+{
+    let s = text?;
+    if super::codec::is_digest(s) { Some(s) } else { None }
+}
+
+pub(crate) fn detector_blob<'a>(absent:bool,sha:Option<&'a str>,blob:Option<&'a str>,length:Option<u64>)
+    -> (out:Result<Option<(&'a str,&'a str,u64)>,&'static str>)
+    ensures if absent { out == Ok::<_,&str>(None) }
+        else if !(sha matches Some(d) && super::gating::digest_text(d@)) {
+            out matches Err(e) && e@ == "E_NATIVE_INPUTS: invalid detector blob digest"@
+        } else if blob.is_none() { out matches Err(e) && e@ == "E_NATIVE_INPUTS: detector blob missing"@ }
+        else if length.is_none() { out matches Err(e) && e@ == "E_NATIVE_INPUTS: invalid detector blob length"@ }
+        else { out == Ok::<_,&str>(Some((sha.unwrap(),blob.unwrap(),length.unwrap()))) },
+{
+    if absent { return Ok(None); }
+    let Some(d) = valid_digest(sha) else { return Err("E_NATIVE_INPUTS: invalid detector blob digest"); };
+    let Some(b) = blob else { return Err("E_NATIVE_INPUTS: detector blob missing"); };
+    let Some(n) = length else { return Err("E_NATIVE_INPUTS: invalid detector blob length"); };
+    Ok(Some((d,b,n)))
+}
+
+/// An existing destination is acceptable only with identical bytes. Other
+/// link failures do not open the destination or change the original error.
+pub(crate) fn staged_link<F:FnOnce()->Result<(String,u64),String>>(
+    exists:bool,sha:&str,length:u64,identify:F,
+) -> (out:Result<bool,String>)
+    requires exists ==> identify.requires(()),
+    ensures if !exists { out == Ok::<bool,String>(false) } else {
+        (out matches Err(e) && identify.ensures((),Err(e))) ||
+        (exists|d:String,n:u64| #[trigger] identify.ensures((),Ok((d,n))) &&
+            out == Ok::<bool,String>(d@ == sha@ && n == length))
+    },
+{
+    if !exists { return Ok(false); }
+    let observed = identify();
+    assert(identify.ensures((),observed));
+    let (d,n) = observed?;
+    Ok(d.as_str() == sha && n == length)
+}
+
+/// Without a registered detector artifact all reads must stay local.
+pub(crate) fn archive_sources<A,P,L:FnOnce(A)->Result<BTreeMap<String,P>,String>>(
+    detector:Option<A>,load:L,
+) -> (out:Result<BTreeMap<String,P>,String>)
+    requires forall|a:A| detector == Some(a) ==> #[trigger] load.requires((a,)),
+    ensures match detector {
+        None => out matches Ok(files) && files@ == Map::<String,P>::empty(),
+        Some(a) => load.ensures((a,),out),
+    },
+{
+    match detector { None => Ok(BTreeMap::new()), Some(a) => load(a) }
+}
+
+/// Check the report descriptor before choosing a shared or local copy.
+pub(crate) fn archive_member<'a>(row:Descriptor<'a>,directory:&str,logical:&str)
+    -> (out:Result<(&'a str,u64,String),String>)
+    ensures if !(row.digest matches Some(d) && super::gating::digest_text(d@)) {
+        out matches Err(e) && e@ == "invalid protected baseline member digest"@
+    } else if row.length.is_none() {
+        out matches Err(e) && e@ == "invalid protected baseline member length"@
+    } else if !policy::optional_text_is(row.schema,"chrono-retained-blob/v1") ||
+        !(row.storage matches Some(p) && p@ == directory@ + ("blobs/"@ + row.digest.unwrap()@)) {
+        out matches Err(e) && e@ == "protected baseline storage differs for "@ + logical@
+    } else {
+        out matches Ok((d,n,path)) && row.digest == Some(d) && row.length == Some(n)
+            && path@ == "blobs/"@ + d@
+    },
+{
+    let Some(d) = valid_digest(row.digest) else {
+        return Err("invalid protected baseline member digest".to_owned());
+    };
+    let Some(n) = row.length else { return Err("invalid protected baseline member length".to_owned()); };
+    let member = joined("blobs/",d);
+    if !policy::text_is(row.schema,"chrono-retained-blob/v1") ||
+        !policy::text_is(row.storage,joined(directory,member.as_str()).as_str()) {
+        return Err(joined("protected baseline storage differs for ",logical));
+    }
+    Ok((d,n,member))
+}
+
+pub(crate) open spec fn same_profile(current:Option<&str>,commit:bool,platform:Option<&str>,profile:bool)
+    -> bool {
+    current matches Some(p) && p@.len() != 0 && commit && policy::optional_text_is(platform,p) && profile
+}
+
+/// Do not digest an unrelated configuration or read an unbound original.
+pub(crate) fn archive_snapshot<H:FnOnce()->Result<bool,String>,R:FnOnce()->Result<bool,String>>(
+    current:Option<&str>,commit:bool,platform:Option<&str>,profile:bool,hash:H,original:R,
+) -> (out:Result<(),String>)
+    requires same_profile(current,commit,platform,profile) ==> hash.requires(()),
+        same_profile(current,commit,platform,profile) && hash.ensures((),Ok(true)) ==> original.requires(()),
+    ensures if !(current matches Some(p) && p@.len() != 0) {
+        out matches Err(e) && e@ == "current unit platform selection missing"@
+    } else {
+        let mismatch = out matches Err(e) && e@ == "protected baseline snapshot commit or effective profile differs"@;
+        if !same_profile(current,commit,platform,profile) { mismatch } else {
+            (out matches Err(e) && hash.ensures((),Err(e))) || (hash.ensures((),Ok(false)) && mismatch) ||
+            (hash.ensures((),Ok(true)) && (
+                (out matches Err(e) && original.ensures((),Err(e))) ||
+                (original.ensures((),Ok(false)) && (out matches Err(e) &&
+                    e@ == "protected unit pair differs from its original candidate capture"@)) ||
+                (original.ensures((),Ok(true)) && out is Ok)))
+        }
+    },
+{
+    let name = match current {
+        Some(p) if !p.is_empty() => p,
+        _ => return Err("current unit platform selection missing".to_owned()),
+    };
+    if !commit || !policy::text_is(platform,name) || !profile || !hash()? {
+        return Err("protected baseline snapshot commit or effective profile differs".to_owned());
+    }
+    if !original()? {
+        return Err("protected unit pair differs from its original candidate capture".to_owned());
+    }
+    Ok(())
+}
+
+pub(crate) fn archive_input<'a,F:FnOnce(&'a str,&'a str)->bool>(
+    absent:bool,blob:Option<&'a str>,sha:Option<&'a str>,length:Option<u64>,reported:F,
+) -> (out:Result<Option<&'a str>,&'static str>)
+    requires forall|b:&'a str,d:&'a str| blob == Some(b) && sha == Some(d) ==> #[trigger] reported.requires((b,d)),
+    ensures if absent { out == Ok::<_,&str>(None) }
+        else if blob.is_none() { out matches Err(e) && e@ == "missing protected baseline blob"@ }
+        else if !(sha matches Some(d) && super::gating::digest_text(d@)) {
+            out matches Err(e) && e@ == "invalid protected baseline file digest"@
+        } else {
+            let b = blob.unwrap();
+            let d = sha.unwrap();
+            let mismatch = out matches Err(e) && e@ == "protected baseline input reference differs from the unit report"@;
+            if b@ != ".chrono-harness/state/inputs/blobs/"@ + d@ || length.is_none() { mismatch }
+            else { (reported.ensures((b,d),false) && mismatch) ||
+                (reported.ensures((b,d),true) && out == Ok::<_,&str>(Some(b))) }
+        },
+{
+    if absent { return Ok(None); }
+    let Some(b) = blob else { return Err("missing protected baseline blob"); };
+    let Some(d) = valid_digest(sha) else { return Err("invalid protected baseline file digest"); };
+    if b != joined(".chrono-harness/state/inputs/blobs/",d).as_str() || length.is_none() || !reported(b,d) {
+        return Err("protected baseline input reference differs from the unit report");
+    }
+    Ok(Some(b))
+}
+
+
+/// Only a cross-device link failure permits copying the source.
+pub(crate) fn copy_fallback<E,F:FnOnce()->Result<(),E>>(cross_device:bool,error:E,copy:F)
+    -> (out:Result<(),E>)
+    requires cross_device ==> copy.requires(()),
+    ensures if cross_device { copy.ensures((),out) } else { out == Err::<(),E>(error) },
+{
+    if cross_device { copy() } else { Err(error) }
+}
+
+/// Validate every reference, but restore a repeated logical path only once.
+pub(crate) fn retain_once<'a,F:FnOnce(&'a str)->Result<(),String>>(
+    seen:&mut BTreeSet<&'a str>,logical:&'a str,retain:F,
+) -> (out:Result<(),String>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::std_specs::btree::btree_set_inv(old(seen)),
+        !old(seen).deep_view().contains(logical@) ==> retain.requires((logical,)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(seen)),
+        final(seen).deep_view() == old(seen).deep_view().insert(logical@),
+        if old(seen).deep_view().contains(logical@) { out is Ok } else { retain.ensures((logical,),out) },
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<&str>());
+    }
+    if seen.insert(logical) { retain(logical) } else { Ok(()) }
+}
+
 /// Validate both identities before decoding a manifest or looking up a
 /// member. The archived detector can run on a different attempt than the
 /// current collection, but must agree with the recorded baseline attempt.
@@ -1293,7 +1506,7 @@ mod native {
         capture_detector_unit(root, c, context, None).map(|(original, _)| original)
     }
 
-    // verus-boundary 7dbd494305fe34340a6c0df47a667aa057679dc1a4b751101785c35fd9cd9acf Projects detector pair rows and binds stage_input to the original source, descriptor comparison and hard link.
+    // verus-boundary cce912133f70262950deba65f436eefd84ea1010995731bb57810965de0fbaf8 Supplies JSON rows, stage_input reads, checked hard links and manifest storage to the detector pair scan.
     pub fn capture_detector_unit(
         root: &Path,
         c: &Config,
@@ -1303,70 +1516,71 @@ mod native {
         let directory = detector_directory(c)?;
         let output = format!("{directory}native-inputs/pair.json");
         capture_pair(root, c, Producer::Detector(unit), context, &output)?;
-        let mut shared = BTreeMap::new();
         let (base, candidate) = endpoints(context)?;
         let pair_bytes = fs::read(no_symlink_parents(root, &output)?).map_err(|e| e.to_string())?;
         let pair: Value = decode(&pair_bytes)?;
-        let mut artifacts = BTreeMap::new();
-        for (key, commit) in [("base", base), ("candidate", candidate)] {
-            let snapshot = &pair[key];
-            if snapshot["commit"] != commit {
-                return Err(format!(
-                    "E_NATIVE_INPUTS: detector pair has a different {key}"
-                ));
-            }
-            for input in snapshot["files"]
-                .as_object()
-                .ok_or("E_NATIVE_INPUTS: detector pair files missing")?
-                .values()
-            {
-                if input["absent"] == true {
-                    continue;
-                }
-                let digest = input["sha256"]
-                    .as_str()
-                    .filter(|digest| crate::codec::is_digest(digest))
-                    .ok_or("E_NATIVE_INPUTS: invalid detector blob digest")?;
-                let blob = input["blob"]
-                    .as_str()
-                    .ok_or("E_NATIVE_INPUTS: detector blob missing")?;
-                let length = input["length"]
-                    .as_u64()
-                    .ok_or("E_NATIVE_INPUTS: invalid detector blob length")?;
-                units::artifact_path(blob)?;
-                let storage = format!("{directory}native-inputs/blobs/{digest}");
-                let fact = retained_blob(&storage, digest, length);
-                if !super::stage_input(
-                    blob,
-                    digest,
-                    length,
-                    artifacts.get(blob).map(|prior| prior == &fact),
-                    || {
-                        let source = no_symlink_parents(root, blob)?;
-                        let (hash, len) = file_identity(&source)?;
-                        Ok((source, hash, len))
-                    },
-                    |source| {
-                        output_parent(root, &storage)?;
-                        let dest = no_symlink_parents(root, &storage)?;
-                        if let Err(e) = fs::hard_link(source, &dest) {
-                            if e.kind() != std::io::ErrorKind::AlreadyExists
-                                || file_identity(&dest)? != (digest.into(), length)
-                            {
-                                return Err(format!(
-                                    "E_NATIVE_INPUTS: stage detector blob {blob}: {e}"
-                                ));
+        let (mut artifacts, shared) = super::stage_endpoints(
+            (BTreeMap::new(), BTreeMap::new()),
+            base,
+            candidate,
+            (
+                pair["base"]["commit"].as_str(),
+                pair["base"]["files"].as_object(),
+            ),
+            (
+                pair["candidate"]["commit"].as_str(),
+                pair["candidate"]["files"].as_object(),
+            ),
+            |(mut artifacts, mut shared), files| {
+                for input in files.values() {
+                    let Some((digest, blob, length)) = super::detector_blob(
+                        input["absent"] == true,
+                        input["sha256"].as_str(),
+                        input["blob"].as_str(),
+                        input["length"].as_u64(),
+                    )?
+                    else {
+                        continue;
+                    };
+                    units::artifact_path(blob)?;
+                    let storage = format!("{directory}native-inputs/blobs/{digest}");
+                    let fact = retained_blob(&storage, digest, length);
+                    if !super::stage_input(
+                        blob,
+                        digest,
+                        length,
+                        artifacts.get(blob).map(|prior| prior == &fact),
+                        || {
+                            let source = no_symlink_parents(root, blob)?;
+                            let (hash, len) = file_identity(&source)?;
+                            Ok((source, hash, len))
+                        },
+                        |source| {
+                            output_parent(root, &storage)?;
+                            let dest = no_symlink_parents(root, &storage)?;
+                            if let Err(e) = fs::hard_link(source, &dest) {
+                                if !super::staged_link(
+                                    e.kind() == std::io::ErrorKind::AlreadyExists,
+                                    digest,
+                                    length,
+                                    || file_identity(&dest),
+                                )? {
+                                    return Err(format!(
+                                        "E_NATIVE_INPUTS: stage detector blob {blob}: {e}"
+                                    ));
+                                }
                             }
-                        }
-                        Ok(())
-                    },
-                )? {
-                    continue;
+                            Ok(())
+                        },
+                    )? {
+                        continue;
+                    }
+                    shared.insert(digest.to_owned(), length);
+                    artifacts.insert(blob.to_owned(), fact);
                 }
-                shared.insert(digest.to_owned(), length);
-                artifacts.insert(blob.to_owned(), fact);
-            }
-        }
+                Ok((artifacts, shared))
+            },
+        )?;
         let digest = crate::files::sha256(&pair_bytes);
         artifacts.insert(
             output.clone(),
@@ -1482,58 +1696,59 @@ mod native {
         )
     }
 
-    // verus-boundary bd15ddd3837ddae63233727d8f4e7a4dd6dbc068a4963b68029e8e4e37c750a8 Projects baseline_detector identity fields before reading the manifest and resolving the unit subset.
+    // verus-boundary 786a530d71533be1c554503da7960134c7d27621a89888718ae8fcdd20c7fa1f Projects detector identity, decodes the registered manifest and retains only referenced digests for shared_detector_files.
     fn baseline_detector_files(
         temp: &Path,
         event: &Value,
         report: &Value,
         source: &units::BaselineUnitOriginal,
     ) -> Result<BTreeMap<String, PathBuf>, String> {
-        let Some(detector) = &source.detector_artifact else {
-            return Ok(BTreeMap::new());
-        };
-        let observed = &event["detection"];
-        super::baseline_detector(
-            observed["run_id"].as_u64(),
-            observed["run_attempt"].as_u64(),
-            source.run,
-            source.attempt,
-            observed["repository"] == event["native_run"]["repository"],
-            observed["event"].as_str(),
-            observed["event_head"] == source.commit,
-            observed["candidate"] == source.commit,
-            || {
-                let original: Original = serde_json::from_value(observed["input_original"].clone())
+        super::archive_sources(source.detector_artifact.as_ref(), |detector| {
+            let observed = &event["detection"];
+            super::baseline_detector(
+                observed["run_id"].as_u64(),
+                observed["run_attempt"].as_u64(),
+                source.run,
+                source.attempt,
+                observed["repository"] == event["native_run"]["repository"],
+                observed["event"].as_str(),
+                observed["event_head"] == source.commit,
+                observed["candidate"] == source.commit,
+                || {
+                    let original: Original = serde_json::from_value(
+                        observed["input_original"].clone(),
+                    )
                     .map_err(|error| format!("protected baseline detector manifest: {error}"))?;
-                units::artifact_path(&original.path)?;
-                let member = "native-inputs/manifest.json";
-                let prefix = super::manifest_directory(original.path.strip_suffix(member))?;
-                let directory = format!("chrono-baseline-{}/", detector.artifact_id);
-                let path = no_symlink_parents(temp, &format!("{directory}{member}"))?;
-                let manifest = fs::read_to_string(path)
-                    .map_err(|e| format!("baseline detector manifest: {e}"))?;
-                let composition = detector_composition_source(
-                    &original,
-                    &manifest,
-                    &json!({"source_directory":prefix,"directory":directory}),
-                )?;
-                let mut shared: BTreeMap<String, u64> =
-                    serde_json::from_value(observed["shared_blobs"].clone()).map_err(|e| {
-                        format!("protected baseline detector blob declarations: {e}")
-                    })?;
-                let unit_blobs = report["artifacts"]
-                    .as_object()
-                    .ok_or("protected baseline unit artifacts missing")?
-                    .values()
-                    .filter_map(|value| value["sha256"].as_str())
-                    .collect::<BTreeSet<_>>();
-                shared.retain(|digest, _| super::referenced(&unit_blobs, digest.as_str()));
-                shared_detector_files(temp, &shared, &composition)
-            },
-        )
+                    units::artifact_path(&original.path)?;
+                    let member = "native-inputs/manifest.json";
+                    let prefix = super::manifest_directory(original.path.strip_suffix(member))?;
+                    let directory = format!("chrono-baseline-{}/", detector.artifact_id);
+                    let path = no_symlink_parents(temp, &format!("{directory}{member}"))?;
+                    let manifest = fs::read_to_string(path)
+                        .map_err(|e| format!("baseline detector manifest: {e}"))?;
+                    let composition = detector_composition_source(
+                        &original,
+                        &manifest,
+                        &json!({"source_directory":prefix,"directory":directory}),
+                    )?;
+                    let mut shared: BTreeMap<String, u64> =
+                        serde_json::from_value(observed["shared_blobs"].clone()).map_err(|e| {
+                            format!("protected baseline detector blob declarations: {e}")
+                        })?;
+                    let unit_blobs = report["artifacts"]
+                        .as_object()
+                        .ok_or("protected baseline unit artifacts missing")?
+                        .values()
+                        .filter_map(|value| value["sha256"].as_str())
+                        .collect::<BTreeSet<_>>();
+                    shared.retain(|digest, _| super::referenced(&unit_blobs, digest.as_str()));
+                    shared_detector_files(temp, &shared, &composition)
+                },
+            )
+        })
     }
 
-    // verus-boundary 539de713f74ed3cad2d4cb6eaf688ec4d97d066b8784891aac7fb9c5d339fd32 Supplies baseline_report event and report observations, then checks the retained snapshot and copies the original members.
+    // verus-boundary c7310e1ea66455948f6b92adad2ebebe08f02358ec9cb0e3c477991c8d780351 Supplies archive event, member and snapshot observations and copies the selected original files, including cross-device fallback.
     fn restore_baseline_unit(
         base_root: &Path,
         baseline: &Value,
@@ -1587,88 +1802,71 @@ mod native {
             .and_then(|contexts| contexts.worktree_origin.as_ref())
             .ok_or("missing baseline input registration")?;
         let shared = baseline_detector_files(&temp, &event, &report, source)?;
-        let artifact = |logical: &str| -> Result<(PathBuf, String, u64), String> {
+        let artifact = |logical: &str| -> Result<PathBuf, String> {
             let item = &report["artifacts"][logical];
-            let digest = item["sha256"]
-                .as_str()
-                .filter(|digest| crate::codec::is_digest(digest))
-                .ok_or("invalid protected baseline member digest")?;
-            let length = item["length"]
-                .as_u64()
-                .ok_or("invalid protected baseline member length")?;
-            let member = format!("blobs/{digest}");
-            if item["schema"] != "chrono-retained-blob/v1"
-                || item["storage"] != format!("{}{member}", workflow.artifact_directory)
-            {
-                return Err(format!("protected baseline storage differs for {logical}"));
-            }
-            let path = super::archived_copy(
+            let (digest, length, member) = super::archive_member(
+                super::Descriptor {
+                    digest: item["sha256"].as_str(),
+                    storage: item["storage"].as_str(),
+                    schema: item["schema"].as_str(),
+                    length: item["length"].as_u64(),
+                },
+                &workflow.artifact_directory,
+                logical,
+            )?;
+            super::archived_copy(
                 logical,
                 digest,
                 length,
                 shared.get(digest).cloned(),
                 || no_symlink_parents(&archive, &member),
                 |file| file_identity(file),
-            )?;
-            Ok((path, digest.into(), length))
+            )
         };
-        let (pair_path, _, _) = artifact(&origin.retained_inputs)?;
+        let pair_path = artifact(&origin.retained_inputs)?;
         let pair: Value = decode(&fs::read(pair_path).map_err(|e| e.to_string())?)?;
         let snapshot = &pair["candidate"];
-        let platform = current_snapshot["selection"]["platform"]
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .ok_or("current unit platform selection missing")?;
-        if snapshot["commit"] != source.commit
-            || snapshot["selection"]["platform"] != platform
-            || snapshot["config_path"] != profile
-            || snapshot["config_digest"] != crate::codec::digest(baseline)?
-        {
-            return Err("protected baseline snapshot commit or effective profile differs".into());
-        }
-        let original = read("preparation/native-candidate-inputs.json")?;
-        if &original != snapshot {
-            return Err("protected unit pair differs from its original candidate capture".into());
-        }
+        super::archive_snapshot(
+            current_snapshot["selection"]["platform"].as_str(),
+            snapshot["commit"] == source.commit,
+            snapshot["selection"]["platform"].as_str(),
+            snapshot["config_path"] == profile,
+            || Ok(snapshot["config_digest"] == crate::codec::digest(baseline)?),
+            || Ok(&read("preparation/native-candidate-inputs.json")? == snapshot),
+        )?;
         let mut copied = BTreeSet::new();
         for file in snapshot["files"]
             .as_object()
             .ok_or("missing protected baseline files")?
             .values()
         {
-            if file["absent"] == true {
+            let Some(logical) = super::archive_input(
+                file["absent"] == true,
+                file["blob"].as_str(),
+                file["sha256"].as_str(),
+                file["length"].as_u64(),
+                |key, digest| {
+                    report["artifacts"][key]["length"] == file["length"]
+                        && report["artifacts"][key]["sha256"] == digest
+                },
+            )?
+            else {
                 continue;
-            }
-            let logical = file["blob"]
-                .as_str()
-                .ok_or("missing protected baseline blob")?;
-            let sha = file["sha256"]
-                .as_str()
-                .filter(|s| crate::codec::is_digest(s))
-                .ok_or("invalid protected baseline file digest")?;
-            if logical != format!(".chrono-harness/state/inputs/blobs/{sha}")
-                || file["length"].as_u64().is_none()
-                || report["artifacts"][logical]["length"] != file["length"]
-                || report["artifacts"][logical]["sha256"] != sha
-            {
-                return Err(
-                    "protected baseline input reference differs from the unit report".into(),
-                );
-            }
-            if copied.insert(logical) {
-                let (from, _, _) = artifact(logical)?;
+            };
+            super::retain_once(&mut copied, logical, |logical| {
+                let from = artifact(logical)?;
                 output_parent(base_root, logical)?;
                 let to = no_symlink_parents(base_root, logical)?;
                 fs::hard_link(&from, &to)
                     .or_else(|error| {
-                        if error.kind() == std::io::ErrorKind::CrossesDevices {
-                            fs::copy(from, to).map(|_| ())
-                        } else {
-                            Err(error)
-                        }
+                        super::copy_fallback(
+                            error.kind() == std::io::ErrorKind::CrossesDevices,
+                            error,
+                            || fs::copy(from, to).map(|_| ()),
+                        )
                     })
-                    .map_err(|e| format!("retain protected baseline blob {logical}: {e}"))?;
-            }
+                    .map_err(|e| format!("retain protected baseline blob {logical}: {e}"))
+            })?;
         }
         output_parent(base_root, SNAPSHOT)?;
         write_file(
