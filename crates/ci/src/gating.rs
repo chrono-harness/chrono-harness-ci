@@ -17,6 +17,38 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+/// The renderer consumes candidate bytes. Consult the execution revision only
+/// for a distinct commit, and preserve both read errors before reporting drift.
+pub(crate) fn renderer_input<F:Fn(&str,&str)->Result<Vec<u8>,String>>(
+    candidate:&str, revision:&str, path:&str, blob:F,
+) -> (out:Result<Vec<u8>,String>)
+    requires blob.requires((candidate,path)),
+        forall|v:Vec<u8>| candidate@ != revision@ &&
+            #[trigger] blob.ensures((candidate,path),Ok(v)) ==> blob.requires((revision,path)),
+    ensures (out matches Err(e) && blob.ensures((candidate,path),Err(e))) ||
+        (exists|v:Vec<u8>| #[trigger] blob.ensures((candidate,path),Ok(v)) &&
+            if candidate@ == revision@ { out == Ok::<_,String>(v) }
+            else {
+                (out matches Err(e) && blob.ensures((revision,path),Err(e))) ||
+                (exists|w:Vec<u8>| #[trigger] blob.ensures((revision,path),Ok(w)) &&
+                    if v@ == w@ { out == Ok::<_,String>(v) }
+                    else { out matches Err(e) &&
+                        e@ == "detector workflow revision differs from candidate lock: "@ + path@ })
+            }),
+{
+    let original = blob(candidate,path);
+    assert(blob.ensures((candidate,path),original));
+    let lock = original?;
+    if candidate != revision {
+        let observed = blob(revision,path);
+        assert(blob.ensures((revision,path),observed));
+        if !super::incremental_receipts::equal_bytes(&lock,&observed?) {
+            return Err(String::from_str("detector workflow revision differs from candidate lock: ").concat(path));
+        }
+    }
+    Ok(lock)
+}
+
 pub fn aggregate_condition(standalone:bool,push_default:bool,pull_default:bool) -> (condition:&'static str)
     ensures condition@ == if standalone || push_default || pull_default {
         "always() && needs.detect.result != 'skipped'"@
@@ -1280,7 +1312,7 @@ pub(crate) fn requirements(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f3b388665ef9ebe9839ee334377d6d8fb47e53549e7c7fdf28ef7488998e7046 Reads fixed Git inputs and adjudicator DELTA, visits selected baselines and writes capture and preserve_detection outputs.
+// verus-boundary 11eb77a7a884aeb4eba4a392d563235e6b7b91c38a857025df08589c8f7635ee Provides renderer_input and candidate_inputs reads, checks workflow revision and adjudicator DELTA, visits selected baselines and writes capture and preserve_detection outputs.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let mut opts = BTreeMap::new();
     if args.len() != 7 {
@@ -1327,42 +1359,27 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         .ok_or("detector candidate missing")?;
     let facts = event_git::EventGit::new(root, &c.collection, candidate)?;
     units::verify_fixed(root, path, &c, |input| {
-        let lock = facts.blob(candidate, input)?;
-        if candidate != revision
-            && !crate::verified_literals::observed_field_equal(
-                Some(lock.as_slice()),
-                Some(facts.blob(&revision, input)?.as_slice()),
-            )
-        {
-            return Err(format!(
-                "detector workflow revision differs from candidate lock: {input}"
-            ));
-        }
-        Ok(lock)
+        renderer_input(candidate, &revision, input, |commit, path| {
+            facts.blob(commit, path)
+        })
     })?;
-    let inputs = [
+    units::candidate_inputs(
+        candidate,
         path,
-        c.collection.check_config.as_str(),
-        c.collection.workflow_path.as_str(),
-    ];
-    policy::visit((), inputs.len(), |(), i| {
-        let input = inputs[i];
-        let fixed = facts.show(candidate, input)?;
-        let checkout = fs::read(root.join(input)).map_err(|e| e.to_string())?;
-        if !crate::verified_literals::observed_field_equal(Some(fixed.as_bytes()), Some(&checkout))
-        {
-            return Err(format!(
-                "detector input differs from fixed candidate: {input}"
-            ));
-        }
-        Ok(())
-    })?;
+        &c.collection.check_config,
+        &c.collection.workflow_path,
+        units::CandidateInputs::Detector,
+        |commit, input| facts.show(commit, input),
+        |input| fs::read(root.join(input)).map_err(|e| e.to_string()),
+    )?;
     facts.require_commit(&revision)?;
-    let source = facts.show(&revision, &c.collection.workflow_path)?;
-    let checkout = fs::read(root.join(&c.collection.workflow_path)).map_err(|e| e.to_string())?;
-    if !crate::verified_literals::observed_field_equal(Some(source.as_bytes()), Some(&checkout)) {
-        return Err("detector executed a different workflow source".into());
-    }
+    let source = units::fixed_file(
+        &revision,
+        &c.collection.workflow_path,
+        units::InputCheck::Revision,
+        &|commit, input| facts.show(commit, input),
+        &|input| fs::read(root.join(input)).map_err(|e| e.to_string()),
+    )?;
     let repository = env("GITHUB_REPOSITORY")?;
     let mut standalone_source = None;
     if let Some(policy) = c.initial_publication_event(&event, &payload, &repository) {
