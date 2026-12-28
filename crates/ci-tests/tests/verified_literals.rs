@@ -5,6 +5,52 @@ mod help_cli;
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn detail_binds_each_field_and_propagates_the_original_read_error() {
+    use chrono_ci::gating::completed_native_job;
+    use serde_json::{Value, json};
+    let mut job = json!({"id":93,"run_id":41,"run_attempt":2,"head_sha":"candidate","name":"job","status":"completed","conclusion":"success"});
+    assert_eq!(
+        completed_native_job(&job, |_| panic!("unneeded detail")).unwrap(),
+        job
+    );
+    let success = job.clone();
+    job["status"] = json!("queued");
+    job["conclusion"] = Value::Null;
+    for (field, value) in [
+        ("id", json!(94)),
+        ("run_id", json!(42)),
+        ("run_attempt", json!(1)),
+        ("head_sha", json!("other")),
+        ("name", json!("other")),
+        ("status", json!("queued")),
+        ("conclusion", json!("failure")),
+    ] {
+        let mut other = success.clone();
+        other[field] = value;
+        let mut calls = Vec::new();
+        let result = completed_native_job(&job, |id| {
+            calls.push(id);
+            Ok(other.clone())
+        });
+        assert_eq!(calls, [93]);
+        assert_eq!(
+            result.unwrap_err(),
+            "latest native execution did not uniquely succeed",
+            "{field}"
+        );
+    }
+    assert_eq!(
+        completed_native_job(&job, |_| Err("detail transport".into())).unwrap_err(),
+        "detail transport"
+    );
+    job.as_object_mut().unwrap().remove("name");
+    let mut null = success;
+    null["name"] = Value::Null;
+    assert!(completed_native_job(&job, |_| Ok(null.clone())).is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn help_selects_one_language_only_for_explicit_requests() {
     use help_cli::help;
     let en = help(&["--help".into()]).unwrap();
@@ -2411,6 +2457,13 @@ fn installed_runner_checks_every_parent_but_not_the_file_link() {
     let root = tempfile::tempdir().unwrap();
     let host = root.path();
     fs::create_dir_all(host.join("tools/bin")).unwrap();
+    assert_eq!(
+        installed_runner_sha256(host, "tools/bin").unwrap_err(),
+        format!(
+            "not a regular input file: {}",
+            host.join("tools/bin").display()
+        )
+    );
     fs::write(host.join("package"), b"abc").unwrap();
     symlink("../../package", host.join("tools/bin/runner")).unwrap();
     symlink("tools", host.join("alias")).unwrap();

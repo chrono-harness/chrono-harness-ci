@@ -7,6 +7,114 @@ use vstd::string::StringSliceAdditionalSpecFns;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+fn carried_detail(attempt:u64) {
+    use super::policy::{NativeJobState, gating::{confirmed_job, job_fields}};
+    let fields = job_fields();
+    assert(fields[0]@ == "id"@ && fields[1]@ == "run_id"@ && fields[2]@ == "run_attempt"@
+        && fields[3]@ == "head_sha"@ && fields[4]@ == "name"@);
+    let got = confirmed_job(NativeJobState::ReadDetail{id:93},
+        || -> u64 requires false, { 0 },
+        |id:u64| -> (r:Result<u64,String>) requires id == 93,
+            ensures r == Ok::<_,String>(attempt), { Ok(attempt) },
+        |d:&u64| -> (r:Result<bool,String>) requires *d == attempt,
+            ensures r == Ok::<_,String>(attempt == 2), { Ok(*d == 2) },
+        |d:&u64| -> (s:NativeJobState) requires *d == 2,
+            ensures s is Succeeded, { NativeJobState::Succeeded });
+    if attempt == 2 { assert(got == Ok::<u64,String>(2)); }
+    else { assert(got matches Err(e) && e@ == "latest native execution did not uniquely succeed"@); }
+}
+
+fn job_short_circuits() {
+    use super::policy::{NativeJobState, gating::confirmed_job};
+    let keep = || -> (n:u64) ensures n == 31, { 31 };
+    let never = |_:u64| -> Result<u64,String> requires false, { Ok(0) };
+    let compare = |_:&u64| -> Result<bool,String> requires false, { Ok(true) };
+    let status = |_:&u64| -> NativeJobState requires false, { NativeJobState::Succeeded };
+    let carried = confirmed_job(NativeJobState::Succeeded,keep,never,compare,status);
+    assert(carried == Ok::<u64,String>(31));
+    let stop = || -> u64 requires false, { 0 };
+    let failed = confirmed_job(NativeJobState::Rejected,stop,never,compare,status);
+    assert(failed matches Err(e) && e@ == "latest native execution did not uniquely succeed"@);
+    let original = confirmed_job(NativeJobState::ReadDetail{id:53},stop,
+        |id:u64| -> (r:Result<u64,String>) requires id == 53,
+            ensures r matches Err(e) && e@ == "read"@, { Err("read".to_owned()) },compare,status);
+    assert(original matches Err(e) && e@ == "read"@);
+    let read = |id:u64| -> (r:Result<u64,String>) ensures r == Ok::<_,String>(id), { Ok(id) };
+    let bad = confirmed_job(NativeJobState::ReadDetail{id:53},stop,read,
+        |d:&u64| -> (r:Result<bool,String>) requires *d == 53,
+            ensures r matches Err(e) && e@ == "encode"@, { Err("encode".to_owned()) },status);
+    assert(bad matches Err(e) && e@ == "encode"@);
+    let pending = confirmed_job(NativeJobState::ReadDetail{id:53},stop,read,
+        |_:&u64| -> (r:Result<bool,String>) ensures r == Ok::<_,String>(true), { Ok(true) },
+        |d:&u64| -> (s:NativeJobState) requires *d == 53, ensures s is ReadDetail,
+        { NativeJobState::ReadDetail{id:*d} });
+    assert(pending is Err);
+}
+
+fn original_output(run:super::policy::gating::NativeRun, raw:&[u8], shared:std::collections::BTreeSet<String>) {
+    use super::policy::gating::{production_receipt,NativeRun};
+    let result = production_receipt(true,run,
+        || -> (r:Result<(u8,std::collections::BTreeSet<String>),String>)
+            ensures r == Ok::<_,String>((9u8,shared)), { Ok((9,shared)) },
+        |job:&NativeRun| -> (s:String) requires *job == run, ensures s@ == "upload"@, { "upload".to_owned() },
+        raw, |b:&[u8]| -> (s:String) requires b == raw, ensures s@ == "context"@, { "context".to_owned() },
+        |p:&u8| -> (r:Result<String,String>) requires *p == 9,
+            ensures r matches Ok(s) && s@ == "report"@, { Ok("report".to_owned()) });
+    assert(result matches Ok(v) && v.native_run == run && v.shared_blobs == shared &&
+        v.schema@ == "chrono-ci-production/v1"@ && v.artifact@ == "upload"@ &&
+        v.context_sha256@ == "context"@ && v.report_sha256@ == "report"@);
+}
+
+fn production_stops(run:super::policy::gating::NativeRun, raw:&[u8], same:bool) {
+    use super::policy::gating::{production_receipt,NativeRun};
+    let bad = production_receipt(same,run,
+        || -> (r:Result<(u8,std::collections::BTreeSet<String>),String>) requires same,
+            ensures r matches Err(e) && e@ == "missing"@, { Err("missing".to_owned()) },
+        |_:&NativeRun| -> String requires false, { String::new() },raw,
+        |_:&[u8]| -> String requires false, { String::new() },
+        |_:&u8| -> Result<String,String> requires false, { Err(String::new()) });
+    assert(bad matches Err(e) && e@ == if same { "missing"@ }
+        else { "original production identity differs from executing unit"@ });
+}
+
+fn stream_delivery(raw:&[u8], total:u64) {
+    use super::policy::files::transfer_block;
+    let next = transfer_block(total,raw,
+        |b:&[u8]| -> (r:Result<(),String>) requires b == raw && b.len() != 0,
+            ensures r == Ok::<_,String>(()), { Ok(()) },
+        |b:&[u8]| -> () requires b == raw && b.len() != 0, {});
+    if raw.len() == 0 { assert(next == Ok::<_,String>(None)); }
+    else if raw.len() as u64 > u64::MAX - total { assert(next matches Err(e) && e@ == "stream size overflow"@); }
+    else { assert(next matches Ok(Some(n)) && n - total == raw.len()); }
+    let failed = transfer_block(total,raw,
+        |b:&[u8]| -> (r:Result<(),String>) requires b == raw && b.len() != 0,
+            ensures r matches Err(e) && e@ == "write"@, { Err("write".to_owned()) },
+        |_:&[u8]| -> () requires false, {});
+    if raw.len() > 0 { assert(failed matches Err(e) && e@ == "write"@); }
+}
+
+fn regular_file_path(path:Result<bool,String>, descriptor:Result<bool,String>, original:Result<u64,String>) {
+    use super::policy::files::regular_input;
+    let result = regular_input(path,
+        || -> (r:Result<u64,String>) requires path == Ok::<_,String>(true),
+            ensures r == Ok::<u64,String>(17), { Ok(17) },
+        |f:&u64| -> (r:Result<bool,String>) requires *f == 17,
+            ensures r == descriptor, { descriptor },
+        |f:u64| -> (r:Result<u64,String>) requires f == 17 && descriptor == Ok::<_,String>(true),
+            ensures r == original, { original },
+        || -> (p:String) requires path == Ok::<_,String>(false) || descriptor == Ok::<_,String>(false),
+            ensures p@ == "event"@, { "event".to_owned() });
+    assert(match path {
+        Err(e) => result == Err::<u64,_>(e),
+        Ok(false) => result matches Err(e) && e@ == "not a regular input file: "@ + "event"@,
+        Ok(true) => match descriptor {
+            Err(e) => result == Err::<u64,_>(e),
+            Ok(false) => result matches Err(e) && e@ == "not a regular input file: "@ + "event"@,
+            Ok(true) => result == original,
+        },
+    });
+}
+
 fn missing_and_invalid_binding(key:&str, value:String) {
     use super::policy::gating::{binding,binding_number};
     let empty = binding::<()>(key,Ok("".to_owned()));
@@ -2064,6 +2172,260 @@ mod native {
         serde_json::to_vec(&row).unwrap()
     }
 
+    const UPLOAD: &str = "chrono-unit-ci-41-1";
+    const DOWNLOADED: &str = ".chrono-harness/state/collection/downloads/gather-fixture/ci/41/1/";
+
+    // Attempt 3 aggregates a carried job listed at 2, produced and uploaded at 1.
+    fn transfer_reply(args: &[String], case: &str) -> Vec<u8> {
+        let run = format!("repos/{REPOSITORY}/actions/runs/41");
+        let job = json!({"id":93,"run_id":41,"run_attempt":2,"head_sha":CANDIDATE,
+            "name":"CI / proofs and consumers","status":"completed","conclusion":"success"});
+        let response = if args == ["api", &run] {
+            json!({"id":41,"run_attempt":3,"head_sha":CANDIDATE,"event":"push",
+                "status":"in_progress","path":WORKFLOW,"repository":{"full_name":REPOSITORY}})
+        } else if args
+            == [
+                "api",
+                &format!("{run}/jobs?filter=all&per_page=50"),
+                "--paginate",
+                "--slurp",
+            ]
+        {
+            let detector = json!({"id":91,"run_id":41,"run_attempt":1,"head_sha":CANDIDATE,
+                "name":"Detect registered DELTA","status":"completed","conclusion":"success"});
+            let mut prior = job.clone();
+            prior["run_attempt"] = json!(1);
+            prior["id"] = json!(89);
+            let mut listed = job;
+            listed["status"] = json!("in_progress");
+            listed["conclusion"] = Value::Null;
+            if case == "missing" {
+                listed.as_object_mut().unwrap().remove("conclusion");
+            }
+            json!([{"jobs":[listed,detector]},{"jobs":[prior]}])
+        } else if args == ["api", "repos/example/project/actions/jobs/93"] {
+            let mut detail = job;
+            if matches!(case, "stale" | "first") {
+                detail["run_attempt"] = json!(1);
+            }
+            detail
+        } else if args
+            == [
+                "api",
+                &format!("{run}/artifacts?per_page=100"),
+                "--paginate",
+                "--slurp",
+            ]
+        {
+            json!([{"artifacts":[{"id":92,"name":UPLOAD,"expired":false,
+                "workflow_run":{"id":41,"head_sha":CANDIDATE},
+                "archive_download_url":"https://api.github.com/repos/example/project/actions/artifacts/92/zip"}]}])
+        } else if args[0] == "run" {
+            assert_eq!(args.len(), 9);
+            assert_eq!(
+                &args[..8],
+                [
+                    "run", "download", "41", "--repo", REPOSITORY, "--name", UPLOAD, "--dir"
+                ]
+            );
+            let path = Path::new(&args[8]);
+            assert!(path.ends_with(DOWNLOADED), "{path:?}");
+            for member in ["event.json", "check.json"] {
+                let mut bytes =
+                    fs::read(Path::new(".chrono-harness/state/ci").join(member)).unwrap();
+                if (case == "context" && member == "event.json")
+                    || (case == "report" && member == "check.json")
+                {
+                    bytes.push(b'\n');
+                }
+                publish(&path.join(member), &bytes);
+                if case == "context" {
+                    break;
+                } // A missing report must not mask the context error.
+            }
+            return Vec::new();
+        } else {
+            assert_eq!(
+                args,
+                [
+                    "api",
+                    &format!("repos/{REPOSITORY}/contents/{WORKFLOW}?ref={CANDIDATE}"),
+                    "--header",
+                    "Accept: application/vnd.github.raw"
+                ]
+            );
+            return fs::read(WORKFLOW).unwrap();
+        };
+        serde_json::to_vec(&response).unwrap()
+    }
+
+    fn transfer(root: &Path, command: impl Fn(&str) -> Command, mut request: Value, case: &str) {
+        let context_path = root.join(".chrono-harness/state/ci/event.json");
+        let raw_event = fs::read(&context_path).unwrap();
+        // Preserve the exact spelling across the 64 KiB read boundary, including a short last block.
+        let mut context = vec![b' '; 65536];
+        context.extend_from_slice(raw_event.trim_ascii_end());
+        fs::write(&context_path, &context).unwrap();
+        let mut report =
+            serde_json::to_vec(&json!({"artifacts":{(PAIR):{"sha256":digest(b"unit pair")}}}))
+                .unwrap();
+        report.resize(65537, b' ');
+        publish(&root.join(".chrono-harness/state/ci/check.json"), &report);
+        let output = command("unit_ci")
+            .args([
+                "production",
+                "--host-root",
+                ".",
+                "--config",
+                PROVIDER,
+                "--unit",
+                "ci",
+                "--github-output",
+                "job-output",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+        let line = fs::read_to_string(root.join("job-output")).unwrap();
+        assert_eq!(
+            line.strip_prefix("production=").unwrap().as_bytes(),
+            output.stdout
+        );
+        let mut receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(receipt["context_sha256"], digest(&context));
+        assert_eq!(receipt["report_sha256"], digest(&report));
+        assert_eq!(receipt["artifact"], UPLOAD);
+        let production = match case {
+            "first" => "{".to_string(),
+            "future" => {
+                receipt["native_run"]["run_attempt"] = json!(3);
+                receipt["artifact"] = json!("chrono-unit-ci-41-3");
+                receipt.to_string()
+            }
+            _ => line
+                .strip_prefix("production=")
+                .unwrap()
+                .trim_end()
+                .to_string(),
+        };
+        let detected = fs::read_to_string(root.join("detector-output")).unwrap();
+        let detection = detected
+            .strip_prefix("detection=")
+            .unwrap()
+            .strip_suffix("\nunit_ci=true\n")
+            .unwrap();
+        let needs = json!({"detect":{"result":"success","outputs":{"detection":detection,"unit_ci":"true"}},
+            "unit_ci":{"result":"success","outputs":{"production":production}}});
+        request["selection"] = json!({"kind":"collect"});
+        request["native_artifacts"]["directory"] = json!(".chrono-harness/state/collection/");
+        let raw = serde_json::to_vec(&request).unwrap();
+        publish(&root.join("expected-request"), &raw);
+        fs::write(root.join("transfer-case"), case).unwrap();
+        let mut stdin = tempfile::tempfile().unwrap();
+        stdin.write_all(&raw).unwrap();
+        stdin.rewind().unwrap();
+        let result = command("aggregate")
+            .env("GITHUB_RUN_ATTEMPT", "3")
+            .env("CHRONO_CI_NEEDS", needs.to_string())
+            .env("CHRONO_CI_DETECTION", detection)
+            .args([
+                "check-inputs",
+                "--config",
+                PROVIDER,
+                "--event-env",
+                "GITHUB_EVENT_NAME",
+                "--payload-env",
+                "GITHUB_EVENT_PATH",
+                "--revision-env",
+                "CHRONO_WORKFLOW_REVISION",
+                "--repository-env",
+                "GITHUB_REPOSITORY",
+            ])
+            .stdin(Stdio::from(stdin))
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8(result.stderr).unwrap();
+        let read = |path: &str| -> Value {
+            let bytes = fs::read(root.join(path))
+                .unwrap_or_else(|e| panic!("{case} {path}: {e} {diagnostic}"));
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let gathered = read(".chrono-harness/state/collection/gather.json");
+        let path = gathered["retained_report"].as_str().unwrap();
+        let original = read(path);
+        let processes = original["processes"].as_array().unwrap();
+        let manifest = ".chrono-harness/state/collection/manifest.json";
+        let rejected = "unit ci latest native execution did not uniquely succeed";
+        let (count, error) = match case {
+            "missing" => (2, rejected),
+            "stale" | "first" => (3, rejected),
+            "future" => (3, "unit ci original producer binding invalid"),
+            "context" | "report" => (
+                5,
+                "unit ci artifact differs from original production output",
+            ),
+            "carried" => (7, ""),
+            _ => unreachable!(),
+        };
+        assert_eq!(processes.len(), count, "{case}: {diagnostic}");
+        if count >= 3 {
+            assert_eq!(
+                processes[2]["argv"],
+                json!(["api", "repos/example/project/actions/jobs/93"])
+            );
+        }
+        if count >= 5 {
+            assert_eq!(processes[4]["argv"][5], "--name");
+            assert_eq!(processes[4]["argv"][6], UPLOAD);
+        }
+        if !error.is_empty() {
+            assert_eq!(result.status.code(), Some(1), "{case}");
+            assert!(result.stdout.is_empty() && !root.join(manifest).exists());
+            assert_eq!(gathered["error"], error);
+            assert_eq!(original["error"], error);
+            assert!(original["result"].is_null());
+            assert_eq!(
+                diagnostic,
+                format!("E_CI: {error}; original gather: {path}\n")
+            );
+            return;
+        }
+        assert!(
+            result.status.success() && diagnostic.is_empty(),
+            "{diagnostic}"
+        );
+        verify_preparation(
+            root,
+            &request,
+            &serde_json::from_slice(&result.stdout).unwrap(),
+            true,
+        );
+        let accepted = &original["result"];
+        assert_eq!(accepted["status"], "gathered-unjudged");
+        assert_eq!(accepted["run_attempt"], 3);
+        assert_eq!(
+            accepted["units"],
+            json!([{"unit":"ci","run":41,"attempt":1,"artifact":UPLOAD,
+            "latest_job_attempt":2,"job_id":93,"conclusion":"success","report_sha256":digest(&report),
+            "workflow_source_revision":CANDIDATE,"workflow_sha256":digest(&fs::read(root.join(WORKFLOW)).unwrap())}])
+        );
+        let reports = read(manifest)["reports"].clone();
+        assert_eq!(reports.as_array().unwrap().len(), 1);
+        assert_eq!(reports[0]["path"], format!("{DOWNLOADED}check.json"));
+        assert_eq!(reports[0]["sha256"], digest(&report));
+        assert_eq!(
+            fs::read(root.join(DOWNLOADED).join("event.json")).unwrap(),
+            context
+        );
+        assert_eq!(
+            fs::read(root.join(DOWNLOADED).join("check.json")).unwrap(),
+            report
+        );
+    }
+
     fn mock_observed() {
         let mut input = std::io::stdin().lock();
         let mut line = String::new();
@@ -2234,6 +2596,12 @@ mod native {
                 response = serde_json::to_vec(&json!({"required_units":selected,
                     "global_selected":selected,"changed_paths":["src/lib.rs"]}))
                 .unwrap();
+                stdout = &response;
+            }
+            "api" | "run" if Path::new("transfer-case").is_file() => {
+                assert!(command["program"].as_str().unwrap().ends_with("/gh"));
+                assert_eq!(input.read(&mut [0]).unwrap(), 0);
+                response = transfer_reply(&args, &fs::read_to_string("transfer-case").unwrap());
                 stdout = &response;
             }
             "api" if env.contains_key("TEMPLATE") => {
@@ -2628,7 +2996,11 @@ mod native {
                     assert_eq!(manifest["sources"][0]["pair"]["path"], PAIR);
                     assert_eq!(
                         manifest["sources"][0]["transport"]["directory"],
-                        ".chrono-harness/state/collection/downloads/ci/41/2/"
+                        if script == "ordinary" && Path::new("transfer-case").is_file() {
+                            DOWNLOADED
+                        } else {
+                            ".chrono-harness/state/collection/downloads/ci/41/2/"
+                        }
                     );
                     assert_eq!(
                         manifest["sources"][0]["artifacts"][PAIR]["sha256"],
@@ -3184,6 +3556,16 @@ mod native {
             return;
         }
         if case == "ordinary" {
+            // A directory may open and fail the descriptor check with the same message.
+            // A local socket cannot be opened as a file, so it distinguishes the first check.
+            let _socket = std::os::unix::net::UnixDatagram::bind("socket").unwrap();
+            assert_eq!(
+                chrono_ci::units::installed_runner_sha256(&root, "socket").unwrap_err(),
+                format!(
+                    "not a regular input file: {}",
+                    root.join("socket").display()
+                )
+            );
             for (invalid, expected) in [
                 (json!({}), "E_NATIVE_INPUTS: fixed base missing"),
                 (
@@ -4611,6 +4993,7 @@ mod native {
 
     #[derive(Clone, Copy)]
     enum PushCase {
+        Transfer(&'static str),
         Identity(&'static str),
         Fixed(&'static str),
         Template(&'static str),
@@ -5922,6 +6305,9 @@ mod native {
                 json!({"schema":"chrono-full-collection/v1","reports":[]})
             );
         }
+        if let PushCase::Transfer(case) = scenario {
+            transfer(&root, &command, request.clone(), case);
+        }
         if matches!(scenario, PushCase::Unit) {
             production_bindings(&root, command);
             let pins = order.map(|id| json!({"id":id,"sha256":digest(id.as_bytes())}));
@@ -7002,6 +7388,11 @@ mod native {
                 check_native_inputs(PushCase::MissingUnit).unwrap_err();
                 for field in ["config_path", "config_sha256", "directory"] {
                     check_native_inputs(PushCase::BadUpload(field)).unwrap_err();
+                }
+                for case in [
+                    "carried", "stale", "first", "missing", "future", "context", "report",
+                ] {
+                    check_native_inputs(PushCase::Transfer(case)).unwrap();
                 }
                 let unit = check_native_inputs(PushCase::Unit).unwrap();
                 for fault in ["validate", "filemap", "close"] {
