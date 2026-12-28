@@ -6,6 +6,80 @@ use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn selected_workflow(
+    rows:&std::collections::BTreeMap<String,super::policy::units::Workflow>,
+    key:&String, id:&str, other:&str,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(rows),
+        vstd::std_specs::btree::borrowed_key_ordering_matches::<String,str>(),
+        vstd::laws_cmp::obeys_cmp::<&str>(),
+        rows@.dom() == set![*key], id@ == key@, other@ != id@,
+{
+    use super::policy::units::apply_workflow;
+    let mut name = "collection".to_owned();
+    let mut runs = "macos".to_owned();
+    let mut timeout = 45u32;
+    let mut steps = vec!["base".to_owned()];
+    let mut context = "event".to_owned();
+    let mut dir = "reports".to_owned();
+    let all = apply_workflow(rows,None,&mut name,&mut runs,&mut timeout,&mut steps,&mut context,&mut dir);
+    assert(all is Ok);
+    let miss = apply_workflow(rows,Some(other),&mut name,&mut runs,&mut timeout,&mut steps,&mut context,&mut dir);
+    assert(miss matches Err(e) && e@ == "unregistered workflow unit"@);
+    assert(name@ == "collection"@ && runs@ == "macos"@ && timeout == 45);
+    assert(steps.len() == 1 && steps@[0]@ == "base"@ && context@ == "event"@ && dir@ == "reports"@);
+    let hit = apply_workflow(rows,Some(id),&mut name,&mut runs,&mut timeout,&mut steps,&mut context,&mut dir);
+    proof {
+        broadcast use vstd::set::Set::lemma_map_contains;
+        assert(rows@.contains_key(*key));
+        assert(super::policy::selected_jobs::key_texts(rows@).contains(key@));
+        assert(super::policy::selected_jobs::key_texts(rows@).contains(id@));
+        assert(hit is Ok);
+        let job = rows@[*key];
+        assert(name@ == job.name@ && runs@ == job.runs_on@ && timeout == job.timeout_minutes);
+        assert(steps.deep_view() == job.bootstrap.deep_view());
+        assert(context@ == job.context_path@ && dir@ == job.artifact_directory@);
+    }
+}
+
+fn declared_job_scope(id:&str, gather:&super::policy::units::Gather) {
+    use super::policy::units::Scope;
+    let unit = Scope::for_job(Some(id),gather);
+    let collect = Scope::for_job(None,gather);
+    assert(unit matches Scope::Unit{unit:u} && u@ == id@);
+    assert(collect matches Scope::Collect{manifest:m} && m@ == gather.manifest_path@);
+    let one = unit.short_argv();
+    let all = collect.short_argv();
+    assert(one.len() == 2 && one@[0]@ == "--unit"@ && one@[1]@ == id@);
+    assert(all.len() == 1 && all@[0]@ == "--collect"@);
+}
+
+fn lookup_before_upload(error:String, source:&str, digest:&str, dir:&str) {
+    use super::policy::check_inputs::unit_upload;
+    let missing = unit_upload(Err::<u8,_>(error),Some((source,digest,dir)),source,
+        || -> String requires false, { String::new() },
+        |_:&u8| -> &str requires false, { "" });
+    assert(missing == Err::<u8,_>(error));
+    let absent = unit_upload(Ok(1u8),None,source,
+        || -> String requires false, { String::new() },
+        |_:&u8| -> &str requires false, { "" });
+    assert(absent matches Err(e) && e@ == "unit producer/upload contract mismatch"@);
+}
+
+fn binding_order(source:&str, digest:&str, dir:&str, job:u8) {
+    use super::policy::check_inputs::unit_upload;
+    let bound = unit_upload(Ok(job),Some((source,digest,dir)),"provider",
+        || -> (s:String) requires source@ == "provider"@, ensures s@ == "bytes"@,
+            { "bytes".to_owned() },
+        |v:&u8| -> (s:&str) requires *v == job && source@ == "provider"@ && digest@ == "bytes"@,
+            ensures s@ == "unit/"@, { "unit/" });
+    if source == "provider" && digest == "bytes" && dir == "unit/" {
+        assert(bound == Ok::<_,String>(job));
+    } else {
+        assert(bound matches Err(e) && e@ == "unit producer/upload contract mismatch"@);
+    }
+}
+
 fn tool_fields_must_coincide() {
     use super::policy::full_profile::has_tool;
     let split = [(Some("git"),Some("other")), (Some("other"),Some("program"))];
@@ -3959,11 +4033,49 @@ mod native {
         PullHistory(bool),
         Storage(&'static str),
         Judge(&'static str),
+        BadUpload(&'static str),
+        MissingUnit,
         Unit,
         Collect,
         Reject(&'static str, usize, &'static str),
         WrongBase,
         RewrittenContext,
+    }
+
+    fn registered_workflow() {
+        let mut source: Value =
+            serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
+        let row = json!({
+            "name":"Unit job", "runs_on":"ubuntu-24.04", "timeout_minutes":17,
+            "bootstrap":["install","unit tools"],"context_path":".chrono-harness/state/ci/unit.json",
+            "artifact_directory":".chrono-harness/state/ci/"
+        });
+        source["units"]["ci"] = row.clone();
+        let mut expected = source["collection"].clone();
+        expected
+            .as_object_mut()
+            .unwrap()
+            .extend(row.as_object().unwrap().clone());
+        let config: chrono_ci::units::Config = serde_json::from_value(source).unwrap();
+        let job = config.workflow(Some("ci")).unwrap();
+        assert_eq!(serde_json::to_value(job).unwrap(), expected);
+        assert_eq!(
+            serde_json::to_value(config.workflow(None).unwrap()).unwrap(),
+            serde_json::to_value(&config.collection).unwrap()
+        );
+        let files = chrono_ci::units::render_from(&config, PROVIDER, |_| {
+            Ok(include_bytes!("fixtures/github-actions.lock").to_vec())
+        })
+        .unwrap();
+        let jobs = &files[".github/workflows/check.yml"];
+        let (_, tail) = jobs.split_once("\n  unit_ci:\n").unwrap();
+        let (unit, collect) = tail.split_once("\n  aggregate:\n").unwrap();
+        assert!(unit.contains("    timeout-minutes: 17\n"));
+        assert!(unit.contains("    runs-on: \"ubuntu-24.04\"\n"));
+        assert!(unit.contains("          'install' 'unit tools'\n"));
+        assert!(unit.contains("'check' '--unit' 'ci'\n"));
+        assert!(collect.contains("    timeout-minutes: 45\n"));
+        assert!(collect.contains("'check' '--collect'\n"));
     }
 
     fn verify_preparation(root: &Path, request: &Value, prepared: &Value, collect: bool) {
@@ -3977,6 +4089,25 @@ mod native {
         let report = prepared["evidence"]["report_path"].as_str().unwrap();
         let report_bytes = read(report);
         let saved: Value = serde_json::from_slice(&report_bytes).unwrap();
+        let scope = if collect {
+            json!({"kind":"collect","manifest":".chrono-harness/state/collection/manifest.json"})
+        } else {
+            json!({"kind":"unit","unit":"ci"})
+        };
+        assert_eq!(prepared["scope"], scope);
+        assert_eq!(saved["scope"], scope);
+        let event = read(&format!("{directory}event.json"));
+        assert_eq!(
+            event,
+            read(saved["context_original"]["path"].as_str().unwrap())
+        );
+        let event: Value = serde_json::from_slice(&event).unwrap();
+        assert_eq!(event["scope"], scope);
+        assert_eq!(event["canonical_argv"], saved["canonical_argv"]);
+        if collect {
+            let manifest = read(".chrono-harness/state/collection/manifest.json");
+            assert_eq!(manifest, read(saved["manifest"]["path"].as_str().unwrap()));
+        }
         let runner = ".chrono-harness/bin/chrono-harness";
         assert_eq!(
             saved["canonical_argv"],
@@ -4497,14 +4628,24 @@ mod native {
         };
         let selection = if collect {
             json!({"kind":"collect"})
+        } else if matches!(scenario, PushCase::MissingUnit) {
+            json!({"kind":"unit","unit":"absent"})
         } else {
             json!({"kind":"unit","unit":"ci"})
         };
-        let request = json!({"schema":"chrono-check-input-request/v1","source":"ci","host_root":root,
+        let mut request = json!({"schema":"chrono-check-input-request/v1","source":"ci","host_root":root,
             "host_config":FACTS,"effective_config":FACTS,"host_config_sha256":digest(b"{}"),
             "effective_config_sha256":digest(b"{}"),"profile":PROFILE,"profile_sha256":digest(b"{}"),
             "selection":selection,"prepared":null,
             "native_artifacts":{"config_path":PROVIDER,"config_sha256":digest(&config_bytes),"directory":directory}});
+        if let PushCase::BadUpload(field) = scenario {
+            request["native_artifacts"][field] = match field {
+                "config_path" => json!(".chrono-harness/ci/other.json"),
+                "config_sha256" => json!(digest(b"other")),
+                "directory" => json!(".chrono-harness/state/collection/"),
+                _ => unreachable!(),
+            };
+        }
         publish(
             &root.join("expected-request"),
             &serde_json::to_vec(&request).unwrap(),
@@ -4541,6 +4682,25 @@ mod native {
             .stdin(Stdio::from(stdin))
             .output()
             .unwrap();
+        if matches!(scenario, PushCase::MissingUnit | PushCase::BadUpload(_)) {
+            let expected = match scenario {
+                PushCase::MissingUnit => "unregistered workflow unit",
+                _ => "unit producer/upload contract mismatch",
+            };
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(error, format!("E_CI: {expected}\n"));
+            for path in [
+                ".chrono-harness/state/ci/event.json",
+                ".chrono-harness/state/collection/event.json",
+                "validated-result",
+                PAIR,
+            ] {
+                assert!(!root.join(path).exists(), "unexpected output {path}");
+            }
+            return Err(error);
+        }
         let order = [
             "cost",
             "filemap",
@@ -4552,7 +4712,12 @@ mod native {
         ];
         if trace_judges {
             let calls: Vec<Value> = fs::read_to_string(root.join("judge-calls"))
-                .unwrap()
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "judge-calls: {e}; CLI: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                })
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
@@ -5675,6 +5840,11 @@ mod native {
                 check_selected_reply();
                 runner_lookup();
                 trace_replies();
+                registered_workflow();
+                check_native_inputs(PushCase::MissingUnit).unwrap_err();
+                for field in ["config_path", "config_sha256", "directory"] {
+                    check_native_inputs(PushCase::BadUpload(field)).unwrap_err();
+                }
                 let unit = check_native_inputs(PushCase::Unit).unwrap();
                 for fault in ["validate", "filemap", "close"] {
                     check_native_inputs(PushCase::Judge(fault)).unwrap_err();

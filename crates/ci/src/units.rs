@@ -9,6 +9,8 @@ use super::{identifier, identifier_byte};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_literals::identifier;
 #[cfg(verus_keep_ghost)]
+use vstd::std_specs::cmp::OrdSpec;
+#[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 pub fn template_update(same:bool,repository:bool,branch:bool,illegal:bool,range:bool,reflog:bool)
@@ -188,8 +190,9 @@ pub fn lock_selected(path: Option<&str>, checkout: &str, upload: &str) -> (resul
 use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::files::file_identity;
+use std::collections::BTreeMap;
 #[cfg(not(verus_keep_ghost))]
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 verus! {
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize),
@@ -224,6 +227,18 @@ impl RequestScope<'_> {
 }
 
 impl Scope {
+    pub(crate) fn for_job(unit:Option<&str>, gather:&Gather) -> (out:Scope)
+        ensures match unit {
+            Some(id) => out matches Self::Unit{unit:name} && name@ == id@,
+            None => out matches Self::Collect{manifest:path} && path@ == gather.manifest_path@,
+        },
+    {
+        match unit {
+            Some(id) => Self::Unit { unit:id.to_owned() },
+            None => Self::Collect { manifest:gather.manifest_path.clone() },
+        }
+    }
+
     pub(crate) fn request(&self) -> (request:RequestScope<'_>)
         ensures match self {
             Self::Unit{unit} => request matches RequestScope::Unit(name) && name@ == unit@,
@@ -506,16 +521,15 @@ impl TemplateBranchBinding {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize), serde(deny_unknown_fields))]
 pub struct Workflow {
     /// Fixed host configuration selected by a unit running on a different platform.
-    #[serde(
+    #[cfg_attr(not(verus_keep_ghost), serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "super::string_present"
-    )]
+    ))]
     pub judge_config: Option<String>,
     pub name: String,
     pub runs_on: String,
@@ -525,13 +539,82 @@ pub struct Workflow {
     pub artifact_directory: String,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Only these six fields may change in a clone of the collection policy.
+pub(crate) fn apply_workflow(
+    units:&BTreeMap<String,Workflow>, unit:Option<&str>,
+    name:&mut String, runs_on:&mut String, timeout:&mut u32, bootstrap:&mut Vec<String>,
+    context:&mut String, directory:&mut String,
+) -> (out:Result<(),String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(units),
+        vstd::std_specs::btree::borrowed_key_ordering_matches::<String,str>(),
+        vstd::laws_cmp::obeys_cmp::<&str>(),
+    ensures
+        match unit {
+            None => out is Ok,
+            Some(id) => match out {
+                Err(e) => !super::selected_jobs::key_texts(units@).contains(id@)
+                    && e@ == "unregistered workflow unit"@,
+                Ok(()) => exists|k:String| #[trigger] units@.contains_key(k) && k@ == id@ && {
+                    let row = units@[k];
+                    &&& final(name)@ == row.name@
+                    &&& final(runs_on)@ == row.runs_on@
+                    &&& *final(timeout) == row.timeout_minutes
+                    &&& final(bootstrap).deep_view() == row.bootstrap.deep_view()
+                    &&& final(context)@ == row.context_path@
+                    &&& final(directory)@ == row.artifact_directory@
+                },
+            },
+        },
+        unit is None || out is Err ==> {
+            &&& *final(name) == *old(name)
+            &&& *final(runs_on) == *old(runs_on)
+            &&& *final(timeout) == *old(timeout)
+            &&& *final(bootstrap) == *old(bootstrap)
+            &&& *final(context) == *old(context)
+            &&& *final(directory) == *old(directory)
+        },
+{
+    broadcast use vstd::std_specs::borrow::group_borrow_axioms;
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::Set::lemma_map_contains;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<&str>());
+    }
+    let Some(id) = unit else { return Ok(()); };
+    proof {
+        use vstd::std_specs::borrow::BorrowSpec;
+        assert forall|k:String| #[trigger] units@.contains_key(k) implies
+            (id.cmp_spec(<String as BorrowSpec<str>>::borrow_spec(&k)) is Equal <==> k@ == id@) by {
+            let s = <String as BorrowSpec<str>>::borrow_spec(&k);
+            assert(s@ == k@);
+            assert((&id).cmp_spec(&s) is Equal <==> s@ == id@);
+            assert((&id).cmp_spec(&s) == id.cmp_spec(s));
+        }
+    }
+    let Some(row) = units.get(id) else {
+        return Err("unregistered workflow unit".to_owned());
+    };
+    assert(exists|k:String| #[trigger] units@.contains_key(k) && k@ == id@ && units@[k] == *row);
+    *name = row.name.clone();
+    *runs_on = row.runs_on.clone();
+    *timeout = row.timeout_minutes;
+    *bootstrap = row.bootstrap.clone();
+    assert(bootstrap.deep_view() =~= row.bootstrap.deep_view());
+    *context = row.context_path.clone();
+    *directory = row.artifact_directory.clone();
+    Ok(())
+}
+}
+
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize), serde(deny_unknown_fields))]
 pub struct DownloadRetry {
     pub max_attempts: u32,
     pub delay_seconds: u64,
     pub http_statuses: Vec<u16>,
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -542,9 +625,8 @@ fn download_retry_present<'de, D: serde::Deserializer<'de>>(
     DownloadRetry::deserialize(d).map(Some)
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize), serde(deny_unknown_fields))]
 pub struct Gather {
     pub program: String,
     pub inherit_environment: Vec<String>,
@@ -555,12 +637,13 @@ pub struct Gather {
     pub manifest_path: String,
     pub download_directory: String,
     pub report_path: String,
-    #[serde(
+    #[cfg_attr(not(verus_keep_ghost), serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "download_retry_present"
-    )]
+    ))]
     pub download_retry: Option<DownloadRetry>,
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -690,29 +773,25 @@ impl Config {
         )
     }
 
-    // verus-boundary 05173e3118761899b6b1d4be9bd1dd4b26beec8c24c135cd178e5c507de0fa68 Materializes the registered unit overrides on the native workflow config.
+    // verus-boundary 17ee0b9c1a2a43525fe917407705d417e82193fdcd828da4e8d4af2b201e4ebf Supplies the decoded unit table and writable fields of the native collection clone to apply_workflow.
     pub fn workflow(&self, unit: Option<&str>) -> Result<super::Config, String> {
         let mut c = self.collection.clone();
-        if let Some(unit) = unit {
-            let u = self.units.get(unit).ok_or("unregistered workflow unit")?;
-            c.name = u.name.clone();
-            c.runs_on = u.runs_on.clone();
-            c.timeout_minutes = u.timeout_minutes;
-            c.bootstrap = u.bootstrap.clone();
-            c.context_path = u.context_path.clone();
-            c.artifact_directory = u.artifact_directory.clone();
-        }
+        apply_workflow(
+            &self.units,
+            unit,
+            &mut c.name,
+            &mut c.runs_on,
+            &mut c.timeout_minutes,
+            &mut c.bootstrap,
+            &mut c.context_path,
+            &mut c.artifact_directory,
+        )?;
         Ok(c)
     }
 
-    // verus-boundary 135f155ab954173d4f596cb6638c7577bb039d4fb0b3563f3f8de22eebb90e5c Constructs the serialized unit or manifest scope from the requested unit.
+    // verus-boundary 777fc5ee216e55641fbbd57b54f04630a5c2dd6604a26ead25925de90cd3b8ef Borrows the decoded gather configuration for Scope::for_job.
     pub fn scope(&self, unit: Option<&str>) -> Scope {
-        match unit {
-            Some(unit) => Scope::Unit { unit: unit.into() },
-            None => Scope::Collect {
-                manifest: self.gather.manifest_path.clone(),
-            },
-        }
+        Scope::for_job(unit, &self.gather)
     }
 }
 
