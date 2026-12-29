@@ -1747,7 +1747,7 @@ pub(crate) fn prepare_all(
 }
 #[cfg(not(verus_keep_ghost))]
 #[allow(clippy::too_many_arguments)]
-// verus-boundary 0404c45f5710e39cc509afe654430fad9b4e3507fa306f066fdfa31c6fa2a9a0 Supplies Git and checkout observations to candidate_inputs, resolves the job_pins selection and serializes scope and full context.
+// verus-boundary c785cbd00816212ccf76250d33c9ce2daa8851aee66b1f7836d7eadd129625bf Supplies Git and checkout observations to candidate_inputs, binds the scoped program and its configured PATH after job_pins selection and serializes scope and full context.
 fn prepare_scope(
     root: &Path,
     path: &str,
@@ -1803,7 +1803,11 @@ fn prepare_scope(
         checked,
         profile.judge.as_ref(),
         |judge| {
-            let judge = crate::files::resolve_program(root, &judge.program, None)?;
+            let judge = crate::files::resolve_program(
+                root,
+                &judge.program,
+                judge.env.get("PATH").map(String::as_str),
+            )?;
             Ok(
                 json!({"runner_sha256":installed_runner_sha256(root, &w.runner)?,"judge_sha256":file_identity(&judge)?.0}),
             )

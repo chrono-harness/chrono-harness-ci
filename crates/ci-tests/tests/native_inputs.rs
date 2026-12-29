@@ -2907,7 +2907,19 @@ mod native {
                 )
                 .unwrap();
                 let raw = peer.read(&mut input).unwrap();
-                let expected = json!({"operation":"full-schedule","base":BASE,"candidate":CANDIDATE,"profile":PROFILE});
+                let expected = if Path::new("expected-schedule").is_file() {
+                    let path = fs::read_to_string("expected-schedule").unwrap();
+                    let executable = env::current_dir().unwrap().join(path);
+                    assert_eq!(command["program"], json!(executable));
+                    assert_eq!(
+                        request["expected_sha256"],
+                        digest(&fs::read(executable).unwrap())
+                    );
+                    json!({"operation":"schedule","base":BASE,"candidate":CANDIDATE,
+                        "initial":false,"profile":PROFILE})
+                } else {
+                    json!({"operation":"full-schedule","base":BASE,"candidate":CANDIDATE,"profile":PROFILE})
+                };
                 let query: Value = serde_json::from_slice(&raw).unwrap();
                 assert_eq!(query, expected);
                 assert_eq!(raw, serde_json::to_vec(&expected).unwrap());
@@ -5380,6 +5392,12 @@ mod native {
 
     #[derive(Clone, Copy)]
     enum PushCase {
+        Scoped {
+            program: &'static str,
+            search: Option<&'static str>,
+            requirements: Option<&'static str>,
+            query: &'static str,
+        },
         Git(&'static str),
         Transfer(&'static str),
         Identity(&'static str),
@@ -6488,7 +6506,6 @@ mod native {
         let case = if collect { "detector" } else { "ordinary" };
         let mut config: Value =
             serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
-        config["schema"] = json!("chrono-github-units/v2");
         if let PushCase::Storage(fault) = scenario {
             fs::write(root.join("storage-fault"), fault).unwrap();
             if fault == "validate-preparation-request" {
@@ -6496,18 +6513,51 @@ mod native {
                 config["collection"]["runner"] = json!(".chrono-harness/bin/alternate");
             }
         }
-        config["requirements_program"] = json!(".chrono-harness/bin/chrono-judge-ci");
         config["gather"]["environment"]["MOCK_CASE"] = json!(case);
         if let PushCase::Reject(fault, ..) = scenario {
             config["gather"]["environment"]["MOCK_GATHER"] = json!(fault);
         }
-        config["job_gating"]["detector"]["evidence_directory"] = json!(DETECTOR);
         config["collection"]["include_hidden_files"] = json!(true);
-        config["full_contexts"] = json!({
-            "worktree_origin":{"retained_inputs":PAIR},
-            "collection":".chrono-harness/state/collection/full.json",
-            "units":{"ci":".chrono-harness/state/ci/full.json"}
-        });
+        let profile_bytes = if let PushCase::Scoped {
+            program,
+            search,
+            requirements,
+            query,
+        } = scenario
+        {
+            // Only the mock runner can consume these distinct file identities.
+            publish(&bin.join("scoped/chrono-judge-ci"), b"scoped judge");
+            publish(&bin.join("scoped/only-here"), b"scoped judge");
+            publish(&bin.join("requirements"), b"query only");
+            fs::write(root.join("expected-schedule"), query).unwrap();
+            if let Some(tool) = requirements {
+                config["requirements_program"] = json!(tool);
+            }
+            let mut profile = scoped_check_profile();
+            profile["judge"]["output_limit_bytes"] = json!(8_388_608);
+            profile["judge"]["program"] = json!(program);
+            if let Some(path) = search {
+                profile["judge"]["env"] = json!({"PATH":path});
+            }
+            serde_json::to_vec(&json!({
+                "schema":profile["schema"],"judge":profile["judge"],"report_path":profile["report_path"],
+                "policy":{"filemap":".chrono-harness/FILEMAP.json","projects":".chrono-harness/projects.json",
+                    "registration_config":FACTS,"facts_config":FACTS,"units":profile["units"],
+                    "shared_operations":{},"artifacts":[".chrono-harness/state/",".chrono-harness/bin/"],
+                    "required_inputs":[PROFILE,PROVIDER],"operation_timeout_seconds":600,
+                    "operation_output_limit_bytes":2097152}
+            })).unwrap()
+        } else {
+            config["job_gating"]["detector"]["evidence_directory"] = json!(DETECTOR);
+            config["schema"] = json!("chrono-github-units/v2");
+            config["requirements_program"] = json!(".chrono-harness/bin/chrono-judge-ci");
+            config["full_contexts"] = json!({
+                "worktree_origin":{"retained_inputs":PAIR},
+                "collection":".chrono-harness/state/collection/full.json",
+                "units":{"ci":".chrono-harness/state/ci/full.json"}
+            });
+            b"{}".to_vec()
+        };
         let promotion = matches!(scenario, PushCase::Promotion(_));
         if let PushCase::Git(mode) = scenario {
             if mode.starts_with("remote-") {
@@ -6567,7 +6617,7 @@ mod native {
         {
             publish(&root.join(path), content.as_bytes());
         }
-        publish(&root.join(PROFILE), b"{}");
+        publish(&root.join(PROFILE), &profile_bytes);
         publish(&root.join(FACTS), b"{}");
         let trace_judges = matches!(scenario, PushCase::Unit | PushCase::Judge(_));
         if let PushCase::Judge(fault) = scenario {
@@ -6897,7 +6947,15 @@ mod native {
             digest(&fs::read(root.join(WORKFLOW)).unwrap())
         );
         assert!(detection.get("worktree_observation").is_none());
-        if !collect {
+        let mut scoped_output = None;
+        if matches!(scenario, PushCase::Scoped { .. }) {
+            let output = fs::read_to_string(root.join("detector-output")).unwrap();
+            let mut lines = output.lines();
+            let raw = lines.next().unwrap().strip_prefix("detection=").unwrap();
+            assert_eq!(serde_json::from_str::<Value>(raw).unwrap(), *detection);
+            assert_eq!(lines.next(), Some("unit_ci=true"));
+            scoped_output = Some(raw.to_owned());
+        } else if !collect {
             let saved = fs::read(root.join(DETECTOR).join("detection.json")).unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), *detection);
         }
@@ -6943,7 +7001,7 @@ mod native {
         };
         let mut request = json!({"schema":"chrono-check-input-request/v1","source":"ci","host_root":root,
             "host_config":FACTS,"effective_config":FACTS,"host_config_sha256":digest(b"{}"),
-            "effective_config_sha256":digest(b"{}"),"profile":PROFILE,"profile_sha256":digest(b"{}"),
+            "effective_config_sha256":digest(b"{}"),"profile":PROFILE,"profile_sha256":digest(&profile_bytes),
             "selection":selection,"prepared":null,
             "native_artifacts":{"config_path":PROVIDER,"config_sha256":digest(&config_bytes),"directory":directory}});
         if let PushCase::Fixed(case) = scenario {
@@ -6977,6 +7035,11 @@ mod native {
             "unit_ci":"false"}},"unit_ci":{"result":"skipped"}});
         let mut check = command(if collect { "aggregate" } else { "unit_ci" });
         match scenario {
+            PushCase::Scoped { .. } => {
+                check
+                    .env("CHRONO_CHECK_SOURCE", "ci")
+                    .env("CHRONO_CI_DETECTION", scoped_output.unwrap());
+            }
             PushCase::Needs(raw, _) => {
                 if let Some(value) = raw {
                     check.env("CHRONO_CI_NEEDS", value);
@@ -7351,6 +7414,30 @@ mod native {
         assert_eq!(prepared["candidate"], CANDIDATE);
         assert_eq!(prepared["initial"], false);
         assert_eq!(prepared["scope"]["kind"], selection["kind"]);
+        if matches!(scenario, PushCase::Scoped { .. }) {
+            assert!(prepared["context"].is_null());
+            assert_eq!(prepared["scope"], selection);
+            let evidence = &prepared["evidence"];
+            let bytes = fs::read(root.join(evidence["report_path"].as_str().unwrap())).unwrap();
+            assert_eq!(evidence["report_sha256"], digest(&bytes));
+            let report: Value = serde_json::from_slice(&bytes).unwrap();
+            let raw = fs::read(root.join(".chrono-harness/state/ci/event.json")).unwrap();
+            assert_eq!(report["context_original"]["sha256"], digest(&raw));
+            let event: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(event["check_config_sha256"], digest(&profile_bytes));
+            assert_eq!(event["executables"], report["executables"]);
+            assert_eq!(
+                event["canonical_argv"],
+                json!([
+                    ".chrono-harness/bin/chrono-harness",
+                    "check",
+                    "--unit",
+                    "ci"
+                ])
+            );
+            assert_eq!(event["detection"], *detection);
+            return Ok(event["executables"]["judge_sha256"].clone());
+        }
         verify_preparation(&root, &request, &prepared, collect);
         let context = &prepared["context"];
         let raw: Vec<u8> = serde_json::from_value(context["raw"].clone()).unwrap();
@@ -8344,6 +8431,18 @@ mod native {
                                 json!({"path":path,"sha256":sha})
                             }
                             Some("scoped-check-profile")
+                                if Path::new("expected-schedule").is_file() =>
+                            {
+                                assert_eq!(
+                                    q,
+                                    json!({"operation":"scoped-check-profile","path":PROFILE})
+                                );
+                                let p: Value =
+                                    serde_json::from_slice(&fs::read(PROFILE).unwrap()).unwrap();
+                                json!({"schema":p["schema"],"judge":p["judge"],"units":p["policy"]["units"],
+                                    "report_path":p["report_path"],"retained_reference":false})
+                            }
+                            Some("scoped-check-profile")
                                 if Path::new("template-case").is_file() =>
                             {
                                 assert_eq!(q["path"], TEMPLATE_PROFILE);
@@ -8759,6 +8858,57 @@ mod native {
                         .unwrap();
                     assert!(status.success(), "{case}");
                 }
+                let bare = "chrono-judge-ci";
+                let host = ".chrono-harness/bin/chrono-judge-ci";
+                let scoped = ".chrono-harness/bin/scoped/chrono-judge-ci";
+                let lookup = ".chrono-harness/bin/requirements";
+                let first = Some(".chrono-harness/bin/scoped:.chrono-harness/bin");
+                let host_pin = json!(digest(b"only observed by the mock runner"));
+                let scoped_pin = json!(digest(b"scoped judge"));
+                let actual = [
+                    (host, first, None, host),
+                    (bare, None, None, host),
+                    (
+                        bare,
+                        Some(".chrono-harness/bin:.chrono-harness/bin/scoped"),
+                        None,
+                        host,
+                    ),
+                    (
+                        "only-here",
+                        first,
+                        None,
+                        ".chrono-harness/bin/scoped/only-here",
+                    ),
+                    (bare, first, None, scoped),
+                    (bare, first, Some(lookup), lookup),
+                    (
+                        bare,
+                        Some(".chrono-harness/bin/absent"),
+                        Some(lookup),
+                        lookup,
+                    ),
+                ]
+                .map(|(program, search, requirements, query)| {
+                    check_native_inputs(PushCase::Scoped {
+                        program,
+                        search,
+                        requirements,
+                        query,
+                    })
+                });
+                assert_eq!(
+                    actual,
+                    [
+                        Ok(host_pin.clone()),
+                        Ok(host_pin.clone()),
+                        Ok(host_pin),
+                        Ok(scoped_pin.clone()),
+                        Ok(scoped_pin.clone()),
+                        Ok(scoped_pin),
+                        Err("E_CI: executable not found: chrono-judge-ci\n".to_owned()),
+                    ]
+                );
             }
             Some(other) => panic!("unexpected fixture mode {other}"),
         }
