@@ -1,6 +1,9 @@
 //! Owned GitHub Actions projection and event input preparation; no judgment or test discovery.
 #[cfg(verus_keep_ghost)]
-use super::{cache_action, incremental_receipts, initial_profile as initial, observed_field_equal};
+use super::{
+    cache_action, hex_content, hex_digit, incremental_receipts, initial_profile as initial,
+    object_id, observed_field_equal,
+};
 #[cfg(not(verus_keep_ghost))]
 use verified_literals::observed_field_equal;
 #[cfg(not(verus_keep_ghost))]
@@ -37,6 +40,123 @@ fn overlap(a:&str,b:&str) -> (shared:bool)
          cache_action::path_part(a.spec_bytes(),0,b.spec_bytes()))),
 {
     str::eq(a,b) || under(a.as_bytes(),b.as_bytes()) || under(b.as_bytes(),a.as_bytes())
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize), serde(deny_unknown_fields))]
+pub struct PushBaseline {
+    pub ref_prefix: String,
+    pub base_ref: String,
+}
+
+pub(crate) open spec fn creation_id(b:Seq<u8>) -> bool {
+    (b.len() == 40 || b.len() == 64) && forall|i:int| 0 <= i < b.len() ==> b[i] == 48
+}
+
+/// None denotes malformed input. The two push paths accept both object widths.
+pub(crate) fn push_creation(before:&str) -> (created:Option<bool>)
+    ensures created == if creation_id(before.spec_bytes()) { Some(true) }
+        else if object_id(before.spec_bytes()) { Some(false) } else { None },
+{
+    let bytes = before.as_bytes();
+    if bytes.len() != 40 && bytes.len() != 64 { return None; }
+    match hex_content(bytes) {
+        Some(nonzero) => Some(!nonzero),
+        None => {
+            assert(!creation_id(bytes@)) by {
+                if creation_id(bytes@) {
+                    assert forall|i:int| 0 <= i < bytes.len() implies hex_digit(#[trigger] bytes@[i]) by {};
+                }
+            }
+            None
+        },
+    }
+}
+
+pub(crate) fn creation_reference(configured:&str, default:Option<&str>) -> (out:Result<String,String>)
+    ensures if configured@ != ":default"@ { out matches Ok(r) && r@ == configured@ }
+        else if default matches Some(name) && name@.len() > 0 {
+            out matches Ok(r) && r@ == "refs/heads/"@ + default.unwrap()@
+        } else { out matches Err(e) && e@ == "branch creation requires the event repository.default_branch"@ },
+{
+    if configured != ":default" { return Ok(configured.to_owned()); }
+    if let Some(name) = default {
+        if !name.is_empty() { return Ok(String::from_str("refs/heads/").concat(name)); }
+    }
+    Err("branch creation requires the event repository.default_branch".to_owned())
+}
+
+pub(crate) open spec fn applies(rule:PushBaseline, reference:&str) -> bool {
+    cache_action::path_part(reference.spec_bytes(),0,vstd::utf8::encode_utf8(rule.ref_prefix@))
+}
+
+pub(crate) open spec fn first_baseline(rules:&[PushBaseline], reference:&str, base:Option<&str>) -> bool {
+    match base {
+        None => forall|i:int| 0 <= i < rules.len() ==> !applies(#[trigger] rules@[i],reference),
+        Some(r) => exists|i:int| 0 <= i < rules.len() && applies(#[trigger] rules@[i],reference)
+            && r@ == rules@[i].base_ref@ && forall|j:int| 0 <= j < i ==> !applies(#[trigger] rules@[j],reference),
+    }
+}
+
+pub(crate) fn configured_baseline<'a>(rules:&'a [PushBaseline], reference:&str) -> (base:Option<&'a str>)
+    ensures first_baseline(rules,reference,base),
+{
+    let mut i = 0;
+    while i < rules.len()
+        invariant i <= rules.len(), forall|j:int| 0 <= j < i ==> !applies(#[trigger] rules@[j],reference),
+        decreases rules.len()-i,
+    {
+        let rule = &rules[i];
+        if cache_action::has_part(reference.as_bytes(),0,rule.ref_prefix.as_str().as_bytes()) {
+            return Some(rule.base_ref.as_str());
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) enum PushBase<'a> { Before, Creation(&'a str), Configured(&'a str) }
+
+/// Validate the event ref before selecting a configured baseline, even on creation.
+pub(crate) fn push_base<'a,F:FnOnce(&'a str)->Result<(),String>>(
+    before:&str, declared:bool, reference:Option<&'a str>, rules:&'a [PushBaseline], check:F,
+) -> (out:Result<PushBase<'a>,String>)
+    requires reference is Some ==> check.requires((reference.unwrap(),)),
+    ensures ({
+        let creation = creation_id(before.spec_bytes());
+        if creation && !declared { out matches Err(e) && e@ == "zero before without branch-creation event"@ }
+        else if !creation && !object_id(before.spec_bytes()) { out matches Err(e) && e@ == "invalid full OID: "@ + before@ }
+        else if !creation && rules.len() == 0 { out matches Ok(PushBase::Before) }
+        else if reference is None || !cache_action::path_part(reference.unwrap().spec_bytes(),0,"refs/heads/".spec_bytes()) {
+            out matches Err(e) && e@ == if creation { "branch-creation event requires refs/heads/... ref"@ }
+                else { "configured push baseline requires refs/heads/... ref"@ }
+        } else {
+            let r = reference.unwrap();
+            match out {
+                Err(e) => check.ensures((r,),Err(e)),
+                Ok(choice) => check.ensures((r,),Ok(())) && match choice {
+                    PushBase::Configured(b) => first_baseline(rules,r,Some(b)),
+                    PushBase::Creation(event) => creation && event@ == r@ && first_baseline(rules,r,None),
+                    PushBase::Before => !creation && first_baseline(rules,r,None),
+                },
+            }
+        }
+    }),
+{
+    let creation = match push_creation(before) {
+        None => return Err(String::from_str("invalid full OID: ").concat(before)),
+        Some(flag) => flag,
+    };
+    if creation && !declared { return Err("zero before without branch-creation event".to_owned()); }
+    if !creation && rules.is_empty() { return Ok(PushBase::Before); }
+    if let Some(r) = reference {
+        if cache_action::has_part(r.as_bytes(),0,"refs/heads/".as_bytes()) {
+            check(r)?;
+            if let Some(base) = configured_baseline(rules,r) { return Ok(PushBase::Configured(base)); }
+            return Ok(if creation { PushBase::Creation(r) } else { PushBase::Before });
+        }
+    }
+    Err(if creation { "branch-creation event requires refs/heads/... ref" }
+        else { "configured push baseline requires refs/heads/... ref" }.to_owned())
 }
 
 pub fn initial_branch<E,F:FnOnce()->Result<bool,E>>(same_ref:bool,standalone:bool,root:F)
@@ -435,13 +555,6 @@ fn inventory_present<'de, D: Deserializer<'de>>(
 fn string_present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     String::deserialize(d).map(Some)
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg(not(verus_keep_ghost))]
-pub struct PushBaseline {
-    pub ref_prefix: String,
-    pub base_ref: String,
-}
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary bf7df4ec09330cab37b11503845e6a2ecb5696a46756ee4ebb70c943bdb9f02a Quotes a YAML scalar via serde_json string escaping.
 fn scalar(s: &str) -> String {
@@ -453,7 +566,7 @@ fn shell(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 #[cfg(not(verus_keep_ghost))]
-use verified_literals::full_oid;
+use verified_literals::{full_oid, hex_content};
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 555ff27d6ef5d5a756ba6d22c18fb4f3e7ef01b8c2312c04d9291bc2d5443569 Parses an action repository prefix and enforces a 40-byte full_oid.
 fn action(s: &str, repo: &str) -> Result<(), String> {
@@ -538,16 +651,12 @@ impl Config {
         crate::allocation::names_batch(branches, EVENT_DEFAULT)
     }
 
-    // verus-boundary b3cd314e09fd84bd92e0f0debb1b9609719f7b1aa590c0c9c67dfb06091a8ec9 Resolves the configured literal or reads the default branch from the GitHub payload.
+    // verus-boundary 11763cae8c38cc90fd2b80e0d8370f101a5f2f96a4838afdc35d1f0c835fc588 Projects the event default branch for creation_reference.
     pub fn branch_creation_reference(&self, payload: &Value) -> Result<String, String> {
-        if self.branch_creation_base_ref != EVENT_DEFAULT {
-            return Ok(self.branch_creation_base_ref.clone());
-        }
-        let branch = payload["repository"]["default_branch"]
-            .as_str()
-            .filter(|branch| !branch.is_empty())
-            .ok_or("branch creation requires the event repository.default_branch")?;
-        Ok(format!("refs/heads/{branch}"))
+        creation_reference(
+            &self.branch_creation_base_ref,
+            payload["repository"]["default_branch"].as_str(),
+        )
     }
 
     // verus-boundary 623f9f51914c86aeedf36121feae5d7a581340eac8051eb2cf8468c185314177 Renders branch expressions for events selecting the live repository default.
@@ -1109,7 +1218,7 @@ fn prepare_policy(
 }
 #[allow(clippy::too_many_arguments)]
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e5b7698272ca0dbcb356423040722baf25f2ea9cedca9a2e4b96bd68a25fcf2a Reads Git commits, refs and parents for full_oid, initial_branch and manual_base and retains the observed check range.
+// verus-boundary 65fc60b6c2b647937e55f2d5ea93c01519b152a8d99ce53e436e44e6e4a6d614 Reads Git commits, refs and parents for full_oid, push_base, initial_branch and manual_base and retains the observed check range.
 fn prepare_policy_fixed(
     root: &Path,
     c: &Config,
@@ -1129,8 +1238,9 @@ fn prepare_policy_fixed(
         "pull_request" => Some(workflow_revision),
         "workflow_dispatch" => payload["inputs"]["candidate"].as_str(),
         _ => None,
-    };
-    let facts = event_git::EventGit::new(root, c, event_candidate.unwrap_or(""))?;
+    }
+    .unwrap_or_default();
+    let facts = event_git::EventGit::new(root, c, event_candidate)?;
     let result = (|| {
         let string = |v: &Value| {
             v.as_str()
@@ -1150,55 +1260,41 @@ fn prepare_policy_fixed(
                     if payload["deleted"].as_bool() == Some(true) {
                         return Err("branch deletion has no candidate".into());
                     }
-                    let candidate = string(&payload["after"])?;
-                    let before = string(&payload["before"])?;
-                    if !full_oid(&candidate) {
-                        return Err(format!("invalid full OID: {candidate}"));
-                    }
-                    let creation =
-                        before.bytes().all(|b| b == b'0') && matches!(before.len(), 40 | 64);
-                    if creation && payload["created"].as_bool() != Some(true) {
-                        return Err("zero before without branch-creation event".into());
-                    }
-                    if !creation && !full_oid(&before) {
-                        return Err(format!("invalid full OID: {before}"));
-                    }
-                    let event_ref = if creation || !c.push_baselines.is_empty() {
-                        let reference = payload["ref"]
-                            .as_str()
-                            .filter(|r| r.starts_with("refs/heads/"))
-                            .ok_or(if creation {
-                                "branch-creation event requires refs/heads/... ref"
-                            } else {
-                                "configured push baseline requires refs/heads/... ref"
-                            })?;
-                        facts.check_ref(reference)?;
-                        Some(reference)
-                    } else {
-                        None
-                    };
-                    if let Some(rule) = c.push_baselines.iter().find(|rule| {
-                        event_ref.is_some_and(|reference| reference.starts_with(&rule.ref_prefix))
-                    }) {
-                        (
+                    // EventGit::new already required this exact push candidate to be a full OID.
+                    let candidate = event_candidate.to_owned();
+                    let before = payload["before"]
+                        .as_str()
+                        .ok_or("event missing string input")?;
+                    match push_base(
+                        before,
+                        payload["created"] == true,
+                        payload["ref"].as_str(),
+                        &c.push_baselines,
+                        |reference| facts.check_ref(reference),
+                    )? {
+                        PushBase::Configured(reference) => (
                             false,
-                            Some(facts.remote_baseline(&rule.base_ref)?),
+                            Some(facts.remote_baseline(reference)?),
                             candidate,
                             "push-configured-baseline-ref",
-                        )
-                    } else if creation {
-                        let event_ref = event_ref.unwrap();
-                        let baseline = c.branch_creation_reference(payload)?;
-                        if initial_branch(event_ref == baseline, standalone_branch, || {
-                            Ok::<_, String>(facts.parents(&candidate)?.is_empty())
-                        })? {
-                            (true, None, candidate, "baseline-creation-initial-inventory")
-                        } else {
-                            let base = facts.remote_baseline(&baseline)?;
-                            (false, Some(base), candidate, "branch-creation-baseline-ref")
+                        ),
+                        PushBase::Creation(event_ref) => {
+                            let baseline = c.branch_creation_reference(payload)?;
+                            if initial_branch(event_ref == baseline, standalone_branch, || {
+                                Ok::<_, String>(facts.parents(&candidate)?.is_empty())
+                            })? {
+                                (true, None, candidate, "baseline-creation-initial-inventory")
+                            } else {
+                                let base = facts.remote_baseline(&baseline)?;
+                                (false, Some(base), candidate, "branch-creation-baseline-ref")
+                            }
                         }
-                    } else {
-                        (false, Some(before), candidate, "push-before-after")
+                        PushBase::Before => (
+                            false,
+                            Some(before.to_owned()),
+                            candidate,
+                            "push-before-after",
+                        ),
                     }
                 }
                 "pull_request" => {
