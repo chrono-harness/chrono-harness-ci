@@ -69,8 +69,8 @@ fn integration_target(push:&[String], pull:&[String]) -> (out:Result<bool,&'stat
         out.is_err() == (target && !landing) && (out.is_ok() ==> out.unwrap() == target)
     }),
 {
-    if !crate::allocation::names_batch(pull,"integration/**") { return Ok(false); }
-    if !crate::allocation::names_batch(push,"integration/**") {
+    if !allocation::names_batch(pull,"integration/**") { return Ok(false); }
+    if !allocation::names_batch(push,"integration/**") {
         return Err("integration/** PR targets require an integration/** push filter");
     }
     Ok(true)
@@ -326,6 +326,8 @@ use crate::{
 };
 #[cfg(not(verus_keep_ghost))]
 mod allocation;
+#[cfg(verus_keep_ghost)]
+use super::allocation;
 #[cfg(not(verus_keep_ghost))]
 mod budget;
 #[cfg(not(verus_keep_ghost))]
