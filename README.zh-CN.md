@@ -34,7 +34,7 @@ CI 在进程成功后核验 capture、capture-delta、pair 和 compose 的完整
 
 从同一模板创建、默认分支各异的宿主，可以在 `collection.push_branches` 和 `collection.pull_request_branches` 数组中登记 `":default"`。例如 `["dev", ":default"]` 为开发分支及当前 GitHub 仓库的默认分支执行检查。选择该项时，同组其他项使用分支名称。GitHub 在作业分配运行器前按事件的 `repository.default_branch` 选择 push 分支或 PR 目标。将 `collection.branch_creation_base_ref` 也设为 `":default"`，创建其他分支时便从同一宿主事件确定基线引用。普通落地推送仍用固定的 before 和 after。
 
-长期集成分支在 v4 配置或单元工作流的 `collection` 中登记。将 `push_branches` 和 `pull_request_branches` 都设为静态列表，例如 `["dev","integration/**"]`。可复用工作流的调用方也要订阅这些事件。从 `feature/fix` 向 `integration/release/a` 提交 PR 时检查固定的合并提交。后续推送检查实际的 before 和 after。创建分支仍可用 `":default"` 指定基线。
+集成目标在 v4 配置或单元工作流的 `collection` 中登记。将 `push_branches` 和 `pull_request_branches` 都设为静态列表，例如 `["dev","integration/**"]`。可复用工作流的调用方也要订阅这些事件。从 `feature/fix` 向 `integration/release/a` 提交 PR 时检查固定的合并提交。后续推送检查实际的 before 和 after。创建分支仍可用 `":default"` 指定基线。
 
 开发分支的 `push_baselines` 须避开 `refs/heads/integration/`。排除规则不能覆盖集成分支，PR 目标不能覆盖 `feature/`。使用 `dependabot/**` 这类前缀明确的过滤器，避免通配符同时选中功能分支。只登记推送时仍可使用开发基线。
 
