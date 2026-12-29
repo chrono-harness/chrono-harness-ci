@@ -261,6 +261,57 @@ mod projection {
     }
 
     #[test]
+    fn long_lived_targets_require_landing_checks_and_exclude_feature_targets() {
+        let mut single = host(false).collection;
+        single.pull_request_branches.push("integration/**".into());
+        let project = |config: &chrono_ci::Config| chrono_ci::render(config, SOURCE);
+        assert!(project(&single).is_err());
+        single.push_branches.push("integration/**".into());
+        single.pull_request_branches.push("dependabot/**".into());
+        let yaml: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&project(&single).unwrap()).unwrap();
+        assert_eq!(yaml["on"]["push"]["branches"][2], "integration/**");
+        assert_eq!(yaml["on"]["pull_request"]["branches"][2], "integration/**");
+        assert_eq!(yaml["on"]["pull_request"]["branches"][3], "dependabot/**");
+        assert_eq!(yaml["jobs"].as_mapping().unwrap().len(), 1);
+        single.workflow_call_only = true;
+        assert!(project(&single).unwrap().contains("  workflow_call:"));
+        for pattern in [
+            "feature/**",
+            "feature/one",
+            "**",
+            "*/**",
+            "f*/**",
+            "f[e]ature/**",
+            "integration/",
+            "!integration/old/**",
+        ] {
+            let mut bad = single.clone();
+            bad.pull_request_branches.push(pattern.into());
+            assert!(project(&bad).is_err(), "accepted {pattern}");
+        }
+        single.push_branches.push("!integration/private/**".into());
+        assert!(project(&single).is_err());
+        single.push_branches.pop();
+        single.push_branches.push("feature/**".into());
+        single.pull_request_branches.push("!feature/**".into());
+        single.pull_request_branches.push("feature-tools/**".into());
+        single.push_baselines.push(chrono_ci::PushBaseline {
+            ref_prefix: "refs/heads/feature/".into(),
+            base_ref: "refs/heads/dev".into(),
+        });
+        assert!(project(&single).is_ok());
+        for prefix in [
+            "refs/heads/integration/",
+            "refs/heads/integration/release/",
+            "refs/heads/Integration/",
+        ] {
+            single.push_baselines[0].ref_prefix = prefix.into();
+            assert!(project(&single).is_err(), "accepted {prefix}");
+        }
+    }
+
+    #[test]
     fn configured_host_projects_case_sensitive_native_branch_filters() {
         let mut config = host(false);
         config.collection.push_branches = vec!["dev".into(), ":default".into()];
@@ -667,6 +718,25 @@ mod projection {
         let branch = " || (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/integration/')))";
         assert!(header.contains(&format!("&& !({event}{branch})")));
         assert!(standalone.contains(&format!("&& ({event}{branch})")));
+        let mut target = config.clone();
+        target
+            .collection
+            .push_branches
+            .push("integration/**".into());
+        assert!(render(&target, SOURCE).is_ok());
+        target
+            .collection
+            .pull_request_branches
+            .push("integration/**".into());
+        assert!(render(&target, SOURCE).is_err());
+        target.collection.push_baselines.clear();
+        let landed = render(&target, SOURCE).unwrap();
+        let (header, standalone) = landed[WORKFLOW].split_once("  standalone:\n").unwrap();
+        assert_collect(header);
+        assert!(header.contains(&format!("&& !({event})")));
+        assert!(standalone.contains(&format!("&& ({event})")));
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&landed[WORKFLOW]).unwrap();
+        assert_eq!(yaml["jobs"].as_mapping().unwrap().len(), 4);
         config.collection.push_branches = vec!["dev".into(), "main".into()];
         config.collection.pull_request_branches = vec!["dev".into(), "main".into()];
         // Both layers share the managed workflow that owns book-test sharding.

@@ -5603,6 +5603,81 @@ mod native {
         issue(head.clone(), json!({"Ok":format!("{CANDIDATE}\n")}));
         let missing = "fetched commit remains missing";
         let unresolved = "missing or ambiguous remote baseline ref: refs/heads/dev";
+        if case.starts_with("integration-") {
+            let target = "refs/heads/integration/release/a";
+            let mut cfg: chrono_ci::Config = serde_json::from_value(
+                serde_json::from_slice::<Value>(config).unwrap()["collection"].clone(),
+            )
+            .unwrap();
+            cfg.check_config = PROFILE.into();
+            cfg.checkout_action = format!("actions/checkout@{BASE}");
+            cfg.upload_artifact_action = format!("actions/upload-artifact@{CANDIDATE}");
+            cfg.workflow_call_only = true;
+            cfg.branch_creation_base_ref = ":default".into();
+            cfg.push_branches.push("integration/**".into());
+            cfg.pull_request_branches.push("integration/**".into());
+            let (event, payload, source) = match case {
+                "integration-create" => {
+                    issue(check(target), unit.clone());
+                    issue(check("refs/heads/dev"), unit);
+                    issue(
+                        json!({"op":"remote-reference","reference":"refs/heads/dev"}),
+                        json!({"Ok":format!("{BASE}\trefs/heads/dev\n")}),
+                    );
+                    issue(probe(BASE), yes.clone());
+                    issue(resolve(BASE), json!({"Ok":BASE}));
+                    (
+                        "push",
+                        json!({"ref":target,"created":true,"before":"0".repeat(40),
+                        "after":CANDIDATE,"repository":{"default_branch":"dev"}}),
+                        "branch-creation-baseline-ref",
+                    )
+                }
+                "integration-update" => (
+                    "push",
+                    json!({"ref":target,"created":false,
+                    "before":BASE,"after":CANDIDATE}),
+                    "push-before-after",
+                ),
+                "integration-pr" => {
+                    issue(probe(CANDIDATE), yes.clone());
+                    issue(resolve(CANDIDATE), json!({"Ok":CANDIDATE}));
+                    issue(
+                        json!({"op":"parents","commit":CANDIDATE}),
+                        json!({"Ok":[BASE,HEAD]}),
+                    );
+                    (
+                        "pull_request",
+                        json!({"pull_request":{"head":{"ref":"feature/fix","sha":HEAD},
+                        "base":{"ref":"integration/release/a"}}}),
+                        "pr-workflow-merge-tree",
+                    )
+                }
+                _ => unreachable!(),
+            };
+            for id in [CANDIDATE, BASE] {
+                issue(probe(id), yes.clone());
+                issue(resolve(id), json!({"Ok":id}));
+            }
+            issue(head, json!({"Ok":CANDIDATE}));
+            issue(json!({"op":"observation"}), json!({"Ok":{}}));
+            publish(
+                &root.join("git-replies"),
+                &serde_json::to_vec(&answers).unwrap(),
+            );
+            let prepared = chrono_ci::prepare(root, &cfg, event, &payload, CANDIDATE).unwrap();
+            let calls = fs::read_to_string(root.join("git-calls")).unwrap();
+            let actual: Vec<Value> = calls
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(actual, requests, "{case}");
+            assert_eq!(prepared["initial"], false);
+            assert_eq!(prepared["base"], BASE);
+            assert_eq!(prepared["candidate"], CANDIDATE);
+            assert_eq!(prepared["source"], source);
+            return;
+        }
         let error = if full {
             issue(
                 json!({"op":"blob-bytes","commit":CANDIDATE,"path":PROVIDER}),
@@ -8377,6 +8452,9 @@ mod native {
                     "resolve-error",
                     "mismatch",
                     "resolved",
+                    "integration-create",
+                    "integration-update",
+                    "integration-pr",
                     "remote-repeat",
                     "remote-valid",
                     "remote-alias",
