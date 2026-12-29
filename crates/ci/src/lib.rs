@@ -1,9 +1,6 @@
 //! Owned GitHub Actions projection and event input preparation; no judgment or test discovery.
 #[cfg(verus_keep_ghost)]
-use super::{
-    allocation, cache_action, incremental_receipts, initial_profile as initial,
-    observed_field_equal,
-};
+use super::{cache_action, incremental_receipts, initial_profile as initial, observed_field_equal};
 #[cfg(not(verus_keep_ghost))]
 use verified_literals::observed_field_equal;
 #[cfg(not(verus_keep_ghost))]
@@ -63,7 +60,7 @@ pub fn policy_owned(full:bool, host:bool, state:bool, ci:bool, context:bool) -> 
     ensures ok == (context && if full { host && !state } else { ci }),
 { context && if full { host && !state } else { ci } }
 
-/// Only PR target registration opts into long-lived branches. A push-only
+/// Only PR target registration opts into integration checks. A push-only
 /// development prefix may continue using a standalone comparison.
 fn integration_target(push:&[String], pull:&[String]) -> (out:Result<bool,&'static str>)
     ensures ({
@@ -72,8 +69,8 @@ fn integration_target(push:&[String], pull:&[String]) -> (out:Result<bool,&'stat
         out.is_err() == (target && !landing) && (out.is_ok() ==> out.unwrap() == target)
     }),
 {
-    if !allocation::names_batch(pull,"integration/**") { return Ok(false); }
-    if !allocation::names_batch(push,"integration/**") {
+    if !crate::allocation::names_batch(pull,"integration/**") { return Ok(false); }
+    if !crate::allocation::names_batch(push,"integration/**") {
         return Err("integration/** PR targets require an integration/** push filter");
     }
     Ok(true)
