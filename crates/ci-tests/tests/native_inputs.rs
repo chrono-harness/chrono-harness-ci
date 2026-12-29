@@ -5535,6 +5535,42 @@ mod native {
     fn git_probe(case: &str, root: &Path, config: &[u8], command: impl Fn(&str) -> Command) {
         let full = case.starts_with("full-");
         let remote = case.starts_with("remote-");
+        let integration = "refs/heads/integration/task";
+        let short = "0".repeat(39);
+        let short_error = format!("invalid full OID: {short}");
+        let mut push = json!({"created":true,"before":"0".repeat(40),"after":CANDIDATE,
+            "ref":"refs/heads/main","deleted":false,"repository":{"full_name":REPOSITORY}});
+        match case {
+            "remote-64" => {
+                push["before"] = json!("0".repeat(64));
+                push["repository"]["default_branch"] = json!("trunk");
+            }
+            "remote-default-empty" => push["repository"]["default_branch"] = json!(""),
+            "remote-prefix" | "remote-update" | "remote-ref-error" => {
+                push["ref"] = json!(integration);
+                if case == "remote-update" {
+                    push["created"] = json!(false);
+                    push["before"] = json!(BASE);
+                }
+            }
+            "push-short" => push["before"] = json!(short),
+            "push-undeclared" => {
+                push.as_object_mut().unwrap().remove("created");
+            }
+            "push-missing-ref" => push["ref"] = json!("refs/tags/main"),
+            "push-deleted" => {
+                push["deleted"] = json!(true);
+                push["before"] = json!(short);
+            }
+            "push-invalid-candidate" => {
+                push["after"] = json!(short);
+                push["deleted"] = json!(true);
+            }
+            _ => {}
+        }
+        if remote || case.starts_with("push-") {
+            publish(&root.join("push.json"), push.to_string().as_bytes());
+        }
         let mut requests = Vec::new();
         let mut answers = Vec::new();
         let mut issue = |request: Value, reply: Value| {
@@ -5594,8 +5630,33 @@ mod native {
                 }
                 _ => unreachable!(),
             }
+        } else if case.starts_with("push-") {
+            match case {
+                "push-short" => short_error.as_str(),
+                "push-undeclared" => "zero before without branch-creation event",
+                "push-missing-ref" => "branch-creation event requires refs/heads/... ref",
+                "push-deleted" | "push-invalid-candidate" => "branch deletion has no candidate",
+                _ => unreachable!(),
+            }
+        } else if case == "remote-default-empty" {
+            issue(check("refs/heads/main"), unit);
+            "branch creation requires the event repository.default_branch"
+        } else if case == "remote-ref-error" {
+            issue(check(integration), json!({"Err":"event reference refused"}));
+            "event reference refused"
+        } else if matches!(case, "remote-prefix" | "remote-update") {
+            issue(check(integration), unit);
+            issue(
+                check("refs/heads/stable"),
+                json!({"Err":"configured baseline refused"}),
+            );
+            "configured baseline refused"
         } else if remote {
-            let reference = "refs/heads/dev";
+            let reference = if case == "remote-64" {
+                "refs/heads/trunk"
+            } else {
+                "refs/heads/dev"
+            };
             issue(check("refs/heads/main"), unit.clone());
             issue(
                 json!({"op":"parents","commit":CANDIDATE}),
@@ -5608,7 +5669,7 @@ mod native {
                 issue(check(reference), unit);
                 let lookup = json!({"op":"remote-reference","reference":reference});
                 match case {
-                    "remote-error" => {
+                    "remote-error" | "remote-64" => {
                         issue(lookup, json!({"Err":"lookup refused"}));
                         "lookup refused"
                     }
@@ -5716,8 +5777,6 @@ mod native {
                         .as_bytes(),
                 );
                 publish(&root.join(PROVIDER), &contents);
-            } else {
-                publish(&root.join("push.json"),json!({"created":true,"before":"0".repeat(40),"after":CANDIDATE,"ref":"refs/heads/main","deleted":false,"repository":{"full_name":REPOSITORY}}).to_string().as_bytes());
             }
             all_inputs(
                 root,
@@ -5740,6 +5799,13 @@ mod native {
                 .unwrap()
         };
         let stderr = String::from_utf8(output.stderr).unwrap();
+        if case == "push-invalid-candidate" {
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(stderr, "E_CI: invalid full candidate OID\n");
+            assert!(output.stdout.is_empty() && !root.join("git-calls").exists());
+            assert!(!root.join("detector-output").exists());
+            return;
+        }
         let calls = fs::read_to_string(root.join("git-calls"))
             .unwrap_or_else(|e| panic!("{case}: {e}: {stderr}"));
         let actual: Vec<Value> = calls
@@ -6266,6 +6332,22 @@ mod native {
         let promotion = matches!(scenario, PushCase::Promotion(_));
         if let PushCase::Git(mode) = scenario {
             if mode.starts_with("remote-") {
+                if matches!(
+                    mode,
+                    "remote-64"
+                        | "remote-default-empty"
+                        | "remote-prefix"
+                        | "remote-update"
+                        | "remote-ref-error"
+                ) {
+                    config["collection"]["branch_creation_base_ref"] = json!(":default");
+                }
+                if matches!(mode, "remote-prefix" | "remote-update" | "remote-ref-error") {
+                    config["collection"]["push_baselines"] = json!([
+                        {"ref_prefix":"refs/heads/other/","base_ref":"refs/heads/unused"},
+                        {"ref_prefix":"refs/heads/integration/","base_ref":"refs/heads/stable"}
+                    ]);
+                }
                 config["standalone_profile"] = json!(TEMPLATE_PROFILE);
                 publish(&root.join(TEMPLATE_PROFILE), b"{}");
                 publish(&root.join("template-case"), b"remote");
@@ -8197,6 +8279,16 @@ mod native {
                     "remote-check",
                     "full-observation",
                     "full-miss",
+                    "push-short",
+                    "push-undeclared",
+                    "push-missing-ref",
+                    "push-deleted",
+                    "push-invalid-candidate",
+                    "remote-default-empty",
+                    "remote-64",
+                    "remote-prefix",
+                    "remote-update",
+                    "remote-ref-error",
                     "full-present",
                     "full-order",
                 ] {

@@ -1,6 +1,10 @@
 //! The existing CI producer owns event preparation and declared local collection.
 #[cfg(verus_keep_ghost)]
 use super::profile_selection::Selection;
+#[cfg(verus_keep_ghost)]
+use super::single_projection::{
+    PushBaseline, configured_baseline, creation_id, first_baseline, push_creation,
+};
 use super::units::{Gather, Scope};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
@@ -267,6 +271,26 @@ pub fn standalone_event(event: &str, created: bool, zero_before: bool, configure
     str::eq(event, "workflow_dispatch") || (str::eq(event, "push") && ((created && zero_before) || (!created && !zero_before && configured_push)))
 }
 
+/// A malformed before is not a creation. The fixed preparation still rejects it.
+pub(crate) fn standalone_request(
+    event:&str, created:bool, before:Option<&str>, origin:bool,
+    reference:Option<&str>, rules:&[PushBaseline],
+) -> (route:bool)
+    ensures ({
+        let zero = before matches Some(b) && creation_id(b.spec_bytes());
+        let configured = origin && reference is Some && !first_baseline(rules,reference.unwrap(),None);
+        route == (event@ == "workflow_dispatch"@ || (event@ == "push"@ &&
+            ((created && zero) || (!created && !zero && configured))))
+    }),
+{
+    let zero = match before { Some(b) => push_creation(b) == Some(true), None => false };
+    let configured = origin && match reference {
+        Some(r) => configured_baseline(rules,r).is_some(),
+        None => false,
+    };
+    standalone_event(event,created,zero,configured)
+}
+
 pub fn bounded_request(bytes: usize) -> (valid: bool)
     ensures valid == (bytes <= 67108864),
 {
@@ -417,7 +441,7 @@ fn named_env(opts: &BTreeMap<&str, &str>, flag: &str) -> Result<String, String> 
     std::env::var(key).map_err(|_| format!("missing/non-UTF8 native input {key}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 19e684bd776fda9cf115e50a98ad7aa327f94e21c4d162e72b416047d5a95b16 Supplies stdin, Git, runner originals, environment and decoded fields to provider, unit_request, unit_context, unit_upload, unit_event, aggregate_ready published_event and detector_receipt. Publishes native contexts and endpoint evidence.
+// verus-boundary 5cdbed8669bd91cd23e8962be604b002924eaf2e202e6a4c9612575d260a45a3 Supplies stdin, Git, runner originals, environment and decoded fields to standalone_request, provider, unit_request, unit_context, unit_upload, unit_event, aggregate_ready published_event and detector_receipt. Publishes native contexts and endpoint evidence.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let mut opts = BTreeMap::new();
     if !paired_arguments(args.len()) {
@@ -564,23 +588,15 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             {
                 return Err("standalone native profile/facts/upload binding mismatch".into());
             }
-            let zero_before = payload["before"].as_str().is_some_and(|oid| {
-                matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte == b'0')
-            });
-            let configured_push = c
-                .full_contexts
-                .as_ref()
-                .is_some_and(|ctx| ctx.worktree_origin.is_some())
-                && payload["ref"].as_str().is_some_and(|reference| {
-                    w.push_baselines
-                        .iter()
-                        .any(|rule| reference.starts_with(&rule.ref_prefix))
-                });
-            let standalone = standalone_event(
+            let standalone = standalone_request(
                 &event,
                 payload["created"] == true,
-                zero_before,
-                configured_push,
+                payload["before"].as_str(),
+                c.full_contexts
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.worktree_origin.is_some()),
+                payload["ref"].as_str(),
+                &w.push_baselines,
             );
             let direct = if standalone {
                 None

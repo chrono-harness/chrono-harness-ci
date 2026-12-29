@@ -314,6 +314,53 @@ fn release_dependency_and_member_conflicts() {
     assert(!unknown && !collision);
 }
 
+fn push_width_and_declaration(zero:&str)
+    requires forall|i:int| 0 <= i < zero.spec_bytes().len() ==> zero.spec_bytes()[i] == 48,
+{
+    use policy::single_projection::{push_creation,push_base};
+    let marker = push_creation(zero);
+    let route = policy::check_inputs::standalone_request("push",true,Some(zero),false,None,&[]);
+    assert(route == (zero.spec_bytes().len() == 40 || zero.spec_bytes().len() == 64));
+    let rejected = push_base(zero,false,None,&[],|_:&str| -> Result<(),String> { Ok(()) });
+    if zero.as_bytes().len() == 40 || zero.as_bytes().len() == 64 {
+        assert(marker == Some(true));
+        assert(rejected matches Err(e) && e@ == "zero before without branch-creation event"@);
+    } else {
+        assert(marker is None);
+        assert(rejected matches Err(e) && e@ == "invalid full OID: "@ + zero@);
+    }
+}
+
+fn push_targets(name:&str, fixed:&str)
+    requires name@.len() > 0, fixed@ != ":default"@,
+{
+    use policy::single_projection::creation_reference;
+    proof { reveal_strlit(""); }
+    let event = creation_reference(":default",Some(name));
+    let empty = creation_reference(":default",Some(""));
+    let missing = creation_reference(":default",None);
+    let literal = creation_reference(fixed,None);
+    assert(event matches Ok(r) && r@ == "refs/heads/"@ + name@);
+    assert(empty is Err && missing is Err);
+    assert(literal matches Ok(r) && r@ == fixed@);
+}
+
+fn push_prefix_wins<'a>(rules:&'a [policy::single_projection::PushBaseline],r:&'a str,
+    before:&str,declared:bool,error:String)
+    requires rules.len() > 0,
+        policy::cache_action::path_part(r.spec_bytes(),0,"refs/heads/".spec_bytes()),
+        policy::cache_action::path_part(r.spec_bytes(),0,vstd::utf8::encode_utf8(rules@[0].ref_prefix@)),
+        policy::object_id(before.spec_bytes()) || (declared && policy::single_projection::creation_id(before.spec_bytes())),
+{
+    use policy::single_projection::{push_base,PushBase};
+    let selected = push_base(before,declared,Some(r),rules,
+        |_:&str| -> (out:Result<(),String>) ensures out is Ok, { Ok(()) });
+    assert(selected matches Ok(PushBase::Configured(base)) && base@ == rules@[0].base_ref@);
+    let stopped = push_base(before,declared,Some(r),rules,
+        |_:&str| -> (out:Result<(),String>) ensures out == Err::<(),String>(error), { Err(error) });
+    assert(stopped matches Err(e) && e == error);
+}
+
 fn manual_and_standalone_ranges() {
     use policy::single_projection::{initial_branch,manual_base,policy_owned,inventory_match};
     let wrong = manual_base(true,false);
