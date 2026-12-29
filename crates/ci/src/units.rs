@@ -796,7 +796,7 @@ impl Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary aeca6ab76be1b4e563f11d53bfd8526a39a281d405073d1b46b4078baae26cd9 Maps host paths, credentials, protected unit originals and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
+// verus-boundary c6cd94838b424c1b2800ecc26e2d083e2d84d65ef2477b9ed06be842009196c9 Maps host paths, credentials, protected unit originals and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
 pub fn validate(c: &Config) -> Result<(), String> {
     if c.generated_template_baseline && c.standalone_profile.is_none() {
         return Err("generated template comparison requires a standalone profile".into());
@@ -888,7 +888,7 @@ pub fn validate(c: &Config) -> Result<(), String> {
                         source
                             .download_action
                             .strip_prefix("actions/download-artifact@")
-                            .is_some_and(|pin| pin.len() == 40 && super::full_oid(pin)),
+                            .is_some_and(super::branch_creation::github_oid),
                     ) {
                         return Err(format!(
                             "invalid protected baseline artifact for unit {unit}"
@@ -1036,14 +1036,16 @@ pub fn validate(c: &Config) -> Result<(), String> {
         }
     }
     super::gating::validate(c, &c.job_gating)?;
-    if !lock_selected(
+    let policy = || super::validate_policy(&c.collection, c.schema == FULL_SCHEMA);
+    if lock_selected(
         c.actions_lock.as_deref(),
         &c.collection.checkout_action,
         &c.collection.upload_artifact_action,
     )? {
-        super::validate_action_pins(&c.collection)?;
+        policy()?;
+    } else {
+        super::with_action_pins(&c.collection, policy)?;
     }
-    super::validate_policy(&c.collection, c.schema == FULL_SCHEMA)?;
     let mut names = BTreeSet::from([c.collection.name.clone()]);
     let mut contexts = BTreeSet::from([c.collection.context_path.clone()]);
     for (id, unit) in &c.units {

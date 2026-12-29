@@ -58,7 +58,7 @@ pub fn promotion_job(enabled: bool, publisher: bool, build: bool, always: bool, 
 use super::{OutputChange, action, output_change, output_preflight, scalar, shell, write_file};
 #[cfg(not(verus_keep_ghost))]
 use crate::{
-    codec::decode,
+    codec,
     files::{no_symlink_parents, relative_path},
 };
 #[cfg(not(verus_keep_ghost))]
@@ -169,9 +169,8 @@ pub struct Download {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8105e311494d952d5fe7c011642e7c1363316c00269229d430989a1ba30390a5 Decodes release schema fields and distinguishes explicitly supplied dependency keys from serde defaults.
-pub(crate) fn decode_config(bytes: &[u8]) -> Result<Config, String> {
-    let value: Value = decode(bytes)?;
+// verus-boundary 1d2ab435d152bc65f0d8467baa59a56c10ea85fe91cb49dcd92567afaf6436b6 Decodes release schema fields and distinguishes explicitly supplied dependency keys from serde defaults.
+pub(crate) fn decode_config(value: Value) -> Result<Config, String> {
     if value["schema"] == SCHEMA
         && (value.get("download_artifact_action").is_some()
             || value["jobs"].as_array().is_some_and(|jobs| {
@@ -184,7 +183,7 @@ pub(crate) fn decode_config(bytes: &[u8]) -> Result<Config, String> {
     {
         return Err("release dependency fields require v2".into());
     }
-    let c = decode(bytes)?;
+    let c = codec::from_json(value)?;
     validate(&c)?;
     Ok(c)
 }
@@ -967,12 +966,12 @@ pub(crate) fn generate(root: &Path, c: &Config, verify: bool) -> Result<bool, St
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 88c72d83f78680b5423c6acd04325a9db523f596d684e1c49a80f31f98210b22 Preserves existing release configuration and writes the corresponding registered workflow and missing inputs.
+// verus-boundary e608835b76386daafcfe3fdadabc655e3010dcef8871371f682e7c219d1f9bf7 Preserves existing release configuration and writes the corresponding registered workflow and missing inputs.
 pub(crate) fn init(root: &Path, incoming: Config) -> Result<bool, String> {
     let target = no_symlink_parents(root, ADOPTED)?;
     let existing = target.exists();
     let c = if existing {
-        decode_config(&fs::read(target).map_err(|e| e.to_string())?)?
+        decode_config(codec::json(&fs::read(target).map_err(|e| e.to_string())?)?)?
     } else {
         incoming
     };

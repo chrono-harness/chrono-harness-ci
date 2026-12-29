@@ -441,7 +441,7 @@ fn named_env(opts: &BTreeMap<&str, &str>, flag: &str) -> Result<String, String> 
     std::env::var(key).map_err(|_| format!("missing/non-UTF8 native input {key}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5cdbed8669bd91cd23e8962be604b002924eaf2e202e6a4c9612575d260a45a3 Supplies stdin, Git, runner originals, environment and decoded fields to standalone_request, provider, unit_request, unit_context, unit_upload, unit_event, aggregate_ready published_event and detector_receipt. Publishes native contexts and endpoint evidence.
+// verus-boundary 15075ff3b654e56096024e463fb11e417caf27e83e40c5935f395ba4cf23aa98 Supplies stdin, Git, runner originals, environment and decoded fields to standalone_request, provider, unit_request, unit_context, unit_upload, unit_event, aggregate_ready published_event and detector_receipt. Publishes native contexts and endpoint evidence.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let mut opts = BTreeMap::new();
     if !paired_arguments(args.len()) {
@@ -475,11 +475,15 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         return Err("invalid check input request/source/root".into());
     }
     let config_bytes = fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?;
-    let config: Value = decode(&config_bytes)?;
-    let program = match decode_projection(&config_bytes)? {
-        Projection::Units(c) => c.collection.runner,
-        Projection::Full(c) => c.runner,
-        Projection::Check(c) => c.runner,
+    let projection = decode_projection(&config_bytes)?;
+    let (program, schema, standalone) = match &projection {
+        Projection::Units(c) => (
+            &c.collection.runner,
+            &c.schema,
+            c.standalone_profile.is_some(),
+        ),
+        Projection::Full(c) => (&c.runner, &c.schema, false),
+        Projection::Check(c) => (&c.runner, &c.schema, false),
         Projection::CacheAction(_) => {
             return Err("native cache action cannot produce runner check inputs".into());
         }
@@ -495,8 +499,15 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         if req.selection != Selection::Collect {
             return Err("local CI producer only collects declared unit reports".into());
         }
-        let c: units::Config = decode(&config_bytes)?;
-        units::validate(&c)?;
+        // Keep the original Units decoding error for a different local input type.
+        let local;
+        let c = if let Projection::Units(c) = &projection {
+            c
+        } else {
+            local = decode(&config_bytes)?;
+            units::validate(&local)?;
+            &local
+        };
         if c.collection.check_config != req.profile {
             return Err("collection profile binding mismatch".into());
         }
@@ -504,7 +515,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             .prepared
             .as_ref()
             .ok_or("local collection endpoint preparation missing")?;
-        let evidence = local_manifest(&req, &c, previous)?;
+        let evidence = local_manifest(&req, c, previous)?;
         PreparedCheck {
             schema: prepared::RESPONSE.into(),
             request_sha256: sha256(&serde_json::to_vec(&req).map_err(|e| e.to_string())?),
@@ -529,14 +540,14 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         let payload: Value = decode(&payload_raw)?;
         let revision = named_env(&opts, "--revision-env")?;
         let route = provider(
-            config["schema"].as_str() == Some(full::SCHEMA),
-            config["schema"] == units::SCHEMA,
-            config["schema"] == units::FULL_SCHEMA,
-            config.get("standalone_profile").is_some(),
+            schema == full::SCHEMA,
+            schema == units::SCHEMA,
+            schema == units::FULL_SCHEMA,
+            standalone,
             req.selection == Selection::All,
         );
-        let (mut evidence, context, scope) = if matches!(route, Provider::Full) {
-            let c: full::Config = decode(&config_bytes)?;
+        let input = (&route, &projection);
+        let (mut evidence, context, scope) = if let (Provider::Full, Projection::Full(c)) = input {
             if c.check_config != req.profile || !req.selection.matches(&c.scope) {
                 return Err("full native profile binding mismatch".into());
             }
@@ -547,7 +558,6 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 .as_str()
                 .ok_or("full native exact context missing")?
                 .as_bytes();
-            full::validate(&c)?;
             if req.native_artifacts.as_ref().is_none_or(|a| {
                 a.config_path != path
                     || a.config_sha256 != sha256(&config_bytes)
@@ -555,7 +565,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             }) {
                 return Err("full producer/upload contract mismatch".into());
             }
-            let mut evidence = full::prepare(root, path, &c, bytes, &revision)?;
+            let mut evidence = full::prepare(root, path, c, bytes, &revision)?;
             let report_raw = fs::read(no_symlink_parents(root, &c.preparation_path)?)
                 .map_err(|e| e.to_string())?;
             let original = retained_originals.retain(&dir, "full-inputs", &report_raw)?;
@@ -570,9 +580,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 semantic_digest: crate::value_digest(&decode::<Value>(bytes)?)?,
             };
             (evidence, Some(ctx), c.scope.clone())
-        } else if matches!(route, Provider::Standalone) {
-            let c: units::Config = decode(&config_bytes)?;
-            units::validate(&c)?;
+        } else if let (Provider::Standalone, Projection::Units(c)) = input {
             let registered = c
                 .standalone_profile
                 .as_deref()
@@ -640,7 +648,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 }
                 Some(receipt)
             };
-            units::generate(root, path, &c, true)?;
+            units::generate(root, path, c, true)?;
             let mut evidence = super::prepare_policy_fixed(
                 root, w, &event, &payload, &revision, true, None, true,
             )?;
@@ -661,7 +669,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 let repository = named_env(&opts, "--repository-env")?;
                 if let Some(source) = crate::gather::generated_template(
                     root,
-                    &c,
+                    c,
                     &repository,
                     &payload,
                     candidate,
@@ -697,9 +705,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             evidence["context_original"] = json!(o);
             originals.push(o);
             (evidence, None, None)
-        } else if matches!(route, Provider::Units) {
-            let c: units::Config = decode(&config_bytes)?;
-            units::validate(&c)?;
+        } else if let (Provider::Units, Projection::Units(c)) = input {
             unit_request(
                 &c.collection.schema,
                 &c.collection.check_config,
@@ -708,7 +714,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 &req.host_config,
             )?;
             let unit = unit_id(&req.selection);
-            units::profile(root, &c)?;
+            units::profile(root, c)?;
             let upload = unit_upload(
                 c.workflow(unit),
                 req.native_artifacts.as_ref().map(|a| {
@@ -733,8 +739,8 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                         |needs| needs["detect"]["result"].as_str(),
                     )
                 },
-                || units::prepare_all(root, path, &c, &event, &payload, &revision),
-                |id| units::prepare(root, path, &c, id, &event, &payload, &revision),
+                || units::prepare_all(root, path, c, &event, &payload, &revision),
+                |id| units::prepare(root, path, c, id, &event, &payload, &revision),
             )?;
             evidence["canonical_argv"] = json!(
                 std::iter::once(c.collection.runner.clone())
@@ -750,11 +756,11 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             if published_event(
                 publication,
                 &req.selection,
-                || crate::native_inputs::registered_output(&c).is_some(),
-                |id| crate::native_inputs::capture_unit(root, &c, id, &evidence),
+                || crate::native_inputs::registered_output(c).is_some(),
+                |id| crate::native_inputs::capture_unit(root, c, id, &evidence),
             )? {
                 let repository = named_env(&opts, "--repository-env")?;
-                let gathered = super::gather::gather(root, path, &c, &repository)?;
+                let gathered = super::gather::gather(root, path, c, &repository)?;
                 let gathered: Value = decode(gathered.as_bytes())?;
                 let retained = gathered["retained_report"]
                     .as_str()
@@ -811,8 +817,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 None
             };
             (evidence, context, scope)
-        } else {
-            let c: Config = decode(&config_bytes)?;
+        } else if let (Provider::Short, Projection::Check(c)) = input {
             if req.selection != Selection::All
                 || c.schema != "chrono-github-ci/v4"
                 || c.check_config != req.profile
@@ -843,7 +848,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 }
             }
             generate(root, path, true)?;
-            let evidence = super::prepare(root, &c, &event, &payload, &revision)?;
+            let evidence = super::prepare(root, c, &event, &payload, &revision)?;
             publish(
                 root,
                 &c.context_path,
@@ -856,6 +861,8 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             evidence["context_original"] = json!(o);
             originals.push(o);
             (evidence, None, None)
+        } else {
+            return Err("unsupported CI provider/schema".into());
         };
         let payload = retained_originals.retain(&dir, "native-payload", &payload_raw)?;
         evidence["payload"] = json!(payload);

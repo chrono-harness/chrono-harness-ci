@@ -48,9 +48,15 @@ pub fn json(bytes: &[u8]) -> Result<Value, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 07e84e8af8a192d4d1a18cf88b8da235243cdbd3c171297d4a66008963552655 Maps the validated serde value into a native DeserializeOwned target.
+// verus-boundary 5bd7746f1a397ad2e0bf7a3c1b8aa1c9c6570446fb877c461dfc4a408395c350 Rejects duplicate JSON keys before invoking the typed deserializer.
 pub fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    serde_json::from_value(json(bytes)?).map_err(|e| e.to_string())
+    from_json(json(bytes)?)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 370e0c3eabcf1afc9f4968bd71d2b65b5610ecbeac69b19ee32af76cb1e8eee6 Converts one duplicate-checked JSON value to the selected serde type and preserves its error text.
+pub fn from_json<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
+    serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
 #[cfg(not(verus_keep_ghost))]

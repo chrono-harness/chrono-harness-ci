@@ -5858,6 +5858,110 @@ mod native {
         assert_eq!(diag, expected, "{case}");
     }
 
+    fn check_short_inputs() {
+        const CHECKOUT: &str = "expected pinned actions/checkout@full-commit";
+        const UPLOAD: &str = "expected pinned actions/upload-artifact@full-commit";
+        let host: chrono_ci::units::Config =
+            serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
+        let mut c = host.collection;
+        c.checkout_action = format!("actions/checkout@{BASE}");
+        c.upload_artifact_action = format!("actions/upload-artifact@{CANDIDATE}");
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join(PROVIDER);
+        let check = |input: &chrono_ci::Config, expected: &str| {
+            publish(&path, &serde_json::to_vec(input).unwrap());
+            assert_eq!(chrono_ci::load(&path).unwrap_err(), expected);
+            // This public entry accepts an in-memory config without first calling load.
+            assert_eq!(
+                chrono_ci::prepare(fixture.path(), input, "push", &Value::Null, "").unwrap_err(),
+                expected
+            );
+        };
+        for checkout_action in [
+            format!("actions/checkouT@{BASE}"),
+            format!("actions/checkout@{}", "a".repeat(64)),
+            format!("actions/checkout@@{BASE}"),
+        ] {
+            check(
+                &chrono_ci::Config {
+                    checkout_action,
+                    ..c.clone()
+                },
+                CHECKOUT,
+            );
+        }
+        let mut broken = c.clone();
+        broken.schema.clear();
+        broken.upload_artifact_action.clear();
+        check(&broken, UPLOAD);
+        broken.checkout_action.clear();
+        check(&broken, CHECKOUT);
+        broken = c.clone();
+        broken.schema.clear();
+
+        let mut raw = serde_json::to_vec(&c).unwrap();
+        raw.push(b' ');
+        for (replacement, failure) in [
+            (None, None),
+            (
+                Some(serde_json::to_vec(&broken).unwrap()),
+                Some("unsupported CI provider/schema"),
+            ),
+            (
+                Some([&raw[..raw.len() - 1], b"\n"].concat()),
+                Some("input producer configuration differs from candidate"),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let bin = root.join(".chrono-harness/bin");
+            fs::create_dir_all(&bin).unwrap();
+            symlink(env::current_exe().unwrap(), bin.join("chrono-harness")).unwrap();
+            publish(&root.join(PROVIDER), &raw);
+            publish(
+                &root.join(WORKFLOW),
+                chrono_ci::render(&c, PROVIDER).unwrap().as_bytes(),
+            );
+            publish(
+                &root.join("push.json"),
+                json!({"before":BASE,"after":CANDIDATE,
+                    "ref":"refs/heads/dev","created":false,"deleted":false})
+                .to_string()
+                .as_bytes(),
+            );
+            if let Some(bytes) = replacement {
+                publish(&root.join("replacement-config"), &bytes);
+            }
+            let mut command = Command::new(env::var_os("CHRONO_TEST_CI").unwrap());
+            command
+                .current_dir(&root)
+                .env_clear()
+                .env("PATH", bin)
+                .env("CHECK_INPUTS_FIXTURE", "1")
+                .env("MOCK_CASE", "ordinary")
+                .env("GITHUB_EVENT_NAME", "push")
+                .env("GITHUB_EVENT_PATH", "push.json")
+                .env("GITHUB_REPOSITORY", REPOSITORY)
+                .env("CHRONO_WORKFLOW_REVISION", CANDIDATE);
+            let output = all_inputs(&root, &raw, PROFILE, command);
+            if let Some(message) = failure {
+                assert_eq!(output.status.code(), Some(1));
+                assert!(output.stdout.is_empty());
+                assert_eq!(output.stderr, format!("E_CI: {message}\n").as_bytes());
+            } else {
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(reply["base"], BASE);
+                assert_eq!(reply["candidate"], CANDIDATE);
+                assert_eq!(reply["evidence"]["source"], "push-before-after");
+            }
+        }
+    }
+
     fn all_inputs(
         root: &Path,
         config: &[u8],
@@ -8184,6 +8288,9 @@ mod native {
                             }
                             Some("validate-preparation-request") => {
                                 assert_eq!(q["request"]["source"], "ci");
+                                if Path::new("replacement-config").is_file() {
+                                    fs::copy("replacement-config", PROVIDER).unwrap();
+                                }
                                 json!(format!(
                                     "{}preparation/",
                                     q["request"]["native_artifacts"]["directory"]
@@ -8259,6 +8366,7 @@ mod native {
             Some("retained-artifacts-v1") if args.len() == 1 => traced_report_runner(),
             Some("case") => run_case(&args[1]),
             None => {
+                check_short_inputs();
                 for case in [
                     "missing",
                     "observation",
