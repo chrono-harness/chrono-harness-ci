@@ -1,6 +1,9 @@
 //! Owned GitHub Actions projection and event input preparation; no judgment or test discovery.
 #[cfg(verus_keep_ghost)]
-use super::{cache_action, incremental_receipts, initial_profile as initial, observed_field_equal};
+use super::{
+    allocation, cache_action, incremental_receipts, initial_profile as initial,
+    observed_field_equal,
+};
 #[cfg(not(verus_keep_ghost))]
 use verified_literals::observed_field_equal;
 #[cfg(not(verus_keep_ghost))]
@@ -59,6 +62,54 @@ pub fn manual_base(initial:bool,empty:bool) -> (out:Result<bool,&'static str>)
 pub fn policy_owned(full:bool, host:bool, state:bool, ci:bool, context:bool) -> (ok:bool)
     ensures ok == (context && if full { host && !state } else { ci }),
 { context && if full { host && !state } else { ci } }
+
+/// Only PR target registration opts into long-lived branches. A push-only
+/// development prefix may continue using a standalone comparison.
+fn integration_target(push:&[String], pull:&[String]) -> (out:Result<bool,&'static str>)
+    ensures ({
+        let target = exists|i:int| 0 <= i < pull.len() && #[trigger] pull@[i]@ == "integration/**"@;
+        let landing = exists|i:int| 0 <= i < push.len() && #[trigger] push@[i]@ == "integration/**"@;
+        out.is_err() == (target && !landing) && (out.is_ok() ==> out.unwrap() == target)
+    }),
+{
+    if !allocation::names_batch(pull,"integration/**") { return Ok(false); }
+    if !allocation::names_batch(push,"integration/**") {
+        return Err("integration/** PR targets require an integration/** push filter");
+    }
+    Ok(true)
+}
+
+// A literal mismatch before the first pattern operator proves separation.
+// Leave actual glob matching to GitHub. '?' can make its preceding literal optional.
+spec fn may_cover(p:Seq<u8>, prefix:Seq<u8>, i:int) -> bool
+    decreases prefix.len() - i,
+{
+    i >= prefix.len() || (0 <= i < p.len() && (
+        p[i] == 42 || p[i] == 63 || p[i] == 91 || p[i] == 43 || p[i] == 92
+        || (i+1 < p.len() && p[i+1] == 63)
+        || (p[i] == prefix[i] && may_cover(p,prefix,i+1))))
+}
+
+fn filter_overlap(p:&[u8], prefix:&[u8], i:usize) -> (overlap:bool)
+    ensures overlap == may_cover(p@,prefix@,i as int),
+    decreases prefix.len() - i,
+{
+    if i >= prefix.len() { return true; }
+    if i >= p.len() { return false; }
+    p[i] == b'*' || p[i] == b'?' || p[i] == b'[' || p[i] == b'+' || p[i] == b'\\'
+        || (i + 1 < p.len() && p[i+1] == b'?')
+        || (p[i] == prefix[i] && filter_overlap(p,prefix,i+1))
+}
+
+fn target_filter(push:bool, negative:bool, pattern:&str) -> (ok:bool)
+    ensures ok == (pattern@ != "integration/"@ && if negative {
+        !may_cover(pattern.spec_bytes(),"integration/".spec_bytes(),0)
+    } else { push || !may_cover(pattern.spec_bytes(),"feature/".spec_bytes(),0) }),
+{
+    pattern != "integration/" && if negative {
+        !filter_overlap(pattern.as_bytes(),"integration/".as_bytes(),0)
+    } else { push || !filter_overlap(pattern.as_bytes(),"feature/".as_bytes(),0) }
+}
 
 pub fn inventory_match(adopting:bool, equal:bool) -> (same:Result<bool,()>)
     ensures same.is_err() == (adopting && !equal), same.is_ok() ==> same.unwrap() == equal,
@@ -583,7 +634,7 @@ impl Config {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 424a2da6783620a059970c9f5b40ab018b868b2ff43dc4e1d747539da4af685b Reads host paths and branch declarations, applying policy_owned and overlap to check configured output ownership.
+// verus-boundary 0f463169c833f5528e431cb77373c39264e5dc93293daf8ab3e866680f4be71c Projects host paths and branch declarations into policy_owned, overlap, integration_target and target_filter. Normalizes baseline prefixes to match Actions startsWith.
 fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
     if c.schema != "chrono-github-ci/v4" || c.facts_config.is_none() {
         return Err("unsupported CI provider/schema".into());
@@ -665,7 +716,18 @@ fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
     {
         return Err("missing/invalid CI settings".into());
     }
-    for branches in [&c.push_branches, &c.pull_request_branches] {
+    let target = integration_target(&c.push_branches, &c.pull_request_branches)?;
+    for (push, branches) in [(true, &c.push_branches), (false, &c.pull_request_branches)] {
+        if target {
+            for branch in branches {
+                let excluded = branch.strip_prefix('!');
+                if !target_filter(push, excluded.is_some(), excluded.unwrap_or(branch)) {
+                    return Err(format!(
+                        "filter {branch:?} conflicts with integration/** targets"
+                    ));
+                }
+            }
+        }
         if Config::selects_event_default(branches)
             && branches.iter().any(|branch| {
                 branch != EVENT_DEFAULT
@@ -687,6 +749,15 @@ fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
         return Err("branch creation requires explicit refs/heads/... baseline".into());
     }
     for (i, rule) in c.push_baselines.iter().enumerate() {
+        // GitHub Actions startsWith in the standalone job is case-insensitive.
+        if target
+            && rule
+                .ref_prefix
+                .to_ascii_lowercase()
+                .starts_with("refs/heads/integration/")
+        {
+            return Err("integration/** targets cannot use a development push baseline".into());
+        }
         if !rule.ref_prefix.starts_with("refs/heads/")
             || !rule.ref_prefix.ends_with('/')
             || rule.ref_prefix.len() <= "refs/heads/".len()

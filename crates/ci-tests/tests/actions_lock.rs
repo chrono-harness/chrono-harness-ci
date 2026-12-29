@@ -244,17 +244,36 @@ mod projection {
         assert_eq!(yaml["jobs"].as_mapping().unwrap().len(), 1);
         single.workflow_call_only = true;
         assert!(project(&single).unwrap().contains("  workflow_call:"));
-        for pattern in ["feature/**", "feature/one", "**", "*/**", "integration/"] {
+        for pattern in [
+            "feature/**",
+            "feature/one",
+            "**",
+            "*/**",
+            "f*/**",
+            "f[e]ature/**",
+            "integration/",
+            "!integration/old/**",
+        ] {
             let mut bad = single.clone();
             bad.pull_request_branches.push(pattern.into());
             assert!(project(&bad).is_err(), "accepted {pattern}");
         }
+        single.push_branches.push("!integration/private/**".into());
+        assert!(project(&single).is_err());
+        single.push_branches.pop();
+        single.push_branches.push("feature/**".into());
+        single.pull_request_branches.push("!feature/**".into());
+        single.pull_request_branches.push("feature-tools/**".into());
         single.push_baselines.push(chrono_ci::PushBaseline {
             ref_prefix: "refs/heads/feature/".into(),
             base_ref: "refs/heads/dev".into(),
         });
         assert!(project(&single).is_ok());
-        for prefix in ["refs/heads/integration/", "refs/heads/integration/release/"] {
+        for prefix in [
+            "refs/heads/integration/",
+            "refs/heads/integration/release/",
+            "refs/heads/Integration/",
+        ] {
             single.push_baselines[0].ref_prefix = prefix.into();
             assert!(project(&single).is_err(), "accepted {prefix}");
         }
