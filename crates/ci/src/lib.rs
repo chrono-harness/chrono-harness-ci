@@ -1,8 +1,8 @@
 //! Owned GitHub Actions projection and event input preparation; no judgment or test discovery.
 #[cfg(verus_keep_ghost)]
 use super::{
-    cache_action, hex_content, hex_digit, incremental_receipts, initial_profile as initial,
-    object_id, observed_field_equal,
+    branch_creation, cache_action, hex_content, hex_digit, incremental_receipts,
+    initial_profile as initial, object_id, observed_field_equal,
 };
 #[cfg(not(verus_keep_ghost))]
 use verified_literals::observed_field_equal;
@@ -19,6 +19,36 @@ pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 use vstd::string::StringExecFns;
 
 verus! {
+pub(crate) open spec fn action_ref(parts:Option<(&str,&str)>, repo:&str) -> bool {
+    parts matches Some((owner, pin)) && owner@ == repo@ &&
+        pin.spec_bytes().len() == 40 && object_id(pin.spec_bytes())
+}
+
+pub(crate) fn check_action(parts:Option<(&str,&str)>, repo:&str) -> (out:Result<(),String>)
+    ensures if action_ref(parts,repo) { out is Ok }
+        else { out matches Err(e) && e@ == "expected pinned "@ + repo@ + "@full-commit"@ },
+{
+    if let Some((owner,pin)) = parts {
+        if str::eq(owner,repo) && branch_creation::github_oid(pin) { return Ok(()); }
+    }
+    Err(String::from_str("expected pinned ").concat(repo).concat("@full-commit"))
+}
+
+pub(crate) fn checked_pins<T,F:FnOnce()->Result<T,String>>(
+    checkout:Option<(&str,&str)>, upload:Option<(&str,&str)>, next:F,
+) -> (out:Result<T,String>)
+    requires action_ref(checkout,"actions/checkout") && action_ref(upload,"actions/upload-artifact")
+        ==> next.requires(()),
+    ensures if !action_ref(checkout,"actions/checkout") {
+        out matches Err(e) && e@ == "expected pinned "@ + "actions/checkout"@ + "@full-commit"@
+    } else if !action_ref(upload,"actions/upload-artifact") {
+        out matches Err(e) && e@ == "expected pinned "@ + "actions/upload-artifact"@ + "@full-commit"@
+    } else { next.ensures((),out) },
+{
+    check_action(checkout,"actions/checkout")?;
+    check_action(upload,"actions/upload-artifact")?;
+    next()
+}
 fn artifact_hidden_files(enabled: bool) -> (yaml:&'static str)
     ensures yaml@ == if enabled { "          include-hidden-files: true\n"@ } else { ""@ },
 {
@@ -568,16 +598,9 @@ fn shell(s: &str) -> String {
 #[cfg(not(verus_keep_ghost))]
 use verified_literals::{full_oid, hex_content};
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 555ff27d6ef5d5a756ba6d22c18fb4f3e7ef01b8c2312c04d9291bc2d5443569 Parses an action repository prefix and enforces a 40-byte full_oid.
+// verus-boundary 5e7115ea163b138c38f5bce37bf95c2a01d6134e3515359feaa9fddfbb82274d Splits the final @ for check_action. A commit suffix cannot contain @.
 fn action(s: &str, repo: &str) -> Result<(), String> {
-    let prefix = format!("{repo}@");
-    if !s
-        .strip_prefix(&prefix)
-        .is_some_and(|v| v.len() == 40 && full_oid(v))
-    {
-        return Err(format!("expected pinned {repo}@full-commit"));
-    }
-    Ok(())
+    check_action(s.rsplit_once('@'), repo)
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 8477c1513dc77dee8ced78b3e9e2da2a7fc36fbfc93e9cfa495fa2c055c3cb7a Reads a filesystem configuration and decodes it before policy validation.
@@ -601,44 +624,46 @@ fn load_projection(path: &Path) -> Result<Projection, String> {
     decode_projection(&bytes)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5d3f69d9f8c655d202cf5b050a72e81dc7b8867b154f67c31ef894237155e73a Selects the serde projection type from the declared JSON schema.
+// verus-boundary ecc092c2c4ce72529cd43fac962f2ded14023fbd88cbcb6f594b028cda48984c Selects the serde projection type from the declared JSON schema.
 fn decode_projection(bytes: &[u8]) -> Result<Projection, String> {
-    let value: Value = decode(bytes)?;
+    let value = codec::json(bytes)?;
     if matches!(
         value["schema"].as_str(),
         Some(units::SCHEMA | units::FULL_SCHEMA)
     ) {
-        let c = decode(bytes)?;
+        let c = codec::from_json(value)?;
         units::validate(&c)?;
         Ok(Projection::Units(c))
     } else if matches!(
         value["schema"].as_str(),
         Some(release::SCHEMA | release::UNITS_SCHEMA)
     ) {
-        Ok(Projection::Release(release::decode_config(bytes)?))
+        Ok(Projection::Release(release::decode_config(value)?))
     } else if value["schema"] == cache_action::SCHEMA {
-        Ok(Projection::CacheAction(decode(bytes)?))
+        Ok(Projection::CacheAction(codec::from_json(value)?))
     } else if matches!(value["schema"].as_str(), Some(full::SCHEMA)) {
-        let c = decode(bytes)?;
+        let c = codec::from_json(value)?;
         full::validate(&c)?;
         Ok(Projection::Full(c))
     } else {
-        let c = decode(bytes)?;
+        let c = codec::from_json(value)?;
         validate(&c)?;
         Ok(Projection::Check(c))
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7a3b3cfeba694a2a00fa9f630c3f9e931950f4e3f1852030d4de9f51fab23290 Adapts the decoded single-check configuration to action pin and host policy checks.
+// verus-boundary f732fc27237bc8f15940bafe430ae4b26a2690a9e12cbb3a800e283bd3a27860 Supplies the non-full host policy to the ordered action checks.
 fn validate(c: &Config) -> Result<(), String> {
-    validate_action_pins(c)?;
-    validate_policy(c, false)
+    with_action_pins(c, || validate_policy(c, false))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 41e36baed9b87260dcd8472ccddadf8133508d4ef76926b63c052af127f0069f Reads both required action fields in checkout and upload order for action pin validation.
-fn validate_action_pins(c: &Config) -> Result<(), String> {
-    action(&c.checkout_action, "actions/checkout")?;
-    action(&c.upload_artifact_action, "actions/upload-artifact")
+// verus-boundary 5540b146989e3ad44fb9f76bfc692ebfdc358e9f1d0b839a5831ae2e2922c926 Projects both configuration fields at the last @ and passes the continuation to checked_pins.
+fn with_action_pins<T>(c: &Config, next: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    checked_pins(
+        c.checkout_action.rsplit_once('@'),
+        c.upload_artifact_action.rsplit_once('@'),
+        next,
+    )
 }
 /// A colon cannot occur in a Git branch name.
 #[cfg(not(verus_keep_ghost))]
@@ -821,10 +846,11 @@ fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ec3acd784c23c18826e2ea7543823872f56aeab01898d26d9b4545c04b3c0cbb Encodes the validated single-check configuration and optional single_check_cache projection as YAML.
+// verus-boundary 88f38bfb97f19f9f6b3d711daa856e75543b16d1e8fbc41c3048a360d4ccdde3 Encodes the validated single-check configuration and optional single_check_cache projection as YAML.
 pub fn render(c: &Config, config_path: &str) -> Result<String, String> {
-    validate_action_pins(c)?;
-    let job = render_job(c, config_path, None, "chrono-check", false, None)?;
+    let job = with_action_pins(c, || {
+        render_job(c, config_path, None, "chrono-check", false, None)
+    })?;
     let job = if let Some(cache) = &c.persistent_cache {
         if !single_check_cache(cache.jobs.len()) {
             return Err("single check supports download-only caches".into());
@@ -1184,7 +1210,7 @@ pub fn init(root: &Path, input: &Path) -> Result<bool, String> {
     Ok(!existing || !same || !initial_same)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 06dce60a8cebabcbff9cb4bc674f2f64e3918ee338c01765d804100e96fec90d Checks native action pins before invoking the single-check event input adapter.
+// verus-boundary 766113b2f1c9509fcb711f96c274b1f1dac8ae38a0c9f269b1eb778d51c441b3 Binds the single-check event and revision to the continuation after checked_pins.
 pub fn prepare(
     root: &Path,
     c: &Config,
@@ -1192,8 +1218,9 @@ pub fn prepare(
     payload: &Value,
     workflow_revision: &str,
 ) -> Result<Value, String> {
-    validate_action_pins(c)?;
-    prepare_policy(root, c, event, payload, workflow_revision, false)
+    with_action_pins(c, || {
+        prepare_policy(root, c, event, payload, workflow_revision, false)
+    })
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 62beccb7cecef16b3469d5ef47f37f6a62d75e8b461c5ce837c9a34e23af3f33 Supplies the native event and workflow revision to fixed preparation without a detector override.

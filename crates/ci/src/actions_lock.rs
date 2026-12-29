@@ -34,7 +34,7 @@ pub fn repository_identity(checkout: bool, owner: u64, repo: u64) -> (valid: boo
 pub(crate) const PATH: &str = ".github/workflows/actions.lock";
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary acda1d09ec7d5d05325f82c9d5cdd3fafe1ab19d3728cf0ea0f3c708fe911622 Decodes YAML keys and dependency rows for visit, choose_action and locked_reference.
+// verus-boundary 7b790cdacfeebf84bc44f707d8d81535fdef1cfa36463b9e147239f7238b9fca Decodes YAML keys and dependency rows for visit, choose_action and locked_reference.
 pub(crate) fn resolve(bytes: &[u8], workflow: &str) -> Result<(String, String), String> {
     use serde_yaml_ng::Value;
     // Value rejects duplicate mapping keys, including repeated dependency records.
@@ -79,7 +79,7 @@ pub(crate) fn resolve(bytes: &[u8], workflow: &str) -> Result<(String, String), 
             dep.get("hostname")
                 .is_none_or(|host| host.as_str() == Some("github.com")),
             dep["ref"].as_str() == Some(reference),
-            sha.is_some_and(|v| v.len() == 40 && crate::verified_literals::full_oid(v)),
+            sha.is_some_and(crate::branch_creation::github_oid),
             checkout,
             dep["owner_id"].as_u64(),
             dep["repo_id"].as_u64(),

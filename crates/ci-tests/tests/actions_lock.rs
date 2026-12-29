@@ -6,6 +6,38 @@ use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn pin_contract(name:&str, wanted:&str, pin:&str) {
+    let result = super::policy::single_projection::check_action(Some((name,pin)),wanted);
+    let bytes = pin.as_bytes();
+    assert(result.is_ok() == (name@ == wanted@ && bytes.len() == 40
+        && (forall|i:int| 0 <= i < bytes.len() ==> (48 <= (#[trigger] bytes@[i]) <= 57 || 97 <= bytes@[i] <= 102))
+        && (exists|i:int| 0 <= i < bytes.len() && (#[trigger] bytes@[i]) != 48)));
+}
+
+fn pins_before_preparation(a:&str,b:&str,reply:Result<u8,String>)
+    requires a.spec_bytes().len() == 40 && super::policy::object_id(a.spec_bytes()),
+        b.spec_bytes().len() == 40 && super::policy::object_id(b.spec_bytes()),
+{
+    use super::policy::single_projection::checked_pins;
+    proof {
+        reveal_strlit("expected pinned ");
+        reveal_strlit("actions/checkout");
+        reveal_strlit("actions/upload-artifact");
+        reveal_strlit("@full-commit");
+        reveal_strlit("expected pinned actions/checkout@full-commit");
+        reveal_strlit("expected pinned actions/upload-artifact@full-commit");
+        assert("expected pinned actions/checkout@full-commit"@ =~= "expected pinned "@ + "actions/checkout"@ + "@full-commit"@);
+        assert("expected pinned actions/upload-artifact@full-commit"@ =~= "expected pinned "@ + "actions/upload-artifact"@ + "@full-commit"@);
+    }
+    let first = checked_pins(None,None,|| -> Result<u8,String> requires false, { Ok(1) });
+    assert(first matches Err(e) && e@ == "expected pinned actions/checkout@full-commit"@);
+    let second = checked_pins(Some(("actions/checkout",a)),None,
+        || -> Result<u8,String> requires false, { Ok(1) });
+    assert(second matches Err(e) && e@ == "expected pinned actions/upload-artifact@full-commit"@);
+    let ready = checked_pins(Some(("actions/checkout",a)),Some(("actions/upload-artifact",b)),
+        || -> (r:Result<u8,String>) ensures r == reply, { reply });
+    assert(ready == reply);
+}
 
 #[cfg(verus_keep_ghost)]
 fn required_unit_lock_source(path: Option<&str>, checkout: &str, upload: &str) {
