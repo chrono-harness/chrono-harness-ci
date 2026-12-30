@@ -258,13 +258,35 @@ fn downloads_apply_the_registered_protected_writer() {
     );
 
     let prior = fs::read(dir.join(SINGLE_WORKFLOW)).unwrap();
-    for field in ["source_files", "compatibility_files"] {
+    for (value, expected) in [
+        ("../*/", "invalid relative path: \"../*\""),
+        ("src/*/", "invalid literal download cache path: src/*/"),
+    ] {
         let mut invalid = config.clone();
-        invalid["persistent_cache"]["downloads"]["entries"]["archive"][field] = json!([]);
+        invalid["persistent_cache"]["downloads"]["entries"]["archive"]["source_files"] =
+            json!([value]);
         write(dir, CONFIG, &invalid.to_string());
         assert_eq!(
             chrono_ci::generate(dir, CONFIG, false).unwrap_err(),
-            "invalid download cache contract: archive"
+            expected
+        );
+        assert_eq!(fs::read(dir.join(SINGLE_WORKFLOW)).unwrap(), prior);
+    }
+    for (field, values) in [
+        ("source_files", json!([])),
+        ("compatibility_files", json!([])),
+        ("paths", json!(["out/downloads", "out/downloads"])),
+        ("compatibility_files", json!(["pins", "abi", "pins"])),
+        ("source_files", json!(["source", "source"])),
+        ("consumers", json!(["check", "check"])),
+    ] {
+        let mut invalid = config.clone();
+        invalid["persistent_cache"]["downloads"]["entries"]["archive"][field] = values;
+        write(dir, CONFIG, &invalid.to_string());
+        assert_eq!(
+            chrono_ci::generate(dir, CONFIG, false).unwrap_err(),
+            "invalid download cache contract: archive",
+            "{field}"
         );
         assert_eq!(fs::read(dir.join(SINGLE_WORKFLOW)).unwrap(), prior);
     }
