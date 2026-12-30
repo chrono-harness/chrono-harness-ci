@@ -6787,6 +6787,10 @@ fn python_landing_command_reports_original_argument_file_and_document_errors() {
                 .into(),
             "KeyError: 'profile'",
         ),
+        (
+            r#"{"unused":NaN,"canonical_check":-0}"#.into(),
+            "TypeError: 'int' object is not subscriptable",
+        ),
     ] {
         std::fs::write(root.join(host), document).unwrap();
         assert_eq!(python_command(root, &args), Err(diagnostic.into()));

@@ -1716,6 +1716,66 @@ impl ConfigShape {
     }
 }
 
+/// Select the native decoding operation before reading its result. In
+/// particular, a type-only receiver must bypass even a successful JSON decode.
+fn config_projection<T, Receiver, Decode, Project>(
+    first: Option<u8>,
+    shape: ConfigShape,
+    receiver: Receiver,
+    decode: Decode,
+    project: Project,
+) -> (out: Option<T>)
+    where Receiver: FnOnce() -> T, Decode: FnOnce() -> Option<T>, Project: FnOnce() -> Option<T>,
+    requires
+        first is Some && first.unwrap() != 123
+            && (shape == ConfigShape::Canonical || shape == ConfigShape::Policy
+                || shape == ConfigShape::Limits) ==> receiver.requires(()),
+        first is Some && !(first.unwrap() != 123
+            && (shape == ConfigShape::Canonical || shape == ConfigShape::Policy
+                || shape == ConfigShape::Limits)) ==> decode.requires(()),
+        first == Some(123u8) && shape != ConfigShape::Leaf ==> project.requires(()),
+    ensures match first {
+        None => out is None,
+        Some(byte) => {
+            if byte != 123 && (shape == ConfigShape::Canonical || shape == ConfigShape::Policy
+                || shape == ConfigShape::Limits) {
+                out is Some && receiver.ensures((), out.unwrap())
+            } else {
+                exists|decoded: Option<T>| #[trigger] decode.ensures((), decoded)
+                    && if decoded is Some {
+                        out == decoded
+                    } else if byte == 123 && shape != ConfigShape::Leaf {
+                        project.ensures((), out)
+                    } else {
+                        out is None
+                    }
+            }
+        }
+    },
+{
+    let byte = match first {
+        Some(byte) => byte,
+        None => return None,
+    };
+    if shape.type_only_receiver(byte) {
+        let value = receiver();
+        assert(receiver.ensures((), value));
+        return Some(value);
+    }
+    let decoded = decode();
+    assert(decode.ensures((), decoded));
+    match decoded {
+        Some(value) => Some(value),
+        None => {
+            if project_object(first, matches!(shape, ConfigShape::Leaf)) {
+                project()
+            } else {
+                None
+            }
+        }
+    }
+}
+
 
 // Preserve the field order of the four reference objects that Python forwards
 // verbatim. The JSON decoder supplies observations only for the selected reply.
@@ -2407,23 +2467,22 @@ mod native {
         Some(retained)
     }
 
-    // verus-boundary adbd980d8a0da4f64955071b56de8dbd8ced6c3a972065c4dbd3b8f661238630 Constructs native serde values from type_only_receiver and project_object projections.
+    // verus-boundary 8544200ea5b0c8e43df7ca44cd3173ab09dd50f24fe17db3e623db0d5ffd65f9 Constructs native serde values from type_only_receiver and project_object projections.
     fn projected_config(bytes: &[u8], shape: ConfigShape) -> Option<Value> {
-        if shape.type_only_receiver(*bytes.first()?) {
-            return Some(subscript_operand(bytes));
-        }
-        if let Ok(value) = serde_json::from_slice(bytes) {
-            return Some(value);
-        }
-        if !project_object(bytes.first().copied(), matches!(shape, ConfigShape::Leaf)) {
-            return None;
-        }
-        let retained = config_members(bytes, shape)?;
-        let mut result = serde_json::Map::new();
-        for (key, (child, source)) in retained {
-            result.insert(key, projected_config(source, child)?);
-        }
-        Some(Value::Object(result))
+        config_projection(
+            bytes.first().copied(),
+            shape,
+            || subscript_operand(bytes),
+            || serde_json::from_slice(bytes).ok(),
+            || {
+                let retained = config_members(bytes, shape)?;
+                let mut result = serde_json::Map::new();
+                for (key, (child, source)) in retained {
+                    result.insert(key, projected_config(source, child)?);
+                }
+                Some(Value::Object(result))
+            },
+        )
     }
 
     // verus-boundary 567f2681ec9bfabc298a452ca01e7635bba5e98e453ffe5eb233f128cfe86a44 Supplies native UTF-8 bytes and parser diagnostics to scan_json and the shape-specific field decoder.
