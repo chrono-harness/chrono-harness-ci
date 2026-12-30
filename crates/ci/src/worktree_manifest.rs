@@ -1,4 +1,7 @@
 //! Read local candidate facts and compare the worktree with a Git commit.
+#[cfg(verus_keep_ghost)]
+use super::path_units::changed_path;
+use super::path_units::valid_changed_path;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -45,6 +48,50 @@ fn supported_index_entry(mode: &str, oid: &str, stage: &str) -> (supported: bool
             || str::eq(mode, "120000"))
 }
 
+pub(crate) enum Parent { Cached, Directory, Link, Absent }
+
+/// A cached directory skips only this lookup, never the remaining ancestors.
+pub(crate) fn parent_step<F>(cached: bool, inspect: F) -> (out: Result<Parent, String>)
+    where F: FnOnce() -> Result<Option<(bool, bool)>, String>,
+    requires !cached ==> inspect.requires(()),
+    ensures if cached { out == Ok::<_,String>(Parent::Cached) } else {
+        exists|obs:Result<Option<(bool,bool)>,String>| #[trigger] inspect.ensures((),obs)
+            && out == match obs {
+                Err(e) => Err(e),
+                Ok(Some((true,_))) => Ok(Parent::Directory),
+                Ok(Some((false,true))) => Ok(Parent::Link),
+                _ => Ok(Parent::Absent),
+            }
+    },
+{
+    if cached { return Ok(Parent::Cached); }
+    let observed = inspect();
+    assert(inspect.ensures((),observed));
+    match observed {
+        Err(e) => Err(e),
+        Ok(Some((true,_))) => Ok(Parent::Directory),
+        Ok(Some((false,true))) => Ok(Parent::Link),
+        _ => Ok(Parent::Absent),
+    }
+}
+
+pub(crate) enum Record { New, Invalid, Duplicate }
+
+/// Insert only valid paths. A previous untracked entry has a key but no mode.
+pub(crate) fn admit_record<'a,F>(path: &[u8], insert: F) -> (out: Record)
+    where F: FnOnce() -> Option<Option<&'a str>>,
+    requires changed_path(path@) ==> insert.requires(()),
+    ensures if !changed_path(path@) { out == Record::Invalid } else {
+        exists|old_mode:Option<Option<&'a str>>| #[trigger] insert.ensures((),old_mode)
+            && out == if old_mode is Some { Record::Duplicate } else { Record::New }
+    },
+{
+    if !valid_changed_path(path) { return Record::Invalid; }
+    let prior = insert();
+    assert(insert.ensures((),prior));
+    if prior.is_some() { Record::Duplicate } else { Record::New }
+}
+
 pub fn entry_changed(base: Option<(u32, &str)>, candidate: Option<(u32, &str)>) -> (changed: bool)
     ensures changed == match (base, candidate) {
         (Some((bm, bi)), Some((cm, ci))) => bm != cm || bi@ != ci@,
@@ -68,6 +115,7 @@ pub(crate) use native::{
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::{Entry, entry_changed, entry_type, file_mode, supported_index_entry};
+    use super::{Parent, Record, admit_record, parent_step};
     use crate::path_units::{manifest_read, manifest_shape};
     use crate::verified_literals::visit;
     use serde::Serialize;
@@ -114,7 +162,7 @@ mod native {
         Ok((path, mode))
     }
 
-    // verus-boundary 1bcb3c4ee9fd18e943b9c153557cd8b24dbc74e8ffe3986ae7fff67157e73e66 Reads filesystem metadata without following ancestor links and preserves missing entries.
+    // verus-boundary f9b3b0d5d6f4350570d5f4c8289bdf6ff57c27e79b4f58c078fd40ca82a54c45 Supplies cached directory membership and lstat facts to parent_step and reads the leaf via manifest_read.
     fn worktree_metadata<'a>(
         root: &Path,
         path: &'a str,
@@ -127,25 +175,25 @@ mod native {
         };
         for (end, _) in path.match_indices('/') {
             let parent = &path[..end];
-            if directories.contains(parent) {
-                continue;
-            }
-            match inspect(parent)? {
-                Some(stat) if stat.is_dir() => {
+            match parent_step(directories.contains(parent), || {
+                Ok(inspect(parent)?.map(|stat| (stat.is_dir(), stat.is_symlink())))
+            })? {
+                Parent::Cached => continue,
+                Parent::Directory => {
                     directories.insert(parent);
                 }
-                Some(stat) if stat.is_symlink() => {
+                Parent::Link => {
                     return Err(format!(
                         "repository entry {path:?} has a symlink ancestor {parent:?}"
                     ));
                 }
-                _ => return Ok(None),
+                Parent::Absent => return Ok(None),
             }
         }
         inspect(path)
     }
 
-    // verus-boundary e9f3e41b316b9f2970ef59969131b26cd882dba03ea0f9975be355f00a337c3c Decode tagged Git records for valid_changed_path and serialize ordered entry_type and file_mode observations.
+    // verus-boundary 6be8ab27263f0e95a94fd3d438dfa8b544fcd2eb9b2c120cbcd28a5a07bd602e Supplies Git records and prior map slots to admit_record, sorts UTF-16 paths and serializes disk observations.
     pub(crate) fn worktree_inventory(cwd: &Path) -> Result<String, String> {
         let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
         let root = Path::new(top.strip_suffix('\n').ok_or("invalid Git worktree root")?);
@@ -176,11 +224,12 @@ mod native {
                     (path, Some(mode))
                 }
             };
-            if !crate::path_units::valid_changed_path(path.as_bytes()) {
-                return Err(format!("invalid Git worktree path {path:?}"));
-            }
-            if paths.insert(path, index_mode).is_some() {
-                return Err(format!("duplicate Git worktree entry {path:?}"));
+            match admit_record(path.as_bytes(), || paths.insert(path, index_mode)) {
+                Record::New => {}
+                Record::Invalid => return Err(format!("invalid Git worktree path {path:?}")),
+                Record::Duplicate => {
+                    return Err(format!("duplicate Git worktree entry {path:?}"));
+                }
             }
         }
         let mut paths: Vec<_> = paths.into_iter().collect();
