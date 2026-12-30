@@ -387,6 +387,38 @@ fn comparison_and_failed_producer() {
     assert(!missing && !partial && failed is Err);
 }
 
+fn first_header_precedes_validation_and_the_message(first: &str, head: &str)
+    requires first@ != head@,
+{
+    use policy::branch_creation::{parent_header,creation_start,Comparison,header_stop,parent_field};
+    proof { reveal_strlit("parent "); reveal_strlit("parent x\nparent y"); }
+    let bytes = "parent x\nparent y".as_bytes();
+    let value = parent_header(bytes);
+    proof {
+        let i = choose|i:int| parent_field(bytes@,i,value);
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("parent ") && vstd::string::is_ascii("parent x\nparent y"));
+        assert("parent x\nparent y"@.subrange(0,7) =~= "parent "@);
+        assert(bytes@.subrange(0,7) =~= "parent ".spec_bytes());
+        assert(header_stop(bytes@,0));
+        assert(i == 0);
+        assert(value is Some);
+        let raw = value.unwrap();
+        if raw.len() > 1 { assert(raw@[1] == 10); }
+        assert(raw.len() == 1 && raw@[0] == 120);
+    }
+    let single = creation_start(&Comparison::Parent,head,first,
+        |_:&str| -> Result<(),String> requires false, { Ok(()) },
+        |id:&str| -> (s:Result<String,String>) requires id == head,
+            ensures s matches Ok(r) && r@ == head@, { Ok(id.to_owned()) });
+    let range = creation_start(&Comparison::Remote,head,first,
+        |id:&str| -> (s:Result<(),String>) requires id == first,
+            ensures s is Ok, { Ok(()) },
+        |id:&str| -> (s:Result<String,String>) requires id == first,
+            ensures s matches Ok(r) && r@ == first@, { Ok(id.to_owned()) });
+    assert(single.unwrap()@ != range.unwrap()@);
+}
+
 fn creation_links_only_identify_an_authenticated_inventory(count: usize, branch: bool, short: bool,
     span: bool, id: &str, abbreviated: &str, advertised: Option<u64>)
 {
@@ -4044,8 +4076,7 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
             .output()
             .unwrap()
     };
-    let accept = |event: &Value, revision: &str, expected: &str, paths: &[u8]| {
-        let result = required(event, revision);
+    let accepted = |result: std::process::Output, event: &Value, expected: &str, paths: &[u8]| {
         assert!(
             result.status.success(),
             "{event}: {}",
@@ -4057,6 +4088,9 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         );
         assert_eq!(fs::read(&manifest).unwrap(), paths);
         assert!(!meta.join("remote").exists() && !meta.join("orphan").exists());
+    };
+    let accept = |event: &Value, revision: &str, expected: &str, paths: &[u8]| {
+        accepted(required(event, revision), event, expected, paths);
     };
     let reject = |event: &Value| {
         let result = required(event, &zero);
@@ -4072,6 +4106,7 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         );
         assert!(!manifest.exists());
         untouched();
+        result.stderr
     };
     let url = "https://github.com/example/test";
     let mut full = json!({"created":true,"deleted":false,"ref":reference,"before":zero,
@@ -4170,12 +4205,41 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         fs::remove_file(meta.join("compared")).unwrap();
     }
     accept(&range, &zero, &base, b"a\nb\0");
-    assert_eq!(
-        fs::read_to_string(meta.join("compared")).unwrap(),
-        format!("repos/example/test/compare/{base}...{head}")
-    );
-    fs::remove_file(meta.join("fetched")).unwrap();
-    fs::remove_file(meta.join("compared")).unwrap();
+    let compared = || {
+        assert_eq!(
+            fs::read_to_string(meta.join("compared")).unwrap(),
+            format!("repos/example/test/compare/{base}...{head}")
+        );
+        fs::remove_file(meta.join("fetched")).unwrap();
+        fs::remove_file(meta.join("compared")).unwrap();
+    };
+    compared();
+
+    // In A -> B -> H the first introduced commit B, not H, supplies the parent.
+    let read_commit = meta.join("read-commit");
+    let object = meta.join("head-object");
+    fs::write(&object, format!("tree {head}\nparent {tip}\n\nlast")).unwrap();
+    fs::remove_file(&read_commit).unwrap();
+    let span = required(&range, &zero);
+    assert_eq!(fs::read_to_string(&read_commit).unwrap(), tip);
+    accepted(span, &range, &base, b"a\nb\0");
+    compared();
+
+    single.as_object_mut().unwrap().remove("distinct_size");
+    for header in [
+        format!("parent bad\nparent {base}\n\nsubject"),
+        format!("\nparent {base}\n"),
+    ] {
+        fs::write(&object, format!("tree {head}\n{header}")).unwrap();
+        fs::remove_file(&read_commit).unwrap();
+        assert_eq!(
+            reject(&single),
+            b"E_CI: introduced commit has no comparison parent\n"
+        );
+        assert_eq!(fs::read_to_string(&read_commit).unwrap(), head);
+        assert!(!meta.join("compared").exists());
+    }
+    fs::remove_file(object).unwrap();
 
     // A non-creation push already supplies its full base, even when compare uses short IDs.
     range["created"] = json!(false);

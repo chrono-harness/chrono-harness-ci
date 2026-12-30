@@ -5,9 +5,9 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::{full_oid, object_id};
+use super::{full_oid, incremental_receipts::equal_bytes, object_id};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_literals::full_oid;
+use crate::{incremental_receipts::equal_bytes, verified_literals::full_oid};
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
@@ -76,6 +76,93 @@ pub fn created_range(bound: bool, branch: bool, single: bool, span: bool, count:
 }
 
 pub enum Comparison { Head, Parent, Remote }
+
+/// The first empty line ends the headers. Match the field before validating its value.
+pub(crate) open spec fn header_stop(s: Seq<u8>, i: int) -> bool {
+    0 <= i <= s.len() && (i == s.len() ||
+        (i == 0 || s[i-1] == 10) &&
+        (s[i] == 10 || i+7 <= s.len() && s.subrange(i,i+7) == "parent ".spec_bytes()))
+}
+
+pub(crate) open spec fn parent_field(s: Seq<u8>, i: int, value: Option<&[u8]>) -> bool {
+    &&& header_stop(s,i)
+    &&& forall|j:int| 0 <= j < i ==> !#[trigger] header_stop(s,j)
+    &&& if i == s.len() || s[i] == 10 { value is None } else {
+        value matches Some(raw) && {
+            let end = i+7+raw.len();
+            &&& end <= s.len()
+            &&& end == s.len() || s[end] == 10
+            &&& raw@ == s.subrange(i+7,end)
+            &&& forall|j:int| 0 <= j < raw.len() ==> #[trigger] raw@[j] != 10
+        }
+    }
+}
+
+/// Borrow just the first parent value. The message need not be UTF-8.
+pub(crate) fn parent_header(bytes: &[u8]) -> (value: Option<&[u8]>)
+    ensures exists|i:int| #[trigger] parent_field(bytes@,i,value),
+{
+    proof { reveal_strlit("parent "); }
+    let mut i = 0usize;
+    while i < bytes.len()
+        invariant i <= bytes.len(), forall|j:int| 0 <= j < i ==> !#[trigger] header_stop(bytes@,j),
+        decreases bytes.len()-i,
+    {
+        if i == 0 || bytes[i-1] == b'\n' {
+            if bytes[i] == b'\n' {
+                assert(parent_field(bytes@,i as int,None));
+                return None;
+            }
+            if bytes.len()-i >= 7 {
+                let (key, tail) = bytes.split_at(i).1.split_at(7);
+                assert(key@ =~= bytes@.subrange(i as int,i+7));
+                if equal_bytes(key, "parent ".as_bytes()) {
+                    let mut n = 0usize;
+                    while n < tail.len() && tail[n] != b'\n'
+                        invariant n <= tail.len(), forall|k:int| 0 <= k < n ==> #[trigger] tail@[k] != 10,
+                        decreases tail.len()-n,
+                    { n += 1; }
+                    let raw = tail.split_at(n).0;
+                    assert(raw@ =~= bytes@.subrange(i+7,i+7+n));
+                    assert(parent_field(bytes@,i as int,Some(raw)));
+                    return Some(raw);
+                }
+            }
+        }
+        assert(!header_stop(bytes@,i as int));
+        i += 1;
+    }
+    assert(parent_field(bytes@,i as int,None));
+    None
+}
+
+/// Only a span needs the first introduced object fetched before reading its parent.
+pub(crate) fn creation_start<'a,F,R>(
+    decision: &Comparison, head: &'a str, first: &'a str, fetch: F, read: R,
+) -> (out: Result<String,String>)
+    where F: FnOnce(&'a str) -> Result<(),String>, R: FnOnce(&'a str) -> Result<String,String>,
+    requires
+        *decision is Parent ==> read.requires((head,)),
+        *decision is Remote ==> fetch.requires((first,)),
+        *decision is Remote && fetch.ensures((first,),Ok(())) ==> read.requires((first,)),
+    ensures match *decision {
+        Comparison::Head => out matches Ok(id) && id@ == head@,
+        Comparison::Parent => read.ensures((head,),out),
+        Comparison::Remote => (out matches Err(e) && fetch.ensures((first,),Err(e)))
+            || (fetch.ensures((first,),Ok(())) && read.ensures((first,),out)),
+    },
+{
+    match decision {
+        Comparison::Head => Ok(head.to_owned()),
+        Comparison::Parent => read(head),
+        Comparison::Remote => {
+            let result = fetch(first);
+            assert(fetch.ensures((first,),result));
+            result?;
+            read(first)
+        }
+    }
+}
 
 /// The reported merge base must be the first introduced commit's parent.
 pub fn parent_comparison(parent: &str, base: String) -> (result: Result<String, &'static str>)
@@ -190,7 +277,7 @@ mod native {
         Ok(base)
     }
 
-    // verus-boundary 76fe141ce23a84e7f66b20c983d26cc973acaac34f8ec83a3b613595513f9024 Parses the first parent header of Git cat-file output using github_oid.
+    // verus-boundary 6e7f614c55978959e60a8735f99a024cdee89fbb25af246e5fe7a5bb1310e159 Reads commit bytes from Git and decodes the selected parent_header with github_oid.
     fn first_parent(root: &Path, head: &str) -> Result<String, String> {
         // A shallow checkout still has the commit object with its original parents.
         let object = Command::new("git")
@@ -201,11 +288,7 @@ mod native {
         if !object.status.success() {
             return Err("cannot read the introduced commit".into());
         }
-        let parent = object
-            .stdout
-            .split(|&b| b == b'\n')
-            .take_while(|line| !line.is_empty())
-            .find_map(|line| line.strip_prefix(b"parent "))
+        let parent = super::parent_header(&object.stdout)
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .filter(|s| github_oid(s))
             .ok_or("introduced commit has no comparison parent")?;
@@ -223,7 +306,7 @@ mod native {
             .transpose()
     }
 
-    // verus-boundary d9281a71f16a8452834a10add27025dd92043b1367c49b354230cdffc709ecfa Reads the event and feeds its inventory, link and full Git identities to the verified comparison decisions.
+    // verus-boundary c936ba2de5c2679a5753f3a27dad4c08047741d28fd8f0b12066bdca5c7a1cf4 Projects event IDs into creation_start and supplies Git and comparison responses.
     pub(crate) fn new_branch_base(root: &Path, head: &str) -> Result<String, String> {
         const ZERO: &str = "0000000000000000000000000000000000000000";
         let read_env =
@@ -307,15 +390,18 @@ mod native {
                 }),
                 commits.len(),
             )?;
-            return match decision {
-                Comparison::Head => Ok(head.to_owned()),
-                Comparison::Parent => first_parent(root, head),
-                Comparison::Remote => {
-                    crate::selected_checkout::fetch_base(root, first)?;
-                    let parent = first_parent(root, first)?;
-                    let base = compare(&repository, &parent, head, &commits)?;
-                    Ok(super::parent_comparison(&parent, base)?)
-                }
+            let start = super::creation_start(
+                &decision,
+                head,
+                first,
+                |id| crate::selected_checkout::fetch_base(root, id),
+                |id| first_parent(root, id),
+            )?;
+            return if matches!(decision, Comparison::Remote) {
+                let base = compare(&repository, &start, head, &commits)?;
+                Ok(super::parent_comparison(&start, base)?)
+            } else {
+                Ok(start)
             };
         }
         if !super::push_tip(

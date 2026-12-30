@@ -161,11 +161,18 @@ fn checkout(args: &[&str]) -> ExitCode {
     match args {
         ["rev-parse", "--verify", "HEAD"] => println!("{head}"),
         ["show", "-s", "--format=%P", oid] if *oid == head => println!("{base} {tip}"),
-        ["cat-file", "commit", oid] if *oid == head => println!(
-            "tree {}\nparent {base}\nparent {tip}\n\nsubject",
-            "c".repeat(40)
-        ),
+        ["cat-file", "commit", oid] if *oid == head => {
+            fs::write(".git/read-commit", oid).unwrap();
+            if Path::new(".git/head-object").exists() {
+                io::stdout()
+                    .write_all(&fs::read(".git/head-object").unwrap())
+                    .unwrap();
+            } else {
+                println!("tree {head}\nparent {base}\nparent {tip}\n\nsubject");
+            }
+        }
         ["cat-file", "commit", oid] if *oid == tip => {
+            fs::write(".git/read-commit", oid).unwrap();
             assert_eq!(fs::read_to_string(".git/fetched").unwrap(), tip);
             println!("tree {head}\nparent {base}\n\nfirst");
         }
