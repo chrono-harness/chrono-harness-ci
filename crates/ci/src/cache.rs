@@ -1,6 +1,10 @@
 //! Native cache transport projection. Cache identities remain the planner's output.
 #[cfg(verus_keep_ghost)]
+use super::cache_action::{has_part, path_part};
+#[cfg(verus_keep_ghost)]
 use super::identifier;
+#[cfg(not(verus_keep_ghost))]
+use crate::cache_action::has_part;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_literals::identifier;
 #[cfg(not(verus_keep_ghost))]
@@ -8,8 +12,47 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 use vstd::string::StringExecFns;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+pub fn nonempty_cache_registration(schema: &str, build_jobs: usize, downloads: bool)
+    -> (valid: bool)
+    ensures valid == (schema@ == "chrono-github-cache/v1"@ && (build_jobs > 0 || downloads)),
+{
+    str::eq(schema, "chrono-github-cache/v1") && (build_jobs > 0 || downloads)
+}
+
+pub open spec fn forbidden_cache_path_byte(path: Seq<u8>, offset: int) -> bool {
+    path[offset] == 0 || path[offset] == 13 || path[offset] == 10
+        || path_part(path, offset, "${{".spec_bytes())
+}
+
+pub fn host_cache_path(path: &[u8]) -> (valid: bool)
+    ensures valid == (path_part(path@, 0, ".chrono-harness/".spec_bytes())
+        && forall|i: int| 0 <= i < path.len() ==> !forbidden_cache_path_byte(path@, i)),
+{
+    if !has_part(path, 0, ".chrono-harness/".as_bytes()) {
+        return false;
+    }
+    let mut i = 0;
+    while i < path.len()
+        invariant
+            i <= path.len(),
+            path_part(path@, 0, ".chrono-harness/".spec_bytes()),
+            forall|j: int| 0 <= j < i ==> !forbidden_cache_path_byte(path@, j),
+        decreases path.len() - i,
+    {
+        let byte = path[i];
+        if byte == 0 || byte == 13 || byte == 10 || has_part(path, i, "${{".as_bytes()) {
+            assert(forbidden_cache_path_byte(path@, i as int));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 pub fn writer<'a>(save:bool,early:bool,bootstrap:&'a str,work:&'a str) -> (id:Option<&'a str>)
     ensures id == if save { Some(if early { bootstrap } else { work }) } else { None },
 {
@@ -96,6 +139,7 @@ use crate::{action, shell};
 use crate::{
     codec::decode,
     files::{no_symlink_parents, relative_path},
+    verified_literals::{optional, text_is},
 };
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
@@ -152,9 +196,9 @@ pub struct Consumer {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a5932bec6e6e4c3f769278815c4859a117b36000aca86689860651902733e0cd Projects native planner, protected source and job settings into the verified registration predicates.
+// verus-boundary 2f9115214150cc6239e6ea6499bd2e2ca80cb1f7304f929d5da43c9e1172d75b Projects native planner, protected source and job settings into the verified registration predicates.
 pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String> {
-    if c.schema != "chrono-github-cache/v1" || (c.jobs.is_empty() && c.downloads.is_none()) {
+    if !nonempty_cache_registration(&c.schema, c.jobs.len(), c.downloads.is_some()) {
         return Err("persistent cache requires nonempty chrono-github-cache/v1".into());
     }
     let registry = c
@@ -171,10 +215,7 @@ pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String
     }
     for path in c.program.iter().chain(&c.config).chain(registry) {
         relative_path(path)?;
-        if !path.starts_with(".chrono-harness/")
-            || path.contains(['\0', '\r', '\n'])
-            || path.contains("${{")
-        {
+        if !host_cache_path(path.as_bytes()) {
             return Err("persistent cache paths must belong to host .chrono-harness".into());
         }
     }
@@ -225,7 +266,7 @@ pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String
 
 /// Resolve references against the host's single cache registry before projecting.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 947c5580633f016e3cf92fc494844fd29fdefe9d39c777d9ee3e7da084025db3 Reads the planner registry for schema, verified restore policy and consumer cache set checks.
+// verus-boundary f114776a1e6b45d975e40fae74805cb75eb754b78660707568db0fe218813ed6 Reads the planner registry for schema, verified restore policy and consumer cache set checks.
 pub(crate) fn validate_registry(
     root: &Path,
     c: Option<&Config>,
@@ -264,9 +305,10 @@ pub(crate) fn validate_registry(
         let selected = caches
             .iter()
             .filter(|(_, c)| {
-                c["consumers"]
-                    .as_array()
-                    .is_some_and(|ids| ids.iter().any(|id| id == &consumer.consumer))
+                c["consumers"].as_array().is_some_and(|ids| {
+                    ids.iter()
+                        .any(|id| text_is(id.as_str(), &consumer.consumer))
+                })
             })
             .map(|(id, _)| id.as_str())
             .collect::<BTreeSet<_>>();
@@ -285,7 +327,7 @@ pub(crate) fn validate_registry(
                 consumer.consumer
             ));
         }
-        if require_verified {
+        optional(require_verified.then_some(selected), |selected| {
             for id in selected {
                 let row = &caches[id];
                 if !verified_restore(
@@ -300,7 +342,8 @@ pub(crate) fn validate_registry(
                     ));
                 }
             }
-        }
+            Ok(())
+        })?;
     }
     Ok(())
 }
