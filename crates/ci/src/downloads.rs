@@ -235,30 +235,54 @@ pub(crate) fn validate_registry(
     Ok(())
 }
 
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 6890e38de25e0158f2cf4c8569de03e8fa3964479f1ea331e90e1b1661378d00 Encodes the GitHub hashFiles expression for the supplied paths.
-fn hash(files: &[String]) -> String {
-    format!(
-        "${{{{ hashFiles({}) }}}}",
-        files
-            .iter()
-            .map(|s| format!("'{s}'"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
+verus! {
+// The caller has already checked the literal paths. Preserve their declared order.
+spec fn hash_arguments(files: Seq<String>, n: int) -> Seq<char>
+    decreases n,
+{
+    if n <= 0 || n > files.len() { Seq::empty() }
+    else if n == 1 { "'"@ + files[0]@ + "'"@ }
+    else { hash_arguments(files, n - 1) + ", '"@ + files[n - 1]@ + "'"@ }
+}
+
+fn hash(files: &[String]) -> (expression: String)
+    ensures expression@ == "${{ hashFiles("@ + hash_arguments(files@, files.len() as int) + ") }}"@,
+{
+    let mut text = "${{ hashFiles(".to_owned();
+    let mut i = 0;
+    while i < files.len()
+        invariant i <= files.len(), text@ == "${{ hashFiles("@ + hash_arguments(files@, i as int),
+        decreases files.len() - i,
+    {
+        text.push_str(if i == 0 { "'" } else { ", '" });
+        text.push_str(files[i].as_str());
+        text.push_str("'");
+        assert(text@ =~= "${{ hashFiles("@ + hash_arguments(files@, i + 1)) by {
+            reveal_with_fuel(hash_arguments, 2);
+        }
+        i += 1;
+    }
+    text.push_str(") }}");
+    text
+}
+
+fn prefix(namespace: &str, id: &str, domain: &str) -> (stem: String)
+    ensures stem@ == "chrono-download-v1-"@ + namespace@ + "-"@ + id@
+        + "-${{ runner.os }}-${{ runner.arch }}-"@ + domain@ + "-"@,
+{
+    let mut text = "chrono-download-v1-".to_owned();
+    text.push_str(namespace);
+    text.push_str("-");
+    text.push_str(id);
+    text.push_str("-${{ runner.os }}-${{ runner.arch }}-");
+    text.push_str(domain);
+    text.push_str("-");
+    text
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 137ee2ceaef0722d9672ad957cad6e93bd700fb3e6a3dd6b1d7b58085043f427 Formats the cache key with literal runner expressions.
-fn prefix(c: &Config, id: &str, domain: &str) -> String {
-    format!(
-        "chrono-download-v1-{}-{id}-${{{{ runner.os }}}}-${{{{ runner.arch }}}}-{}-",
-        c.namespace, domain
-    )
-}
-
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 3e7bfcdcbdffed811e75e4ef9542a236294739657fd1ddd0c87f2b71efc98dec Emits native YAML download steps and binds the verified protected save guard to the exact ref check.
+// verus-boundary 7782f882108176abbf3feb8611a53d116e80309dc291cdffeff82f22149fc652 Supplies declared files, namespace, IDs and domain to hash and prefix and renders the YAML steps with the protected save guard.
 pub(crate) fn project(
     parent: &cache::Config,
     job: &str,
@@ -362,7 +386,7 @@ pub(crate) fn project(
         } else {
             save_status
         };
-        let stem = prefix(c, id, &domain);
+        let stem = prefix(&c.namespace, id, &domain);
         let key = format!("{stem}{pin}{}", hash(&entry.source_files));
         let paths = entry
             .paths
@@ -372,7 +396,7 @@ pub(crate) fn project(
         let fallback = entry
             .restore_from
             .as_ref()
-            .map(|id| format!("            {}\n", prefix(c, id, &domain)))
+            .map(|id| format!("            {}\n", prefix(&c.namespace, id, &domain)))
             .unwrap_or_default();
         restore.push_str(&format!("      - name: Restore download cache {id}\n        id: chrono_download_{index}\n{restore_guard}        continue-on-error: true\n        uses: {}\n        with:\n          key: {}\n          path: |\n{paths}          restore-keys: |\n            {stem}\n{fallback}          fail-on-cache-miss: false\n", parent.restore_action, scalar(&key)));
         if saves_download(entry.save_job.as_deref(), job) {
