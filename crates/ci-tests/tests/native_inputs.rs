@@ -5523,6 +5523,81 @@ mod native {
         assert_eq!(originals, &expected);
     }
 
+    fn check_generated_profiles() {
+        const DEPENDENCY: &str = "release dependency fields require v2";
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let generate = |verify| chrono_ci::generate(root, PROVIDER, verify);
+        let set = |value: &Value| publish(&root.join(PROVIDER), &serde_json::to_vec(value).unwrap());
+        let mut release = json!({
+            "schema":"chrono-github-release/v1","name":"release","workflow_path":WORKFLOW,
+            "push_branches":["main"],"checkout_action":format!("actions/checkout@{BASE}"),
+            "upload_artifact_action":format!("actions/upload-artifact@{CANDIDATE}"),
+            "jobs":[{"id":"build","runs_on":"macos-15","timeout_minutes":1,
+                "command":["offline"],"artifact_name":"pkg","artifact_directory":"out/"}]
+        });
+        let path = root.join(WORKFLOW);
+        let first = json!({"schema":"chrono-github-release/v1","jobs":[{}, {"needs":[]}]});
+        set(&first);
+        assert_eq!(generate(true).unwrap_err(), DEPENDENCY);
+        for (key, value) in [
+            ("needs", json!([])),
+            ("downloads", json!([])),
+            ("always", json!(false)),
+            ("dependency_metadata", Value::Null),
+        ] {
+            release["jobs"][0][key] = value;
+            set(&release);
+            assert_eq!(generate(false).unwrap_err(), DEPENDENCY, "{key}");
+            release["jobs"][0].as_object_mut().unwrap().remove(key);
+        }
+        release["download_artifact_action"] = Value::Null;
+        set(&release);
+        assert_eq!(generate(false).unwrap_err(), DEPENDENCY);
+        release.as_object_mut().unwrap().remove("download_artifact_action");
+        let mut bad = release.clone();
+        bad["name"] = json!("bad\nname");
+        set(&bad);
+        assert_eq!(
+            generate(true).unwrap_err(),
+            "release settings must be literal single-line values"
+        );
+        publish(&root.join("release.json"), &serde_json::to_vec(&release).unwrap());
+        assert_eq!(
+            chrono_ci::generate(root, "release.json", false).unwrap_err(),
+            "release configuration must belong to .chrono-harness"
+        );
+        assert!(!path.exists());
+
+        let mut next = release.clone();
+        next["schema"] = json!("chrono-github-release/v2");
+        next["download_artifact_action"] = json!(format!("actions/download-artifact@{BASE}"));
+        next["jobs"][0]["needs"] = json!([]);
+        for (value, kind, step) in [
+            (release, "release", "Run registered release command"),
+            (next, "release", "Run registered release command"),
+            (full_config(COLLECTION), "full CI", "Canonical full harness check"),
+        ] {
+            set(&value);
+            let drift = format!("generated {kind} workflow drift: {WORKFLOW}");
+            assert_eq!(generate(true).unwrap_err(), drift);
+            assert!(!path.exists());
+            assert_eq!(generate(false), Ok(true));
+            let original = fs::read_to_string(&path).unwrap();
+            assert!(original.contains(step));
+            let v2 = value["schema"] == "chrono-github-release/v2";
+            assert_eq!(original.contains("Bind original producing attempt"), v2);
+            assert_eq!(generate(true), Ok(false));
+            let altered = format!("{original}# local\n");
+            fs::write(&path, &altered).unwrap();
+            assert_eq!(generate(true).unwrap_err(), drift);
+            assert_eq!(fs::read_to_string(&path).unwrap(), altered);
+            assert_eq!(generate(false), Ok(true));
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
     fn full_config(directory: &str) -> Value {
         let runner = ".chrono-harness/bin/chrono-harness";
         json!({
@@ -8540,6 +8615,7 @@ mod native {
             Some("retained-artifacts-v1") if args.len() == 1 => traced_report_runner(),
             Some("case") => run_case(&args[1]),
             None => {
+                check_generated_profiles();
                 check_short_inputs();
                 for case in [
                     "missing",

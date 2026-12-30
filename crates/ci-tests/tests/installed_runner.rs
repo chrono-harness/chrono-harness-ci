@@ -387,6 +387,19 @@ fn initial_inventory_cli_opts_in_and_preserves_an_adoption_conflict() {
     );
     assert_eq!(fs::read(root.join(inventory)).unwrap(), bytes);
     fs::write(root.join(inventory), &bytes[..bytes.len() - 1]).unwrap();
+    let generated = fs::read(root.join(workflow)).unwrap();
+    let drifted = &generated[..generated.len() - 1];
+    fs::write(root.join(workflow), drifted).unwrap();
+    expect(
+        "verify",
+        config,
+        1,
+        "",
+        "E_CI: generated workflow drift: .github/workflows/check.yml\n",
+    );
+    assert_eq!(fs::read(root.join(workflow)).unwrap(), drifted);
+    assert_eq!(fs::read(root.join(inventory)).unwrap(), &bytes[..bytes.len() - 1]);
+    fs::write(root.join(workflow), &generated).unwrap();
     expect(
         "verify",
         config,
