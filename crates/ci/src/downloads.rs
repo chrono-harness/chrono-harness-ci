@@ -258,7 +258,7 @@ fn prefix(c: &Config, id: &str, domain: &str) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2098dfec335f0c420b41a6b6eaae5fa6b5059a6e0f19a63a269936dbe854d0b2 Emits native YAML download steps and binds the verified protected save guard to the exact ref check.
+// verus-boundary 3e7bfcdcbdffed811e75e4ef9542a236294739657fd1ddd0c87f2b71efc98dec Emits native YAML download steps and binds the verified protected save guard to the exact ref check.
 pub(crate) fn project(
     parent: &cache::Config,
     job: &str,
@@ -309,9 +309,10 @@ pub(crate) fn project(
     let event_guard = if let Some(source) = parent.protected_save.as_ref().filter(|_| has_writer) {
         let guard = cache::protected_save_guard(&source.repository_id.to_string(), &source.branch);
         let expected = shell(&format!("refs/heads/{}", source.branch));
+        let exact_ref = cache::download_ref_guard(&expected);
         // GitHub expression string comparisons fold case.
         save.push_str(&format!(
-            "      - name: Confirm protected download cache writer\n        id: chrono_download_writer\n        if: ${{{{ {guard}success() }}}}\n        shell: bash\n        run: |\n          if [ \"$GITHUB_REF\" = {expected} ]; then\n            printf 'allowed=true\\n' >> \"$GITHUB_OUTPUT\"\n          fi\n"
+            "      - name: Confirm protected download cache writer\n        id: chrono_download_writer\n        if: ${{{{ {guard}success() }}}}\n        shell: bash\n        run: |\n{exact_ref}"
         ));
         format!("{guard}steps.chrono_download_writer.outputs.allowed == 'true' && ")
     } else {
