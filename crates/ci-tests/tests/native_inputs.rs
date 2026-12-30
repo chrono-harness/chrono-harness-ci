@@ -3028,7 +3028,7 @@ mod native {
                     request["expected_sha256"],
                     digest(b"inventory listing fixture")
                 );
-                assert_eq!(request["timeout"], 2.0);
+                assert_eq!(request["timeout"], json!({"secs":2,"nanos":0}));
                 assert_eq!(input.read(&mut [0]).unwrap(), 0);
                 let ignored = args.get(3).is_some_and(|arg| arg == "--ignored");
                 assert_eq!(
