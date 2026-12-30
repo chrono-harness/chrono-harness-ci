@@ -22,6 +22,8 @@ CI 在进程成功后核验 capture、capture-delta、pair 和 compose 的完整
 
 ## 配置工作流
 
+单作业 `chrono-github-ci/v4` 可为 scoped check 登记 `"selected_preparation":{"test":"test:library","argv":["ci/prepare-library","restore"],"timeout_seconds":120}`。在 scoped check 的单元中登记该测试，在宿主登记中列出可执行文件及其输入。CI 输入生产者为固定 candidate 与 base 调用所登记判官的 `requirements-v1`。选中该测试后，在检出目录按指定时限运行已提交的可执行文件，运行环境不含采集凭据。输入原件保留选择结果与实际准备进程。可恢复的缓存缺失由准备命令报告并返回成功，canonical check 照常执行原构建和测试。准备失败以输入错误返回，并保留原件。
+
 单元工作流提供 `template_branch_binding`，登记 `answers` 路径和 `template_repository`（owner/repo）。模板源和未设置的副本按事件选择默认分支。新宿主设置写入答案后，同一生成器把已绑定的默认分支与其他登记名称投影到 GitHub 的原生 `branches` 过滤器，区分大小写。默认分支改名后重新运行宿主设置并提交生成结果。
 
 独立仓库可以在现有 GitHub 作业中使用自己的原生检查命令和编译缓存。在 `.chrono-harness/ci/` 登记 `chrono-github-cache-actions/v1`，其中 `jobs.<job>.command` 是原命令的参数数组，`action_path` 是本仓 `.github/actions/<名称>/action.yml`，`persistent_cache` 采用现有 `chrono-github-cache/v1` 登记。运行 `chrono-ci generate --host-root . --config <登记路径>`，在工具已安装的 GitHub 作业中以 `uses: ./.github/actions/<名称>` 调用生成的 action。相同登记使用 `chrono-ci verify` 检查。重复保存者会在写任何 action 前报错，缓存目录由规划器核对。原生 action 的下载目录也作为规划器缓存登记。

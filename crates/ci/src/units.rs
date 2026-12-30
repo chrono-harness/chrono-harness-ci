@@ -797,8 +797,11 @@ impl Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c6cd94838b424c1b2800ecc26e2d083e2d84d65ef2477b9ed06be842009196c9 Maps host paths, credentials, protected unit originals and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
+// verus-boundary d7de25717f5b7bb91868eafdffcfde773e5fd6ba86e4fa73618a095214b74408 Maps host paths, credentials, protected unit originals and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
 pub fn validate(c: &Config) -> Result<(), String> {
+    if c.collection.selected_preparation.is_some() {
+        return Err("selected preparation requires a single check provider".into());
+    }
     if c.generated_template_baseline && c.standalone_profile.is_none() {
         return Err("generated template comparison requires a standalone profile".into());
     }
