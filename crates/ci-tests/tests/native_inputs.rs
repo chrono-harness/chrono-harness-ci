@@ -5472,6 +5472,55 @@ mod native {
             assert!(!absent.exists());
         }
         fs::remove_file(root.join("invalid-slot")).unwrap();
+        for (receiver, error) in [
+            ("{}", "KeyError: 'profile'"),
+            (
+                "[]",
+                "TypeError: list indices must be integers or slices, not str",
+            ),
+            (r#""text""#, "TypeError: string indices must be integers"),
+            ("null", "TypeError: 'NoneType' object is not subscriptable"),
+            ("true", "TypeError: 'bool' object is not subscriptable"),
+            ("1.0", "TypeError: 'float' object is not subscriptable"),
+            ("1", "TypeError: 'int' object is not subscriptable"),
+        ] {
+            fs::write(&config, format!(r#"{{"canonical_check":{receiver}}}"#)).unwrap();
+            let result = run(&absent);
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            let diagnostic = String::from_utf8(result.stderr).unwrap();
+            assert_eq!(diagnostic.lines().last(), Some(error), "{diagnostic}");
+            assert!(!absent.exists());
+        }
+        fs::write(&config, profile).unwrap();
+        let settings = root.join("profileé.json");
+        for (policy, kind) in [
+            ("[]", "list"),
+            (r#""text""#, "str"),
+            ("null", "NoneType"),
+            ("true", "bool"),
+            ("1.0", "float"),
+            ("1", "int"),
+        ] {
+            fs::write(&settings, format!(r#"{{"policy":{policy}}}"#)).unwrap();
+            let output = root.join("typed-policy-output");
+            fs::write(&output, b"").unwrap();
+            let result = run(&output);
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            let diagnostic = String::from_utf8(result.stderr).unwrap();
+            let error = format!("AttributeError: '{kind}' object has no attribute 'get'");
+            assert_eq!(
+                diagnostic.lines().last(),
+                Some(error.as_str()),
+                "{diagnostic}"
+            );
+            assert_eq!(
+                fs::read(&output).unwrap(),
+                b"paths<<LANDED_CHECK_PATHS\nhost/.chrono-harness/state\nLANDED_CHECK_PATHS\n"
+            );
+        }
+        fs::write(settings, r#"{"policy":{}}"#).unwrap();
         // Discovery receives the original value before the deferred path error.
         fs::write(&config, r#"{"canonical_check":{"profile":["a","b"]}}"#).unwrap();
         let array = run(&absent);
