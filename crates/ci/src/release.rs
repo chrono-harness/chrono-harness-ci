@@ -1004,10 +1004,10 @@ fn render_unit<'a>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary adb2bf2bbad48411d33353121a025a80a381bb3225bffe2252a1b51187973f11 Supplies the fixed release marker, output observation and filesystem writer to publish_generation.
+// verus-boundary b6553698f1e4be2464e55f2b2189cec749f5b4cd5c8f21a92a5a1482d9105877 Supplies the fixed release marker, output observation and filesystem writer to publish_generation.
 pub(crate) fn generate(root: &Path, c: &Config, verify: bool) -> Result<bool, String> {
     let ((), output) = generation_inputs(
-        super::cache::validate_registry(root, c.persistent_cache.as_ref()),
+        super::cache::validate_registry(root, c.persistent_cache.as_ref(), false),
         |_| render(c),
     )?;
     let same = output_preflight(root, &c.workflow_path, &output, MARKER)?;
@@ -1022,7 +1022,7 @@ pub(crate) fn generate(root: &Path, c: &Config, verify: bool) -> Result<bool, St
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e608835b76386daafcfe3fdadabc655e3010dcef8871371f682e7c219d1f9bf7 Preserves existing release configuration and writes the corresponding registered workflow and missing inputs.
+// verus-boundary e7ca80f58c9a1ff0e66ce50f122775235a570e391f40a2cd3ce710a91cd5174a Preserves existing release configuration and writes the corresponding registered workflow and missing inputs.
 pub(crate) fn init(root: &Path, incoming: Config) -> Result<bool, String> {
     let target = no_symlink_parents(root, ADOPTED)?;
     let existing = target.exists();
@@ -1031,7 +1031,7 @@ pub(crate) fn init(root: &Path, incoming: Config) -> Result<bool, String> {
     } else {
         incoming
     };
-    super::cache::validate_registry(root, c.persistent_cache.as_ref())?;
+    super::cache::validate_registry(root, c.persistent_cache.as_ref(), false)?;
     let output = render(&c)?;
     let same = output_preflight(root, &c.workflow_path, &output, MARKER)?;
     if !existing {

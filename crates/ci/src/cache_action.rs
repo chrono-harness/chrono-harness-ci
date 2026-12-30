@@ -119,7 +119,7 @@ struct NativeJob {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 45841f2952c00fc2085c194b2f7f4a7b6bf3a80a0c1659d9f595d5313f87c785 Visits actions for registration, output_path and output_change before a separate ordered visit writes preflighted files.
+// verus-boundary 983e89f019a06acacb2c64930e91eec35a1c04221c4314219fa193225c71aa91 Visits actions for registration, output_path and output_change before a separate ordered visit writes preflighted files.
 pub(crate) fn generate(
     root: &Path,
     config_path: &str,
@@ -152,7 +152,7 @@ pub(crate) fn generate(
     }
     let jobs = cfg.jobs.keys().cloned().collect();
     cache::validate(&cfg.persistent_cache, &jobs)?;
-    cache::validate_registry(root, Some(&cfg.persistent_cache))?;
+    cache::validate_registry(root, Some(&cfg.persistent_cache), false)?;
     let (_, changed, _) = verified_literals::visit(
         (BTreeSet::new(), Vec::new(), cfg.jobs.iter()),
         cfg.jobs.len(),
