@@ -214,6 +214,60 @@ fn downloads_apply_the_registered_protected_writer() {
         Some(format!("${{{{ {scope} && steps.chrono_download_writer.outputs.allowed == 'true' && success() && !cancelled() && steps.chrono_download_0.outcome == 'success' && steps.chrono_download_0.outputs.cache-hit != 'true' }}}}").as_str())
     );
 
+    // The original single-file fixture cannot distinguish the two hash inputs.
+    let mut keyed = config.clone();
+    write(dir, "source", "installer source");
+    write(dir, "abi", "compatible layout");
+    let entries = &mut keyed["persistent_cache"]["downloads"]["entries"];
+    entries["archive"]["compatibility_files"] = json!(["pins", "abi"]);
+    entries["archive"]["source_files"] = json!(["source"]);
+    entries["previous"] = entries["archive"].clone();
+    entries["previous"]
+        .as_object_mut()
+        .unwrap()
+        .remove("save_job");
+    entries["archive"]["restore_from"] = json!("previous");
+    let workflow: serde_yaml_ng::Value = serde_yaml_ng::from_str(&render(&keyed)).unwrap();
+    let steps = workflow["jobs"]["check"]["steps"].as_sequence().unwrap();
+    let restore = &steps[1]["with"];
+    let key = "chrono-download-v1-fixture-archive-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pins', 'abi') }}-${{ hashFiles('source') }}";
+    assert_eq!(restore["key"].as_str(), Some(key));
+    assert_eq!(steps.last().unwrap()["with"]["key"].as_str(), Some(key));
+    assert_eq!(
+        restore["restore-keys"].as_str(),
+        Some(concat!(
+            "chrono-download-v1-fixture-archive-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pins', 'abi') }}-\n",
+            "chrono-download-v1-fixture-previous-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pins', 'abi') }}-\n"
+        ))
+    );
+
+    let mut layout = config.clone();
+    let archive = &mut layout["persistent_cache"]["downloads"]["entries"]["archive"];
+    archive["release_install_layout"] = json!(true);
+    archive["source_files"] = json!(["source"]);
+    let workflow: serde_yaml_ng::Value = serde_yaml_ng::from_str(&render(&layout)).unwrap();
+    let steps = workflow["jobs"]["check"]["steps"].as_sequence().unwrap();
+    let key = "chrono-download-v1-fixture-archive-${{ runner.os }}-${{ runner.arch }}-layout-v1-${{ steps.chrono_layout_0.outputs.digest }}-${{ hashFiles('pins') }}-${{ hashFiles('source') }}";
+    assert_eq!(steps[2]["with"]["key"].as_str(), Some(key));
+    assert_eq!(steps.last().unwrap()["with"]["key"].as_str(), Some(key));
+    assert_eq!(
+        steps[2]["with"]["restore-keys"].as_str(),
+        Some(
+            "chrono-download-v1-fixture-archive-${{ runner.os }}-${{ runner.arch }}-layout-v1-${{ steps.chrono_layout_0.outputs.digest }}-\n"
+        )
+    );
+
+    let prior = fs::read(dir.join(SINGLE_WORKFLOW)).unwrap();
+    for field in ["source_files", "compatibility_files"] {
+        let mut invalid = config.clone();
+        invalid["persistent_cache"]["downloads"]["entries"]["archive"][field] = json!([]);
+        write(dir, CONFIG, &invalid.to_string());
+        assert_eq!(
+            chrono_ci::generate(dir, CONFIG, false).unwrap_err(),
+            "invalid download cache contract: archive"
+        );
+        assert_eq!(fs::read(dir.join(SINGLE_WORKFLOW)).unwrap(), prior);
+    }
     let entry = &mut config["persistent_cache"]["downloads"]["entries"]["archive"];
     entry.as_object_mut().unwrap().remove("save_job");
     let read_only = render(&config);
