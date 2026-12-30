@@ -579,6 +579,19 @@ fn changed_paths_check_later_components_and_preserve_records() {
     assert(empty == Ok::<Option<u8>,u8>(Some(0u8)));
     assert(absent == Ok::<Option<u8>,u8>(None));
     assert(unreadable == Err::<Option<u8>,u8>(5u8));
+
+    use policy::worktree_manifest::{admit_record, parent_step, Parent, Record};
+    let untracked = admit_record("x".as_bytes(),
+        || -> (slot:Option<Option<&str>>) ensures slot == Some(None), { Some(None) });
+    let invalid = admit_record("a/x/..".as_bytes(),
+        || -> (slot:Option<Option<&str>>) ensures slot == Some(None), { Some(None) });
+    assert(untracked == Record::Duplicate && invalid == Record::Invalid);
+    let cached = parent_step(true,
+        || -> (obs:Result<Option<(bool,bool)>,String>) ensures obs == Ok(None), { Ok(None) });
+    let link = parent_step(false,
+        || -> (obs:Result<Option<(bool,bool)>,String>) ensures obs == Ok(Some((false,true))),
+        { Ok(Some((false,true))) });
+    assert(cached == Ok::<_,String>(Parent::Cached) && link == Ok::<_,String>(Parent::Link));
 }
 
 fn path_manifest_framing_and_judge_dependencies() {
@@ -4959,7 +4972,8 @@ fn worktree_inventory_preserves_index_and_disk_facts() {
     let assert_error = |output: std::process::Output, message: &str| {
         assert_eq!(output.status.code(), Some(2), "{:?}", output.stderr);
         assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostic.contains(message), "{diagnostic}");
     };
     let observation = root.join(".git/observation");
     assert_error(run(&["extra"]), "expected worktree-inventory");
@@ -5058,6 +5072,7 @@ fn worktree_inventory_preserves_index_and_disk_facts() {
 
     symlink("sub", root.join("alias")).unwrap();
     symlink(std::ffi::OsStr::from_bytes(b"\xff"), root.join("bad-link")).unwrap();
+    symlink("..", root.join("sub/z")).unwrap();
     for (invalid, error) in [
         (staged("100644", 2, tracked), "stage \"2\""),
         (staged("160000", 0, tracked), "mode \"160000\""),
@@ -5068,6 +5083,14 @@ fn worktree_inventory_preserves_index_and_disk_facts() {
         (
             staged("100755", 0, tracked),
             r#"duplicate Git worktree entry "sub/plain\tname\n""#,
+        ),
+        (
+            "? x\0? x\0? a/..\0".into(),
+            r#"duplicate Git worktree entry "x""#,
+        ),
+        (
+            staged("100644", 0, "sub/z/file"),
+            r#"repository entry "sub/z/file" has a symlink ancestor "sub/z""#,
         ),
         ("? partially read".into(), "unterminated"),
         ("? a/b/..\0".into(), "invalid Git worktree path"),
