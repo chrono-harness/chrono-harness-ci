@@ -30,7 +30,7 @@ CI 在进程成功后核验 capture、capture-delta、pair 和 compose 的完整
 
 已有 PR 和发布汇总的宿主可在单作业配置设置 `workflow_call_only: true`。生成器将文件检查登记为 GitHub 可复用工作流。父作业用 `uses: ./.github/workflows/file-checks.yml` 调用，再用 `needs` 把结果纳入发布条件。父工作流负责订阅 PR 和 push，生成的作业使用调用方事件和原有固定提交检查。父工作流支持手动范围时声明原有的 base、candidate、initial 输入。独立作业从原始手动事件检出 candidate，允许它与工作流运行的 ref 不同。
 
-单作业 `check` 可在 `chrono-github-ci/v4` 中使用 `chrono-github-cache/v1` 登记 `persistent_cache.jobs.check`。填写现有规划器、宿主登记、消费者和缓存 ID。消费者的 `prepare` 在规划前运行，须在原 bootstrap 前备好固定规划器及其输入探针。在 `chrono-cache/v2` 登记平台、工具链、构建输入及生产者的实际输出目录，并启用 `verify_contents`、`recover_failed_restores` 和 `recover_unconfirmed_restores`。选择 `restore: "exact"`，或为原生增量生产者选择 `restore: "compatible"` 并设置 `refresh_sources: true`。源清单须覆盖所有影响重编译判断的文件。规划器在原 bootstrap 与正式检查前核验、丢弃不合格的缓存，并为通过的兼容缓存刷新输入时间戳。作业仍为 `check`，照常上传本次原件。
+单作业 `check` 可在 `chrono-github-ci/v4` 中使用 `chrono-github-cache/v1` 登记 `persistent_cache.jobs.check`。填写现有规划器、宿主登记、消费者和缓存 ID。消费者的 `prepare` 在独立的规划前步骤运行，须在原 bootstrap 前备好固定规划器及其输入探针。GitHub Actions 在规划步骤前应用准备步骤写入 `GITHUB_PATH` 和 `GITHUB_ENV` 的环境更新。在 `chrono-cache/v2` 登记平台、工具链、构建输入及生产者的实际输出目录，并启用 `verify_contents`、`recover_failed_restores` 和 `recover_unconfirmed_restores`。选择 `restore: "exact"`，或为原生增量生产者选择 `restore: "compatible"` 并设置 `refresh_sources: true`。源清单须覆盖所有影响重编译判断的文件。规划器在原 bootstrap 与正式检查前核验、丢弃不合格的缓存，并为通过的兼容缓存刷新输入时间戳。作业仍为 `check`，照常上传本次原件。
 
 保存构建产物时，设置 `persistent_cache.protected_save`，例如 `{"repository_id":123,"branch":"dev"}`。只有该仓库向指定受保护分支的 push 才可保存成功生产并通过封存的产物。由 bootstrap 生产的缓存列入 `save_after_bootstrap`。只恢复的消费者设置 `save_caches: []`。对同一配置运行上文的 `generate` 和 `verify`。
 

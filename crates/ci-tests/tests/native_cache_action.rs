@@ -341,6 +341,7 @@ fn single_reusable_check_uses_the_cache_pipeline_and_keeps_its_contract() {
         [
             "Check out exact candidate",
             "Prepare registered caches",
+            "Plan registered caches",
             "Restore registered cache cargo",
             "Recover failed cache restores",
             "Bootstrap registered tools",
@@ -351,24 +352,35 @@ fn single_reusable_check_uses_the_cache_pipeline_and_keeps_its_contract() {
         ]
     );
     assert_eq!(steps[0], original_steps[0]);
-    assert_eq!(steps[4]["run"], original_steps[1]["run"]);
-    assert_eq!(steps[5]["run"], original_steps[2]["run"]);
-    assert_eq!(steps[5]["env"], original_steps[2]["env"]);
-    assert_eq!(steps[8], original_steps[3]);
+    assert_eq!(steps[1]["id"].as_str(), Some("chrono_cache_prepare"));
+    assert_eq!(steps[1]["run"].as_str(), Some("'./prepare'\n"));
+    assert_eq!(steps[2]["id"].as_str(), Some("chrono_cache_plan"));
+    assert_eq!(
+        steps[2]["run"].as_str(),
+        Some(
+            "'.chrono-harness/bin/cache' plan --host-root . --config '.chrono-harness/cache.json' --consumer 'build' --plan-output '.chrono-harness/state/cache/build/plan.json' --github-output \"$GITHUB_OUTPUT\"\n"
+        )
+    );
+    assert!(steps[2]["if"].is_null());
+    assert!(steps[1]["continue-on-error"].is_null());
+    assert_eq!(steps[5]["run"], original_steps[1]["run"]);
+    assert_eq!(steps[6]["run"], original_steps[2]["run"]);
+    assert_eq!(steps[6]["env"], original_steps[2]["env"]);
+    assert_eq!(steps[9], original_steps[3]);
     let guard = "github.event_name == 'push' && github.ref_protected == true && github.repository_id == '123' && github.ref == 'refs/heads/dev' && ";
     assert_eq!(
-        steps[6]["if"].as_str().unwrap(),
+        steps[7]["if"].as_str().unwrap(),
         format!(
             "${{{{ {guard}always() && !cancelled() && steps.chrono_cache_plan.outputs.cache_content_verification == 'producer-manifest/v1' }}}}"
         ),
     );
-    let seal = steps[6]["run"].as_str().unwrap();
+    let seal = steps[7]["run"].as_str().unwrap();
     assert!(seal.starts_with("if [ \"$GITHUB_REF\" != 'refs/heads/dev' ]; then exit 0; fi\n"));
     assert!(seal.contains(
         "--work 'chrono_cache_work' --bootstrap chrono_cache_bootstrap --save-after-bootstrap"
     ));
     assert_eq!(
-        steps[7]["if"].as_str().unwrap(),
+        steps[8]["if"].as_str().unwrap(),
         format!(
             "${{{{ {guard}always() && !cancelled() && steps.chrono_cache_plan.outcome == 'success' && steps.chrono_cache_bootstrap.outcome == 'success' && steps.cache_0_restore.outputs.cache-matched-key != steps.chrono_cache_plan.outputs.cache_0_key && steps.chrono_cache_seal.outcome == 'success' && steps.chrono_cache_seal.outputs.cache_0_sealed == 'true' }}}}"
         ),
