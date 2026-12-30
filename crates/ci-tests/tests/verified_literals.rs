@@ -1902,6 +1902,27 @@ fn worktree_mode_uses_disk_permissions_and_link_identity() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn tree_sorting_and_encoding_use_different_directory_names(
+    basename: &str, file: &str, dir_id: Vec<u8>, file_id: Vec<u8>, bytes: &mut Vec<u8>,
+) {
+    use policy::worktree_manifest::{append_tree_entry, sort_key, tree_name};
+    let directory = tree_name(basename,0o40000);
+    let leaf = tree_name(file,policy::worktree_manifest::file_mode(false,0o664));
+    assert(0o664u32 & 0o111u32 == 0) by (bit_vector);
+    let a = sort_key(&directory);
+    let b = sort_key(&leaf);
+    let ghost raw = basename.spec_bytes();
+    assert(a@ == raw.push(47u8) && b@ == file.spec_bytes());
+    let ghost prefix = bytes@;
+    append_tree_entry(bytes,directory,dir_id);
+    assert(raw.push(47u8).drop_last() =~= raw);
+    assert(bytes@ == (prefix + "40000 ".spec_bytes() + raw).push(0u8) + dir_id@);
+    let ghost first = bytes@;
+    append_tree_entry(bytes,leaf,file_id);
+    assert(bytes@ == (first + "100644 ".spec_bytes() + file.spec_bytes()).push(0u8) + file_id@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn truncated_push_lists_cannot_define_a_comparison(count: usize, size: Option<u64>, distinct: Option<u64>)
     requires count >= 2048 || (size is Some && size.unwrap() as int != count),
 {

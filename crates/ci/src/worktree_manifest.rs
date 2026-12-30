@@ -41,6 +41,77 @@ pub fn file_mode(symlink: bool, permissions: u32) -> (mode: u32)
     if symlink { 0o120000 } else if permissions & 0o111 != 0 { 0o100755 } else { 0o100644 }
 }
 
+/// Borrow leaf names from the listing. Only a directory needs a synthetic sort key.
+pub(crate) enum TreeName<'a> { Leaf(&'a [u8], u32), Directory(Vec<u8>) }
+
+fn append_bytes(out: &mut Vec<u8>, bytes: &[u8])
+    ensures final(out)@ == old(out)@ + bytes@,
+{
+    out.extend_from_slice(bytes);
+    assert(out@ =~= old(out)@ + bytes@);
+}
+
+pub(crate) fn tree_name<'a>(name: &'a str, mode: u32) -> (entry: TreeName<'a>)
+    ensures match entry {
+        TreeName::Leaf(raw,m) => mode != 0o40000 && m == mode && raw@ == name.spec_bytes(),
+        TreeName::Directory(key) => mode == 0o40000 && key@ == name.spec_bytes().push(47u8),
+    },
+{
+    let raw = name.as_bytes();
+    if mode != 0o40000 { return TreeName::Leaf(raw,mode); }
+    let mut key = Vec::with_capacity(raw.len().saturating_add(1));
+    append_bytes(&mut key,raw);
+    assert(key@ =~= raw@);
+    key.push(47);
+    TreeName::Directory(key)
+}
+
+pub(crate) fn sort_key<'a>(entry: &'a TreeName<'_>) -> (key: &'a [u8])
+    ensures key@ == match *entry {
+        TreeName::Leaf(raw,_) => raw@,
+        TreeName::Directory(bytes) => bytes@,
+    },
+{
+    match entry {
+        TreeName::Leaf(raw,_) => *raw,
+        TreeName::Directory(bytes) => bytes.as_slice(),
+    }
+}
+
+/// Consume the sorted entry. The slash participates in comparison only.
+pub(crate) fn append_tree_entry(out: &mut Vec<u8>, entry: TreeName<'_>, id: Vec<u8>)
+    requires match entry {
+        TreeName::Leaf(_,m) => m == 0o100644 || m == 0o100755 || m == 0o120000,
+        TreeName::Directory(key) => key@.len() > 0 && key@.last() == 47u8,
+    },
+    ensures final(out)@ == (match entry {
+        TreeName::Leaf(raw,m) => old(out)@ + (if m == 0o100644 { "100644 ".spec_bytes() }
+            else if m == 0o100755 { "100755 ".spec_bytes() }
+            else { "120000 ".spec_bytes() }) + raw@,
+        TreeName::Directory(key) => old(out)@ + "40000 ".spec_bytes() + key@.drop_last(),
+    }).push(0u8) + id@,
+{
+    match entry {
+        TreeName::Leaf(raw,mode) => {
+            let prefix = match mode {
+                0o120000 => "120000 ",
+                0o100755 => "100755 ",
+                _ => "100644 ",
+            };
+            append_bytes(out,prefix.as_bytes());
+            append_bytes(out,raw);
+        },
+        TreeName::Directory(mut key) => {
+            append_bytes(out,"40000 ".as_bytes());
+            let _ = key.pop();
+            out.append(&mut key);
+        },
+    }
+    out.push(0);
+    let mut id = id;
+    out.append(&mut id);
+}
+
 fn supported_index_entry(mode: &str, oid: &str, stage: &str) -> (supported: bool)
     ensures supported == (oid@ != ""@ && stage@ == "0"@ &&
         (mode@ == "100644"@ || mode@ == "100755"@ || mode@ == "120000"@)),
@@ -533,7 +604,7 @@ mod native {
         Ok(Some((mode, hash("blob", &bytes))))
     }
 
-    // verus-boundary f755f143c489bc1c65da8dba6eacd961cbf29dda9761e866c31098819c51fb3c Encodes sorted Git tree entries with the digest selected by object_format.
+    // verus-boundary a2d6aa47cd082f4185574e569a2568c8f5aa7d97e56ba91d240cc821960dbf13 Groups observed paths, sorts by strict keys and hashes the bytes appended by append_tree_entry.
     pub(crate) fn worktree_tree(root: &Path, format: &str) -> Result<String, String> {
         let hash: HashObject = match super::object_format(format) {
             Some(40) => object_id::<Sha1>,
@@ -559,19 +630,18 @@ mod native {
                 directories
                     .entry(parent)
                     .or_default()
-                    .push((name.to_owned(), mode, id));
+                    .push((super::tree_name(name, mode), id));
             }
         }
         // Every directory sorts after its own parent, so child IDs arrive before encoding the parent.
         while let Some((path, mut entries)) = directories.pop_last() {
             // Git compares a directory as NAME/ but encodes just NAME in the tree object.
-            entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+            entries.sort_unstable_by(|left, right| {
+                super::sort_key(&left.0).cmp(super::sort_key(&right.0))
+            });
             let mut bytes = Vec::new();
-            for (name, mode, id) in entries {
-                bytes.extend_from_slice(format!("{mode:o} ").as_bytes());
-                bytes.extend_from_slice(name.trim_end_matches('/').as_bytes());
-                bytes.push(0);
-                bytes.extend_from_slice(&id);
+            for (name, id) in entries {
+                super::append_tree_entry(&mut bytes, name, id);
             }
             let id = hash("tree", &bytes);
             if path.is_empty() {
@@ -581,7 +651,7 @@ mod native {
             directories
                 .entry(parent)
                 .or_default()
-                .push((format!("{name}/"), 0o40000, id));
+                .push((super::tree_name(name, 0o40000), id));
         }
         unreachable!("root directory is always present")
     }
