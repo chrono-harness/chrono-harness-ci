@@ -39,6 +39,8 @@ Call the generated Action with `uses: ./.github/actions/<name>` after installing
 
 Set `persistent_cache.protected_save` to an object such as `{"repository_id":123,"branch":"dev"}` for saving. A successful producer can save sealed outputs on a push to that exact protected branch in that repository. Use `save_after_bootstrap` for outputs produced by bootstrap. Use `save_caches: []` for a restore-only consumer. Regenerate and verify using the same config path with the commands above.
 
+When `protected_save` is set, a download cache's `save_job` also requires a successful push job for that repository and exact protected branch. Restore still runs before preparation and bootstrap. The installer verifies the restored downloads against its own pins.
+
 For reusable unit workflows set `collection.workflow_call_only` to true and register a top-level `reusable_caller` such as `{"workflow":".github/workflows/verify-files.yml","job":"files"}`. Use the calling job’s displayed name. Grant `contents: read` and `actions: read` in the caller. Aggregation uses the caller workflow and fully qualified job names to retrieve original records.
 
 **Run standalone checks.** In `chrono-github-units/v2`, point `standalone_profile` to an existing `chrono-ci-check/v3` profile. Use a runner that can select this profile for bare `chrono-harness check`. Branch creation and manual runs use that command and reuse aggregate’s component installer. The first commit inventories the candidate. A new branch with history uses the registered baseline. Manual runs accept full base and candidate IDs or `initial=true` and a parentless candidate. Ordinary PRs and landing pushes use full units and aggregation.

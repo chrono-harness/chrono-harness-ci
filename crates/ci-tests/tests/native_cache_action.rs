@@ -140,6 +140,97 @@ const SINGLE_WORKFLOW: &str = ".github/workflows/file-checks.yml";
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn downloads_apply_the_registered_protected_writer() {
+    use serde_json::json;
+
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    let mut config = single_check();
+    let cache = config["persistent_cache"].as_object_mut().unwrap();
+    cache.remove("program");
+    cache.remove("config");
+    cache.insert("jobs".into(), json!({}));
+    cache.insert("save_on_push_only".into(), json!(false));
+    cache.insert(
+        "downloads".into(),
+        json!({
+            "schema": "chrono-github-downloads/v1",
+            "namespace": "fixture",
+            "artifact_registry": ".chrono-harness/artifacts.json",
+            "environment": {},
+            "entries": {
+                "archive": {
+                    "owner": "installer",
+                    "need": "Reuse pinned downloads",
+                    "output_use": "Verify and install the archived component",
+                    "paths": ["out/downloads"],
+                    "compatibility_files": ["pins"],
+                    "source_files": ["pins"],
+                    "consumers": ["check"],
+                    "save_job": "check"
+                }
+            }
+        }),
+    );
+    write(dir, "pins", "pinned component");
+    write(
+        dir,
+        ".chrono-harness/artifacts.json",
+        r#"{"artifacts":[{"path":"out/downloads","owner":"installer","tracked":false,"kind":"download-output"}]}"#,
+    );
+    let render = |config: &serde_json::Value| {
+        write(dir, CONFIG, &config.to_string());
+        assert!(chrono_ci::generate(dir, CONFIG, false).unwrap());
+        assert!(!chrono_ci::generate(dir, CONFIG, true).unwrap());
+        fs::read_to_string(dir.join(SINGLE_WORKFLOW)).unwrap()
+    };
+    let protected = render(&config);
+    let workflow: serde_yaml_ng::Value = serde_yaml_ng::from_str(&protected).unwrap();
+    let steps = workflow["jobs"]["check"]["steps"].as_sequence().unwrap();
+    assert_eq!(
+        steps[1]["name"].as_str(),
+        Some("Restore download cache archive")
+    );
+    assert_eq!(
+        steps[2]["name"].as_str(),
+        Some("Bootstrap registered tools")
+    );
+    let gate = &steps[steps.len() - 2];
+    let save = &steps[steps.len() - 1];
+    let scope = "github.event_name == 'push' && github.ref_protected == true && github.repository_id == '123' && github.ref == 'refs/heads/dev'";
+    assert_eq!(gate["id"].as_str(), Some("chrono_download_writer"));
+    assert_eq!(
+        gate["if"].as_str(),
+        Some(format!("${{{{ {scope} && success() }}}}").as_str())
+    );
+    assert_eq!(
+        gate["run"].as_str(),
+        Some(
+            "if [ \"$GITHUB_REF\" = 'refs/heads/dev' ]; then\n  printf 'allowed=true\\n' >> \"$GITHUB_OUTPUT\"\nfi\n"
+        )
+    );
+    assert_eq!(
+        save["if"].as_str(),
+        Some(format!("${{{{ {scope} && steps.chrono_download_writer.outputs.allowed == 'true' && success() && !cancelled() && steps.chrono_download_0.outcome == 'success' && steps.chrono_download_0.outputs.cache-hit != 'true' }}}}").as_str())
+    );
+
+    let entry = &mut config["persistent_cache"]["downloads"]["entries"]["archive"];
+    entry.as_object_mut().unwrap().remove("save_job");
+    let read_only = render(&config);
+    assert!(!read_only.contains("chrono_download_writer"));
+    assert!(!read_only.contains("Save download cache archive"));
+    config["persistent_cache"]["downloads"]["entries"]["archive"]["save_job"] = json!("check");
+    config["persistent_cache"]
+        .as_object_mut()
+        .unwrap()
+        .remove("protected_save");
+    let legacy = render(&config);
+    assert!(!legacy.contains("chrono_download_writer"));
+    assert!(legacy.contains("always() && !cancelled() && steps.chrono_download_0.outcome"));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn single_reusable_check_uses_the_cache_pipeline_and_keeps_its_contract() {
     let root = tempdir().unwrap();
     let dir = root.path();
