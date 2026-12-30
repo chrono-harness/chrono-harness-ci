@@ -5721,7 +5721,10 @@ mod native {
         // is a property of the collector, never an argument to the runner.
         for (scope, expected) in [
             (None, "'check'"),
-            (Some(json!({"kind":"unit","unit":"ci"})), "'check' '--unit' 'ci'"),
+            (
+                Some(json!({"kind":"unit","unit":"ci"})),
+                "'check' '--unit' 'ci'",
+            ),
             (
                 Some(json!({"kind":"collect","manifest":".chrono-harness/state/wire.json"})),
                 "'check' '--collect'",
@@ -5742,7 +5745,10 @@ mod native {
                 .iter()
                 .filter(|step| step["name"] == "Canonical full harness check");
             let check = checks.next().unwrap();
-            assert_eq!(check["run"], format!("'bin/ci'\"'\"'s runner' {expected}\n"));
+            assert_eq!(
+                check["run"],
+                format!("'bin/ci'\"'\"'s runner' {expected}\n")
+            );
             assert!(checks.next().is_none());
         }
     }
