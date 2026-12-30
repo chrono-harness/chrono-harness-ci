@@ -1992,6 +1992,28 @@ fn truncated_push_lists_cannot_define_a_comparison(count: usize, size: Option<u6
 }
 
 #[cfg(verus_keep_ghost)]
+fn optional_push_count_preserves_absence_value_and_field_error(n: u64) {
+    use policy::branch_creation::{PushCountField, optional_push_count};
+    let missing = optional_push_count("size", PushCountField::Missing);
+    let number = optional_push_count("size", PushCountField::Unsigned(n));
+    let null = optional_push_count("distinct_size", PushCountField::Null);
+    let invalid = optional_push_count("size", PushCountField::NonUnsigned);
+    assert(missing == Ok::<_, String>(None) && number == Ok::<_, String>(Some(n)));
+    assert(null matches Err(e) && e@ == "invalid "@ + "distinct_size"@ + " in push payload"@);
+    assert(invalid matches Err(e) && e@ == "invalid "@ + "size"@ + " in push payload"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn push_inventory_accepts_one_below_the_cap_and_checks_optional_counts() {
+    use policy::branch_creation::complete_push_count;
+    let below = complete_push_count(2047, Some(2047), Some(2046));
+    let capped = complete_push_count(2048, Some(2048), Some(2048));
+    let too_many_distinct = complete_push_count(2047, None, Some(2048));
+    let wrong_size = complete_push_count(2047, Some(2046), None);
+    assert(below && !capped && !too_many_distinct && !wrong_size);
+}
+
+#[cfg(verus_keep_ghost)]
 fn a_nonzero_push_cannot_substitute_another_detected_base(before: &str, expected: &str)
     requires before@ != "0000000000000000000000000000000000000000"@, before@ != expected@,
 {
@@ -4233,7 +4255,6 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         fs::remove_file(meta.join("comparison")).unwrap();
         fs::remove_file(meta.join("compared")).unwrap();
     }
-    accept(&range, &zero, &base, b"a\nb\0");
     let compared = || {
         assert_eq!(
             fs::read_to_string(meta.join("compared")).unwrap(),
@@ -4242,10 +4263,61 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         fs::remove_file(meta.join("fetched")).unwrap();
         fs::remove_file(meta.join("compared")).unwrap();
     };
+    let read_commit = meta.join("read-commit");
+    fs::remove_file(&read_commit).unwrap();
+    for (distinct, size, error) in [
+        (
+            Some(json!(null)),
+            Some(json!(null)),
+            "invalid distinct_size in push payload",
+        ),
+        (None, Some(json!(null)), "invalid size in push payload"),
+        (
+            Some(json!(-1)),
+            None,
+            "invalid distinct_size in push payload",
+        ),
+        (None, Some(json!(2.0)), "invalid size in push payload"),
+        (
+            Some(json!("2")),
+            None,
+            "invalid distinct_size in push payload",
+        ),
+        (
+            None,
+            Some(json!(u64::MAX)),
+            "incomplete push commit inventory",
+        ),
+    ] {
+        let mut bad = range.clone();
+        let fields = bad.as_object_mut().unwrap();
+        for (key, value) in [("distinct_size", distinct), ("size", size)] {
+            if let Some(value) = value {
+                fields.insert(key.into(), value);
+            }
+        }
+        assert_eq!(reject(&bad), format!("E_CI: {error}\n").as_bytes());
+        assert!(!read_commit.exists());
+        assert!(!meta.join("fetched").exists());
+        assert!(!meta.join("compared").exists());
+    }
+    for (count, error) in [
+        (2047, "duplicate push commit"),
+        (2048, "incomplete push commit inventory"),
+    ] {
+        let mut capped = range.clone();
+        capped["commits"] = json!(vec![json!({ "id": head }); count]);
+        assert_eq!(reject(&capped), format!("E_CI: {error}\n").as_bytes());
+        assert!(!read_commit.exists());
+        assert!(!meta.join("fetched").exists());
+        assert!(!meta.join("compared").exists());
+    }
+    range["distinct_size"] = json!(2);
+    range["size"] = json!(2);
+    accept(&range, &zero, &base, b"a\nb\0");
     compared();
 
     // In A -> B -> H the first introduced commit B, not H, supplies the parent.
-    let read_commit = meta.join("read-commit");
     let object = meta.join("head-object");
     fs::write(&object, format!("tree {head}\nparent {tip}\n\nlast")).unwrap();
     fs::remove_file(&read_commit).unwrap();

@@ -8,6 +8,7 @@ use vstd::prelude::*;
 use super::{full_oid, incremental_receipts::equal_bytes, object_id};
 #[cfg(not(verus_keep_ghost))]
 use crate::{incremental_receipts::equal_bytes, verified_literals::full_oid};
+use vstd::string::StringExecFns;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
@@ -201,6 +202,32 @@ pub fn complete_range(observed:usize, expected:usize, base:&str, head:&str) -> (
     observed == expected && (expected != 0 || base == head)
 }
 
+pub(crate) enum PushCountField {
+    Missing,
+    Null,
+    NonUnsigned,
+    Unsigned(u64),
+}
+
+/// Only an absent field omits the count. Preserve the field name in the error.
+pub(crate) fn optional_push_count(key: &str, field: PushCountField)
+    -> (count: Result<Option<u64>, String>)
+    ensures match field {
+        PushCountField::Missing => count == Ok::<_, String>(None),
+        PushCountField::Unsigned(n) => count == Ok::<_, String>(Some(n)),
+        PushCountField::Null | PushCountField::NonUnsigned => count matches Err(error)
+            && error@ == "invalid "@ + key@ + " in push payload"@,
+    },
+{
+    match field {
+        PushCountField::Missing => Ok(None),
+        PushCountField::Unsigned(n) => Ok(Some(n)),
+        PushCountField::Null | PushCountField::NonUnsigned => {
+            Err(String::from_str("invalid ").concat(key).concat(" in push payload"))
+        }
+    }
+}
+
 /// GitHub caps the push commit list at 2048. A full list at the cap may be truncated.
 pub fn complete_push_count(count: usize, size: Option<u64>, distinct: Option<u64>) -> (valid: bool)
     ensures valid == (count < 2048 && (size is Some ==> size.unwrap() as int == count)
@@ -215,7 +242,7 @@ pub fn complete_push_count(count: usize, size: Option<u64>, distinct: Option<u64
 pub(crate) use native::new_branch_base;
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{Comparison, github_oid};
+    use super::{Comparison, PushCountField, github_oid, optional_push_count};
     use crate::{
         codec,
         verified_literals::{identifier, require_all, visit},
@@ -295,15 +322,17 @@ mod native {
         Ok(parent.to_owned())
     }
 
-    // verus-boundary 0be025a6534664ed04efa63f40097c08177c33f8ef5cc6fdbd5717768b698dce Decodes optional numeric fields in the push event JSON.
+    // verus-boundary cf6d90c71c77f5434d3d2160114b41902bea4562f2fe2af40a0c0bf195b3da49 Projects serde's key presence, JSON null and unsigned conversion to optional_push_count.
     fn count_field(event: &Value, key: &str) -> Result<Option<u64>, String> {
-        event
-            .get(key)
-            .map(|v| {
-                v.as_u64()
-                    .ok_or_else(|| format!("invalid {key} in push payload"))
-            })
-            .transpose()
+        let field = match event.get(key) {
+            None => PushCountField::Missing,
+            Some(Value::Null) => PushCountField::Null,
+            Some(value) => match value.as_u64() {
+                Some(n) => PushCountField::Unsigned(n),
+                None => PushCountField::NonUnsigned,
+            },
+        };
+        optional_push_count(key, field)
     }
 
     // verus-boundary c936ba2de5c2679a5753f3a27dad4c08047741d28fd8f0b12066bdca5c7a1cf4 Projects event IDs into creation_start and supplies Git and comparison responses.
