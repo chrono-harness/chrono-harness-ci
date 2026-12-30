@@ -392,6 +392,109 @@ fn single_check_rejects_unguarded_writes_and_unverified_restores_before_publicat
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn cache_configuration_rejects_schema_then_relative_path_then_host_path() {
+    use serde_json::json;
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    let mut config = single_check();
+    config["persistent_cache"]["schema"] = json!("chrono-github-cache/v2");
+    config["persistent_cache"]["program"] = json!("../${{");
+    write(dir, CONFIG, &config.to_string());
+    assert_eq!(
+        chrono_ci::generate(dir, CONFIG, false).unwrap_err(),
+        "persistent cache requires nonempty chrono-github-cache/v1",
+    );
+
+    config["persistent_cache"]["schema"] = json!("chrono-github-cache/v1");
+    for (path, error) in [
+        ("../${{", "invalid relative path: \"../${{\""),
+        (
+            "tool/bin",
+            "persistent cache paths must belong to host .chrono-harness",
+        ),
+        (
+            ".chrono-harness/工具${{",
+            "persistent cache paths must belong to host .chrono-harness",
+        ),
+    ] {
+        config["persistent_cache"]["program"] = json!(path);
+        write(dir, CONFIG, &config.to_string());
+        assert_eq!(chrono_ci::generate(dir, CONFIG, false).unwrap_err(), error);
+        assert!(!dir.join(SINGLE_WORKFLOW).exists());
+    }
+
+    config["persistent_cache"]["program"] = json!(".chrono-harness/工具${");
+    write(dir, CONFIG, &config.to_string());
+    write(dir, REGISTRY, &exact_registry().to_string());
+    assert!(chrono_ci::generate(dir, CONFIG, false).unwrap());
+    assert!(!chrono_ci::generate(dir, CONFIG, true).unwrap());
+
+    config["persistent_cache"]["jobs"] = json!({});
+    write(dir, CONFIG, &config.to_string());
+    assert_eq!(
+        chrono_ci::generate(dir, CONFIG, false).unwrap_err(),
+        "persistent cache requires nonempty chrono-github-cache/v1",
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn planner_registry_errors_follow_validation_and_consumer_order() {
+    use serde_json::json;
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    let config = single_check();
+    write(dir, CONFIG, &config.to_string());
+    let mut registry = exact_registry();
+    write(dir, REGISTRY, &registry.to_string());
+    assert!(chrono_ci::generate(dir, CONFIG, false).unwrap());
+    let original = fs::read(dir.join(SINGLE_WORKFLOW)).unwrap();
+    let reject = |expected| {
+        for verify in [false, true] {
+            assert_eq!(
+                chrono_ci::generate(dir, CONFIG, verify).unwrap_err(),
+                expected
+            );
+        }
+        assert_eq!(
+            chrono_ci::init(dir, &dir.join(CONFIG)).unwrap_err(),
+            expected
+        );
+        assert_eq!(fs::read(dir.join(SINGLE_WORKFLOW)).unwrap(), original);
+        assert!(!dir.join(".chrono-harness/ci/github.json").exists());
+    };
+
+    registry["require_primary_checkout"] = json!("true");
+    registry["caches"] = json!([]);
+    write(dir, REGISTRY, &registry.to_string());
+    reject("native persistent cache needs the planner schema and explicit primary-checkout guard");
+
+    registry["require_primary_checkout"] = json!(true);
+    write(dir, REGISTRY, &registry.to_string());
+    reject("persistent cache registry needs caches");
+
+    registry["caches"] = exact_registry()["caches"].clone();
+    registry["caches"]["cargo"]["consumers"] = json!([null, 7, {"name": "build"}, "BUILD"]);
+    registry["recover_failed_restores"] = json!(false);
+    write(dir, REGISTRY, &registry.to_string());
+    reject("persistent cache references differ from consumer build");
+
+    registry["caches"]["cargo"]["consumers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("build"));
+    write(dir, REGISTRY, &registry.to_string());
+    reject(
+        "single-check cache cargo requires verified restores with failed and unconfirmed recovery, and source refresh for compatible restores",
+    );
+
+    registry["recover_failed_restores"] = json!(true);
+    write(dir, REGISTRY, &registry.to_string());
+    assert!(!chrono_ci::generate(dir, CONFIG, true).unwrap());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn native_host_command_has_one_writer_and_verify_preserves_drift() {
     let root = tempdir().unwrap();
     let dir = root.path();
