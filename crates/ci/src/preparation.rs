@@ -20,7 +20,7 @@ pub enum Selection {
 }
 
 impl Selection {
-    fn request(&self) -> (request:RequestScope<'_>)
+    pub(crate) fn request(&self) -> (request:RequestScope<'_>)
         ensures match self {
             Self::All => request is All,
             Self::Unit{unit} => request matches RequestScope::Unit(name) && name@ == unit@,
@@ -34,16 +34,6 @@ impl Selection {
         }
     }
 
-    pub fn argv(&self) -> (args:Vec<String>)
-        ensures match self {
-            Self::All => args@.len() == 0,
-            Self::Unit{unit} => args@.len() == 2 && args@[0]@ == "--unit"@ && args@[1]@ == unit@,
-            Self::Collect => args@.len() == 1 && args@[0]@ == "--collect"@,
-        },
-    {
-        self.request().argv()
-    }
-
     pub fn matches(&self, scope:&Option<Scope>) -> (ok:bool)
         ensures ok == match (self,scope) {
             (Self::All,None) | (Self::Collect,Some(Scope::Collect{..})) => true,
@@ -51,11 +41,7 @@ impl Selection {
             _ => false,
         },
     {
-        let declared = match scope {
-            None => RequestScope::All,
-            Some(scope) => scope.request(),
-        };
-        same_scope(self.request(),declared)
+        same_scope(self.request(),Scope::request(scope))
     }
 
     pub fn profile<'a>(&self, initial:bool, current:&'a str, alternate:Option<&'a str>)

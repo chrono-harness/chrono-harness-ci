@@ -441,7 +441,7 @@ fn named_env(opts: &BTreeMap<&str, &str>, flag: &str) -> Result<String, String> 
     std::env::var(key).map_err(|_| format!("missing/non-UTF8 native input {key}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 15075ff3b654e56096024e463fb11e417caf27e83e40c5935f395ba4cf23aa98 Supplies stdin, Git, runner originals, environment and decoded fields to standalone_request, provider, unit_request, unit_context, unit_upload, unit_event, aggregate_ready published_event and detector_receipt. Publishes native contexts and endpoint evidence.
+// verus-boundary b2e18717162e2ff24d34990e44cbd82b179856ee3d67f5946b624ff23aa3bc27 Supplies stdin, Git, runner originals, environment and decoded fields to standalone_request, provider, unit_request, unit_context, unit_upload, unit_event, aggregate_ready published_event and detector_receipt. Publishes native contexts and endpoint evidence.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let mut opts = BTreeMap::new();
     if !paired_arguments(args.len()) {
@@ -742,12 +742,6 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 || units::prepare_all(root, path, c, &event, &payload, &revision),
                 |id| units::prepare(root, path, c, id, &event, &payload, &revision),
             )?;
-            evidence["canonical_argv"] = json!(
-                std::iter::once(c.collection.runner.clone())
-                    .chain(std::iter::once("check".into()))
-                    .chain(req.selection.argv())
-                    .collect::<Vec<_>>()
-            );
             let publication = publish(
                 root,
                 &w.context_path,

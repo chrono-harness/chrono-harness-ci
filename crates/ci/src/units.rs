@@ -242,25 +242,28 @@ impl Scope {
         }
     }
 
-    pub(crate) fn request(&self) -> (request:RequestScope<'_>)
-        ensures match self {
-            Self::Unit{unit} => request matches RequestScope::Unit(name) && name@ == unit@,
-            Self::Collect{..} => request is Collect,
+    pub(crate) fn request(scope:&Option<Self>) -> (request:RequestScope<'_>)
+        ensures match scope {
+            None => request is All,
+            Some(Self::Unit{unit}) => request matches RequestScope::Unit(name) && name@ == unit@,
+            Some(Self::Collect{..}) => request is Collect,
         },
     {
-        match self {
-            Self::Unit{unit} => RequestScope::Unit(unit.as_str()),
-            Self::Collect{..} => RequestScope::Collect,
+        match scope {
+            None => RequestScope::All,
+            Some(Self::Unit{unit}) => RequestScope::Unit(unit.as_str()),
+            Some(Self::Collect{..}) => RequestScope::Collect,
         }
     }
 
-    pub(crate) fn short_argv(&self) -> (args:Vec<String>)
-        ensures match self {
-            Self::Unit{unit} => args@.len() == 2 && args@[0]@ == "--unit"@ && args@[1]@ == unit@,
-            Self::Collect{..} => args@.len() == 1 && args@[0]@ == "--collect"@,
+    pub(crate) fn short_argv(scope:&Option<Self>) -> (args:Vec<String>)
+        ensures match scope {
+            None => args@.len() == 0,
+            Some(Self::Unit{unit}) => args@.len() == 2 && args@[0]@ == "--unit"@ && args@[1]@ == unit@,
+            Some(Self::Collect{..}) => args@.len() == 1 && args@[0]@ == "--collect"@,
         },
     {
-        self.request().argv()
+        Self::request(scope).argv()
     }
 }
 }
@@ -1745,7 +1748,7 @@ pub(crate) fn prepare_all(
 }
 #[cfg(not(verus_keep_ghost))]
 #[allow(clippy::too_many_arguments)]
-// verus-boundary c785cbd00816212ccf76250d33c9ce2daa8851aee66b1f7836d7eadd129625bf Supplies Git and checkout observations to candidate_inputs, binds the scoped program and its configured PATH after job_pins selection and serializes scope and full context.
+// verus-boundary 51ab4ea752484ba64b6035ad924a8edcc6621d4b021c98954a4c658373a96e71 Supplies Git and checkout observations to candidate_inputs, binds the scoped program and its configured PATH after job_pins selection and serializes scope and full context.
 fn prepare_scope(
     root: &Path,
     path: &str,
@@ -1776,9 +1779,7 @@ fn prepare_scope(
     let argv = context["canonical_argv"]
         .as_array_mut()
         .ok_or("missing canonical command")?;
-    if let Some(scope) = &scope {
-        argv.extend(scope.short_argv().into_iter().map(Value::String));
-    }
+    argv.extend(Scope::short_argv(&scope).into_iter().map(Value::String));
     context["scope"] = serde_json::to_value(scope).map_err(|e| e.to_string())?;
     context["provider_sha256"] = json!(file_identity(&root.join(path))?.0);
     context["check_config_sha256"] = json!(file_identity(&root.join(&w.check_config))?.0);

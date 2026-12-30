@@ -169,12 +169,10 @@ fn source_path(c: &Config, path: &str) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b92d9ec0ded505824e549733002549897847683becd38757cfd5f94e253397e3 Marshals the declared scope as the native runner command.
+// verus-boundary 3ddd05cc6b203cd64909b845f28d8f1aa169d39991b4d8db5b3c889de5c8b3ee Marshals the declared scope as the native runner command.
 pub fn argv(c: &Config) -> Vec<String> {
     let mut args = vec![c.runner.clone(), "check".into()];
-    if let Some(scope) = &c.scope {
-        args.extend(scope.short_argv());
-    }
+    args.extend(Scope::short_argv(&c.scope));
     args
 }
 

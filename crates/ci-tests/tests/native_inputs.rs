@@ -1133,8 +1133,8 @@ fn declared_job_scope(id:&str, gather:&super::policy::units::Gather) {
     let collect = Scope::for_job(None,gather);
     assert(unit matches Scope::Unit{unit:u} && u@ == id@);
     assert(collect matches Scope::Collect{manifest:m} && m@ == gather.manifest_path@);
-    let one = unit.short_argv();
-    let all = collect.short_argv();
+    let one = Scope::short_argv(&Some(unit));
+    let all = Scope::short_argv(&Some(collect));
     assert(one.len() == 2 && one@[0]@ == "--unit"@ && one@[1]@ == id@);
     assert(all.len() == 1 && all@[0]@ == "--collect"@);
 }
@@ -5715,6 +5715,35 @@ mod native {
             assert_eq!(generate(false), Ok(true));
             assert_eq!(fs::read_to_string(&path).unwrap(), original);
             fs::remove_file(&path).unwrap();
+        }
+
+        // Read the generated command independently of full::argv. The manifest
+        // is a property of the collector, never an argument to the runner.
+        for (scope, expected) in [
+            (None, "'check'"),
+            (Some(json!({"kind":"unit","unit":"ci"})), "'check' '--unit' 'ci'"),
+            (
+                Some(json!({"kind":"collect","manifest":".chrono-harness/state/wire.json"})),
+                "'check' '--collect'",
+            ),
+        ] {
+            let mut full = full_config(COLLECTION);
+            full["runner"] = json!("bin/ci's runner");
+            if let Some(scope) = scope {
+                full["scope"] = scope;
+            }
+            set(&full);
+            generate(false).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            let workflow: Value = serde_yaml_ng::from_str(&text).unwrap();
+            let mut checks = workflow["jobs"]["check"]["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|step| step["name"] == "Canonical full harness check");
+            let check = checks.next().unwrap();
+            assert_eq!(check["run"], format!("'bin/ci'\"'\"'s runner' {expected}\n"));
+            assert!(checks.next().is_none());
         }
     }
 

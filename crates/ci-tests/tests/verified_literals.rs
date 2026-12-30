@@ -1201,16 +1201,18 @@ fn preparation_arguments(name:String,other:String,manifest:String)
 {
     use policy::{profile_selection::Selection, units::Scope};
     let request = Selection::Unit{unit:name.clone()};
-    let job = Scope::Unit{unit:name.clone()};
+    let job = Some(Scope::Unit{unit:name.clone()});
     let wrong = Scope::Unit{unit:other};
     let bare = Selection::All;
     let collect = Selection::Collect;
-    let collector = Scope::Collect{manifest};
-    let unit_args = request.argv();
-    let declared = job.short_argv();
-    let combined = collect.argv();
-    let suffix = collector.short_argv();
-    let all = bare.argv();
+    let agg = Some(Scope::Collect{manifest});
+    let unit_args = request.request().argv();
+    let declared = Scope::short_argv(&job);
+    let combined = collect.request().argv();
+    let suffix = Scope::short_argv(&agg);
+    let all = bare.request().argv();
+    let absent = Scope::short_argv(&None);
+    assert(absent@.len()==0);
     assert(all@.len()==0);
     assert(unit_args@.len()==2 && declared@.len()==2);
     assert(unit_args@[0]@ == "--unit"@ && unit_args@[1]@ == name@);
@@ -1219,9 +1221,8 @@ fn preparation_arguments(name:String,other:String,manifest:String)
     assert(suffix@.len()==1 && suffix@[0]@ == "--collect"@);
     let none = bare.matches(&None);
     let missing = request.matches(&None);
-    let named = request.matches(&Some(job));
+    let named = request.matches(&job);
     let mismatch = request.matches(&Some(wrong));
-    let agg = Some(collector);
     let extra = bare.matches(&agg);
     let mixed = request.matches(&agg);
     let match_collect = collect.matches(&agg);
