@@ -505,9 +505,12 @@ pub open spec fn download_path_byte(b: u8) -> bool {
         || b == 45 || b == 95 || b == 46 || b == 47
 }
 
+pub open spec fn literal_download_path(bytes: Seq<u8>) -> bool {
+    bytes.len() > 0 && forall|i: int| 0 <= i < bytes.len() ==> download_path_byte(#[trigger] bytes[i])
+}
+
 pub fn valid_download_path(bytes: &[u8]) -> (valid: bool)
-    ensures valid == (bytes@.len() > 0
-        && forall|i: int| 0 <= i < bytes@.len() ==> download_path_byte(#[trigger] bytes@[i])),
+    ensures valid == literal_download_path(bytes@),
 {
     if bytes.len() == 0 { return false; }
     let mut i = 0;

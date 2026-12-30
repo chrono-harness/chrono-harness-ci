@@ -5,6 +5,8 @@ use super as policy;
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 pub fn fallback(required:bool,present:bool,same:bool,paths:bool,compatibility:bool,layout:bool) -> (ok:bool)
@@ -17,6 +19,27 @@ pub fn distinct(count:usize,set:usize) -> (valid:bool)
     ensures valid == (count == set),
 {
     count == set
+}
+
+// Relative paths are checked without trailing slashes. Literal checks and
+// their diagnostics must use the original spelling.
+fn admit_path(value: &str, relative: Result<(), String>) -> (out: Result<(), String>)
+    ensures match relative {
+        Err(error) => out == Err(error),
+        Ok(()) => if policy::literal_download_path(value.spec_bytes()) {
+            out is Ok
+        } else {
+            out is Err && out.unwrap_err()@ == "invalid literal download cache path: "@ + value@
+        },
+    },
+{
+    relative?;
+    if !policy::valid_download_path(value.as_bytes()) {
+        let mut message = "invalid literal download cache path: ".to_string();
+        message.push_str(value);
+        return Err(message);
+    }
+    Ok(())
 }
 
 pub enum DownloadDomain {
@@ -113,13 +136,9 @@ pub struct Entry {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 22e7e78503744ab2a7ad8a7c87543b49ffdc6c7d14186bc4a7d32fb5b036a03b Applies relative_path and valid_download_path to the native cache path spelling.
+// verus-boundary cbc649c168cf2592699735b5702f1c3a28e621ec52085bc4b0e22916ef4e2ee1 Supplies the original spelling and the relative-path result after trimming trailing slashes.
 fn path(value: &str) -> Result<(), String> {
-    relative_path(value.trim_end_matches('/'))?;
-    if !policy::valid_download_path(value.as_bytes()) {
-        return Err(format!("invalid literal download cache path: {value}"));
-    }
-    Ok(())
+    admit_path(value, relative_path(value.trim_end_matches('/')))
 }
 
 #[cfg(not(verus_keep_ghost))]
