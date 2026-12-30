@@ -81,6 +81,77 @@ pub fn operand_kind(first:u8,floating:bool) -> (kind:Operand)
     }
 }
 
+// A JSON object is the one receiver that supports a string key. The other
+// receivers share the type classification already used by subscript_operand.
+fn report_type_name(kind: Option<Operand>) -> (name: &'static str)
+    ensures name@ == match kind {
+        None => "dict"@,
+        Some(Operand::List) => "list"@,
+        Some(Operand::StringValue) => "str"@,
+        Some(Operand::Null) => "NoneType"@,
+        Some(Operand::Boolean) => "bool"@,
+        Some(Operand::Float) => "float"@,
+        Some(Operand::Integer) => "int"@,
+    },
+{
+    match kind {
+        None => "dict",
+        Some(Operand::List) => "list",
+        Some(Operand::StringValue) => "str",
+        Some(Operand::Null) => "NoneType",
+        Some(Operand::Boolean) => "bool",
+        Some(Operand::Float) => "float",
+        Some(Operand::Integer) => "int",
+    }
+}
+
+enum ReportFieldError {
+    MissingKey,
+    InvalidSubscript(&'static str),
+}
+
+spec fn missing_report_field(kind: Option<Operand>) -> ReportFieldError {
+    use ReportFieldError::*;
+    match kind {
+        None => MissingKey,
+        Some(Operand::List) => InvalidSubscript("list indices must be integers or slices, not str"),
+        Some(Operand::StringValue) => InvalidSubscript("string indices must be integers"),
+        Some(Operand::Null) => InvalidSubscript("'NoneType' object is not subscriptable"),
+        Some(Operand::Boolean) => InvalidSubscript("'bool' object is not subscriptable"),
+        Some(Operand::Float) => InvalidSubscript("'float' object is not subscriptable"),
+        Some(Operand::Integer) => InvalidSubscript("'int' object is not subscriptable"),
+    }
+}
+
+// Classify the receiver only after the lookup fails. A present JSON null is
+// returned as the observed member.
+fn observed_report_field<'a, T, F: FnOnce() -> Option<Operand>>(
+    member: Option<&'a T>, receiver: F,
+) -> (out: Result<&'a T, ReportFieldError>)
+    requires member is None ==> receiver.requires(()),
+    ensures match member {
+        Some(value) => out == Ok::<&'a T, ReportFieldError>(value),
+        None => exists|kind: Option<Operand>| #[trigger] receiver.ensures((), kind)
+            && out == Err::<&'a T, ReportFieldError>(missing_report_field(kind)),
+    },
+{
+    let Some(value) = member else {
+        use ReportFieldError::*;
+        let kind = receiver();
+        assert(receiver.ensures((), kind));
+        return Err(match kind {
+            None => MissingKey,
+            Some(Operand::List) => InvalidSubscript("list indices must be integers or slices, not str"),
+            Some(Operand::StringValue) => InvalidSubscript("string indices must be integers"),
+            Some(Operand::Null) => InvalidSubscript("'NoneType' object is not subscriptable"),
+            Some(Operand::Boolean) => InvalidSubscript("'bool' object is not subscriptable"),
+            Some(Operand::Float) => InvalidSubscript("'float' object is not subscriptable"),
+            Some(Operand::Integer) => InvalidSubscript("'int' object is not subscriptable"),
+        });
+    };
+    Ok(value)
+}
+
 pub fn scanner_needed<F:FnOnce()->bool>(bytes:usize,limit:usize,valid_encoding:F) -> (scan:bool)
     requires bytes > limit ==> valid_encoding.requires(()),
     ensures if bytes > limit { valid_encoding.ensures((),scan) } else { !scan },
@@ -2813,37 +2884,35 @@ mod native {
         )
     }
 
-    // verus-boundary eed55c0cb6f6ac0a11ac17e489172f0f70a5cea381ef9a16202c2767ddec85fc Borrows serde map members and renders the original missing key or type diagnostic.
+    // verus-boundary ed9343526c0a971d138f7c5863f51d37e9f8d754fe17dbb9d0fa65c1cb62c5dd Borrows the serde member and renders the verified diagnostic as a report error.
     fn field<'a>(object: &'a Value, key: &str) -> Result<&'a Value, ReportError> {
-        if let Some(value) = object.get(key) {
-            return Ok(value);
-        }
-        let message = match object {
-            Value::Object(_) => return Err(ReportError::key("missing report field", key)),
-            Value::Array(_) => "list indices must be integers or slices, not str",
-            Value::String(_) => "string indices must be integers",
-            Value::Null => "'NoneType' object is not subscriptable",
-            Value::Bool(_) => "'bool' object is not subscriptable",
-            Value::Number(n) if n.is_f64() => "'float' object is not subscriptable",
-            Value::Number(_) => "'int' object is not subscriptable",
-        };
-        Err(ReportError {
-            native: "missing report field".into(),
-            site: ReportSite::Unknown,
-            python: format!("TypeError: {message}"),
+        observed_report_field(object.get(key), || report_operand(object)).map_err(|error| {
+            match error {
+                ReportFieldError::MissingKey => ReportError::key("missing report field", key),
+                ReportFieldError::InvalidSubscript(message) => ReportError {
+                    native: "missing report field".into(),
+                    site: ReportSite::Unknown,
+                    python: format!("TypeError: {message}"),
+                },
+            }
         })
     }
 
-    // verus-boundary 5fd19a8e5bdd509a2af5de710746f514a24444b1ebaa0f0153f759b2bb1754f2 Returns the Python wire name of the deserialized JSON variant.
+    // verus-boundary 12487679226887f45c42878050f9e41e1132df70b605442dc44578123c61a84b Supplies the serde variant to the verified diagnostic type name.
     fn python_type(value: &Value) -> &'static str {
+        report_type_name(report_operand(value))
+    }
+
+    // verus-boundary fc3dba3ca8aebda6557fa83f456bd0cf8039aaf0898eb9df2eadbd9d7292776e Observes the serde variant and its number representation.
+    fn report_operand(value: &Value) -> Option<Operand> {
         match value {
-            Value::Null => "NoneType",
-            Value::Bool(_) => "bool",
-            Value::Number(n) if n.is_f64() => "float",
-            Value::Number(_) => "int",
-            Value::Array(_) => "list",
-            Value::Object(_) => "dict",
-            Value::String(_) => "str",
+            Value::Null => Some(Operand::Null),
+            Value::Bool(_) => Some(Operand::Boolean),
+            Value::Number(n) if n.is_f64() => Some(Operand::Float),
+            Value::Number(_) => Some(Operand::Integer),
+            Value::Array(_) => Some(Operand::List),
+            Value::Object(_) => None,
+            Value::String(_) => Some(Operand::StringValue),
         }
     }
 
