@@ -481,7 +481,7 @@ impl SelectedPreparation {
         crate::files::relative_path(argv[0])
     }
 
-    // verus-boundary f226206d43db7ec7fa0cc909e5ec30e9312a83120379a509dee588f0a636475f Resolve the fixed profile and child inputs, retain the observed streams, and delegate run selection and exit admission.
+    // verus-boundary e1d889c1907f22396db3d257d2c4b9a803c94d9fbbe6108da7011367436a1553 Resolve the fixed profile and child inputs, retain the observed streams, and delegate run selection and exit admission.
     fn run(
         &self,
         root: &Path,
@@ -496,8 +496,8 @@ impl SelectedPreparation {
         use std::time::Duration;
 
         let runner = &c.runner;
-        let profile_bytes =
-            fs::read(no_symlink_parents(root, &p.profile)?).map_err(|e| e.to_string())?;
+        let profile_file = no_symlink_parents(root, &p.profile)?;
+        let profile_bytes = fs::read(&profile_file).map_err(|e| e.to_string())?;
         if facts.blob(&p.candidate, &p.profile)? != profile_bytes {
             return Err("selected preparation profile differs from candidate".into());
         }
@@ -622,11 +622,27 @@ impl SelectedPreparation {
             &serde_json::to_vec(&receipt).map_err(|e| e.to_string())?,
         )?;
         result.map_err(|e| format!("{e}; original: {}", original.path))?;
+        if !crate::event_git::pinned_checkout(&p.candidate, facts.head()?.trim()) {
+            return Err(format!(
+                "selected preparation changed the checkout; original: {}",
+                original.path
+            ));
+        }
+        facts.verify_config(&p.candidate)?;
+        if fs::read(no_symlink_parents(root, &p.profile)?).map_err(|e| e.to_string())?
+            != profile_bytes
+            || fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())? != bytes
+        {
+            return Err(format!(
+                "selected preparation changed bound inputs; original: {}",
+                original.path
+            ));
+        }
         Ok(original)
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f4ab82b8a4d364bb24498d34105f8a3748aabeebfa855840c8509429c5d26857 Supplies stdin, Git, runner originals, environment and decoded fields to standalone_request, provider, unit_request, unit_context, unit_upload, unit_event, aggregate_ready published_event and detector_receipt. Publishes native contexts and endpoint evidence.
+// verus-boundary b51f6884166a1662b0b150a5ada863372cabbd3e88dab124196cec62b30014e6 Supplies stdin, Git, runner originals, environment and decoded fields to standalone_request, provider, unit_request, unit_context, unit_upload, unit_event, aggregate_ready published_event and detector_receipt. Publishes native contexts and endpoint evidence.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let mut opts = BTreeMap::new();
     if !paired_arguments(args.len()) {
@@ -1093,7 +1109,15 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
                 &mut retained_originals,
                 &dir,
             )?;
+            if fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())? != config_bytes
+            {
+                return Err(format!(
+                    "selected preparation changed its provider configuration; original: {}",
+                    original.path
+                ));
+            }
             p.originals.push(original);
+            p.evidence["originals"] = json!(p.originals);
         }
     }
     facts.close()?;

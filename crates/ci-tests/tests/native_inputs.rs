@@ -2993,14 +2993,13 @@ mod native {
                 let query: Value = serde_json::from_slice(&raw).unwrap();
                 assert_eq!(query, expected);
                 assert_eq!(raw, serde_json::to_vec(&expected).unwrap());
-                let selected =
-                    if matches!(script, "prepare-hit" | "prepare-error" | "prepare-drift") {
-                        vec!["test:ci"]
-                    } else if script == "ordinary" {
-                        vec!["ci"]
-                    } else {
-                        vec![]
-                    };
+                let selected = if script.starts_with("prepare-") && script != "prepare-skip" {
+                    vec!["test:ci"]
+                } else if script == "ordinary" {
+                    vec!["ci"]
+                } else {
+                    vec![]
+                };
                 response = serde_json::to_vec(&json!({"required_units":selected,
                     "global_selected":selected,"changed_paths":["src/lib.rs"]}))
                 .unwrap();
@@ -3017,6 +3016,16 @@ mod native {
                 assert_eq!(request["expected_sha256"], digest(b"fixed preparation"));
                 assert_eq!(input.read(&mut [0]).unwrap(), 0);
                 publish(Path::new("preparation-called"), b"once");
+                if script == "prepare-profile-drift" {
+                    let mut bytes = fs::read(PROFILE).unwrap();
+                    bytes.push(b'\n');
+                    publish(Path::new(PROFILE), &bytes);
+                }
+                if script == "prepare-provider-drift" {
+                    let mut bytes = fs::read(PROVIDER).unwrap();
+                    bytes.push(b'\n');
+                    publish(Path::new(PROVIDER), &bytes);
+                }
                 if script == "prepare-error" {
                     (exit, stdout, stderr) = (17, b"incomplete work\n", b"release unreadable\n");
                 } else {
@@ -6370,6 +6379,9 @@ mod native {
             "prepare-hit",
             "prepare-error",
             "prepare-drift",
+            "prepare-head-drift",
+            "prepare-profile-drift",
+            "prepare-provider-drift",
         ] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
@@ -6409,10 +6421,10 @@ mod native {
             let stderr = String::from_utf8(output.stderr).unwrap();
             assert_eq!(
                 called,
-                matches!(case, "prepare-hit" | "prepare-error"),
+                !matches!(case, "prepare-skip" | "prepare-drift"),
                 "{case}: {stderr}"
             );
-            if matches!(case, "prepare-error" | "prepare-drift") {
+            if case != "prepare-hit" && case != "prepare-skip" {
                 assert_eq!(output.status.code(), Some(1), "{case}: {stderr}");
                 assert!(output.stdout.is_empty());
                 if case == "prepare-error" {
@@ -6426,10 +6438,16 @@ mod native {
                     assert_eq!(receipt["process"]["exit_code"], 17);
                     assert_eq!(receipt["process"]["stderr"], json!(b"release unreadable\n"));
                 } else {
-                    assert!(
-                        stderr.contains("selected preparation executable differs from candidate"),
-                        "{stderr}"
-                    );
+                    let error = match case {
+                        "prepare-drift" => "selected preparation executable differs from candidate",
+                        "prepare-head-drift" => "selected preparation changed the checkout",
+                        "prepare-profile-drift" => "selected preparation changed bound inputs",
+                        "prepare-provider-drift" => {
+                            "selected preparation changed its provider configuration"
+                        }
+                        _ => unreachable!(),
+                    };
+                    assert!(stderr.contains(error), "{stderr}");
                 }
             } else {
                 assert!(output.status.success(), "{case}: {stderr}");
@@ -6451,6 +6469,12 @@ mod native {
                     &fs::read(root.join(original["path"].as_str().unwrap())).unwrap(),
                 )
                 .unwrap();
+                let report: Value = serde_json::from_slice(
+                    &fs::read(root.join(reply["evidence"]["report_path"].as_str().unwrap()))
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(report["originals"].as_array().unwrap().contains(original));
                 assert_eq!(
                     receipt["process"]["exit_code"].as_i64(),
                     called.then_some(0)
@@ -7966,7 +7990,11 @@ mod native {
                     assert_eq!(query["endpoint"], "base");
                     json!({"effective_path":PROFILE,"values":{(PROFILE):configuration(true)}})
                 }
-                Some("head") => json!(CANDIDATE),
+                Some("head") => {
+                    let changed = Path::new("preparation-called").is_file()
+                        && env::var("MOCK_CASE").as_deref() == Ok("prepare-head-drift");
+                    json!(if changed { BASE } else { CANDIDATE })
+                }
                 Some("check-reference") if Path::new("template-case").is_file() => {
                     assert_eq!(query["reference"], "refs/heads/dev");
                     Value::Null
