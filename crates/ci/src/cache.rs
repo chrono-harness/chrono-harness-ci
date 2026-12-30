@@ -34,13 +34,15 @@ pub fn single_check_saves(saves: usize, protected: bool) -> (allowed: bool)
     saves == 0 || protected
 }
 
-pub fn exact_verified_restore(mode: Option<&str>, verified: bool, failed: bool, unconfirmed: bool)
-    -> (allowed: bool)
-    ensures allowed == (mode matches Some(name) && name@ == "exact"@
-        && verified && failed && unconfirmed),
+pub fn verified_restore(
+    mode: Option<&str>, verified: bool, failed: bool, unconfirmed: bool, refresh: bool,
+) -> (allowed: bool)
+    ensures allowed == (mode matches Some(name) && verified && failed && unconfirmed
+        && (name@ == "exact"@ || (name@ == "compatible"@ && refresh))),
 {
     match mode {
-        Some(name) => str::eq(name, "exact") && verified && failed && unconfirmed,
+        Some(name) => verified && failed && unconfirmed
+            && (str::eq(name, "exact") || (str::eq(name, "compatible") && refresh)),
         None => false,
     }
 }
@@ -223,11 +225,11 @@ pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String
 
 /// Resolve references against the host's single cache registry before projecting.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7b95fa652c46eb1f8ffc1745a87f18909819716b754a7e8c1361d1316fdd7da1 Reads the planner registry for schema, exact verified restore policy and consumer cache set checks.
+// verus-boundary 947c5580633f016e3cf92fc494844fd29fdefe9d39c777d9ee3e7da084025db3 Reads the planner registry for schema, verified restore policy and consumer cache set checks.
 pub(crate) fn validate_registry(
     root: &Path,
     c: Option<&Config>,
-    require_exact_verified: bool,
+    require_verified: bool,
 ) -> Result<(), String> {
     let Some(c) = c else {
         return Ok(());
@@ -283,17 +285,18 @@ pub(crate) fn validate_registry(
                 consumer.consumer
             ));
         }
-        if require_exact_verified {
+        if require_verified {
             for id in selected {
                 let row = &caches[id];
-                if !exact_verified_restore(
+                if !verified_restore(
                     row["restore"].as_str(),
                     row["verify_contents"] == true,
                     registry["recover_failed_restores"] == true,
                     registry["recover_unconfirmed_restores"] == true,
+                    row["refresh_sources"] == true,
                 ) {
                     return Err(format!(
-                        "single-check cache {id} requires exact, verified restores with failed and unconfirmed recovery"
+                        "single-check cache {id} requires verified restores with failed and unconfirmed recovery, and source refresh for compatible restores"
                     ));
                 }
             }

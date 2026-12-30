@@ -219,6 +219,17 @@ fn single_reusable_check_uses_the_cache_pipeline_and_keeps_its_contract() {
     let read_only = fs::read_to_string(dir.join(SINGLE_WORKFLOW)).unwrap();
     assert!(read_only.contains("Restore registered cache cargo"));
     assert!(!read_only.contains("actions/cache/save@"));
+
+    let mut compatible = exact_registry();
+    compatible["caches"]["cargo"]["restore"] = serde_json::json!("compatible");
+    compatible["caches"]["cargo"]["refresh_sources"] = serde_json::json!(true);
+    write(dir, REGISTRY, &compatible.to_string());
+    assert!(!chrono_ci::generate(dir, CONFIG, false).unwrap());
+    assert!(!chrono_ci::generate(dir, CONFIG, true).unwrap());
+    assert_eq!(
+        fs::read_to_string(dir.join(SINGLE_WORKFLOW)).unwrap(),
+        read_only
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -267,9 +278,13 @@ fn single_check_rejects_unguarded_writes_and_unverified_restores_before_publicat
             &registry,
             "invalid persistent cache consumer for job other",
         ),
-        (&normal, &compatible, "requires exact, verified restores"),
-        (&normal, &unverified, "requires exact, verified restores"),
-        (&normal, &no_recovery, "requires exact, verified restores"),
+        (
+            &normal,
+            &compatible,
+            "source refresh for compatible restores",
+        ),
+        (&normal, &unverified, "requires verified restores"),
+        (&normal, &no_recovery, "requires verified restores"),
     ] {
         write(dir, CONFIG, &config.to_string());
         write(dir, REGISTRY, &plan.to_string());

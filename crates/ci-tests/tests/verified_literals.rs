@@ -681,19 +681,20 @@ fn cache_writers_and_fallbacks() {
 
 fn single_check_caches_require_verified_recovery_and_protected_writes() {
     use policy::cache_projection::{
-        exact_verified_restore, protected_save_guard, single_check_saves, valid_protected_save,
+        protected_save_guard, single_check_saves, valid_protected_save, verified_restore,
     };
     proof {
         reveal_strlit("exact");
         reveal_strlit("compatible");
         assert("exact"@.len() != "compatible"@.len());
     }
-    let exact = exact_verified_restore(Some("exact"), true, true, true);
-    let compatible = exact_verified_restore(Some("compatible"), true, true, true);
-    let unverified = exact_verified_restore(Some("exact"), false, true, true);
-    let no_recovery = exact_verified_restore(Some("exact"), true, false, true);
-    let unknown = exact_verified_restore(Some("exact"), true, true, false);
-    assert(exact && !compatible && !unverified && !no_recovery && !unknown);
+    let exact = verified_restore(Some("exact"), true, true, true, false);
+    let compatible = verified_restore(Some("compatible"), true, true, true, true);
+    let stale = verified_restore(Some("compatible"), true, true, true, false);
+    let unverified = verified_restore(Some("compatible"), false, true, true, true);
+    let no_recovery = verified_restore(Some("compatible"), true, false, true, true);
+    let unknown = verified_restore(Some("compatible"), true, true, false, true);
+    assert(exact && compatible && !stale && !unverified && !no_recovery && !unknown);
 
     let reader = single_check_saves(0, false);
     let unscoped = single_check_saves(1, false);
