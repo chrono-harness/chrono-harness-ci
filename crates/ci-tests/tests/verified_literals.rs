@@ -708,6 +708,17 @@ fn single_check_caches_require_verified_recovery_and_protected_writes() {
         + "123"@ + "' && github.ref == 'refs/heads/"@ + "dev"@ + "' && "@);
 }
 
+fn protected_cache_shell_guards_keep_the_quoted_ref_and_effect() {
+    use policy::cache_projection::{download_ref_guard, seal_ref_guard};
+    let quoted = "'refs/heads/Release/DeV'";
+    let seal = seal_ref_guard(quoted);
+    let download = download_ref_guard(quoted);
+    assert(seal@ == "          if [ \"$GITHUB_REF\" != "@ + quoted@
+        + " ]; then exit 0; fi\n"@);
+    assert(download@ == "          if [ \"$GITHUB_REF\" = "@ + quoted@
+        + " ]; then\n            printf 'allowed=true\\n' >> \"$GITHUB_OUTPUT\"\n          fi\n"@);
+}
+
 fn nested_members_preserve_the_separator_and_writer_error() {
     use policy::landed_report::member_separator;
     let reject = |text: &'static str| -> (r: Result<(), &'static str>)

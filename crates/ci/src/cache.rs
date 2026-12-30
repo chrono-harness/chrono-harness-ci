@@ -65,6 +65,26 @@ pub fn protected_save_guard(repository_id: &str, branch: &str) -> (guard: String
         .concat("' && ")
 }
 
+/// The shell tests the full ref case-sensitively before the seal command.
+pub(crate) fn seal_ref_guard(quoted_ref: &str) -> (guard: String)
+    ensures guard@ == "          if [ \"$GITHUB_REF\" != "@ + quoted_ref@
+        + " ]; then exit 0; fi\n"@,
+{
+    String::from_str("          if [ \"$GITHUB_REF\" != ")
+        .concat(quoted_ref)
+        .concat(" ]; then exit 0; fi\n")
+}
+
+/// Publish the writer output only on an exact shell match.
+pub(crate) fn download_ref_guard(quoted_ref: &str) -> (guard: String)
+    ensures guard@ == "          if [ \"$GITHUB_REF\" = "@ + quoted_ref@
+        + " ]; then\n            printf 'allowed=true\\n' >> \"$GITHUB_OUTPUT\"\n          fi\n"@,
+{
+    String::from_str("          if [ \"$GITHUB_REF\" = ")
+        .concat(quoted_ref)
+        .concat(" ]; then\n            printf 'allowed=true\\n' >> \"$GITHUB_OUTPUT\"\n          fi\n")
+}
+
 pub fn valid_cache_sources(builds: usize, program: bool, config: bool, direct_registry: bool) -> (valid: bool)
     ensures valid == if builds == 0 { !program && !config && direct_registry }
                      else { program && config && !direct_registry },
@@ -307,7 +327,7 @@ pub(crate) fn validate_registry(
 
 #[allow(clippy::too_many_arguments)]
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6f1efa83070ce73c875b6767988ffa0ad7bd8f89e481d0193ad187e3b8bd8679 Formats native cache steps using registered producers, verified event guards and the original step anchors.
+// verus-boundary 25909632175dcc8a997a2e60744734a7f115f683c0042c651792e4d9035a8f2c Formats native cache steps using registered producers, verified event guards and the original step anchors.
 pub(crate) fn project(
     c: Option<&Config>,
     job: &str,
@@ -361,7 +381,7 @@ pub(crate) fn project(
         let expected = shell(&format!("refs/heads/{}", source.branch));
         (
             protected_save_guard(&source.repository_id.to_string(), &source.branch),
-            format!("          if [ \"$GITHUB_REF\" != {expected} ]; then exit 0; fi\n"),
+            seal_ref_guard(&expected),
         )
     } else {
         (
