@@ -4255,6 +4255,7 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         fs::remove_file(meta.join("comparison")).unwrap();
         fs::remove_file(meta.join("compared")).unwrap();
     }
+    accept(&range, &zero, &base, b"a\nb\0");
     let compared = || {
         assert_eq!(
             fs::read_to_string(meta.join("compared")).unwrap(),
@@ -4263,6 +4264,7 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         fs::remove_file(meta.join("fetched")).unwrap();
         fs::remove_file(meta.join("compared")).unwrap();
     };
+    compared();
     let read_commit = meta.join("read-commit");
     fs::remove_file(&read_commit).unwrap();
     for (distinct, size, error) in [
