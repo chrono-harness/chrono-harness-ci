@@ -3022,7 +3022,7 @@ mod native {
         let response;
         match args[0].as_str() {
             action @ ("inventory-all" | "inventory-group") if script == "inventory" => {
-                let program = env::current_dir().unwrap().join("inventory-stub");
+                let program = env::current_dir().unwrap().join("./inventory-stub");
                 assert_eq!(command["program"], json!(program));
                 assert_eq!(
                     request["expected_sha256"],
