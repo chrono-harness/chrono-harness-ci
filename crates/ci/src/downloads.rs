@@ -42,6 +42,94 @@ fn admit_path(value: &str, relative: Result<(), String>) -> (out: Result<(), Str
     Ok(())
 }
 
+#[verifier::prophetic]
+spec fn accepted<'a, F: Fn(&'a String) -> Result<(), String>>(
+    inspect: F, name: &'a String,
+) -> bool {
+    exists|r: Result<(), String>| #[trigger] inspect.ensures((name,), r) && r is Ok
+}
+
+#[verifier::prophetic]
+spec fn group_result<'a, F: Fn(&'a String) -> Result<(), String>>(
+    names: &'a [String], inspect: F, result: Result<(), String>,
+) -> bool {
+    match result {
+        Ok(()) => forall|i: int| 0 <= i < names.len() ==>
+            #[trigger] accepted(inspect, &names[i]),
+        Err(error) => exists|i: int| 0 <= i < names.len()
+            && #[trigger] inspect.ensures((&names[i],), Err(error))
+            && forall|j: int| 0 <= j < i ==> #[trigger] accepted(inspect, &names[j]),
+    }
+}
+
+fn check_group<'a, F: Fn(&'a String) -> Result<(), String>>(
+    names: &'a [String], inspect: &F,
+) -> (out: Result<(), String>)
+    requires forall|s: &'a String| #[trigger] (*inspect).requires((s,)),
+    ensures group_result(names, *inspect, out),
+{
+    let mut i = 0;
+    while i < names.len()
+        invariant
+            i <= names.len(),
+            forall|s: &'a String| #[trigger] (*inspect).requires((s,)),
+            forall|j: int| 0 <= j < i ==> #[trigger] accepted(*inspect, &names[j]),
+        decreases names.len() - i,
+    {
+        let result = (*inspect)(&names[i]);
+        assert((*inspect).ensures((&names[i as int],), result));
+        match result {
+            Err(error) => {
+                assert((*inspect).ensures((&names[i as int],), Err(error)));
+                assert(group_result(names, *inspect, result));
+                return Err(error);
+            },
+            Ok(()) => assert(accepted(*inspect, &names[i as int])),
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Both spelling checks and registry checks visit outputs first, then
+/// compatibility files, then source files. Stop at the first failure.
+fn check_files<'a, O, I>(
+    paths: &'a [String], compatibility: &'a [String], sources: &'a [String],
+    output: O, input: I,
+) -> (out: Result<(), String>)
+    where O: Fn(&'a String) -> Result<(), String>, I: Fn(&'a String) -> Result<(), String>,
+    requires
+        forall|s: &'a String| #[trigger] output.requires((s,)),
+        forall|s: &'a String| #[trigger] input.requires((s,)),
+    ensures
+        (out is Err && group_result(paths, output, out)) ||
+        (group_result(paths, output, Ok(())) && (
+            (out is Err && group_result(compatibility, input, out)) ||
+            (group_result(compatibility, input, Ok(())) && group_result(sources, input, out)))),
+{
+    check_group(paths, &output)?;
+    check_group(compatibility, &input)?;
+    check_group(sources, &input)
+}
+
+fn bound_output<F: FnOnce() -> Result<(), String>>(
+    id: &str, path: &str, matches: usize, inspect: F,
+) -> (out: Result<(), String>)
+    requires matches == 1 ==> inspect.requires(()),
+    ensures if matches == 1 { inspect.ensures((), out) }
+        else { out matches Err(message) && message@ == "download cache "@ + id@
+            + " needs one registered non-evidence artifact: "@ + path@ },
+{
+    if !policy::single_download_binding(matches) {
+        let mut message = "download cache ".to_string();
+        message.push_str(id);
+        message.push_str(" needs one registered non-evidence artifact: ");
+        message.push_str(path);
+        return Err(message);
+    }
+    inspect()
+}
+
 pub enum DownloadDomain {
     Files,
     InstallLayout,
@@ -148,7 +236,7 @@ fn unique(values: &[String]) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a3256af1e229abf5ceecb9aef62e041bfce8991e0873d550009fb3a07fd1aefe Supplies job and registry facts to valid_download_entry, download_domain and fallback.
+// verus-boundary cd9df0d9a6dc457aa1195d735ae6d4a3491c35505f2533dc04d5725322f239b5 Supplies map and set facts to valid_download_entry, download_domain and fallback and the three path lists to check_files.
 pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String> {
     if !policy::valid_download_config(&c.schema, c.entries.len()) {
         return Err("download caches require nonempty chrono-github-downloads/v1".into());
@@ -198,20 +286,19 @@ pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String
         if !valid {
             return Err(format!("invalid download cache contract: {id}"));
         }
-        for value in entry
-            .paths
-            .iter()
-            .chain(&entry.compatibility_files)
-            .chain(&entry.source_files)
-        {
-            path(value)?;
-        }
+        check_files(
+            &entry.paths,
+            &entry.compatibility_files,
+            &entry.source_files,
+            |value| path(value),
+            |value| path(value),
+        )?;
     }
     Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 048d4c6b166e8aedaa79fd95f885f7144cea63fb799371fcf850f00f7fa168ff Reads declared files and projects artifact JSON into valid_download_artifact and single_download_binding.
+// verus-boundary e2874e206d4ebecf5481cbbd21455ae194be5214bf7bc207ac7c7a093888e470 Supplies artifact matches and file observations to bound_output and check_files.
 pub(crate) fn validate_registry(
     root: &Path,
     c: &Config,
@@ -223,33 +310,36 @@ pub(crate) fn validate_registry(
         .as_array()
         .ok_or("download cache artifact registry needs artifacts")?;
     for (id, entry) in &c.entries {
-        for path in &entry.paths {
-            let matches = artifacts
-                .iter()
-                .filter(|a| {
-                    policy::valid_download_artifact(
-                        a["path"].as_str(),
-                        path,
-                        a["owner"].as_str(),
-                        &entry.owner,
-                        a["tracked"].as_bool(),
-                        a["kind"].as_str(),
-                    )
+        check_files(
+            &entry.paths,
+            &entry.compatibility_files,
+            &entry.source_files,
+            |path| {
+                let matches = artifacts
+                    .iter()
+                    .filter(|a| {
+                        policy::valid_download_artifact(
+                            a["path"].as_str(),
+                            path,
+                            a["owner"].as_str(),
+                            &entry.owner,
+                            a["tracked"].as_bool(),
+                            a["kind"].as_str(),
+                        )
+                    })
+                    .count();
+                bound_output(id, path, matches, || {
+                    no_symlink_parents(root, path.trim_end_matches('/')).map(|_| ())
                 })
-                .count();
-            if !policy::single_download_binding(matches) {
-                return Err(format!(
-                    "download cache {id} needs one registered non-evidence artifact: {path}"
-                ));
-            }
-            no_symlink_parents(root, path.trim_end_matches('/'))?;
-        }
-        for input in entry.compatibility_files.iter().chain(&entry.source_files) {
-            let path = no_symlink_parents(root, input)?;
-            // hashFiles is a provider interface; every explicit input must be present.
-            fs::read(path)
-                .map_err(|error| format!("download cache {id} input {input}: {error}"))?;
-        }
+            },
+            |input| {
+                let path = no_symlink_parents(root, input)?;
+                // hashFiles is a provider interface; every explicit input must be present.
+                fs::read(path)
+                    .map(|_| ())
+                    .map_err(|error| format!("download cache {id} input {input}: {error}"))
+            },
+        )?;
     }
     Ok(())
 }
