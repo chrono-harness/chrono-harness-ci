@@ -2046,9 +2046,9 @@ mod native {
                 .output()
                 .unwrap();
             if let Some(expected) = error {
-                assert_eq!(output.status.code(), Some(2), "{case}");
-                assert!(output.stdout.is_empty(), "{case}");
                 let error = String::from_utf8(output.stderr).unwrap();
+                assert_eq!(output.status.code(), Some(1), "{case}: {error}");
+                assert!(output.stdout.is_empty(), "{case}");
                 assert!(
                     error.starts_with(&format!("E_CI: {expected}")),
                     "{case}: {error}"
