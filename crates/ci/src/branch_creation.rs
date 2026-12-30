@@ -236,6 +236,44 @@ pub fn complete_push_count(count: usize, size: Option<u64>, distinct: Option<u64
     count < 2048 && match size { Some(n) => n == count as u64, None => true }
         && match distinct { Some(n) => n <= count as u64, None => true }
 }
+
+/// Even an empty inventory needs one response for its merge base.
+pub(crate) fn comparison_pages(count: usize) -> (pages: usize)
+    ensures pages == if count == 0 { 1 } else { (count as int - 1) / 100 + 1 },
+{
+    if count == 0 { 1 } else { (count - 1) / 100 + 1 }
+}
+
+/// Unlike the event counts, every comparison response must supply its total.
+pub(crate) fn comparison_total(total: Option<u64>, count: usize) -> (out: Result<(), &'static str>)
+    ensures out == if total matches Some(n) && n as int == count { Ok(()) }
+        else { Err("comparison count differs from push payload") },
+{
+    match total {
+        Some(n) if n == count as u64 => Ok(()),
+        _ => Err("comparison count differs from push payload"),
+    }
+}
+
+/// Keep the same full merge-base ID on every page.
+pub(crate) fn comparison_base<'a>(selected: Option<&'a str>, prior: Option<&str>)
+    -> (out: Result<&'a str, &'static str>)
+    ensures out == match selected {
+        Some(id) if id.spec_bytes().len() == 40 && object_id(id.spec_bytes()) => {
+            if prior is None || prior.unwrap()@ == id@ { Ok(id) }
+            else { Err("comparison pages disagree on the merge base") }
+        },
+        _ => Err("comparison has no merge base"),
+    },
+{
+    match selected {
+        Some(id) if github_oid(id) => {
+            if match prior { None => true, Some(base) => base == id } { Ok(id) }
+            else { Err("comparison pages disagree on the merge base") }
+        },
+        _ => Err("comparison has no merge base"),
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -250,7 +288,7 @@ mod native {
     use serde_json::Value;
     use std::{collections::HashSet, env, fs, path::Path, process::Command};
 
-    // verus-boundary 429159ab20fd9dfdae6b9d7d71fa0e04478c01f8379bcee303eb077d8e197d6b Feeds paginated GitHub commit identities to ordered visit and complete_range, retaining a single merge base.
+    // verus-boundary 60e21d31c0af1527bf0f94e79a1c4894f1948b59ac71cd71460cf3a1c8557892 Runs the fixed comparison request and projects JSON totals, bases and commit IDs to the verified page decisions.
     fn compare(
         repository: &str,
         before: &str,
@@ -260,7 +298,7 @@ mod native {
         let endpoint = format!("repos/{repository}/compare/{before}...{head}");
         let (observed, base) = visit(
             (HashSet::new(), None::<String>),
-            commits.len().max(1).div_ceil(100),
+            super::comparison_pages(commits.len()),
             |(observed, base), i| {
                 let page = i + 1;
                 let response = Command::new("gh").args(["api", "--method", "GET", &endpoint, "-F",
@@ -271,18 +309,8 @@ mod native {
                     return Err(format!("cannot read pinned comparison {before}...{head}"));
                 }
                 let data = codec::json(&response.stdout)?;
-                require_all(
-                    &[data["total"].as_u64() == Some(commits.len() as u64)],
-                    "comparison count differs from push payload",
-                )?;
-                let selected = data["base"]
-                    .as_str()
-                    .filter(|s| github_oid(s))
-                    .ok_or("comparison has no merge base")?;
-                require_all(
-                    &[base.as_deref().is_none_or(|prior| prior == selected)],
-                    "comparison pages disagree on the merge base",
-                )?;
+                super::comparison_total(data["total"].as_u64(), commits.len())?;
+                let selected = super::comparison_base(data["base"].as_str(), base.as_deref())?;
                 let rows = data["commits"]
                     .as_array()
                     .ok_or("missing comparison commits")?;
