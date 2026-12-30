@@ -1998,6 +1998,85 @@ mod native {
         out.write_all(bytes).unwrap();
     }
 
+    fn inventory_listing() {
+        for (case, error) in [
+            ("tool", Some("inventory string field missing")),
+            ("argv", Some("inventory string field missing")),
+            ("operation", Some("inventory string field missing")),
+            ("stderr-order", Some("listing binaries differ:")),
+            ("duplicate", Some("malformed/duplicate libtest listing")),
+            ("short-suite", Some("incomplete libtest listing")),
+            ("valid", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let runner = root.join(".chrono-harness/bin/chrono-harness");
+            fs::create_dir_all(runner.parent().unwrap()).unwrap();
+            symlink(env::current_exe().unwrap(), runner).unwrap();
+            publish(&root.join("inventory-stub"), b"inventory listing fixture");
+            let mut all = json!({
+                "tool":"cargo","operation":"list.all","argv":["inventory-all", ""]
+            });
+            match case {
+                "tool" => all["tool"] = Value::Null,
+                "argv" => all["argv"][1] = json!(0),
+                "operation" => {
+                    all.as_object_mut().unwrap().remove("operation");
+                }
+                _ => {}
+            };
+            let projects = json!({"projects":[{"id":"ci","test_groups":{"main":"group"},
+                "actions":{"all":all,"group":{"tool":"cargo","operation":"list.group","argv":["inventory-group",""]}}}]});
+            let config = json!({
+                "schema":"chrono-workflow-inventory/v1","projects":"projects.json","project":"ci",
+                "unfiltered_action":"all","groups":{"main":"group"},
+                "binaries":{"all":["alpha","beta"],"group":["alpha","beta"]},
+                "tools":{"cargo":"./inventory-stub"},"report_directory":"reports",
+                "timeout_seconds":2.0,"output_limit_bytes":8192
+            });
+            publish(&root.join("projects.json"), projects.to_string().as_bytes());
+            publish(&root.join("inventory.json"), config.to_string().as_bytes());
+            let output = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
+                .env_clear()
+                .env("MOCK_CASE", "inventory")
+                .env("INVENTORY_CASE", case)
+                .args(["test-inventory", "--host-root"])
+                .arg(root)
+                .args(["--config", "inventory.json"])
+                .output()
+                .unwrap();
+            if let Some(expected) = error {
+                assert_eq!(output.status.code(), Some(2), "{case}");
+                assert!(output.stdout.is_empty(), "{case}");
+                let error = String::from_utf8(output.stderr).unwrap();
+                assert!(
+                    error.starts_with(&format!("E_CI: {expected}")),
+                    "{case}: {error}"
+                );
+                assert!(!root.join("reports/inventory.json").exists(), "{case}");
+                assert_eq!(
+                    root.join("reports/all.stderr").exists(),
+                    !matches!(case, "tool" | "argv"),
+                    "{case}"
+                );
+            } else {
+                assert!(output.status.success(), "{:?}", output);
+                assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+                let report: Value =
+                    serde_json::from_slice(&fs::read(root.join("reports/inventory.json")).unwrap())
+                        .unwrap();
+                assert_eq!(
+                    report["complete"],
+                    json!(["alpha::one", "beta::two, 0 benchmarks"])
+                );
+                assert_eq!(report["groups"]["main"], report["complete"]);
+                assert_eq!(report["receipts"][1]["argv"][3], "--");
+                assert_eq!(report["receipts"][1]["argv"][4], "--ignored");
+                assert_eq!(report["receipts"][1]["argv"][5], "--list");
+            }
+        }
+    }
+
     fn runner_lookup() {
         for (case, expected) in [
             ("both", "local"),
@@ -2942,6 +3021,39 @@ mod native {
         let (mut out_done, mut err_done) = (true, true);
         let response;
         match args[0].as_str() {
+            action @ ("inventory-all" | "inventory-group") if script == "inventory" => {
+                let program = env::current_dir().unwrap().join("inventory-stub");
+                assert_eq!(command["program"], json!(program));
+                assert_eq!(
+                    request["expected_sha256"],
+                    digest(b"inventory listing fixture")
+                );
+                assert_eq!(request["timeout"], 2.0);
+                assert_eq!(input.read(&mut [0]).unwrap(), 0);
+                let ignored = args.get(3).is_some_and(|arg| arg == "--ignored");
+                assert_eq!(
+                    args,
+                    if ignored {
+                        vec![action, "", "--", "--ignored", "--list"]
+                    } else {
+                        vec![action, "", "--", "--list"]
+                    }
+                );
+                stderr = b"     Running tests/alpha.rs (target/alpha-deadbeef)\n     Running tests/beta.rs (target/beta-00ae)\n";
+                stdout = if ignored {
+                    b"0 tests, 0 benchmarks\n\n0 tests, 0 benchmarks\n"
+                } else {
+                    match env["INVENTORY_CASE"].as_str().unwrap() {
+                        "stderr-order" => {
+                            stderr = b"     Running tests/beta.rs (target/beta-00ae)\n     Running tests/alpha.rs (target/alpha-deadbeef)\n";
+                            b"unexpected row\n"
+                        }
+                        "duplicate" => b"one: test\none: test\n2 tests, 0 benchmarks\n",
+                        "short-suite" => b"one: test\n1 test, 0 benchmarks\ntwo: test\n",
+                        _ => b"one: test\n1 test, 0 benchmarks\n\ntwo, 0 benchmarks: test\n1 test, 0 benchmarks\n",
+                    }
+                };
+            }
             _ if script == "trace" => {
                 response = trace_observation(&args, &request, &mut input);
                 stdout = &response;
@@ -8686,6 +8798,13 @@ mod native {
                                 scoped_check_profile()
                             }
                             Some("scoped-descriptors") => json!(0),
+                            Some("accepts") if case == "inventory" => {
+                                assert_eq!(
+                                    q,
+                                    json!({"operation":"accepts","producer":"check-original","path":"reports-"})
+                                );
+                                json!(false)
+                            }
                             Some("inventory") => {
                                 assert_eq!(q["fact"]["action"], "adoption");
                                 Value::Null
@@ -8770,6 +8889,7 @@ mod native {
             Some("retained-artifacts-v1") if args.len() == 1 => traced_report_runner(),
             Some("case") => run_case(&args[1]),
             None => {
+                inventory_listing();
                 check_generated_profiles();
                 check_short_inputs();
                 for case in [

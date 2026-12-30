@@ -29,6 +29,34 @@ fn expect_true(actual: bool)
     if !actual { panic!(); }
 }
 
+fn listing_fields_preserve_original_strings_and_normalize_only_hex_suffixes<'a>(
+    value: &'a str, clean: &'a str, name: &'a str,
+) {
+    use policy::inventory_output::{listing_binary_name, required_inventory_string};
+    let present = required_inventory_string(Some(value));
+    let missing = required_inventory_string(None);
+    assert(present == Ok::<&str, &str>(value));
+    assert(missing == Err::<&str, &str>("inventory string field missing"));
+    let bare = listing_binary_name(name, None);
+    proof { reveal_strlit(""); }
+    let suffix = listing_binary_name(name, Some((clean, "")));
+    assert(bare == name && suffix == name);
+}
+
+fn test_rows_never_consult_suite_counts_and_unexpected_text_stays_distinct(name: &str) {
+    use policy::inventory_output::{ListingRow, listing_row};
+    let test = listing_row(Some(name), false,
+        || -> Option<(usize, usize)> requires false, { None });
+    let summary = listing_row(None, false,
+        || -> (counts: Option<(usize, usize)>) ensures counts == Some((2, 0)), { Some((2, 0)) });
+    let blank = listing_row(None, true,
+        || -> (counts: Option<(usize, usize)>) ensures counts is None, { None });
+    let unexpected = listing_row(None, false,
+        || -> (counts: Option<(usize, usize)>) ensures counts is None, { None });
+    assert(test == ListingRow::Test(name) && summary == ListingRow::Suite(2, 0));
+    assert(blank == ListingRow::Empty && unexpected == ListingRow::Unexpected);
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[test]
 #[should_panic]

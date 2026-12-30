@@ -1,9 +1,15 @@
 //! Verify explicit Cargo/libtest groups; never discover dependencies or select tests.
 #![allow(unexpected_cfgs)]
+#[cfg(verus_keep_ghost)]
+use super::{binary_hash_suffix, valid_binary_hash_suffix};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_inventory::valid_binary_hash_suffix;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 pub fn inventory_config(schema:&str, duration:bool, positive:bool, limit:usize) -> (ok:Result<(),&'static str>)
@@ -31,6 +37,63 @@ pub fn inventory_summary<S, E, P>(listing: Result<S, E>, publication: Result<(),
     match publication {
         Ok(()) => Ok(listing),
         Err(error) => Err((listing, error)),
+    }
+}
+
+pub(crate) fn required_inventory_string(text: Option<&str>) -> (out: Result<&str, &'static str>)
+    ensures out == match text {
+        Some(value) => Ok(value),
+        None => Err("inventory string field missing"),
+    },
+{
+    match text {
+        Some(value) => Ok(value),
+        None => Err("inventory string field missing"),
+    }
+}
+
+/// Keep the original Cargo name unless its last suffix is a lowercase hex hash.
+pub(crate) fn listing_binary_name<'a>(name: &'a str, suffix: Option<(&'a str, &str)>)
+    -> (normalized: &'a str)
+    ensures normalized == match suffix {
+        Some((prefix, hash)) if binary_hash_suffix(hash.spec_bytes()) => prefix,
+        _ => name,
+    },
+{
+    match suffix {
+        Some((prefix, hash)) if valid_binary_hash_suffix(hash.as_bytes()) => prefix,
+        _ => name,
+    }
+}
+
+pub(crate) enum ListingRow<'a> {
+    Test(&'a str),
+    Suite(usize, usize),
+    Empty,
+    Unexpected,
+}
+
+/// A test name takes precedence over interpreting a suite summary.
+pub(crate) fn listing_row<'a, F: FnOnce() -> Option<(usize, usize)>>(
+    name: Option<&'a str>, blank: bool, counts: F,
+) -> (row: ListingRow<'a>)
+    requires name is None ==> counts.requires(()),
+    ensures match name {
+        Some(name) => row == ListingRow::Test(name),
+        None => exists|observed: Option<(usize, usize)>| #[trigger] counts.ensures((), observed)
+            && row == match observed {
+                Some((tests, benches)) => ListingRow::Suite(tests, benches),
+                None => if blank { ListingRow::Empty } else { ListingRow::Unexpected },
+            },
+    },
+{
+    if let Some(name) = name { return ListingRow::Test(name); }
+    let observed = counts();
+    assert(counts.ensures((), observed));
+    match observed {
+        Some((tests, benches)) => ListingRow::Suite(tests, benches),
+        None if blank => ListingRow::Empty,
+        None => ListingRow::Unexpected,
     }
 }
 }
@@ -93,15 +156,13 @@ pub(crate) fn result_partition(input: impl std::io::Read) -> Result<String, Stri
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e31f7ea9a1c64dea77bdaf472e97fa6c61c0d60a5bae71bd381eb3b5ebac5083 Borrows an inventory string from a serde JSON value.
+// verus-boundary 75ddc194db10500fe3c12bc3eb906e0c5089ef2c8defe358b94b5c91bf9fd6ff Supplies a serde JSON string observation to required_inventory_string.
 fn string(value: &Value) -> Result<&str, String> {
-    value
-        .as_str()
-        .ok_or_else(|| "inventory string field missing".into())
+    required_inventory_string(value.as_str()).map_err(str::to_owned)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 92de63aff584d1e04ba829ee787acff3f48571b38ce2daae8e3e3d4c1087d1bc Parses Cargo stderr and libtest stdout into verified name sequence, suite count and complete listing checks.
+// verus-boundary cf09063f052a280ba463bdb07bcc82c3d6a8eafd5f41faec45256a29afaa8f1f Parses Cargo stderr and libtest stdout into verified name sequence, suite count and complete listing checks.
 fn parse_listing(
     stdout: &str,
     stderr: &str,
@@ -119,14 +180,7 @@ fn parse_listing(
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or("malformed listing executable")?;
-            let normalized = match name.rsplit_once('-') {
-                Some((name, hash))
-                    if crate::verified_inventory::valid_binary_hash_suffix(hash.as_bytes()) =>
-                {
-                    name
-                }
-                _ => name,
-            };
+            let normalized = listing_binary_name(name, name.rsplit_once('-'));
             Ok(normalized.to_owned())
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -136,9 +190,8 @@ fn parse_listing(
     let mut suites = Vec::new();
     let mut names = Vec::new();
     for line in stdout.lines() {
-        if let Some(name) = line.strip_suffix(": test") {
-            names.push(name.to_owned());
-        } else if let Some((tests, benches)) = line.split_once(", ").and_then(|(tests, benches)| {
+        let row = listing_row(line.strip_suffix(": test"), line.trim().is_empty(), || {
+            let (tests, benches) = line.split_once(", ")?;
             let number = |text: &str, singular: &str, plural: &str| {
                 text.strip_suffix(singular)
                     .or_else(|| text.strip_suffix(plural))?
@@ -149,18 +202,22 @@ fn parse_listing(
                 number(tests, " test", " tests")?,
                 number(benches, " benchmark", " benchmarks")?,
             ))
-        }) {
-            if !crate::verified_inventory::valid_suite_counts(
-                tests,
-                benches,
-                names.len(),
-                names.iter().collect::<BTreeSet<_>>().len(),
-            ) {
-                return Err("malformed/duplicate libtest listing".into());
+        });
+        match row {
+            ListingRow::Test(name) => names.push(name.to_owned()),
+            ListingRow::Suite(tests, benches) => {
+                if !crate::verified_inventory::valid_suite_counts(
+                    tests,
+                    benches,
+                    names.len(),
+                    names.iter().collect::<BTreeSet<_>>().len(),
+                ) {
+                    return Err("malformed/duplicate libtest listing".into());
+                }
+                suites.push(std::mem::take(&mut names));
             }
-            suites.push(std::mem::take(&mut names));
-        } else if !line.trim().is_empty() {
-            return Err(format!("unexpected libtest listing: {line}"));
+            ListingRow::Empty => {}
+            ListingRow::Unexpected => return Err(format!("unexpected libtest listing: {line}")),
         }
     }
     if !crate::verified_inventory::valid_complete_listing(
