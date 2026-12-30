@@ -4,7 +4,7 @@ runs:
   using: composite
   steps:
     - id: host-bootstrap
-      uses: chrono-harness/chrono-harness-host-bootstrap@80e1872b999f728b905936ae71cd47add10e69c3
+      uses: chrono-harness/chrono-harness-host-bootstrap@bbda35c8d80fbcdfe4568d8e983ac0f4d2b570c7
     - id: worktree
       uses: chrono-harness/chrono-harness-worktree@06312ae434e7c8cb8d3bf3c904f3e5d43ffcc3ea
     - id: diagnostics
