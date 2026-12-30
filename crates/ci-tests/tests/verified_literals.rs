@@ -1992,6 +1992,59 @@ fn truncated_push_lists_cannot_define_a_comparison(count: usize, size: Option<u6
 }
 
 #[cfg(verus_keep_ghost)]
+fn optional_push_count_preserves_absence_value_and_field_error(n: u64) {
+    use policy::branch_creation::{PushCountField, optional_push_count};
+    let missing = optional_push_count("size", PushCountField::Missing);
+    let number = optional_push_count("size", PushCountField::Unsigned(n));
+    let null = optional_push_count("distinct_size", PushCountField::Null);
+    let invalid = optional_push_count("size", PushCountField::NonUnsigned);
+    assert(missing == Ok::<_, String>(None) && number == Ok::<_, String>(Some(n)));
+    assert(null matches Err(e) && e@ == "invalid "@ + "distinct_size"@ + " in push payload"@);
+    assert(invalid matches Err(e) && e@ == "invalid "@ + "size"@ + " in push payload"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn push_inventory_accepts_one_below_the_cap_and_checks_optional_counts() {
+    use policy::branch_creation::complete_push_count;
+    let below = complete_push_count(2047, Some(2047), Some(2046));
+    let capped = complete_push_count(2048, Some(2048), Some(2048));
+    let too_many_distinct = complete_push_count(2047, None, Some(2048));
+    let wrong_size = complete_push_count(2047, Some(2046), None);
+    assert(below && !capped && !too_many_distinct && !wrong_size);
+}
+
+#[cfg(verus_keep_ghost)]
+fn comparison_pages_and_totals_follow_the_required_protocol() {
+    use policy::branch_creation::{comparison_pages, comparison_total};
+    let empty = comparison_pages(0);
+    let full = comparison_pages(100);
+    let overflow_page = comparison_pages(101);
+    let capped = comparison_pages(2047);
+    assert(empty == 1 && full == 1 && overflow_page == 2 && capped == 21);
+
+    let exact = comparison_total(Some(0), 0);
+    let missing = comparison_total(None, 0);
+    let mismatch = comparison_total(Some(1), 0);
+    assert(exact is Ok && missing is Err && mismatch is Err);
+}
+
+#[cfg(verus_keep_ghost)]
+fn comparison_base_requires_a_full_id_and_retains_the_first_base(prior: &str, next: &str)
+    requires prior@ != next@,
+{
+    use policy::branch_creation::{comparison_base, github_oid};
+    let absent = comparison_base(None, Some(prior));
+    let valid = github_oid(next);
+    let first = comparison_base(Some(next), None);
+    let same = comparison_base(Some(next), Some(next));
+    let different = comparison_base(Some(next), Some(prior));
+    assert(absent == Err::<&str, &str>("comparison has no merge base"));
+    assert(valid ==> first == Ok::<&str, &str>(next) && same == Ok::<&str, &str>(next));
+    assert(valid ==> different == Err::<&str, &str>("comparison pages disagree on the merge base"));
+    assert(!valid ==> different == Err::<&str, &str>("comparison has no merge base"));
+}
+
+#[cfg(verus_keep_ghost)]
 fn a_nonzero_push_cannot_substitute_another_detected_base(before: &str, expected: &str)
     requires before@ != "0000000000000000000000000000000000000000"@, before@ != expected@,
 {
@@ -4220,6 +4273,21 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
     .unwrap();
     range["compare"] = json!(format!("{url}/compare/{first}^...{short}"));
     for response in [
+        json!({"base":null,"commits":null}),
+        json!({"base":null,"total":null,"commits":null}),
+        json!({"base":null,"total":"2","commits":null}),
+        json!({"base":null,"total":2.0,"commits":null}),
+        json!({"base":null,"total":1,"commits":null}),
+    ] {
+        fs::write(meta.join("comparison"), response.to_string()).unwrap();
+        assert_eq!(
+            reject(&range),
+            b"E_CI: comparison count differs from push payload\n"
+        );
+        fs::remove_file(meta.join("comparison")).unwrap();
+        fs::remove_file(meta.join("compared")).unwrap();
+    }
+    for response in [
         // Git accepts a self-diff. A wrong merge base must fail before it can hide every change.
         json!({"base":head,"total":2,"commits":[tip,head]}),
         json!({"base":tip,"total":2,"commits":[tip,head]}),
@@ -4243,9 +4311,128 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         fs::remove_file(meta.join("compared")).unwrap();
     };
     compared();
+    let read_commit = meta.join("read-commit");
+    fs::remove_file(&read_commit).unwrap();
+    for (distinct, size, error) in [
+        (
+            Some(json!(null)),
+            Some(json!(null)),
+            "invalid distinct_size in push payload",
+        ),
+        (None, Some(json!(null)), "invalid size in push payload"),
+        (
+            Some(json!(-1)),
+            None,
+            "invalid distinct_size in push payload",
+        ),
+        (None, Some(json!(2.0)), "invalid size in push payload"),
+        (
+            Some(json!("2")),
+            None,
+            "invalid distinct_size in push payload",
+        ),
+        (
+            None,
+            Some(json!(u64::MAX)),
+            "incomplete push commit inventory",
+        ),
+    ] {
+        let mut bad = range.clone();
+        let fields = bad.as_object_mut().unwrap();
+        for (key, value) in [("distinct_size", distinct), ("size", size)] {
+            if let Some(value) = value {
+                fields.insert(key.into(), value);
+            }
+        }
+        assert_eq!(reject(&bad), format!("E_CI: {error}\n").as_bytes());
+        assert!(!read_commit.exists());
+        assert!(!meta.join("fetched").exists());
+        assert!(!meta.join("compared").exists());
+    }
+    for (count, error) in [
+        (2047, "duplicate push commit"),
+        (2048, "incomplete push commit inventory"),
+    ] {
+        let mut capped = range.clone();
+        capped["commits"] = json!(vec![json!({ "id": head }); count]);
+        assert_eq!(reject(&capped), format!("E_CI: {error}\n").as_bytes());
+        assert!(!read_commit.exists());
+        assert!(!meta.join("fetched").exists());
+        assert!(!meta.join("compared").exists());
+    }
+    range["distinct_size"] = json!(2);
+    range["size"] = json!(2);
+    accept(&range, &zero, &base, b"a\nb\0");
+    compared();
+
+    let ids: Vec<_> = std::iter::once(tip.clone())
+        .chain((1..100).map(|index| format!("{index:040x}")))
+        .chain(std::iter::once(head.clone()))
+        .collect();
+    let mut paged = range.clone();
+    paged["size"] = json!(ids.len());
+    paged["distinct_size"] = json!(ids.len());
+    paged["commits"] = json!(
+        ids.iter()
+            .map(|id| json!({"id":id,"distinct":true}))
+            .collect::<Vec<_>>()
+    );
+    let first_page = meta.join("comparison-page-1");
+    let page_order = meta.join("comparison-order");
+    fs::write(
+        &first_page,
+        json!({"base":null,"total":null,"commits":null}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        reject(&paged),
+        b"E_CI: comparison count differs from push payload\n"
+    );
+    assert_eq!(fs::read(&page_order).unwrap(), b"1\n");
+    fs::remove_file(&page_order).unwrap();
+    compared();
+
+    fs::write(
+        &first_page,
+        json!({"base":base,"total":ids.len(),"commits": &ids[..100]}).to_string(),
+    )
+    .unwrap();
+    for (second, error) in [
+        (
+            json!({"base":tip,"total":ids.len(),"commits": &ids[100..]}),
+            Some(b"E_CI: comparison pages disagree on the merge base\n".as_slice()),
+        ),
+        (
+            json!({"base":null,"total":ids.len(),"commits": &ids[100..]}),
+            Some(b"E_CI: comparison has no merge base\n".as_slice()),
+        ),
+        (
+            json!({"base":base,"total":ids.len(),"commits":[tip]}),
+            Some(b"E_CI: comparison commits differ from push payload\n".as_slice()),
+        ),
+        (
+            json!({"base":base,"total":ids.len(),"commits":[]}),
+            Some(b"E_CI: incomplete new branch comparison\n".as_slice()),
+        ),
+        (
+            json!({"base":base,"total":ids.len(),"commits": &ids[100..]}),
+            None,
+        ),
+    ] {
+        fs::write(meta.join("comparison-page-2"), second.to_string()).unwrap();
+        if let Some(error) = error {
+            assert_eq!(reject(&paged), error);
+        } else {
+            accept(&paged, &zero, &base, b"a\nb\0");
+        }
+        assert_eq!(fs::read(&page_order).unwrap(), b"1\n2\n");
+        fs::remove_file(&page_order).unwrap();
+        compared();
+    }
+    fs::remove_file(first_page).unwrap();
+    fs::remove_file(meta.join("comparison-page-2")).unwrap();
 
     // In A -> B -> H the first introduced commit B, not H, supplies the parent.
-    let read_commit = meta.join("read-commit");
     let object = meta.join("head-object");
     fs::write(&object, format!("tree {head}\nparent {tip}\n\nlast")).unwrap();
     fs::remove_file(&read_commit).unwrap();

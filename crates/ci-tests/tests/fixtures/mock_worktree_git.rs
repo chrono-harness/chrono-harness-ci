@@ -19,6 +19,14 @@ fn main() -> ExitCode {
         let first = "b".repeat(40);
         let head = "c".repeat(40);
         let endpoint = format!("repos/example/test/compare/{base}...{head}");
+        let paged = Path::new(".git/comparison-page-1").exists();
+        let page = if paged {
+            let page = argv[7];
+            assert!(matches!(page, "page=1" | "page=2"));
+            page
+        } else {
+            "page=1"
+        };
         assert_eq!(
             argv,
             [
@@ -29,15 +37,26 @@ fn main() -> ExitCode {
                 "-F",
                 "per_page=100",
                 "-F",
-                "page=1",
+                page,
                 "--jq",
                 "{base: .merge_base_commit.sha, total: .total_commits, commits: [.commits[].sha]}"
             ]
         );
         fs::write(".git/compared", endpoint).unwrap();
-        let response = fs::read_to_string(".git/comparison").unwrap_or_else(|_| {
-            serde_json::json!({"base":base,"total":2,"commits":[first,head]}).to_string()
-        });
+        let response = if paged {
+            let number = page.strip_prefix("page=").unwrap();
+            let mut log = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(".git/comparison-order")
+                .unwrap();
+            writeln!(log, "{number}").unwrap();
+            fs::read_to_string(format!(".git/comparison-page-{number}")).unwrap()
+        } else {
+            fs::read_to_string(".git/comparison").unwrap_or_else(|_| {
+                serde_json::json!({"base":base,"total":2,"commits":[first,head]}).to_string()
+            })
+        };
         println!("{response}");
         return ExitCode::SUCCESS;
     }
