@@ -1,7 +1,8 @@
 //! Fixed full-governance context transport; the configured judges own admission.
 #[cfg(not(verus_keep_ghost))]
 use super::{
-    OutputChange, action, full_oid, output_change, output_preflight, scalar, shell, write_file,
+    Generation, action, full_oid, generation_inputs, output_preflight, publish_generation, scalar,
+    shell, write_file,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::units::Scope;
@@ -256,22 +257,18 @@ fn scope_preflight(root: &Path, c: &Config) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary be389160ed4464717dba2a9454fab947852ffed7df07670e6fa59eaea10abde1 Preflights output and performs only the write chosen by output_change.
+// verus-boundary 60ca684ed822f78401b454188dd838c7c565aa8252f685c5696ed99c361151d3 Supplies the scoped source marker, output observation and filesystem writer to publish_generation.
 pub(crate) fn generate(root: &Path, path: &str, c: &Config, verify: bool) -> Result<bool, String> {
-    let output = render(c, path)?;
-    scope_preflight(root, c)?;
+    let (output, ()) = generation_inputs(render(c, path), |_| scope_preflight(root, c))?;
     let same = output_preflight(root, &c.workflow_path, &output, &marker(path))?;
-    match output_change(same, verify) {
-        OutputChange::Keep => Ok(false),
-        OutputChange::Drift => Err(format!(
-            "generated full CI workflow drift: {}",
-            c.workflow_path
-        )),
-        OutputChange::Write => {
-            write_file(root, &c.workflow_path, output.as_bytes())?;
-            Ok(true)
-        }
-    }
+    publish_generation(
+        Generation::Full,
+        verify,
+        &c.workflow_path,
+        output.as_bytes(),
+        same,
+        |path, bytes| write_file(root, path, bytes),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

@@ -6,6 +6,70 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+pub const SCHEMA: &'static str = "chrono-github-release/v1";
+pub const UNITS_SCHEMA: &'static str = "chrono-github-release/v2";
+
+#[verifier::prophetic]
+pub(crate) open spec fn no_dependencies<J,H:Fn(&J,&str)->bool>(row:&J,present:H) -> bool {
+    present.ensures((row,"needs"),false) && present.ensures((row,"downloads"),false)
+        && present.ensures((row,"always"),false) && present.ensures((row,"dependency_metadata"),false)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn first_dependency<J,H:Fn(&J,&str)->bool>(jobs:&[J],present:H,i:int) -> bool {
+    0 <= i < jobs.len()
+        && (forall|j:int| 0 <= j < i ==> #[trigger] no_dependencies(&jobs@[j],present))
+        && (present.ensures((&jobs@[i],"needs"),true)
+            || present.ensures((&jobs@[i],"downloads"),true)
+            || present.ensures((&jobs@[i],"always"),true)
+            || present.ensures((&jobs@[i],"dependency_metadata"),true))
+}
+
+/// Inspect presence before serde can turn explicit empty, false or null values into defaults.
+pub(crate) fn dependency_fields<'a,J:'a,H:Fn(&J,&str)->bool,R:FnOnce(&'a J)->&'a [J]>(
+    schema:Option<&str>, root:&'a J, present:H, rows:R,
+) -> (out:Result<(),&'static str>)
+    requires
+        forall|row:&J,key:&str| (schema matches Some(s) && s@ == SCHEMA@)
+            ==> #[trigger] present.requires((row,key)),
+        (schema matches Some(s) && s@ == SCHEMA@) && present.ensures((root,"download_artifact_action"),false)
+            ==> rows.requires((root,)),
+    ensures out is Err ==> out->Err_0@ == "release dependency fields require v2"@,
+        if schema matches Some(s) && s@ == "chrono-github-release/v1"@ {
+            (out is Err && present.ensures((root,"download_artifact_action"),true)) ||
+                (present.ensures((root,"download_artifact_action"),false) &&
+                    exists|jobs:&'a [J]| #[trigger] rows.ensures((root,),jobs) && match out {
+                        Ok(()) => forall|i:int| 0 <= i < jobs.len() ==> #[trigger] no_dependencies(&jobs@[i],present),
+                        Err(_) => exists|i:int| #[trigger] first_dependency(jobs,present,i),
+                    })
+        } else { out is Ok },
+{
+    let Some(s) = schema else { return Ok(()); };
+    if !str::eq(s,SCHEMA) { return Ok(()); }
+    let error = "release dependency fields require v2";
+    if present(root,"download_artifact_action") { return Err(error); }
+    let jobs = rows(root);
+    assert(rows.ensures((root,),jobs));
+    let mut i = 0;
+    while i < jobs.len()
+        invariant schema == Some(s), s@ == SCHEMA@, error@ == "release dependency fields require v2"@,
+            i <= jobs.len(), present.ensures((root,"download_artifact_action"),false),
+            rows.ensures((root,),jobs),
+            forall|row:&J,key:&str| #[trigger] present.requires((row,key)),
+            forall|j:int| 0 <= j < i ==> #[trigger] no_dependencies(&jobs@[j],present),
+        decreases jobs.len()-i,
+    {
+        let job = &jobs[i];
+        if present(job,"needs") || present(job,"downloads") || present(job,"always") || present(job,"dependency_metadata") {
+            assert(first_dependency(jobs,present,i as int));
+            return Err(error);
+        }
+        assert(no_dependencies(job,present));
+        i += 1;
+    }
+    Ok(())
+}
+
 pub fn dependency(own:bool, known:bool, fresh:bool) -> (ok:bool)
     ensures ok == (!own && known && fresh),
 { !own && known && fresh }
@@ -55,7 +119,10 @@ pub fn promotion_job(enabled: bool, publisher: bool, build: bool, always: bool, 
 }
 
 #[cfg(not(verus_keep_ghost))]
-use super::{OutputChange, action, output_change, output_preflight, scalar, shell, write_file};
+use super::{
+    Generation, action, generation_inputs, output_preflight, publish_generation, scalar, shell,
+    write_file,
+};
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     codec,
@@ -72,10 +139,6 @@ use std::{
     path::Path,
 };
 
-#[cfg(not(verus_keep_ghost))]
-pub const SCHEMA: &str = "chrono-github-release/v1";
-#[cfg(not(verus_keep_ghost))]
-pub const UNITS_SCHEMA: &str = "chrono-github-release/v2";
 #[cfg(not(verus_keep_ghost))]
 const MARKER: &str = "# chrono-ci: owned github-release/v1\n";
 #[cfg(not(verus_keep_ghost))]
@@ -169,20 +232,14 @@ pub struct Download {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1d2ab435d152bc65f0d8467baa59a56c10ea85fe91cb49dcd92567afaf6436b6 Decodes release schema fields and distinguishes explicitly supplied dependency keys from serde defaults.
+// verus-boundary ee81321630a7a6313a7647792d6d2507d89d317e568ceb536fb6261517012ab6 Supplies raw JSON rows and key presence to dependency_fields before consuming that same value with serde.
 pub(crate) fn decode_config(value: Value) -> Result<Config, String> {
-    if value["schema"] == SCHEMA
-        && (value.get("download_artifact_action").is_some()
-            || value["jobs"].as_array().is_some_and(|jobs| {
-                jobs.iter().any(|job| {
-                    ["needs", "downloads", "always", "dependency_metadata"]
-                        .iter()
-                        .any(|key| job.get(key).is_some())
-                })
-            }))
-    {
-        return Err("release dependency fields require v2".into());
-    }
+    dependency_fields(
+        value["schema"].as_str(),
+        &value,
+        |row, key| row.get(key).is_some(),
+        |root| root["jobs"].as_array().map_or(&[], Vec::as_slice),
+    )?;
     let c = codec::from_json(value)?;
     validate(&c)?;
     Ok(c)
@@ -947,22 +1004,21 @@ fn render_unit<'a>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3d22187206052f3487c67da6522797a2dd5663be30d5dfd4526bf1c9ca4fcf11 Compares rendered workflow bytes with the registered file and applies output_change.
+// verus-boundary adb2bf2bbad48411d33353121a025a80a381bb3225bffe2252a1b51187973f11 Supplies the fixed release marker, output observation and filesystem writer to publish_generation.
 pub(crate) fn generate(root: &Path, c: &Config, verify: bool) -> Result<bool, String> {
-    super::cache::validate_registry(root, c.persistent_cache.as_ref())?;
-    let output = render(c)?;
+    let ((), output) = generation_inputs(
+        super::cache::validate_registry(root, c.persistent_cache.as_ref()),
+        |_| render(c),
+    )?;
     let same = output_preflight(root, &c.workflow_path, &output, MARKER)?;
-    match output_change(same, verify) {
-        OutputChange::Keep => Ok(false),
-        OutputChange::Drift => Err(format!(
-            "generated release workflow drift: {}",
-            c.workflow_path
-        )),
-        OutputChange::Write => {
-            write_file(root, &c.workflow_path, output.as_bytes())?;
-            Ok(true)
-        }
-    }
+    publish_generation(
+        Generation::Release,
+        verify,
+        &c.workflow_path,
+        output.as_bytes(),
+        same,
+        |path, bytes| write_file(root, path, bytes),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

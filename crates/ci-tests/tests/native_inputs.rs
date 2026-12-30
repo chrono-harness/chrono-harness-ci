@@ -822,6 +822,75 @@ fn destination_observations(error:String) {
     assert(manual matches Err(e) && e@ == "unowned workflow collision: "@ + "wf"@);
 }
 
+fn projection_routes() {
+    use super::policy::single_projection::projection_kind;
+    proof {
+        reveal_strlit("chrono-github-units/v1"); reveal_strlit("chrono-github-units/v2");
+        reveal_strlit("chrono-github-release/v1"); reveal_strlit("chrono-github-release/v2");
+        reveal_strlit("chrono-github-cache-actions/v1"); reveal_strlit("chrono-github-full-ci/v2");
+        reveal_strlit("chrono-github-release/v3");
+    }
+    let units = projection_kind(Some("chrono-github-units/v1"));
+    let multi = projection_kind(Some("chrono-github-units/v2"));
+    let release = projection_kind(Some("chrono-github-release/v1"));
+    let delivery = projection_kind(Some("chrono-github-release/v2"));
+    let cache = projection_kind(Some("chrono-github-cache-actions/v1"));
+    let full = projection_kind(Some("chrono-github-full-ci/v2"));
+    let other = projection_kind(Some("chrono-github-release/v3"));
+    let absent = projection_kind(None);
+    assert(units is Units && multi is Units && release is Release && delivery is Release);
+    assert(cache is CacheAction && full is Full && other is Check && absent is Check);
+}
+
+fn release_keys() {
+    use super::policy::release_projection::{dependency_fields,no_dependencies};
+    let v1 = Some("chrono-github-release/v1");
+    let root = 0u8;
+    let jobs = [1u8,2u8];
+    proof {
+        reveal_strlit("chrono-github-release/v1"); reveal_strlit("chrono-github-release/v2");
+    }
+    let rows:&[u8] = &jobs;
+    let read = |_:&u8| -> (v:&[u8]) ensures v == rows, { rows };
+    let skip = |_:&u8| -> &[u8] requires false, { rows };
+    let present = |row:&u8,key:&str| -> (seen:bool)
+        ensures seen == (*row == 2 && key@ == "needs"@),
+        { *row == 2 && str::eq(key,"needs") };
+    let later = dependency_fields(v1,&root,present,read);
+    proof {
+        assert(rows@[1] == 2);
+        assert(!present.ensures((&rows@[1],"needs"),false));
+        assert(!no_dependencies(&rows@[1],present));
+    }
+    assert(later matches Err(e) && e@ == "release dependency fields require v2"@);
+    let top = dependency_fields(v1,&root,
+        |row:&u8,key:&str| -> (seen:bool)
+            ensures seen == (*row == 0 && key@ == "download_artifact_action"@),
+            { *row == 0 && str::eq(key,"download_artifact_action") },skip);
+    assert(top is Err);
+    let clean = dependency_fields(v1,&root,
+        |_:&u8,_:&str| -> (seen:bool) ensures !seen, { false },read);
+    assert(clean is Ok);
+    let v2 = dependency_fields(Some("chrono-github-release/v2"),&root,
+        |_:&u8,_:&str| -> bool requires false, { true },skip);
+    assert(v2 is Ok);
+}
+
+fn single_workflow_modes(path:&str,data:&[u8],full:bool,same:bool) {
+    use super::policy::single_projection::{Generation,publish_generation};
+    let kind = if full { Generation::Full } else { Generation::Release };
+    let result = publish_generation(kind,true,path,data,same,
+        |_:&str,_:&[u8]| -> Result<(),String> requires false, { Ok(()) });
+    if same { assert(result == Ok::<bool,String>(false)); }
+    else if full { assert(result matches Err(e) && e@ == "generated full CI workflow drift: "@ + path@); }
+    else { assert(result matches Err(e) && e@ == "generated release workflow drift: "@ + path@); }
+    let kind = if full { Generation::Full } else { Generation::Release };
+    let changed = publish_generation(kind,false,path,data,same,
+        |p:&str,b:&[u8]| -> (r:Result<(),String>)
+            requires !same && p == path && b == data, ensures r is Ok, { Ok(()) });
+    assert(changed == Ok::<bool,String>(!same));
+}
+
 fn render_sequence(profile:String,cache:String,reply:Result<u8,String>) {
     use super::policy::units::checked_render;
     let stopped = checked_render(Err::<u8,_>(profile),
@@ -5523,6 +5592,132 @@ mod native {
         assert_eq!(originals, &expected);
     }
 
+    fn check_generated_profiles() {
+        const DEPENDENCY: &str = "release dependency fields require v2";
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let generate = |verify| chrono_ci::generate(root, PROVIDER, verify);
+        let set =
+            |value: &Value| publish(&root.join(PROVIDER), &serde_json::to_vec(value).unwrap());
+        let mut release = json!({
+            "schema":"chrono-github-release/v1","name":"release","workflow_path":WORKFLOW,
+            "push_branches":["main"],"checkout_action":format!("actions/checkout@{BASE}"),
+            "upload_artifact_action":format!("actions/upload-artifact@{CANDIDATE}"),
+            "jobs":[{"id":"build","runs_on":"macos-15","timeout_minutes":1,
+                "command":["offline"],"artifact_name":"pkg","artifact_directory":"out/"}]
+        });
+        let path = root.join(WORKFLOW);
+        assert_eq!(
+            chrono_ci::generate(root, "./release.json", true).unwrap_err(),
+            "invalid relative path: \"./release.json\""
+        );
+        let first = json!({"schema":"chrono-github-release/v1","jobs":[{}, {"needs":[]}]});
+        set(&first);
+        assert_eq!(generate(true).unwrap_err(), DEPENDENCY);
+        for (key, value) in [
+            ("needs", json!([])),
+            ("downloads", json!([])),
+            ("always", json!(false)),
+            ("dependency_metadata", Value::Null),
+        ] {
+            release["jobs"][0][key] = value;
+            set(&release);
+            assert_eq!(generate(false).unwrap_err(), DEPENDENCY, "{key}");
+            release["jobs"][0].as_object_mut().unwrap().remove(key);
+        }
+        release["download_artifact_action"] = Value::Null;
+        set(&release);
+        assert_eq!(generate(false).unwrap_err(), DEPENDENCY);
+        release
+            .as_object_mut()
+            .unwrap()
+            .remove("download_artifact_action");
+        let mut bad = release.clone();
+        bad["name"] = json!("bad\nname");
+        set(&bad);
+        assert_eq!(
+            generate(true).unwrap_err(),
+            "release settings must be literal single-line values"
+        );
+        publish(
+            &root.join("release.json"),
+            &serde_json::to_vec(&release).unwrap(),
+        );
+        assert_eq!(
+            chrono_ci::generate(root, "release.json", false).unwrap_err(),
+            "release configuration must belong to .chrono-harness"
+        );
+        assert!(!path.exists());
+
+        let mut next = release.clone();
+        next["schema"] = json!("chrono-github-release/v2");
+        next["download_artifact_action"] = json!(format!("actions/download-artifact@{BASE}"));
+        next["jobs"][0]["needs"] = json!([]);
+        let mut cached = next.clone();
+        cached["persistent_cache"] = json!({
+            "schema":"chrono-github-cache/v1","program":".chrono-harness/bin/cache",
+            "config":".chrono-harness/cache.json","save_on_push_only":true,
+            "restore_action":format!("actions/cache/restore@{BASE}"),
+            "save_action":format!("actions/cache/save@{CANDIDATE}"),
+            "jobs":{"build":{"need":"check","output_use":"compile","prepare":["offline"],
+                "consumer":"build","caches":["cargo"]}}
+        });
+        publish(&root.join(".chrono-harness/cache.json"), b"{}");
+        set(&cached);
+        assert_eq!(
+            generate(true).unwrap_err(),
+            "native persistent cache needs the planner schema and explicit primary-checkout guard"
+        );
+        assert!(!path.exists());
+        for (value, kind, step) in [
+            (release, "release", "Run registered release command"),
+            (next, "release", "Run registered release command"),
+            (
+                full_config(COLLECTION),
+                "full CI",
+                "Canonical full harness check",
+            ),
+        ] {
+            set(&value);
+            let drift = format!("generated {kind} workflow drift: {WORKFLOW}");
+            assert_eq!(generate(true).unwrap_err(), drift);
+            assert!(!path.exists());
+            assert_eq!(generate(false), Ok(true));
+            let original = fs::read_to_string(&path).unwrap();
+            assert!(original.contains(step));
+            if kind == "full CI" {
+                assert!(original.starts_with(&format!(
+                    "# chrono-ci: owned github-full-ci/v1\n# chrono-ci: full source \"{PROVIDER}\"\n"
+                )));
+                let foreign = original.replacen(PROVIDER, PROFILE, 1);
+                fs::write(&path, &foreign).unwrap();
+                assert_eq!(
+                    generate(false).unwrap_err(),
+                    format!("unowned workflow collision: {WORKFLOW}")
+                );
+                assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+                fs::write(&path, &original).unwrap();
+            } else {
+                assert!(original.starts_with("# chrono-ci: owned github-release/v1\n"));
+            }
+            let v2 = value["schema"] == "chrono-github-release/v2";
+            assert_eq!(original.contains("Bind original producing attempt"), v2);
+            let busy = path.with_file_name(format!(".chrono-ci-{}.tmp", std::process::id()));
+            fs::write(&busy, b"busy").unwrap();
+            assert_eq!(generate(false), Ok(false));
+            assert_eq!(generate(true), Ok(false));
+            let altered = format!("{original}# local\n");
+            fs::write(&path, &altered).unwrap();
+            assert_eq!(generate(true).unwrap_err(), drift);
+            assert_eq!(fs::read_to_string(&path).unwrap(), altered);
+            assert_eq!(fs::read(&busy).unwrap(), b"busy");
+            fs::remove_file(busy).unwrap();
+            assert_eq!(generate(false), Ok(true));
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
     fn full_config(directory: &str) -> Value {
         let runner = ".chrono-harness/bin/chrono-harness";
         json!({
@@ -8540,6 +8735,7 @@ mod native {
             Some("retained-artifacts-v1") if args.len() == 1 => traced_report_runner(),
             Some("case") => run_case(&args[1]),
             None => {
+                check_generated_profiles();
                 check_short_inputs();
                 for case in [
                     "missing",

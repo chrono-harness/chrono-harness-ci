@@ -387,6 +387,54 @@ fn initial_inventory_cli_opts_in_and_preserves_an_adoption_conflict() {
     );
     assert_eq!(fs::read(root.join(inventory)).unwrap(), bytes);
     fs::write(root.join(inventory), &bytes[..bytes.len() - 1]).unwrap();
+    let generated = fs::read(root.join(workflow)).unwrap();
+    let drifted = &generated[..generated.len() - 1];
+    fs::write(root.join(workflow), drifted).unwrap();
+    expect(
+        "verify",
+        config,
+        1,
+        "",
+        "E_CI: generated workflow drift: .github/workflows/check.yml\n",
+    );
+    assert_eq!(fs::read(root.join(workflow)).unwrap(), drifted);
+    assert_eq!(
+        fs::read(root.join(inventory)).unwrap(),
+        &bytes[..bytes.len() - 1]
+    );
+    // An inventory read refusal precedes even a known workflow drift.
+    #[cfg(unix)]
+    {
+        let file = root.join(inventory);
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(root.join(previous), &file).unwrap();
+        assert_eq!(
+            chrono_ci::generate(root, config, true).unwrap_err(),
+            format!("symlink path is not allowed: {}", file.display())
+        );
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
+    }
+    // Use this process's staging name to fail the actual writer at each destination.
+    let stage = format!(".chrono-ci-{}.tmp", std::process::id());
+    let busy = root.join(inventory).with_file_name(&stage);
+    fs::write(&busy, b"busy").unwrap();
+    assert!(chrono_ci::generate(root, config, false).is_err());
+    assert_eq!(fs::read(root.join(workflow)).unwrap(), drifted);
+    assert_eq!(
+        fs::read(root.join(inventory)).unwrap(),
+        &bytes[..bytes.len() - 1]
+    );
+    let second = root.join(workflow).with_file_name(&stage);
+    fs::rename(&busy, &second).unwrap();
+    assert!(chrono_ci::generate(root, config, false).is_err());
+    assert_eq!(fs::read(root.join(inventory)).unwrap(), bytes);
+    assert_eq!(fs::read(root.join(workflow)).unwrap(), drifted);
+    assert_eq!(fs::read(&second).unwrap(), b"busy");
+    fs::remove_file(second).unwrap();
+    assert_eq!(chrono_ci::generate(root, config, false), Ok(true));
+    assert_eq!(fs::read(root.join(workflow)).unwrap(), generated);
+    fs::write(root.join(inventory), &bytes[..bytes.len() - 1]).unwrap();
     expect(
         "verify",
         config,
@@ -408,6 +456,56 @@ fn initial_inventory_cli_opts_in_and_preserves_an_adoption_conflict() {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn preflight_before_drift(first:String,second:String) {
+    use super::policy::single_projection::generation_inputs;
+    let stopped = generation_inputs(Err::<bool,_>(first),
+        |_:&bool| -> Result<bool,String> requires false, { Ok(false) });
+    assert(stopped == Err::<(bool,bool),String>(first));
+    let later = generation_inputs(Ok(false),
+        |same:&bool| -> (r:Result<bool,String>) requires !*same,
+            ensures r == Err::<bool,String>(second), { Err(second) });
+    assert(later == Err::<(bool,bool),String>(second));
+    let pair = generation_inputs(Ok(false),
+        |same:&bool| -> (r:Result<bool,String>) requires !*same,
+            ensures r == Ok::<bool,String>(true), { Ok(true) });
+    assert(pair == Ok::<_,String>((false,true)));
+}
+
+fn inventory_priority(path:&str,workflow:&str,data:&[u8]) {
+    use super::policy::single_projection::{Generation,publish_generation};
+    let no_write = |_:&str,_:&[u8]| -> Result<(),String> requires false, { Ok(()) };
+    let both = publish_generation(Generation::Check(Some((path,data,false))),
+        true,workflow,data,false,no_write);
+    assert(both matches Err(e) && e@ == "generated workflow drift: "@ + workflow@);
+    let one = publish_generation(Generation::Check(Some((path,data,false))),
+        true,workflow,data,true,no_write);
+    assert(one matches Err(e) && e@ == "generated initial inventory drift: "@ + path@);
+    let kept = publish_generation(Generation::Check(Some((path,data,true))),
+        false,workflow,data,true,no_write);
+    assert(kept == Ok::<bool,String>(false));
+}
+
+fn write_prefix(path:&str,workflow:&str,inventory:&[u8],yaml:&[u8],error:String)
+    requires path@ != workflow@,
+{
+    use super::policy::single_projection::{Generation,publish_generation};
+    let blocked = publish_generation(Generation::Check(Some((path,inventory,false))),
+        false,workflow,yaml,false,|p:&str,b:&[u8]| -> (r:Result<(),String>)
+            requires p == path && b == inventory,
+            ensures r == Err::<(),String>(error), { Err(error.clone()) });
+    assert(blocked == Err::<bool,String>(error));
+    let later = publish_generation(Generation::Check(Some((path,inventory,false))),
+        false,workflow,yaml,false,|p:&str,b:&[u8]| -> (r:Result<(),String>)
+            requires (p == path && b == inventory) || (p == workflow && b == yaml),
+            ensures if p@ == path@ { r is Ok } else { r == Err::<(),String>(error) },
+            { if str::eq(p,path) { Ok(()) } else { Err(error.clone()) } });
+    assert(later == Err::<bool,String>(error));
+    let only = publish_generation(Generation::Check(Some((path,inventory,true))),
+        false,workflow,yaml,false,|p:&str,b:&[u8]| -> (r:Result<(),String>)
+            requires p == workflow && b == yaml, ensures r is Ok, { Ok(()) });
+    assert(only == Ok::<bool,String>(true));
+}
+
 fn opt_out_skips_encoding_and_read() {
     use super::policy::{initial_profile::Profile,single_projection::*};
     let item = inventory_bytes(None, |_:&Profile| -> Result<Vec<u8>,String> requires false, { Err(String::new()) });

@@ -7,6 +7,8 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+pub(crate) const SCHEMA: &'static str = "chrono-github-cache-actions/v1";
+
 pub open spec fn path_part(path: Seq<u8>, offset: int, part: Seq<u8>) -> bool {
     0 <= offset && offset + part.len() <= path.len()
         && forall|i: int| 0 <= i < part.len() ==> path[offset+i] == part[i]
@@ -32,7 +34,7 @@ pub fn registration(schema: &str, path: &[u8]) -> (valid: bool)
     ensures valid == (schema@ == "chrono-github-cache-actions/v1"@
         && path_part(path@, 0, ".chrono-harness/ci/".spec_bytes())),
 {
-    str::eq(schema,"chrono-github-cache-actions/v1")
+    str::eq(schema,SCHEMA)
         && has_part(path, 0, ".chrono-harness/ci/".as_bytes())
 }
 
@@ -96,8 +98,6 @@ use std::{
     path::Path,
 };
 
-#[cfg(not(verus_keep_ghost))]
-pub(crate) const SCHEMA: &str = "chrono-github-cache-actions/v1";
 #[cfg(not(verus_keep_ghost))]
 const MARKER: &str = "# chrono-ci: owned native cache action/v1\n";
 
