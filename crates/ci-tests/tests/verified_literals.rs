@@ -3997,7 +3997,10 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
     fs::write(meta.join("rename-then-add"), "").unwrap();
     let renamed = detected("push", &base, &base);
     assert!(renamed.status.success(), "{renamed:?}");
-    assert_eq!(renamed.stdout, format!("hit=true\nbase={base}\n").as_bytes());
+    assert_eq!(
+        renamed.stdout,
+        format!("hit=true\nbase={base}\n").as_bytes()
+    );
     assert_eq!(fs::read(&manifest).unwrap(), b"renamed\0a\0b\0");
     fs::remove_file(meta.join("rename-then-add")).unwrap();
     use serde_json::{Value, json};
