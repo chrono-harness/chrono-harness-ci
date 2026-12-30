@@ -265,6 +265,26 @@ pub fn config_argument<'a>(selected: Option<&'a str>) -> (path: Result<&'a str, 
     match selected { Some(path) => Ok(path), None => Err("input producer --config missing") }
 }
 
+pub fn preparation_limits(seconds: u64, job_minutes: u32) -> (valid: bool)
+    ensures valid == (seconds > 0 && seconds <= job_minutes as int * 60),
+{
+    seconds > 0 && seconds <= (job_minutes as u64) * 60
+}
+
+pub fn preparation_fields(
+    test: &str, argv: &[&str], seconds: u64, job_minutes: u32,
+) -> (valid: bool)
+    ensures valid == (super::cache_preparation(argv@)
+        && seconds > 0 && seconds <= job_minutes as int * 60
+        && test.spec_bytes().len() > 5
+        && super::cache_action::path_part(test.spec_bytes(), 0, "test:".spec_bytes())),
+{
+    super::valid_cache_preparation(argv)
+        && preparation_limits(seconds, job_minutes)
+        && super::cache_action::has_part(test.as_bytes(), 0, "test:".as_bytes())
+        && test.as_bytes().len() > 5
+}
+
 pub fn standalone_event(event: &str, created: bool, zero_before: bool, configured_push: bool) -> (allowed: bool)
     ensures allowed == (event@ == "workflow_dispatch"@ || (event@ == "push"@ && ((created && zero_before) || (!created && !zero_before && configured_push)))),
 {
@@ -314,7 +334,7 @@ use super::*;
 use crate::files::{file_identity, sha256};
 #[cfg(not(verus_keep_ghost))]
 use crate::preparation::{
-    self as prepared, Context, InputRequest, Originals, PreparedCheck, Selection,
+    self as prepared, Context, InputRequest, Original, Originals, PreparedCheck, Selection,
 };
 #[cfg(not(verus_keep_ghost))]
 use std::{collections::BTreeMap, io::Read};
@@ -440,8 +460,189 @@ fn named_env(opts: &BTreeMap<&str, &str>, flag: &str) -> Result<String, String> 
     }
     std::env::var(key).map_err(|_| format!("missing/non-UTF8 native input {key}"))
 }
+
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b2e18717162e2ff24d34990e44cbd82b179856ee3d67f5946b624ff23aa3bc27 Supplies stdin, Git, runner originals, environment and decoded fields to standalone_request, provider, unit_request, unit_context, unit_upload, unit_event, aggregate_ready published_event and detector_receipt. Publishes native contexts and endpoint evidence.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedPreparation {
+    pub test: String,
+    pub argv: Vec<String>,
+    pub timeout_seconds: u64,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl SelectedPreparation {
+    // verus-boundary 0d3460c41b6fd22d74439a605b178645a59342787c69cfba42cbe140b565878c Projects the registered path, literals and deadline to existing validators.
+    pub(crate) fn validate(&self, job_minutes: u32) -> Result<(), String> {
+        let argv: Vec<_> = self.argv.iter().map(String::as_str).collect();
+        if !preparation_fields(&self.test, &argv, self.timeout_seconds, job_minutes) {
+            return Err("invalid selected preparation declaration".into());
+        }
+        crate::files::relative_path(argv[0])
+    }
+
+    // verus-boundary e1d889c1907f22396db3d257d2c4b9a803c94d9fbbe6108da7011367436a1553 Resolve the fixed profile and child inputs, retain the observed streams, and delegate run selection and exit admission.
+    fn run(
+        &self,
+        root: &Path,
+        p: &PreparedCheck,
+        c: &super::Config,
+        host_config: &str,
+        facts: &crate::event_git::EventGit,
+        originals: &mut Originals,
+        directory: &str,
+    ) -> Result<Original, String> {
+        use crate::observed::{CommandSpec, run};
+        use std::time::Duration;
+
+        let runner = &c.runner;
+        let profile_file = no_symlink_parents(root, &p.profile)?;
+        let profile_bytes = fs::read(&profile_file).map_err(|e| e.to_string())?;
+        if facts.blob(&p.candidate, &p.profile)? != profile_bytes {
+            return Err("selected preparation profile differs from candidate".into());
+        }
+        let host = super::runtime_session::Session::selected_config(root, runner, host_config)?;
+        let credentials: Vec<String> = serde_json::from_value(
+            host["environment"]
+                .get("credential_environment")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        )
+        .map_err(|e| e.to_string())?;
+        let profile: super::units::ScopedProfile = super::runtime_session::Session::query(
+            root,
+            runner,
+            "retained-artifacts-v1",
+            json!({"operation":"scoped-check-profile","path":p.profile}),
+        )?;
+        let mut judge = profile.judge;
+        judge.timeout_seconds = judge.timeout_seconds.min(self.timeout_seconds);
+        let host_environment = &host["environment"];
+        let overrides: BTreeMap<String, String> =
+            serde_json::from_value(host_environment["values"].clone())
+                .map_err(|e| e.to_string())?;
+        let inherited: Vec<String> = serde_json::from_value(host_environment["inherit"].clone())
+            .map_err(|e| e.to_string())?;
+        let declared: Vec<_> = profile
+            .units
+            .as_object()
+            .ok_or("missing scoped units")?
+            .values()
+            .filter_map(|unit| unit["tests"].as_array())
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        if !crate::verified_literals::cache_has_text(&declared, &self.test) {
+            return Err("selected preparation test is absent from the scoped check units".into());
+        }
+        let mut judge_env: BTreeMap<_, _> = inherited
+            .into_iter()
+            .filter_map(|key| std::env::var(&key).ok().map(|value| (key, value)))
+            .collect();
+        judge_env.extend(overrides);
+        judge_env.retain(|key, _| !credentials.contains(key));
+        let env = judge_env.clone();
+        judge_env.extend(judge.env);
+        judge_env.retain(|key, _| !credentials.contains(key));
+        let program = crate::files::resolve_program(
+            root,
+            &judge.program,
+            judge_env.get("PATH").map(String::as_str),
+        )?;
+        judge.program = program
+            .to_str()
+            .ok_or("schedule executable path is not UTF-8")?
+            .into();
+        judge.args = vec!["requirements-v1".into()];
+        judge.env = judge_env;
+        let selection = crate::requirements::run_query(
+            root,
+            runner,
+            judge,
+            json!({"operation":"schedule","profile":p.profile,
+                "initial":p.initial,"base":p.base,"candidate":p.candidate}),
+            None,
+        )?;
+        let names: Vec<String> = serde_json::from_value(selection["global_selected"].clone())
+            .map_err(|e| e.to_string())?;
+        let selected: Vec<_> = names.iter().map(String::as_str).collect();
+        let mut receipt = json!({"test":self.test,"profile":p.profile,"base":p.base,
+            "candidate":p.candidate,"schedule":selection});
+        if !crate::verified_literals::cache_has_text(&selected, &self.test) {
+            return originals.retain(
+                directory,
+                "selected-preparation",
+                &serde_json::to_vec(&receipt).map_err(|e| e.to_string())?,
+            );
+        }
+
+        let path = &self.argv[0];
+        let entry = no_symlink_parents(root, path)?;
+        let bytes = fs::read(&entry).map_err(|e| e.to_string())?;
+        if facts.blob(&p.candidate, path)? != bytes {
+            return Err("selected preparation executable differs from candidate".into());
+        }
+        let timeout = Duration::from_secs(self.timeout_seconds);
+        let digest = sha256(&bytes);
+        let command = CommandSpec {
+            program: entry
+                .to_str()
+                .ok_or("preparation path is not UTF-8")?
+                .into(),
+            args: self.argv[1..].to_vec(),
+            env,
+            timeout_seconds: self.timeout_seconds,
+            output_limit_bytes: 1_048_576,
+        };
+        let process = run(root, &root.join(runner), &command, b"", &digest, timeout);
+        let result = match process {
+            Ok(observed) => {
+                let (result, stdout, stderr) = crate::observed::command_streams(
+                    &observed,
+                    None::<()>,
+                    |code, _| format!("selected preparation exited {code}"),
+                    |(), _| Ok(()),
+                );
+                receipt["process"] = json!({
+                    "argv":observed.argv, "cwd":observed.cwd, "executable":observed.executable,
+                    "sha256":observed.sha256, "environment_digest":observed.environment_digest,
+                    "exit_code":observed.exit_code, "exit_signal":observed.exit_signal,
+                    "failure":observed.failure, "stdout_complete":observed.stdout_complete,
+                    "stderr_complete":observed.stderr_complete, "stdout_sha256":observed.stdout_sha256,
+                    "stderr_sha256":observed.stderr_sha256, "stdout":stdout, "stderr":stderr,
+                });
+                result
+            }
+            Err(error) => Err(error),
+        };
+        receipt["error"] = json!(result.as_ref().err());
+        let original = originals.retain(
+            directory,
+            "selected-preparation",
+            &serde_json::to_vec(&receipt).map_err(|e| e.to_string())?,
+        )?;
+        result.map_err(|e| format!("{e}; original: {}", original.path))?;
+        if !crate::event_git::pinned_checkout(&p.candidate, facts.head()?.trim()) {
+            return Err(format!(
+                "selected preparation changed the checkout; original: {}",
+                original.path
+            ));
+        }
+        facts.verify_config(&p.candidate)?;
+        if fs::read(no_symlink_parents(root, &p.profile)?).map_err(|e| e.to_string())?
+            != profile_bytes
+            || fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())? != bytes
+        {
+            return Err(format!(
+                "selected preparation changed bound inputs; original: {}",
+                original.path
+            ));
+        }
+        Ok(original)
+    }
+}
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary b51f6884166a1662b0b150a5ada863372cabbd3e88dab124196cec62b30014e6 Supplies stdin, Git, runner originals, environment and decoded fields to standalone_request, provider, unit_request, unit_context, unit_upload, unit_event, aggregate_ready published_event and detector_receipt. Publishes native contexts and endpoint evidence.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let mut opts = BTreeMap::new();
     if !paired_arguments(args.len()) {
@@ -896,8 +1097,30 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
             return Err("native initial profile differs from candidate".into());
         }
     }
-    facts.close()?;
     let mut p = p;
+    if let Projection::Check(c) = &projection {
+        if let Some(preparation) = &c.selected_preparation {
+            let original = preparation.run(
+                root,
+                &p,
+                c,
+                &req.host_config,
+                &facts,
+                &mut retained_originals,
+                &dir,
+            )?;
+            if fs::read(no_symlink_parents(root, path)?).map_err(|e| e.to_string())? != config_bytes
+            {
+                return Err(format!(
+                    "selected preparation changed its provider configuration; original: {}",
+                    original.path
+                ));
+            }
+            p.originals.push(original);
+            p.evidence["originals"] = json!(p.originals);
+        }
+    }
+    facts.close()?;
     let report = retained_originals.retain(
         &dir,
         "ci-inputs",

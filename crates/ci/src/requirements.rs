@@ -46,7 +46,7 @@ use crate::{
 use std::time::Duration;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6b4ad687ab06fd4999166e576426e6ebd3a0e98ecfdcede47576386fed1db7d0 Bind the exact serialized offer to the observed child environment and decode only verified query_reply output.
+// verus-boundary a776f436b179d8bf30d388b8bdf16998f1366c382e49868152ec46feb00a59f3 Bind the exact serialized offer to the observed child environment and decode only verified query_reply output.
 pub(crate) fn request(
     root: &Path,
     config: &units::Config,
@@ -76,7 +76,7 @@ pub(crate) fn request(
     };
     let executable = resolve_program(root, program, path)?;
     let timeout = Duration::from_secs(u64::from(config.collection.timeout_minutes) * 60);
-    let mut command = CommandSpec {
+    let command = CommandSpec {
         program: executable
             .to_str()
             .ok_or("requirements executable path is not UTF-8")?
@@ -91,6 +91,21 @@ pub(crate) fn request(
         output_limit_bytes: config.gather.output_limit_bytes,
     };
     query["profile"] = json!(config.collection.check_config);
+    run_query(root, &config.collection.runner, command, query, remaining)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 3cf453ca3e6f4c39efb59f3247019f32c70d204b193936e64df8cc5eda872f50 Prepare the existing bulk envelope, invoke the observed process and decode its checked response.
+pub(crate) fn run_query(
+    root: &Path,
+    runner: &str,
+    mut command: CommandSpec,
+    query: Value,
+    remaining: Option<Duration>,
+) -> Result<Value, String> {
+    let timeout = Duration::from_secs(command.timeout_seconds);
+    let executable = Path::new(&command.program);
+    let digest = file_identity(executable)?.0;
     let input = serde_json::to_vec(&query).map_err(|e| e.to_string())?;
     let exchange = chrono_bulk::Exchange::new(
         "requirements-v1",
@@ -108,10 +123,10 @@ pub(crate) fn request(
     );
     let result = crate::observed::run(
         root,
-        &root.join(&config.collection.runner),
+        &root.join(runner),
         &command,
         exchange.input(&input),
-        &file_identity(&executable)?.0,
+        &digest,
         remaining.unwrap_or(timeout).min(timeout),
     )?;
     match query_reply(

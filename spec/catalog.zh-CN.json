@@ -111,6 +111,7 @@
         "可复用独立作业检出原 workflow_dispatch 事件指定的 candidate；父工作流运行 ref 可与它不同。普通自动事件按各自的事件提交检出。",
         "各 job 使用 detector 给定的相同端点。PR 第二父错误、畸形探测或对象类型不符时保留原错误并停止。",
         "只在精确探测确认缺少所需 commit 时 fetch，fetch 后再次核 commit；准备失败保留原进程回执，成功 context 携带 git_facts。",
+        "单作业 scoped check 可为一项测试登记准备命令。固定检出与事件端点后向登记的判官查询选择，只在入选时运行已提交的命令。准备环境排除采集凭据，保留选择和进程原件。canonical judge 仍负责判定和执行必需检查。",
         "宿主在 push 或 PR 分支登记 :default 时，由 GitHub 事件的 repository.default_branch 与同组固定分支选取作业。分支创建基线登记 :default 时从该事件取得具名的 refs/heads 引用，默认分支的首次盘点和普通 before/after 检查沿用已有策略。",
         "将 integration/** 登记为 PR 目标时须同时登记同范围推送。拒绝覆盖集成分支的开发基线、可能排除集成分支的过滤器和可能选中 feature/ 分支的 PR 目标过滤器。保留仅登记推送时的开发基线和创建分支校验。",
         "宿主绑定后由生成器生成区分大小写的原生分支过滤；只有模板首推尚未绑定时按事件选择。",

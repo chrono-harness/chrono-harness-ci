@@ -651,6 +651,8 @@ mod cache_action;
 #[cfg(not(verus_keep_ghost))]
 mod check_inputs;
 #[cfg(not(verus_keep_ghost))]
+use verified_literals::valid_cache_preparation;
+#[cfg(not(verus_keep_ghost))]
 pub mod downloads;
 #[cfg(not(verus_keep_ghost))]
 mod event_git;
@@ -700,6 +702,8 @@ const MARKER: &str = "# chrono-ci: owned github-actions/v1\n";
 pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_cache: Option<cache::Config>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_preparation: Option<check_inputs::SelectedPreparation>,
     pub schema: String,
     pub workflow_path: String,
     pub name: String,
@@ -885,10 +889,13 @@ impl Config {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0f463169c833f5528e431cb77373c39264e5dc93293daf8ab3e866680f4be71c Projects host paths and branch declarations into policy_owned, overlap, integration_target and target_filter. Normalizes baseline prefixes to match Actions startsWith.
+// verus-boundary ea2d87e583418eaea83aff28b7aa235876f3b5fd79eab9ec59769380a13dd622 Projects host paths and branch declarations into policy_owned, overlap, integration_target and target_filter. Normalizes baseline prefixes to match Actions startsWith.
 fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
     if c.schema != "chrono-github-ci/v4" || c.facts_config.is_none() {
         return Err("unsupported CI provider/schema".into());
+    }
+    if let Some(preparation) = &c.selected_preparation {
+        preparation.validate(c.timeout_minutes)?;
     }
     for p in [
         &c.workflow_path,

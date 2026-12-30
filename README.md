@@ -22,6 +22,8 @@ The product and dedicated tests build separately using this repository’s manif
 
 ## Configure a workflow
 
+**Prepare a selected check.** A single `chrono-github-ci/v4` job with a scoped check may declare `"selected_preparation":{"test":"test:library","argv":["ci/prepare-library","restore"],"timeout_seconds":120}`. Register the test in the scoped check units and the executable and preparation inputs in the host registry. The CI input producer queries the registered judge's `requirements-v1` for the fixed candidate and base. It runs the tracked executable in the checkout only if the declared test is selected, using the declared deadline and omitting acquisition credentials. The original selection and any preparation process are retained with the input originals. For a recoverable cache miss, the preparation command returns success and reports the miss. The canonical check still runs the original build and tests. A preparation error is a check-input failure with its own original.
+
 **Bind branches.** In `template_branch_binding`, register an `answers` path and `template_repository` in owner/repo form. The template source and unconfigured copies select the default branch from events. Once setup writes the answers, regenerate to project the bound default and other registered names into case-sensitive native `branches` filters. After renaming the default branch, rerun setup and commit the result.
 
 **Reuse native checks and caches.** Register `chrono-github-cache-actions/v1` under `.chrono-harness/ci/`. Set `jobs.<job>.command` to the native argument array, `action_path` to `.github/actions/<name>/action.yml` and `persistent_cache` to the existing `chrono-github-cache/v1` registration. Run the following from the host root with CONFIG set to that path.

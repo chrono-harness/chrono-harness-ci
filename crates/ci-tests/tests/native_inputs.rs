@@ -1956,6 +1956,7 @@ mod native {
     const BLOB: &[u8] = b"same installed judge at both endpoints";
     const PROVIDER: &str = ".chrono-harness/ci/units.json";
     const PROFILE: &str = ".chrono-harness/ci/check.json";
+    const PREPARE: &str = ".chrono-harness/ci/prepare-build";
     const FACTS: &str = ".chrono-harness/config.json";
     const WORKFLOW: &str = ".github/workflows/check.yml";
     const LOCK: &str = ".github/workflows/actions.lock";
@@ -2992,7 +2993,9 @@ mod native {
                 let query: Value = serde_json::from_slice(&raw).unwrap();
                 assert_eq!(query, expected);
                 assert_eq!(raw, serde_json::to_vec(&expected).unwrap());
-                let selected = if script == "ordinary" {
+                let selected = if script.starts_with("prepare-") && script != "prepare-skip" {
+                    vec!["test:ci"]
+                } else if script == "ordinary" {
                     vec!["ci"]
                 } else {
                     vec![]
@@ -3001,6 +3004,33 @@ mod native {
                     "global_selected":selected,"changed_paths":["src/lib.rs"]}))
                 .unwrap();
                 stdout = &response;
+            }
+            "build-inputs" if script.starts_with("prepare-") => {
+                assert_ne!(script, "prepare-skip");
+                assert_ne!(script, "prepare-drift");
+                assert_eq!(args, ["build-inputs"]);
+                assert_eq!(
+                    command["program"],
+                    json!(env::current_dir().unwrap().join(PREPARE))
+                );
+                assert_eq!(request["expected_sha256"], digest(b"fixed preparation"));
+                assert_eq!(input.read(&mut [0]).unwrap(), 0);
+                publish(Path::new("preparation-called"), b"once");
+                if script == "prepare-profile-drift" {
+                    let mut bytes = fs::read(PROFILE).unwrap();
+                    bytes.push(b'\n');
+                    publish(Path::new(PROFILE), &bytes);
+                }
+                if script == "prepare-provider-drift" {
+                    let mut bytes = fs::read(PROVIDER).unwrap();
+                    bytes.push(b'\n');
+                    publish(Path::new(PROVIDER), &bytes);
+                }
+                if script == "prepare-error" {
+                    (exit, stdout, stderr) = (17, b"incomplete work\n", b"release unreadable\n");
+                } else {
+                    stdout = b"cache ready\n";
+                }
             }
             "api" | "run" if Path::new("transfer-case").is_file() => {
                 assert!(command["program"].as_str().unwrap().ends_with("/gh"));
@@ -3650,6 +3680,20 @@ mod native {
 
     fn selected_config() {
         let path: String = serde_json::from_reader(std::io::stdin()).unwrap();
+        if env::var("MOCK_CASE")
+            .unwrap_or_default()
+            .starts_with("prepare-")
+        {
+            assert_eq!(path, FACTS);
+            println!(
+                "{}",
+                json!({"environment":{
+                    "credential_environment":["GH_TOKEN","GITHUB_TOKEN","OTHER_SECRET"],
+                    "inherit":["PATH","MOCK_CASE","GH_TOKEN","OTHER_SECRET"],"values":{}
+                }})
+            );
+            return;
+        }
         assert_eq!(path, ".chrono-harness/ci/check.json");
         if let Ok(case) = fs::read_to_string("config-reply") {
             let runner = env::current_dir()
@@ -6319,6 +6363,133 @@ mod native {
             .output()
             .unwrap()
     }
+
+    fn check_selected_preparation() {
+        let base: chrono_ci::units::Config =
+            serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
+        let mut raw = serde_json::to_value(base.collection).unwrap();
+        raw["checkout_action"] = json!(format!("actions/checkout@{BASE}"));
+        raw["upload_artifact_action"] = json!(format!("actions/upload-artifact@{CANDIDATE}"));
+        raw["selected_preparation"] =
+            json!({"test":"test:ci","argv":[PREPARE,"build-inputs"],"timeout_seconds":30});
+        let config: chrono_ci::Config = serde_json::from_value(raw.clone()).unwrap();
+        let raw = serde_json::to_vec(&raw).unwrap();
+        for case in [
+            "prepare-skip",
+            "prepare-hit",
+            "prepare-error",
+            "prepare-drift",
+            "prepare-head-drift",
+            "prepare-profile-drift",
+            "prepare-provider-drift",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let bin = root.join(".chrono-harness/bin");
+            fs::create_dir_all(&bin).unwrap();
+            symlink(env::current_exe().unwrap(), bin.join("chrono-harness")).unwrap();
+            publish(&root.join(PROVIDER), &raw);
+            publish(
+                &root.join(WORKFLOW),
+                chrono_ci::render(&config, PROVIDER).unwrap().as_bytes(),
+            );
+            let profile = json!({"schema":"chrono-ci-check/v3", "report_path":format!("{COLLECTION}check.json"),
+                "judge":{"program":TOOL,"timeout_seconds":60,"output_limit_bytes":4096},
+                "policy":{"units":{"ci":{"tests":["test:ci"],"report_path":".chrono-harness/state/ci/check.json"}}}});
+            publish(&root.join(PROFILE), &serde_json::to_vec(&profile).unwrap());
+            publish(&root.join(TOOL), b"fixed judge");
+            publish(&root.join(PREPARE), b"fixed preparation");
+            publish(&root.join("expected-schedule"), TOOL.as_bytes());
+            publish(&root.join("push.json"), &serde_json::to_vec(&json!({
+                "before":BASE,"after":CANDIDATE,"ref":"refs/heads/dev","created":false,"deleted":false
+            })).unwrap());
+            let mut command = Command::new(env::var_os("CHRONO_TEST_CI").unwrap());
+            command
+                .current_dir(&root)
+                .env_clear()
+                .env("PATH", bin)
+                .env("CHECK_INPUTS_FIXTURE", "1")
+                .env("MOCK_CASE", case)
+                .env("GITHUB_EVENT_NAME", "push")
+                .env("GITHUB_EVENT_PATH", "push.json")
+                .env("GITHUB_REPOSITORY", REPOSITORY)
+                .env("CHRONO_WORKFLOW_REVISION", CANDIDATE)
+                .env("GH_TOKEN", "fixture-credential")
+                .env("OTHER_SECRET", "another-credential");
+            let output = all_inputs(&root, &raw, PROFILE, command);
+            let called = root.join("preparation-called").is_file();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                called,
+                !matches!(case, "prepare-skip" | "prepare-drift"),
+                "{case}: {stderr}"
+            );
+            if case != "prepare-hit" && case != "prepare-skip" {
+                assert_eq!(output.status.code(), Some(1), "{case}: {stderr}");
+                assert!(output.stdout.is_empty());
+                if case == "prepare-error" {
+                    assert!(
+                        stderr.contains("selected preparation exited 17; original: "),
+                        "{stderr}"
+                    );
+                    let path = stderr.trim_end().split("original: ").nth(1).unwrap();
+                    let receipt: Value =
+                        serde_json::from_slice(&fs::read(root.join(path)).unwrap()).unwrap();
+                    assert_eq!(receipt["process"]["exit_code"], 17);
+                    assert_eq!(receipt["process"]["stderr"], json!(b"release unreadable\n"));
+                } else {
+                    let error = match case {
+                        "prepare-drift" => "selected preparation executable differs from candidate",
+                        "prepare-head-drift" => "selected preparation changed the checkout",
+                        "prepare-profile-drift" => "selected preparation changed bound inputs",
+                        "prepare-provider-drift" => {
+                            "selected preparation changed its provider configuration"
+                        }
+                        _ => unreachable!(),
+                    };
+                    assert!(stderr.contains(error), "{stderr}");
+                }
+            } else {
+                assert!(output.status.success(), "{case}: {stderr}");
+                let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(reply["base"], BASE);
+                assert_eq!(reply["candidate"], CANDIDATE);
+                let original = reply["originals"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|original| {
+                        original["path"]
+                            .as_str()
+                            .unwrap()
+                            .contains("/selected-preparation-")
+                    })
+                    .unwrap();
+                let receipt: Value = serde_json::from_slice(
+                    &fs::read(root.join(original["path"].as_str().unwrap())).unwrap(),
+                )
+                .unwrap();
+                let report: Value = serde_json::from_slice(
+                    &fs::read(root.join(reply["evidence"]["report_path"].as_str().unwrap()))
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(report["originals"].as_array().unwrap().contains(original));
+                assert_eq!(
+                    receipt["process"]["exit_code"].as_i64(),
+                    called.then_some(0)
+                );
+                assert_eq!(
+                    receipt["schedule"]["global_selected"],
+                    if called {
+                        json!(["test:ci"])
+                    } else {
+                        json!([])
+                    }
+                );
+            }
+        }
+    }
     fn check_template(case: &str, root: &Path, config: &[u8], command: Command) -> Value {
         let output = all_inputs(root, config, TEMPLATE_PROFILE, command);
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -7819,7 +7990,11 @@ mod native {
                     assert_eq!(query["endpoint"], "base");
                     json!({"effective_path":PROFILE,"values":{(PROFILE):configuration(true)}})
                 }
-                Some("head") => json!(CANDIDATE),
+                Some("head") => {
+                    let changed = Path::new("preparation-called").is_file()
+                        && env::var("MOCK_CASE").as_deref() == Ok("prepare-head-drift");
+                    json!(if changed { BASE } else { CANDIDATE })
+                }
                 Some("check-reference") if Path::new("template-case").is_file() => {
                     assert_eq!(query["reference"], "refs/heads/dev");
                     Value::Null
@@ -7876,11 +8051,15 @@ mod native {
                         path,
                         PROVIDER
                             | PROFILE
+                            | PREPARE
                             | WORKFLOW
                             | TEMPLATE_PROFILE
                             | ".github/workflows/actions.lock"
                     ));
                     let mut raw = fs::read(path).unwrap();
+                    if path == PREPARE && env::var("MOCK_CASE").as_deref() == Ok("prepare-drift") {
+                        raw.push(0);
+                    }
                     let case = fs::read_to_string("fixed-case").ok();
                     if matches!(case.as_deref(), Some("revision-lock" | "revision-source"))
                         && query["op"] == "blob-bytes"
@@ -8772,6 +8951,7 @@ mod native {
             None => {
                 check_generated_profiles();
                 check_short_inputs();
+                check_selected_preparation();
                 for case in [
                     "missing",
                     "observation",
