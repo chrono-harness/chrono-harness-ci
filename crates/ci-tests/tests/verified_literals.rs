@@ -3994,6 +3994,12 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         assert_eq!(result.stdout, format!("hit=true\nbase={base}\n").as_bytes());
         assert_eq!(fs::read(&manifest).unwrap(), b"a\nb\0");
     }
+    fs::write(meta.join("rename-then-add"), "").unwrap();
+    let renamed = detected("push", &base, &base);
+    assert!(renamed.status.success(), "{renamed:?}");
+    assert_eq!(renamed.stdout, format!("hit=true\nbase={base}\n").as_bytes());
+    assert_eq!(fs::read(&manifest).unwrap(), b"renamed\0a\0b\0");
+    fs::remove_file(meta.join("rename-then-add")).unwrap();
     use serde_json::{Value, json};
 
     let payload = manifest_dir.path().join("payload.json");
@@ -4242,6 +4248,23 @@ fn local_manifest_uses_actual_worktree_bytes_and_keeps_the_index() {
         b"gone\0ignored\0link\0mode\0renamed\0name\nnew\0fresh\tentry\0"
     );
     assert_eq!(fs::read(repo.join(".git/index")).unwrap(), before);
+    // The old name is now untracked. Compare its bytes even though its mode is unchanged.
+    fs::write(repo.join("renamed"), "renamed").unwrap();
+    let restored = run(&base);
+    assert!(restored.status.success(), "{restored:?}");
+    assert_eq!(
+        fs::read(&out).unwrap(),
+        b"gone\0ignored\0link\0mode\0name\nnew\0fresh\tentry\0"
+    );
+    fs::write(repo.join("renamed"), "changed").unwrap();
+    let modified = run(&base);
+    assert!(modified.status.success(), "{modified:?}");
+    assert_eq!(
+        fs::read(&out).unwrap(),
+        b"gone\0ignored\0link\0mode\0renamed\0name\nnew\0fresh\tentry\0"
+    );
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), before);
+    fs::remove_file(repo.join("renamed")).unwrap();
     fs::write(&out, "previous").unwrap();
     let bad = run("missing-revision");
     assert_eq!(bad.status.code(), Some(2));
@@ -7856,5 +7879,30 @@ fn sibling_patterns_try_directories_in_order_and_keep_the_first_error() {
         assert(end == 2);
         assert(out matches Err(e) && e@ == "first"@);
     }
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn same_mode_still_reads_only_the_first_candidate(path:&str) {
+    use policy::worktree_manifest::first_change;
+    proof { reveal_strlit("old"); reveal_strlit("new"); }
+    let mut visited = vstd::hash_set::StringHashSet::new();
+    assert(visited@ == Set::<Seq<char>>::empty());
+    let first = first_change(&mut visited,path,
+        |key:&str| -> (yes:bool) requires key == path, ensures yes, { true },
+        |key:&str| -> (r:Result<Option<(u32,String)>,String>)
+            requires key == path,
+            ensures r matches Ok(Some((mode,id))) && mode == 0o100644u32 && id@ == "new"@,
+        { Ok(Some((0o100644,"new".to_owned()))) },
+        |key:&str| -> (b:Option<(u32,&'static str)>)
+            requires key == path, ensures b == Some((0o100644u32,"old")),
+        { Some((0o100644,"old")) });
+    assert(first == Ok::<bool,String>(true));
+    let again = first_change(&mut visited,path,
+        |_:&str| -> bool requires false, { false },
+        |_:&str| -> Result<Option<(u32,String)>,String> requires false, { Ok(None) },
+        |_:&str| -> Option<(u32,&'static str)> requires false, { None });
+    assert(again == Ok::<bool,String>(false));
 }
 }

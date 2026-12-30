@@ -6,6 +6,8 @@ use super::path_units::valid_changed_path;
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 pub fn path_count(tag:Option<u8>) -> (count:usize)
@@ -105,6 +107,199 @@ pub fn entry_changed(base: Option<(u32, &str)>, candidate: Option<(u32, &str)>) 
         _ => true,
     }
 }
+
+/// Look up the borrowed spelling and own a key only on its first occurrence.
+fn first_path(seen: &mut vstd::hash_set::StringHashSet, path: &str) -> (fresh: bool)
+    requires old(seen).well_formed(),
+    ensures final(seen).well_formed(),
+        final(seen)@ == old(seen)@.insert(path@),
+        fresh == !old(seen)@.contains(path@),
+{
+    if seen.contains(path) {
+        assert(seen@.insert(path@) =~= seen@);
+        return false;
+    }
+    let key = path.to_owned();
+    assert(key@ == path@);
+    seen.insert(key)
+}
+
+/// One split_terminator field of nonempty input. A final undelimited field is legal.
+pub(crate) open spec fn git_field(text: &str, field: &str, tail: &str) -> bool {
+    &&& text.spec_bytes().len() > tail.spec_bytes().len()
+    &&& !field.spec_bytes().contains(0u8)
+    &&& (text.spec_bytes() == field.spec_bytes() && tail.spec_bytes().len() == 0
+        || text.spec_bytes() == field.spec_bytes() + seq![0u8] + tail.spec_bytes())
+}
+
+// Unread suffix, outstanding endpoints, seen paths, ordered output. Erased in Rust.
+#[cfg(verus_keep_ghost)]
+pub(crate) type DiffState<'a> = (&'a str, usize, Set<Seq<char>>, Seq<String>);
+
+pub(crate) open spec fn git_step(a: DiffState<'_>, b: DiffState<'_>, field: &str) -> bool {
+    &&& git_field(a.0, field, b.0)
+    &&& if a.1 == 0 {
+        let tag = field.spec_bytes();
+        b.1 == (if tag.len() > 0 && (tag[0] == 82 || tag[0] == 67) { 2int } else { 1int })
+            && b.2 == a.2 && b.3 == a.3
+    } else {
+        b.1 + 1 == a.1 && b.2 == a.2.insert(field@)
+            && (if a.2.contains(field@) { b.3 == a.3 } else {
+                b.3.len() == a.3.len()+1 && b.3.drop_last() == a.3 && b.3.last()@ == field@
+            })
+    }
+}
+
+pub(crate) open spec fn git_advanced(a: DiffState<'_>, b: DiffState<'_>) -> bool {
+    exists|s:&str| #[trigger] git_step(a,b,s)
+}
+
+pub(crate) open spec fn git_prefix(input: &str, trace: Seq<DiffState<'_>>) -> bool {
+    &&& trace.len() > 0
+    &&& trace[0] == (input, 0usize, Set::<Seq<char>>::empty(), Seq::<String>::empty())
+    &&& forall|j:int| 0 <= j && j+1 < trace.len() ==>
+        #[trigger] git_advanced(trace[j], trace[j+1])
+}
+
+pub(crate) open spec fn git_end(
+    input: &str, trace: Seq<DiffState<'_>>, out: Result<Vec<String>, &'static str>,
+) -> bool {
+    &&& git_prefix(input, trace)
+    &&& trace.last().0.spec_bytes().len() == 0
+    &&& if trace.last().1 == 0 {
+        out matches Ok(paths) && paths@ == trace.last().3
+    } else {
+        out matches Err(e) && e@ == "incomplete Git name-status record"@
+    }
+}
+
+/// Consume a single field at a time. Even a repeated endpoint consumes its slot.
+pub(crate) fn diff_paths<'a, F>(input: &'a str, split: F) -> (out: Result<Vec<String>, &'static str>)
+    where F: Fn(&'a str) -> (&'a str, &'a str),
+    requires
+        forall|s:&'a str| s.spec_bytes().len() > 0 ==> #[trigger] split.requires((s,)),
+        forall|s:&'a str, f:&'a str, tail:&'a str| s.spec_bytes().len() > 0
+            && #[trigger] split.ensures((s,), (f,tail)) ==> git_field(s,f,tail),
+    ensures exists|trace:Seq<DiffState<'a>>| #[trigger] git_end(input,trace,out),
+{
+    let mut rest = input;
+    let mut need = 0usize;
+    let mut seen = vstd::hash_set::StringHashSet::new();
+    let mut paths = Vec::<String>::new();
+    assert(seen@ == Set::<Seq<char>>::empty());
+    let ghost mut trace = seq![(rest,need,seen@,paths@)];
+    assert(git_prefix(input,trace));
+    while rest.as_bytes().len() > 0
+        invariant
+            git_prefix(input,trace),
+            trace.last() == (rest,need,seen@,paths@),
+            seen.well_formed(),
+            forall|s:&'a str| s.spec_bytes().len() > 0 ==> #[trigger] split.requires((s,)),
+            forall|s:&'a str, f:&'a str, tail:&'a str| s.spec_bytes().len() > 0
+                && #[trigger] split.ensures((s,), (f,tail)) ==> git_field(s,f,tail),
+        decreases rest.spec_bytes().len(),
+    {
+        let (field, tail) = split(rest);
+        assert(split.ensures((rest,), (field,tail)));
+        assert(git_field(rest,field,tail));
+        if need == 0 {
+            let tag = field.as_bytes();
+            need = path_count(if tag.len() == 0 { None } else { Some(tag[0]) });
+        } else {
+            if first_path(&mut seen, field) {
+                let owned = field.to_owned();
+                assert(owned@ == field@);
+                paths.push(owned);
+                assert(paths@.drop_last() =~= trace.last().3);
+            }
+            need -= 1;
+        }
+        proof {
+            let next = (tail,need,seen@,paths@);
+            assert(git_step(trace.last(),next,field));
+            let longer = trace.push(next);
+            assert forall|j:int| 0 <= j && j+1 < longer.len() implies
+                #[trigger] git_advanced(longer[j],longer[j+1]) by {
+                if j+1 < trace.len() {
+                    assert(git_advanced(trace[j],trace[j+1]));
+                } else {
+                    assert(git_step(longer[j],longer[j+1],field));
+                }
+            }
+            trace = longer;
+        }
+        rest = tail;
+    }
+    let result = if need == 0 { Ok(paths) } else { Err("incomplete Git name-status record") };
+    assert(git_end(input,trace,result));
+    result
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn compared_path<'a,'b,B: FnOnce(&'a str) -> Option<(u32,&'b str)>>(
+    path: &'a str, base: B, disk: Option<(u32,String)>, out: Result<bool,String>,
+) -> bool {
+    exists|old_entry:Option<(u32,&'b str)>| #[trigger] base.ensures((path,),old_entry)
+        && out == Ok::<bool,String>(match (old_entry,disk) {
+            (Some((bm,bi)),Some((cm,ci))) => bm != cm || bi@ != ci@,
+            (None,None) => false,
+            _ => true,
+        })
+}
+
+/// A duplicate does not need any observations. A first, unlisted path can be a deletion.
+pub(crate) fn first_change<'a,'b,P,R,B>(
+    visited: &mut vstd::hash_set::StringHashSet, path: &'a str, listed: P, read: R, base: B,
+) -> (out: Result<bool,String>)
+    where P: FnOnce(&'a str) -> bool, R: FnOnce(&'a str) -> Result<Option<(u32,String)>,String>,
+        B: FnOnce(&'a str) -> Option<(u32,&'b str)>,
+    requires
+        old(visited).well_formed(),
+        !old(visited)@.contains(path@) ==> listed.requires((path,)),
+        !old(visited)@.contains(path@) && listed.ensures((path,),true) ==>
+            read.requires((path,)),
+        !old(visited)@.contains(path@) && listed.ensures((path,),false) ==>
+            base.requires((path,)),
+        forall|d:Option<(u32,String)>| !old(visited)@.contains(path@)
+            && listed.ensures((path,),true) && #[trigger] read.ensures((path,),Ok(d))
+            ==> base.requires((path,)),
+    ensures
+        final(visited).well_formed(),
+        final(visited)@ == old(visited)@.insert(path@),
+        if old(visited)@.contains(path@) { out == Ok::<bool,String>(false) } else {
+            (listed.ensures((path,),false) && compared_path(path,base,None,out))
+            || (listed.ensures((path,),true) &&
+                exists|obs:Result<Option<(u32,String)>,String>|
+                    #[trigger] read.ensures((path,),obs) && match obs {
+                        Err(e) => out == Err::<bool,String>(e),
+                        Ok(d) => compared_path(path,base,d,out),
+                    })
+        },
+{
+    if !first_path(visited, path) { return Ok(false); }
+    let present = listed(path);
+    assert(listed.ensures((path,),present));
+    let disk = if present {
+        let obs = read(path);
+        assert(read.ensures((path,),obs));
+        match obs {
+            Err(e) => return Err(e),
+            Ok(d) => {
+                assert(read.ensures((path,),Ok(d)));
+                d
+            }
+        }
+    } else { None };
+    let original = base(path);
+    assert(base.ensures((path,),original));
+    let current = match &disk {
+        Some((mode,id)) => Some((*mode,id.as_str())),
+        None => None,
+    };
+    let changed = entry_changed(original,current);
+    assert(compared_path(path,base,disk,Ok(changed)));
+    Ok(changed)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -114,7 +309,7 @@ pub(crate) use native::{
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{Entry, entry_changed, entry_type, file_mode, supported_index_entry};
+    use super::{Entry, entry_type, file_mode, supported_index_entry};
     use super::{Parent, Record, admit_record, parent_step};
     use crate::path_units::{manifest_read, manifest_shape};
     use crate::verified_literals::visit;
@@ -267,7 +462,7 @@ mod native {
         serde_json::to_string(&entries).map_err(|e| e.to_string())
     }
 
-    // verus-boundary 7580f8c310f7cd86ba60001e5dff7e6fef791233e8aeac7b0863fa575262ad2e Decodes Git name-status output with path_count and visit retaining both endpoints for copies and renames.
+    // verus-boundary cb0c5d99ac51da106cf55dc6da366d6afde2cf857bdbcde5121ed9d5cc3cf51a Supplies Git name-status text and the first NUL split of each remaining suffix to diff_paths.
     pub(crate) fn changed_paths(
         root: &Path,
         base: &str,
@@ -285,24 +480,8 @@ mod native {
         args.extend(head);
         args.push("--");
         let changes = git(root, &args)?;
-        let mut fields = changes.split_terminator('\0');
-        let mut seen = HashSet::new();
-        let mut paths = Vec::new();
-        while let Some(status) = fields.next() {
-            let count = super::path_count(status.as_bytes().first().copied());
-            visit(
-                (&mut fields, &mut seen, &mut paths),
-                count,
-                |(fields, seen, paths), _| {
-                    let path = fields.next().ok_or("incomplete Git name-status record")?;
-                    if seen.insert(path) {
-                        paths.push(path.to_owned());
-                    }
-                    Ok::<_, String>((fields, seen, paths))
-                },
-            )?;
-        }
-        Ok(paths)
+        super::diff_paths(&changes, |s| s.split_once('\0').unwrap_or((s, "")))
+            .map_err(str::to_owned)
     }
 
     type HashObject = fn(&str, &[u8]) -> Vec<u8>;
@@ -417,7 +596,7 @@ mod native {
         fs::write(file, bytes).map_err(|e| format!("write {}: {e}", file.display()))
     }
 
-    // verus-boundary fad77f3a9f736302b394778fc9fc857865d1fa8119f594e2d8056427aacdf8eb Visits the combined index, other and baseline paths and serializes those selected by entry_changed.
+    // verus-boundary 7d3a69e932d3eacdd5369d5d9ade319246aa4ffb0d12d1ee21e754e7b2ba036c Assembles paths, supplies candidate, disk and baseline observations to first_change and writes the selected paths.
     pub(crate) fn write_worktree_paths(
         root: &Path,
         revision: &str,
@@ -462,25 +641,23 @@ mod native {
             }
         }
         let (manifest, _) = visit(
-            (Vec::new(), HashSet::new()),
+            (Vec::new(), vstd::hash_set::StringHashSet::new()),
             paths.len(),
             |(mut manifest, mut visited), i| {
                 let path = &paths[i];
-                if !visited.insert(path.as_str()) {
-                    return Ok::<_, String>((manifest, visited));
-                }
-                let on_disk = if candidate.contains(path.as_str()) {
-                    candidate_entry(&root.join(path), hash)?.map(|(mode, id)| (mode, hex_id(&id)))
-                } else {
-                    None
-                };
-                if entry_changed(
-                    baseline.get(path.as_str()).copied(),
-                    on_disk.as_ref().map(|(mode, id)| (*mode, id.as_str())),
-                ) {
+                if super::first_change(
+                    &mut visited,
+                    path.as_str(),
+                    |p| candidate.contains(p),
+                    |p| {
+                        let entry = candidate_entry(&root.join(p), hash)?;
+                        Ok(entry.map(|(mode, id)| (mode, hex_id(&id))))
+                    },
+                    |p| baseline.get(p).copied(),
+                )? {
                     manifest.push(path.clone());
                 }
-                Ok((manifest, visited))
+                Ok::<_, String>((manifest, visited))
             },
         )?;
         write_manifest(output, &manifest)?;
