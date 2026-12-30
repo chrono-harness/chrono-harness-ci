@@ -370,7 +370,7 @@ pub(crate) fn validate_registry(
 
 #[allow(clippy::too_many_arguments)]
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 25909632175dcc8a997a2e60744734a7f115f683c0042c651792e4d9035a8f2c Formats native cache steps using registered producers, verified event guards and the original step anchors.
+// verus-boundary bb36f8a96d24b85a8a930054bb4bbabfa7a3a5865463432f9748b656c5f914cb Formats native cache steps using registered producers, verified event guards and the original step anchors.
 pub(crate) fn project(
     c: Option<&Config>,
     job: &str,
@@ -408,7 +408,7 @@ pub(crate) fn project(
         consumer.consumer
     );
     let mut prefix = format!(
-        "      - name: Prepare registered caches\n        id: chrono_cache_plan\n        shell: bash\n        run: |\n          {prepare}\n          {} plan --host-root . --config {} --consumer {} --plan-output {} --github-output \"$GITHUB_OUTPUT\"\n",
+        "      - name: Prepare registered caches\n        id: chrono_cache_prepare\n        shell: bash\n        run: |\n          {prepare}\n      - name: Plan registered caches\n        id: chrono_cache_plan\n        shell: bash\n        run: |\n          {} plan --host-root . --config {} --consumer {} --plan-output {} --github-output \"$GITHUB_OUTPUT\"\n",
         shell(program),
         shell(config),
         shell(&consumer.consumer),
