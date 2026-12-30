@@ -4915,6 +4915,12 @@ fn local_tree_matches_git_without_staging_or_writing_candidate_objects() {
         assert_ne!(group_exec.stdout, nonexec.stdout);
         assert_eq!(String::from_utf8(nonexec.stdout).unwrap().trim_end(), plain);
         assert_eq!(query("unknown").status.code(), Some(2));
+        symlink("loop", repo.join("loop")).unwrap();
+        fs::write(meta.join("listing"), b"loop/child\0").unwrap();
+        let failed = query(format);
+        assert_eq!(failed.status.code(), Some(2));
+        assert!(failed.stdout.is_empty());
+        assert!(failed.stderr.starts_with(b"E_CI: inspect ./loop/child: "));
     }
 }
 
@@ -5033,6 +5039,23 @@ fn worktree_inventory_preserves_index_and_disk_facts() {
     );
     assert_eq!(fs::read(&observation).unwrap(), listing.as_bytes());
 
+    // The cached child is still indexed after a plain file replaces its directory.
+    let child = format!("{untracked}/child");
+    fs::write(
+        &observation,
+        format!("S 100644 {oid} 0\tmissing/child\0H 100755 {oid} 0\t{child}\0"),
+    )
+    .unwrap();
+    let absent = run(&[]);
+    assert!(absent.status.success(), "{:?}", absent.stderr);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&absent.stdout).unwrap(),
+        json!([
+            row(&child, Some("100755"), "absent", None, None),
+            row("missing/child", Some("100644"), "absent", None, None),
+        ])
+    );
+
     symlink("sub", root.join("alias")).unwrap();
     symlink(std::ffi::OsStr::from_bytes(b"\xff"), root.join("bad-link")).unwrap();
     for (invalid, error) in [
@@ -5041,6 +5064,10 @@ fn worktree_inventory_preserves_index_and_disk_facts() {
         (
             format!("{listing}{}", staged("100644", 0, tracked)),
             "duplicate",
+        ),
+        (
+            staged("100755", 0, tracked),
+            r#"duplicate Git worktree entry "sub/plain\tname\n""#,
         ),
         ("? partially read".into(), "unterminated"),
         ("? a/b/..\0".into(), "invalid Git worktree path"),

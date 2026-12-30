@@ -36,10 +36,11 @@ pub fn file_mode(symlink: bool, permissions: u32) -> (mode: u32)
     if symlink { 0o120000 } else if permissions & 0o111 != 0 { 0o100755 } else { 0o100644 }
 }
 
-fn supported_index_entry(mode: &str, stage: &str) -> (supported: bool)
-    ensures supported == (stage@ == "0"@ && (mode@ == "100644"@ || mode@ == "100755"@ || mode@ == "120000"@)),
+fn supported_index_entry(mode: &str, oid: &str, stage: &str) -> (supported: bool)
+    ensures supported == (oid@ != ""@ && stage@ == "0"@ &&
+        (mode@ == "100644"@ || mode@ == "100755"@ || mode@ == "120000"@)),
 {
-    str::eq(stage, "0")
+    !str::eq(oid, "") && str::eq(stage, "0")
         && (str::eq(mode, "100644") || str::eq(mode, "100755")
             || str::eq(mode, "120000"))
 }
@@ -67,6 +68,7 @@ pub(crate) use native::{
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::{Entry, entry_changed, entry_type, file_mode, supported_index_entry};
+    use crate::path_units::{manifest_read, manifest_shape};
     use crate::verified_literals::visit;
     use serde::Serialize;
     use sha1::Sha1;
@@ -91,7 +93,7 @@ mod native {
         link_target: Option<String>,
     }
 
-    // verus-boundary 67fce016d01e3f5e8f4e6dc8ca0a88835f0d8bb8fbd50cdda5748ea2d0ec279e Decodes Git index records using supported_tag and supported_index_entry.
+    // verus-boundary 34aa9ef15fd1c35362dfb41e16599bda67f2fba62f159d28c31f86518d20c2c4 Decodes Git index records using supported_tag and supported_index_entry.
     fn index_record(record: &str) -> Result<(&str, &str), String> {
         let (tag, entry) = record.split_once(' ').ok_or("invalid Git index tag")?;
         if !super::supported_tag(tag) {
@@ -104,7 +106,7 @@ mod native {
         else {
             return Err(format!("invalid Git index metadata for {path:?}"));
         };
-        if oid.is_empty() || !supported_index_entry(mode, stage) {
+        if !supported_index_entry(mode, oid, stage) {
             return Err(format!(
                 "unsupported Git index mode {mode:?} or stage {stage:?} for {path:?}"
             ));
@@ -112,39 +114,38 @@ mod native {
         Ok((path, mode))
     }
 
-    // verus-boundary 3c0b9a15820e174c2dab6efc2a5f67e96ed9470d09e6ce133c7edeae962cbaba Reads filesystem metadata without following ancestor links and preserves missing entries.
+    // verus-boundary 1bcb3c4ee9fd18e943b9c153557cd8b24dbc74e8ffe3986ae7fff67157e73e66 Reads filesystem metadata without following ancestor links and preserves missing entries.
     fn worktree_metadata<'a>(
         root: &Path,
         path: &'a str,
         directories: &mut HashSet<&'a str>,
     ) -> Result<Option<Metadata>, String> {
+        let inspect = |name: &str| {
+            let read = fs::symlink_metadata(root.join(name))
+                .map_err(|e| (e.kind() == ErrorKind::NotFound, e));
+            manifest_read(read).map_err(|e| format!("inspect {name:?}: {e}"))
+        };
         for (end, _) in path.match_indices('/') {
             let parent = &path[..end];
             if directories.contains(parent) {
                 continue;
             }
-            match fs::symlink_metadata(root.join(parent)) {
-                Ok(stat) if stat.is_dir() => {
+            match inspect(parent)? {
+                Some(stat) if stat.is_dir() => {
                     directories.insert(parent);
                 }
-                Ok(stat) if stat.is_symlink() => {
+                Some(stat) if stat.is_symlink() => {
                     return Err(format!(
                         "repository entry {path:?} has a symlink ancestor {parent:?}"
                     ));
                 }
-                Ok(_) => return Ok(None),
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(format!("inspect {parent:?}: {e}")),
+                _ => return Ok(None),
             }
         }
-        match fs::symlink_metadata(root.join(path)) {
-            Ok(stat) => Ok(Some(stat)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("inspect {path:?}: {e}")),
-        }
+        inspect(path)
     }
 
-    // verus-boundary c8c0791882fe8841f31da9d6d9a742ccdb96f665c4e9a9da1adbeb31188ff946 Decode tagged Git records for valid_changed_path and serialize ordered entry_type and file_mode observations.
+    // verus-boundary e9f3e41b316b9f2970ef59969131b26cd882dba03ea0f9975be355f00a337c3c Decode tagged Git records for valid_changed_path and serialize ordered entry_type and file_mode observations.
     pub(crate) fn worktree_inventory(cwd: &Path) -> Result<String, String> {
         let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
         let root = Path::new(top.strip_suffix('\n').ok_or("invalid Git worktree root")?);
@@ -165,9 +166,7 @@ mod native {
                 "-z",
             ],
         )?;
-        if !listing.is_empty() && !listing.ends_with('\0') {
-            return Err("unterminated Git worktree entry".into());
-        }
+        manifest_shape(listing.as_bytes()).map_err(|_| "unterminated Git worktree entry")?;
         let mut paths = HashMap::new();
         for record in listing.split_terminator('\0') {
             let (path, index_mode) = match record.strip_prefix("? ") {
@@ -285,12 +284,13 @@ mod native {
             .map_err(|_| format!("read {}: non-UTF-8 symlink target", path.display()))
     }
 
-    // verus-boundary d9351d6ce9ecd74b51090e6e7804d23be9e653956b86985ba6a9c6159cedb341 Reads the file or symlink payload selected by entry_type for the Git object digest.
+    // verus-boundary aab26ee6d064a1c6b72219e0e0b304aa9fdc663720a1416731d85e4f77943979 Reads the file or symlink payload selected by entry_type for the Git object digest.
     fn candidate_entry(path: &Path, hash: HashObject) -> Result<Option<(u32, Vec<u8>)>, String> {
-        let stat = match fs::symlink_metadata(path) {
-            Ok(stat) => stat,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("inspect {}: {e}", path.display())),
+        let read = fs::symlink_metadata(path).map_err(|e| (e.kind() == ErrorKind::NotFound, e));
+        let Some(stat) =
+            manifest_read(read).map_err(|e| format!("inspect {}: {e}", path.display()))?
+        else {
+            return Ok(None);
         };
         let bytes = match entry_type(stat.is_symlink(), stat.is_file()) {
             Entry::Link => read_link(path)?.into_bytes(),
