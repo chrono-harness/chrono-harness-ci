@@ -13,6 +13,9 @@ use vstd::std_specs::cmp::OrdSpec;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
+pub const SCHEMA: &'static str = "chrono-github-units/v1";
+pub const FULL_SCHEMA: &'static str = "chrono-github-units/v2";
+
 pub fn template_update(same:bool,repository:bool,branch:bool,illegal:bool,range:bool,reflog:bool)
     -> (decision:Result<bool,&'static str>)
     ensures (decision is Ok) == (same || repository && branch && !illegal && !range && !reflog),
@@ -293,11 +296,6 @@ pub(crate) fn path_overlap(a: &str, b: &str) -> bool {
     let (a, b) = (Path::new(a), Path::new(b));
     overlaps(a.starts_with(b), b.starts_with(a))
 }
-
-#[cfg(not(verus_keep_ghost))]
-pub const SCHEMA: &str = "chrono-github-units/v1";
-#[cfg(not(verus_keep_ghost))]
-pub const FULL_SCHEMA: &str = "chrono-github-units/v2";
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

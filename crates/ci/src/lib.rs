@@ -1,8 +1,9 @@
 //! Owned GitHub Actions projection and event input preparation; no judgment or test discovery.
 #[cfg(verus_keep_ghost)]
 use super::{
-    branch_creation, cache_action, hex_content, hex_digit, incremental_receipts,
-    initial_profile as initial, object_id, observed_field_equal,
+    branch_creation, cache_action, full_profile as full, hex_content, hex_digit,
+    incremental_receipts, initial_profile as initial, object_id, observed_field_equal,
+    release_projection as release, units,
 };
 #[cfg(not(verus_keep_ghost))]
 use verified_literals::observed_field_equal;
@@ -19,6 +20,38 @@ pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 use vstd::string::StringExecFns;
 
 verus! {
+pub(crate) enum ProjectionKind { Units, Release, CacheAction, Full, Check }
+
+/// Missing, non-string and unknown schemas still go through the Check decoder.
+pub(crate) fn projection_kind(schema:Option<&str>) -> (kind:ProjectionKind)
+    ensures match schema {
+        None => kind is Check,
+        Some(s) => {
+            if s@ == "chrono-github-units/v1"@ || s@ == "chrono-github-units/v2"@ { kind is Units }
+            else if s@ == "chrono-github-release/v1"@ || s@ == "chrono-github-release/v2"@ { kind is Release }
+            else if s@ == "chrono-github-cache-actions/v1"@ { kind is CacheAction }
+            else if s@ == "chrono-github-full-ci/v2"@ { kind is Full }
+            else { kind is Check }
+        },
+    },
+{
+    let Some(s) = schema else { return ProjectionKind::Check; };
+    if str::eq(s,units::SCHEMA) || str::eq(s,units::FULL_SCHEMA) { ProjectionKind::Units }
+    else if str::eq(s,release::SCHEMA) || str::eq(s,release::UNITS_SCHEMA) { ProjectionKind::Release }
+    else if str::eq(s,cache_action::SCHEMA) { ProjectionKind::CacheAction }
+    else if str::eq(s,full::SCHEMA) { ProjectionKind::Full }
+    else { ProjectionKind::Check }
+}
+
+pub(crate) fn release_path(path:&str) -> (out:Result<(),&'static str>)
+    ensures if cache_action::path_part(path.spec_bytes(),0,".chrono-harness/".spec_bytes()) {
+        out is Ok
+    } else { out matches Err(e) && e@ == "release configuration must belong to .chrono-harness"@ },
+{
+    if cache_action::has_part(path.as_bytes(),0,".chrono-harness/".as_bytes()) { Ok(()) }
+    else { Err("release configuration must belong to .chrono-harness") }
+}
+
 pub(crate) open spec fn action_ref(parts:Option<(&str,&str)>, repo:&str) -> bool {
     parts matches Some((owner, pin)) && owner@ == repo@ &&
         pin.spec_bytes().len() == 40 && object_id(pin.spec_bytes())
@@ -467,6 +500,101 @@ pub fn output_change(matches: bool, verify: bool) -> (change: OutputChange)
     else if verify { OutputChange::Drift }
     else { OutputChange::Write }
 }
+
+/// The second input is read only after the first succeeds, even when the
+/// first observation is a mismatch. Keep both observations for publication.
+pub(crate) fn generation_inputs<T,U,F:FnOnce(&T)->Result<U,String>>(
+    first:Result<T,String>, next:F,
+) -> (out:Result<(T,U),String>)
+    requires first is Ok ==> next.requires((&first.unwrap(),)),
+    ensures match first {
+        Err(e) => out == Err::<(T,U),String>(e),
+        Ok(a) => match out {
+            Err(e) => next.ensures((&a,),Err(e)),
+            Ok((b,c)) => b == a && next.ensures((&a,),Ok(c)),
+        },
+    },
+{
+    let a = first?;
+    let b = next(&a)?;
+    Ok((a,b))
+}
+
+/// Only Check may have a second destination. Both files have been preflighted.
+pub(crate) enum Generation<'a> {
+    Check(Option<(&'a str,&'a [u8],bool)>),
+    Release,
+    Full,
+}
+
+pub(crate) open spec fn pending_inventory<'a>(source:Generation<'a>) -> Option<(&'a str,&'a [u8])> {
+    match source {
+        Generation::Check(Some((path,data,false))) => Some((path,data)),
+        _ => None,
+    }
+}
+
+/// Verification diagnoses the workflow first. Publication commits the inventory first.
+pub(crate) fn publish_generation<W:Fn(&str,&[u8])->Result<(),String>>(
+    source:Generation, verify:bool, path:&str, data:&[u8], same:bool, write:W,
+) -> (out:Result<bool,String>)
+    requires
+        !verify && pending_inventory(source) is Some ==> write.requires(pending_inventory(source).unwrap()),
+        !verify && !same && (pending_inventory(source) is None
+            || write.ensures(pending_inventory(source).unwrap(),Ok(()))) ==> write.requires((path,data)),
+    ensures ({
+        let first = pending_inventory(source);
+        let ready = first is None || write.ensures(first.unwrap(),Ok(()));
+        if verify && !same {
+            let prefix = match source {
+                Generation::Check(_) => "generated workflow drift: "@,
+                Generation::Full => "generated full CI workflow drift: "@,
+                Generation::Release => "generated release workflow drift: "@,
+            };
+            out matches Err(e) && e@ == prefix + path@
+        } else if verify && first is Some {
+            out matches Err(e) && e@ == "generated initial inventory drift: "@ + first.unwrap().0@
+        } else {
+            match out {
+                Ok(changed) => changed == (!same || first is Some)
+                    && ready && (same || write.ensures((path,data),Ok(()))),
+                Err(e) => (first is Some && write.ensures(first.unwrap(),Err(e)))
+                    || (ready && !same && write.ensures((path,data),Err(e))),
+            }
+        }
+    }),
+{
+    let (prefix,initial) = match source {
+        Generation::Check(item) => ("generated workflow drift: ",item),
+        Generation::Full => ("generated full CI workflow drift: ",None),
+        Generation::Release => ("generated release workflow drift: ",None),
+    };
+    let write_workflow = match output_change(same,verify) {
+        OutputChange::Keep => false,
+        OutputChange::Drift => return Err(String::from_str(prefix).concat(path)),
+        OutputChange::Write => true,
+    };
+    let mut changed = false;
+    if let Some((name,bytes,current)) = initial {
+        match output_change(current,verify) {
+            OutputChange::Keep => {},
+            OutputChange::Drift => return Err(String::from_str("generated initial inventory drift: ").concat(name)),
+            OutputChange::Write => {
+                let result = write(name,bytes);
+                assert(write.ensures((name,bytes),result));
+                result?;
+                changed = true;
+            },
+        }
+    }
+    if write_workflow {
+        let result = write(path,data);
+        assert(write.ensures((path,data),result));
+        result?;
+        changed = true;
+    }
+    Ok(changed)
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -674,31 +802,27 @@ fn load_projection(path: &Path) -> Result<Projection, String> {
     decode_projection(&bytes)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ecc092c2c4ce72529cd43fac962f2ded14023fbd88cbcb6f594b028cda48984c Selects the serde projection type from the declared JSON schema.
+// verus-boundary 2ab9d89471fee748c09e2e36efb2b8b374023ed9a4382fdd7004b1d790b38350 Moves the same unique-key JSON value into the typed decoder selected by projection_kind.
 fn decode_projection(bytes: &[u8]) -> Result<Projection, String> {
     let value = codec::json(bytes)?;
-    if matches!(
-        value["schema"].as_str(),
-        Some(units::SCHEMA | units::FULL_SCHEMA)
-    ) {
-        let c = codec::from_json(value)?;
-        units::validate(&c)?;
-        Ok(Projection::Units(c))
-    } else if matches!(
-        value["schema"].as_str(),
-        Some(release::SCHEMA | release::UNITS_SCHEMA)
-    ) {
-        Ok(Projection::Release(release::decode_config(value)?))
-    } else if value["schema"] == cache_action::SCHEMA {
-        Ok(Projection::CacheAction(codec::from_json(value)?))
-    } else if matches!(value["schema"].as_str(), Some(full::SCHEMA)) {
-        let c = codec::from_json(value)?;
-        full::validate(&c)?;
-        Ok(Projection::Full(c))
-    } else {
-        let c = codec::from_json(value)?;
-        validate(&c)?;
-        Ok(Projection::Check(c))
+    match projection_kind(value["schema"].as_str()) {
+        ProjectionKind::Units => {
+            let c = codec::from_json(value)?;
+            units::validate(&c)?;
+            Ok(Projection::Units(c))
+        }
+        ProjectionKind::Release => release::decode_config(value).map(Projection::Release),
+        ProjectionKind::CacheAction => codec::from_json(value).map(Projection::CacheAction),
+        ProjectionKind::Full => {
+            let c = codec::from_json(value)?;
+            full::validate(&c)?;
+            Ok(Projection::Full(c))
+        }
+        ProjectionKind::Check => {
+            let c = codec::from_json(value)?;
+            validate(&c)?;
+            Ok(Projection::Check(c))
+        }
     }
 }
 #[cfg(not(verus_keep_ghost))]
@@ -1198,45 +1322,41 @@ fn inventory_preflight(
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ebd386f4856801468d5a67869a10b275f09c39c0f707e2e430bc70cbe538c435 Routes decoded projections to registered generators and executes workflow and inventory output_change decisions.
+// verus-boundary 224336c77551b5acd452499d62deb7c0499b38892c1ff9c758a0e6cdb26f23d6 Adapts decoded profiles, workflow then inventory observations and filesystem writes to release_path and publish_generation.
 pub fn generate(root: &Path, config_path: &str, verify: bool) -> Result<bool, String> {
-    relative_path(config_path)?;
     let c = match load_projection(&no_symlink_parents(root, config_path)?)? {
         Projection::Check(c) => c,
         Projection::CacheAction(c) => return cache_action::generate(root, config_path, &c, verify),
         Projection::Units(c) => return units::generate(root, config_path, &c, verify),
         Projection::Full(c) => return full::generate(root, config_path, &c, verify),
         Projection::Release(c) => {
-            if !config_path.starts_with(".chrono-harness/") {
-                return Err("release configuration must belong to .chrono-harness".into());
-            }
+            release_path(config_path)?;
             return release::generate(root, &c, verify);
         }
     };
-    let rendered = render(&c, config_path)?;
-    cache::validate_registry(root, c.persistent_cache.as_ref())?;
-    let same = output_preflight(root, &c.workflow_path, &rendered, MARKER)?;
-    let initial = inventory_output(&c)?;
-    let initial_same = inventory_preflight(root, initial.as_ref(), InventoryUse::Generate)?;
-    let workflow_change = output_change(same, verify);
-    if matches!(workflow_change, OutputChange::Drift) {
-        return Err(format!("generated workflow drift: {}", c.workflow_path));
-    }
-    let inventory_change = output_change(initial_same, verify);
-    if matches!(inventory_change, OutputChange::Drift) {
-        return Err(format!(
-            "generated initial inventory drift: {}",
-            initial.as_ref().unwrap().0
-        ));
-    }
-    if matches!(inventory_change, OutputChange::Write) {
-        let (path, bytes) = initial.as_ref().unwrap();
-        write_file(root, path, bytes)?;
-    }
-    if matches!(workflow_change, OutputChange::Write) {
-        write_file(root, &c.workflow_path, rendered.as_bytes())?
-    }
-    Ok(!same || !initial_same)
+    let (rendered, ()) = generation_inputs(render(&c, config_path), |_| {
+        cache::validate_registry(root, c.persistent_cache.as_ref())
+    })?;
+    let (same, (initial, initial_same)) = generation_inputs(
+        output_preflight(root, &c.workflow_path, &rendered, MARKER),
+        |_| {
+            generation_inputs(inventory_output(&c), |input| {
+                inventory_preflight(root, input.as_ref(), InventoryUse::Generate)
+            })
+        },
+    )?;
+    publish_generation(
+        Generation::Check(
+            initial
+                .as_ref()
+                .map(|(path, bytes)| (*path, bytes.as_slice(), initial_same)),
+        ),
+        verify,
+        &c.workflow_path,
+        rendered.as_bytes(),
+        same,
+        |path, bytes| write_file(root, path, bytes),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary bb91ce7f4706f8e7894e63567811df360717b8ffc38575d0e68ad3cba88cdefe Reads existing host configuration and adopts initial inventory and rendered workflow after preflight checks.
