@@ -215,7 +215,9 @@ fn checkout(args: &[&str]) -> ExitCode {
             new,
             "--",
         ] if *new == head => {
-            if *old == base {
+            if *old == base && Path::new(".git/rename-then-add").exists() {
+                print!("R100\0renamed\0a\0A\0b\0");
+            } else if *old == base {
                 print!("A\0a\nb\0");
             } else {
                 assert_eq!(*old, head);
@@ -280,7 +282,10 @@ fn manifest(args: &[&str]) -> ExitCode {
         }
         ["ls-files", "--cached", "-z"] => print!("gone\0name\nnew\0"),
         ["ls-files", "--others", "--exclude-standard", "-z"] => {
-            print!("fresh\tentry\0kept\0link\0mode\0")
+            print!("fresh\tentry\0kept\0link\0mode\0");
+            if Path::new("renamed").exists() {
+                print!("renamed\0");
+            }
         }
         ["ls-tree", "-r", "-z", oid] if *oid == base => {
             // Each original blob held its own filename, except the link to kept.
