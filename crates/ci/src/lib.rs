@@ -380,12 +380,6 @@ pub fn version_line(version: &str) -> (line: String)
     String::from_str("chrono-ci ").concat(version)
 }
 
-pub fn single_check_cache(build_consumers: usize) -> (supported: bool)
-    ensures supported == (build_consumers == 0),
-{
-    build_consumers == 0
-}
-
 pub fn workflow_size_allowed(path: &str, bytes: usize) -> (allowed: bool)
     ensures allowed == (bytes <= 500_000 ||
         !cache_action::path_part(path.spec_bytes(), 0, ".github/workflows/".spec_bytes())),
@@ -1040,20 +1034,31 @@ fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 88f38bfb97f19f9f6b3d711daa856e75543b16d1e8fbc41c3048a360d4ccdde3 Encodes the validated single-check configuration and optional single_check_cache projection as YAML.
+// verus-boundary 4404bcce67abc7eb83465a246e6177719ff37823bf1aa582bb836c5b77b3c3e2 Projects validated single-check cache and workflow registration into the existing job anchors.
 pub fn render(c: &Config, config_path: &str) -> Result<String, String> {
     let job = with_action_pins(c, || {
         render_job(c, config_path, None, "chrono-check", false, None)
     })?;
-    let job = if let Some(cache) = &c.persistent_cache {
-        if !single_check_cache(cache.jobs.len()) {
-            return Err("single check supports download-only caches".into());
-        }
+    if let Some(cache) = &c.persistent_cache {
         cache::validate(cache, &["check".to_owned()].into_iter().collect())?;
-        downloads::project(cache, "check", job, "          persist-credentials: true\n")?
-    } else {
-        job
-    };
+        if let Some(consumer) = cache.jobs.get("check") {
+            let saves = consumer.save_caches.as_ref().unwrap_or(&consumer.caches);
+            if !cache::single_check_saves(saves.len(), cache.protected_save.is_some()) {
+                return Err("single-check cache writers require protected_save".into());
+            }
+        }
+    }
+    let job = cache::project(
+        c.persistent_cache.as_ref(),
+        "check",
+        job,
+        "          persist-credentials: true\n",
+        "Bootstrap registered tools",
+        "Canonical harness check",
+        None,
+        None,
+        Some("Preserve actual check evidence"),
+    )?;
     let header = render_header(c, None, false, MARKER);
     let job = job.replacen("github.event.deleted != true", &c.event_condition(), 1);
     Ok(format!("{header}jobs:\n  check:\n{job}"))
@@ -1322,7 +1327,7 @@ fn inventory_preflight(
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 224336c77551b5acd452499d62deb7c0499b38892c1ff9c758a0e6cdb26f23d6 Adapts decoded profiles, workflow then inventory observations and filesystem writes to release_path and publish_generation.
+// verus-boundary 2e6956b6c7cb312ba67d10f126d483532efb3d88300503027cb87ad04c78bf26 Adapts decoded profiles, workflow then inventory observations and filesystem writes to release_path and publish_generation.
 pub fn generate(root: &Path, config_path: &str, verify: bool) -> Result<bool, String> {
     let c = match load_projection(&no_symlink_parents(root, config_path)?)? {
         Projection::Check(c) => c,
@@ -1335,7 +1340,7 @@ pub fn generate(root: &Path, config_path: &str, verify: bool) -> Result<bool, St
         }
     };
     let (rendered, ()) = generation_inputs(render(&c, config_path), |_| {
-        cache::validate_registry(root, c.persistent_cache.as_ref())
+        cache::validate_registry(root, c.persistent_cache.as_ref(), true)
     })?;
     let (same, (initial, initial_same)) = generation_inputs(
         output_preflight(root, &c.workflow_path, &rendered, MARKER),
@@ -1359,7 +1364,7 @@ pub fn generate(root: &Path, config_path: &str, verify: bool) -> Result<bool, St
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary bb91ce7f4706f8e7894e63567811df360717b8ffc38575d0e68ad3cba88cdefe Reads existing host configuration and adopts initial inventory and rendered workflow after preflight checks.
+// verus-boundary eabe8cc67b4c866d1cf7a7c4cfca9d55153577952cab674e451b76ac72f55fcc Reads existing host configuration and adopts initial inventory and rendered workflow after preflight checks.
 pub fn init(root: &Path, input: &Path) -> Result<bool, String> {
     let incoming = match load_projection(input)? {
         Projection::Check(c) => c,
@@ -1378,7 +1383,7 @@ pub fn init(root: &Path, input: &Path) -> Result<bool, String> {
     let existing = dest.exists();
     let c = if existing { load(&dest)? } else { incoming };
     let rendered = render(&c, path)?;
-    cache::validate_registry(root, c.persistent_cache.as_ref())?;
+    cache::validate_registry(root, c.persistent_cache.as_ref(), true)?;
     let same = output_preflight(root, &c.workflow_path, &rendered, MARKER)?;
     let initial = inventory_output(&c)?;
     let initial_same =

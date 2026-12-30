@@ -1,8 +1,13 @@
 //! Native cache transport projection. Cache identities remain the planner's output.
+#[cfg(verus_keep_ghost)]
+use super::identifier;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_literals::identifier;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+use vstd::string::StringExecFns;
 
 verus! {
 pub fn writer<'a>(save:bool,early:bool,bootstrap:&'a str,work:&'a str) -> (id:Option<&'a str>)
@@ -21,6 +26,41 @@ pub fn registered_caches(selected:usize,declared:usize,subset:bool) -> (same:boo
     ensures same == (selected == declared && subset),
 {
     subset && selected == declared
+}
+
+pub fn single_check_saves(saves: usize, protected: bool) -> (allowed: bool)
+    ensures allowed == (saves == 0 || protected),
+{
+    saves == 0 || protected
+}
+
+pub fn exact_verified_restore(mode: Option<&str>, verified: bool, failed: bool, unconfirmed: bool)
+    -> (allowed: bool)
+    ensures allowed == (mode matches Some(name) && name@ == "exact"@
+        && verified && failed && unconfirmed),
+{
+    match mode {
+        Some(name) => str::eq(name, "exact") && verified && failed && unconfirmed,
+        None => false,
+    }
+}
+
+pub fn valid_protected_save(repository_id: u64, branch: &[u8]) -> (allowed: bool)
+    ensures allowed == (repository_id != 0 && branch.len() > 0
+        && forall|i: int| 0 <= i < branch.len() ==> super::identifier_byte(#[trigger] branch@[i], true)),
+{
+    repository_id != 0 && identifier(branch, true)
+}
+
+pub fn protected_save_guard(repository_id: &str, branch: &str) -> (guard: String)
+    ensures guard@ == "github.event_name == 'push' && github.ref_protected == true && github.repository_id == '"@
+        + repository_id@ + "' && github.ref == 'refs/heads/"@ + branch@ + "' && "@,
+{
+    String::from_str("github.event_name == 'push' && github.ref_protected == true && github.repository_id == '")
+        .concat(repository_id)
+        .concat("' && github.ref == 'refs/heads/")
+        .concat(branch)
+        .concat("' && ")
 }
 
 pub fn valid_cache_sources(builds: usize, program: bool, config: bool, direct_registry: bool) -> (valid: bool)
@@ -79,8 +119,18 @@ pub struct Config {
     pub save_action: String,
     pub save_on_push_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_save: Option<ProtectedSave>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub downloads: Option<crate::downloads::Config>,
     pub jobs: BTreeMap<String, Consumer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+#[cfg(not(verus_keep_ghost))]
+pub struct ProtectedSave {
+    pub repository_id: u64,
+    pub branch: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -100,7 +150,7 @@ pub struct Consumer {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 21fa08f498052a6650b0804422aa482f2302bd28ef5a1106454e5248ef5da75b Projects native planner and job settings into valid_cache_sources, valid_cache_consumer and claim_cache_writer.
+// verus-boundary a5932bec6e6e4c3f769278815c4859a117b36000aca86689860651902733e0cd Projects native planner, protected source and job settings into the verified registration predicates.
 pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String> {
     if c.schema != "chrono-github-cache/v1" || (c.jobs.is_empty() && c.downloads.is_none()) {
         return Err("persistent cache requires nonempty chrono-github-cache/v1".into());
@@ -128,6 +178,12 @@ pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String
     }
     action(&c.restore_action, "actions/cache/restore")?;
     action(&c.save_action, "actions/cache/save")?;
+    if c.protected_save
+        .as_ref()
+        .is_some_and(|source| !valid_protected_save(source.repository_id, source.branch.as_bytes()))
+    {
+        return Err("protected_save requires a repository ID and literal branch".into());
+    }
     if let Some(downloads) = &c.downloads {
         crate::downloads::validate(downloads, jobs)?;
     }
@@ -167,8 +223,12 @@ pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String
 
 /// Resolve references against the host's single cache registry before projecting.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1a6cc06c067a21d1c98c5df8a79cbbe05e39c5ff341d8306a42e52e068990a32 Reads the planner registry for valid_cache_registry and registered_caches subset and cardinality checks.
-pub(crate) fn validate_registry(root: &Path, c: Option<&Config>) -> Result<(), String> {
+// verus-boundary 7b95fa652c46eb1f8ffc1745a87f18909819716b754a7e8c1361d1316fdd7da1 Reads the planner registry for schema, exact verified restore policy and consumer cache set checks.
+pub(crate) fn validate_registry(
+    root: &Path,
+    c: Option<&Config>,
+    require_exact_verified: bool,
+) -> Result<(), String> {
     let Some(c) = c else {
         return Ok(());
     };
@@ -223,13 +283,28 @@ pub(crate) fn validate_registry(root: &Path, c: Option<&Config>) -> Result<(), S
                 consumer.consumer
             ));
         }
+        if require_exact_verified {
+            for id in selected {
+                let row = &caches[id];
+                if !exact_verified_restore(
+                    row["restore"].as_str(),
+                    row["verify_contents"] == true,
+                    registry["recover_failed_restores"] == true,
+                    registry["recover_unconfirmed_restores"] == true,
+                ) {
+                    return Err(format!(
+                        "single-check cache {id} requires exact, verified restores with failed and unconfirmed recovery"
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1e8da7c213c83dacbb657902345054ab913487e839de8cc5bfe908f6f3067fee Formats native restore and save steps with writer, cache_save_event_guard and cache_steps.
+// verus-boundary 6f1efa83070ce73c875b6767988ffa0ad7bd8f89e481d0193ad187e3b8bd8679 Formats native cache steps using registered producers, verified event guards and the original step anchors.
 pub(crate) fn project(
     c: Option<&Config>,
     job: &str,
@@ -278,7 +353,19 @@ pub(crate) fn project(
     // Registry validation guarantees the same selected set as the planner.
     let selected: BTreeSet<_> = consumer.caches.iter().collect();
     let saves = consumer.save_caches.as_ref().unwrap_or(&consumer.caches);
-    let event_guard = crate::verified_literals::cache_save_event_guard(c.save_on_push_only);
+    let (event_guard, exact_ref_guard) = if let Some(source) = &c.protected_save {
+        // Actions compares strings case-insensitively. Only an exact ref may seal.
+        let expected = shell(&format!("refs/heads/{}", source.branch));
+        (
+            protected_save_guard(&source.repository_id.to_string(), &source.branch),
+            format!("          if [ \"$GITHUB_REF\" != {expected} ]; then exit 0; fi\n"),
+        )
+    } else {
+        (
+            crate::verified_literals::cache_save_event_guard(c.save_on_push_only).to_owned(),
+            String::new(),
+        )
+    };
     for (index, id) in selected.into_iter().enumerate() {
         let key = format!("cache_{index}");
         let step = &key;
@@ -291,7 +378,24 @@ pub(crate) fn project(
         ) else {
             continue;
         };
-        suffix.push_str(&format!("      - name: Save registered cache {id}\n        id: {step}_save\n        if: ${{{{ {event_guard}always() && !cancelled() && steps.chrono_cache_plan.outcome == 'success' && (steps.{producer_step}.outcome == 'success' || (steps.chrono_cache_plan.outputs.{key}_save_on_failure == 'true' && steps.{producer_step}.outcome == 'failure')) && steps.{step}_restore.outputs.cache-matched-key != steps.chrono_cache_plan.outputs.{key}_key && (steps.chrono_cache_plan.outputs.{key}_verification != 'producer-manifest/v1' || steps.chrono_cache_seal.outputs.{key}_sealed == 'true') }}}}\n        continue-on-error: true\n        uses: {}\n        with:\n          key: ${{{{ steps.chrono_cache_plan.outputs.{key}_key }}}}\n          path: ${{{{ steps.chrono_cache_plan.outputs.{key}_paths }}}}\n", c.save_action));
+        let success = format!("steps.{producer_step}.outcome == 'success'");
+        let sealed = format!("steps.chrono_cache_seal.outputs.{key}_sealed == 'true'");
+        let (producer, contents) = if c.protected_save.is_some() {
+            (
+                success,
+                format!("steps.chrono_cache_seal.outcome == 'success' && {sealed}"),
+            )
+        } else {
+            (
+                format!(
+                    "({success} || (steps.chrono_cache_plan.outputs.{key}_save_on_failure == 'true' && steps.{producer_step}.outcome == 'failure'))"
+                ),
+                format!(
+                    "(steps.chrono_cache_plan.outputs.{key}_verification != 'producer-manifest/v1' || {sealed})"
+                ),
+            )
+        };
+        suffix.push_str(&format!("      - name: Save registered cache {id}\n        id: {step}_save\n        if: ${{{{ {event_guard}always() && !cancelled() && steps.chrono_cache_plan.outcome == 'success' && {producer} && steps.{step}_restore.outputs.cache-matched-key != steps.chrono_cache_plan.outputs.{key}_key && {contents} }}}}\n        continue-on-error: true\n        uses: {}\n        with:\n          key: ${{{{ steps.chrono_cache_plan.outputs.{key}_key }}}}\n          path: ${{{{ steps.chrono_cache_plan.outputs.{key}_paths }}}}\n", c.save_action));
     }
     prefix.push_str(&format!("      - name: Recover failed cache restores\n        if: ${{{{ steps.chrono_cache_plan.outputs.cache_recovery == 'discard-failed-host-restores' }}}}\n        shell: bash\n        env:\n          CHRONO_CACHE_RESTORE_STEPS: ${{{{ toJSON(steps) }}}}\n        run: |\n          {} recover --host-root . --config {} --plan {} --steps-env CHRONO_CACHE_RESTORE_STEPS\n", shell(program), shell(config), shell(&plan_path)));
     let saves_arg = consumer
@@ -313,7 +417,7 @@ pub(crate) fn project(
         )
     };
     let seal = format!(
-        "      - name: Seal producer cache contents\n        id: chrono_cache_seal\n        if: ${{{{ {event_guard}always() && !cancelled() && steps.chrono_cache_plan.outputs.cache_content_verification == 'producer-manifest/v1' }}}}\n        shell: bash\n        env:\n          CHRONO_CACHE_PRODUCER_STEPS: ${{{{ toJSON(steps) }}}}\n        run: |\n          {} seal --host-root . --config {} --plan {} --steps-env CHRONO_CACHE_PRODUCER_STEPS --work {}{bootstrap_seal_arg}{saves_arg} --github-output \"$GITHUB_OUTPUT\"\n",
+        "      - name: Seal producer cache contents\n        id: chrono_cache_seal\n        if: ${{{{ {event_guard}always() && !cancelled() && steps.chrono_cache_plan.outputs.cache_content_verification == 'producer-manifest/v1' }}}}\n        shell: bash\n        env:\n          CHRONO_CACHE_PRODUCER_STEPS: ${{{{ toJSON(steps) }}}}\n        run: |\n{exact_ref_guard}          {} seal --host-root . --config {} --plan {} --steps-env CHRONO_CACHE_PRODUCER_STEPS --work {}{bootstrap_seal_arg}{saves_arg} --github-output \"$GITHUB_OUTPUT\"\n",
         shell(program),
         shell(config),
         shell(&plan_path),

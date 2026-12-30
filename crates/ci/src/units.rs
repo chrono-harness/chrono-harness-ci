@@ -1438,7 +1438,7 @@ pub(crate) fn publish_outputs<F:Fn(&WorkflowOutput)->Result<(),String>>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary cd2e250c57ca374f1e521ece6005fcfe689c0a588ed4c044b2da5ddcef30e59e Supplies profile/cache/render operations to checked_render and each owned map entry in visit order to queue_output with filesystem preflight.
+// verus-boundary 3e72d89b0c1fda04b6fcbe17a4c7ad62649a0c1c55a90ed55ef5f8dd84113b69 Supplies profile/cache/render operations to checked_render and each owned map entry in visit order to queue_output with filesystem preflight.
 fn projection_changes(
     root: &Path,
     path: &str,
@@ -1448,7 +1448,7 @@ fn projection_changes(
 ) -> Result<Vec<(String, String)>, String> {
     let outputs = checked_render(
         profile(root, c),
-        || super::cache::validate_registry(root, c.persistent_cache.as_ref()),
+        || super::cache::validate_registry(root, c.persistent_cache.as_ref(), false),
         || render_from(c, path, read),
     )?;
     let count = outputs.len();

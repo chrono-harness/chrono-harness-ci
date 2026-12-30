@@ -679,6 +679,34 @@ fn cache_writers_and_fallbacks() {
     assert(read_only is None && early == Some("bootstrap") && !missing && !self_ref && !changed);
 }
 
+fn single_check_caches_require_verified_recovery_and_protected_writes() {
+    use policy::cache_projection::{
+        exact_verified_restore, protected_save_guard, single_check_saves, valid_protected_save,
+    };
+    proof {
+        reveal_strlit("exact");
+        reveal_strlit("compatible");
+        assert("exact"@.len() != "compatible"@.len());
+    }
+    let exact = exact_verified_restore(Some("exact"), true, true, true);
+    let compatible = exact_verified_restore(Some("compatible"), true, true, true);
+    let unverified = exact_verified_restore(Some("exact"), false, true, true);
+    let no_recovery = exact_verified_restore(Some("exact"), true, false, true);
+    let unknown = exact_verified_restore(Some("exact"), true, true, false);
+    assert(exact && !compatible && !unverified && !no_recovery && !unknown);
+
+    let reader = single_check_saves(0, false);
+    let unscoped = single_check_saves(1, false);
+    let writer = single_check_saves(1, true);
+    let missing_repository = valid_protected_save(0, b"dev");
+    let empty_ref = valid_protected_save(123, b"");
+    assert(reader && !unscoped && writer && !missing_repository && !empty_ref);
+
+    let guard = protected_save_guard("123", "dev");
+    assert(guard@ == "github.event_name == 'push' && github.ref_protected == true && github.repository_id == '"@
+        + "123"@ + "' && github.ref == 'refs/heads/"@ + "dev"@ + "' && "@);
+}
+
 fn nested_members_preserve_the_separator_and_writer_error() {
     use policy::landed_report::member_separator;
     let reject = |text: &'static str| -> (r: Result<(), &'static str>)

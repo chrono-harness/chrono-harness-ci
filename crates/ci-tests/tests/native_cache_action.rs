@@ -93,6 +93,198 @@ fn write(root: &Path, path: &str, text: &str) {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn single_check() -> serde_json::Value {
+    use serde_json::json;
+    let pin = "1".repeat(40);
+    let cache: serde_json::Value = serde_json::from_str(&source(&["check"])).unwrap();
+    let mut config = json!({
+        "schema": "chrono-github-ci/v4",
+        "workflow_call_only": true,
+        "workflow_path": ".github/workflows/file-checks.yml",
+        "name": "File checks",
+        "runs_on": "ubuntu-24.04",
+        "push_branches": ["dev"],
+        "pull_request_branches": ["dev"],
+        "branch_creation_base_ref": "refs/heads/dev",
+        "timeout_minutes": 15,
+        "bootstrap": ["./bootstrap"],
+        "runner": ".chrono-harness/bin/chrono-harness",
+        "generator": ".chrono-harness/bin/chrono-ci",
+        "check_config": ".chrono-harness/ci/check-profile.json",
+        "context_path": ".chrono-harness/state/checks/event.json",
+        "artifact_directory": ".chrono-harness/state/checks/",
+        "facts_config": ".chrono-harness/config.json",
+        "checkout_action": format!("actions/checkout@{pin}"),
+        "upload_artifact_action": format!("actions/upload-artifact@{pin}"),
+        "include_hidden_files": true,
+        "persistent_cache": cache["persistent_cache"]
+    });
+    config["persistent_cache"]["protected_save"] = json!({"repository_id":123,"branch":"dev"});
+    config["persistent_cache"]["jobs"]["check"]["save_after_bootstrap"] = json!(["cargo"]);
+    config
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn exact_registry() -> serde_json::Value {
+    serde_json::json!({
+        "schema": "chrono-cache/v2",
+        "require_primary_checkout": true,
+        "recover_failed_restores": true,
+        "recover_unconfirmed_restores": true,
+        "caches": {"cargo": {"consumers":["build"], "restore":"exact", "verify_contents":true}}
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+const SINGLE_WORKFLOW: &str = ".github/workflows/file-checks.yml";
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn single_reusable_check_uses_the_cache_pipeline_and_keeps_its_contract() {
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    let mut config = single_check();
+    write(dir, REGISTRY, &exact_registry().to_string());
+    let cache = config
+        .as_object_mut()
+        .unwrap()
+        .remove("persistent_cache")
+        .unwrap();
+    write(dir, CONFIG, &config.to_string());
+    assert!(chrono_ci::generate(dir, CONFIG, false).unwrap());
+    let original: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(dir.join(SINGLE_WORKFLOW)).unwrap()).unwrap();
+
+    config["persistent_cache"] = cache;
+    write(dir, CONFIG, &config.to_string());
+    assert!(chrono_ci::generate(dir, CONFIG, false).unwrap());
+    assert!(!chrono_ci::generate(dir, CONFIG, true).unwrap());
+    let generated: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(dir.join(SINGLE_WORKFLOW)).unwrap()).unwrap();
+    assert_eq!(original["on"], generated["on"]);
+    assert_eq!(generated["jobs"].as_mapping().unwrap().len(), 1);
+    let steps = generated["jobs"]["check"]["steps"].as_sequence().unwrap();
+    let original_steps = original["jobs"]["check"]["steps"].as_sequence().unwrap();
+    let names: Vec<_> = steps
+        .iter()
+        .map(|step| step["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Check out exact candidate",
+            "Prepare registered caches",
+            "Restore registered cache cargo",
+            "Recover failed cache restores",
+            "Bootstrap registered tools",
+            "Canonical harness check",
+            "Seal producer cache contents",
+            "Save registered cache cargo",
+            "Preserve actual check evidence",
+        ]
+    );
+    assert_eq!(steps[0], original_steps[0]);
+    assert_eq!(steps[4]["run"], original_steps[1]["run"]);
+    assert_eq!(steps[5]["run"], original_steps[2]["run"]);
+    assert_eq!(steps[5]["env"], original_steps[2]["env"]);
+    assert_eq!(steps[8], original_steps[3]);
+    let guard = "github.event_name == 'push' && github.ref_protected == true && github.repository_id == '123' && github.ref == 'refs/heads/dev' && ";
+    assert_eq!(
+        steps[6]["if"].as_str().unwrap(),
+        format!(
+            "${{{{ {guard}always() && !cancelled() && steps.chrono_cache_plan.outputs.cache_content_verification == 'producer-manifest/v1' }}}}"
+        ),
+    );
+    let seal = steps[6]["run"].as_str().unwrap();
+    assert!(seal.starts_with("if [ \"$GITHUB_REF\" != 'refs/heads/dev' ]; then exit 0; fi\n"));
+    assert!(seal.contains(
+        "--work 'chrono_cache_work' --bootstrap chrono_cache_bootstrap --save-after-bootstrap"
+    ));
+    assert_eq!(
+        steps[7]["if"].as_str().unwrap(),
+        format!(
+            "${{{{ {guard}always() && !cancelled() && steps.chrono_cache_plan.outcome == 'success' && steps.chrono_cache_bootstrap.outcome == 'success' && steps.cache_0_restore.outputs.cache-matched-key != steps.chrono_cache_plan.outputs.cache_0_key && steps.chrono_cache_seal.outcome == 'success' && steps.chrono_cache_seal.outputs.cache_0_sealed == 'true' }}}}"
+        ),
+    );
+
+    let cache = &mut config["persistent_cache"];
+    cache.as_object_mut().unwrap().remove("protected_save");
+    cache["jobs"]["check"]["save_caches"] = serde_json::json!([]);
+    cache["jobs"]["check"]
+        .as_object_mut()
+        .unwrap()
+        .remove("save_after_bootstrap");
+    write(dir, CONFIG, &config.to_string());
+    assert!(chrono_ci::generate(dir, CONFIG, false).unwrap());
+    let read_only = fs::read_to_string(dir.join(SINGLE_WORKFLOW)).unwrap();
+    assert!(read_only.contains("Restore registered cache cargo"));
+    assert!(!read_only.contains("actions/cache/save@"));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn single_check_rejects_unguarded_writes_and_unverified_restores_before_publication() {
+    use serde_json::json;
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    let normal = single_check();
+    let registry = exact_registry();
+    let mut no_writer = normal.clone();
+    no_writer["persistent_cache"]
+        .as_object_mut()
+        .unwrap()
+        .remove("protected_save");
+    let mut wrong_repo = normal.clone();
+    wrong_repo["persistent_cache"]["protected_save"]["repository_id"] = json!(0);
+    let mut wrong_branch = normal.clone();
+    wrong_branch["persistent_cache"]["protected_save"]["branch"] = json!("dev' || true");
+    let mut wrong_job = normal.clone();
+    let jobs = wrong_job["persistent_cache"]["jobs"]
+        .as_object_mut()
+        .unwrap();
+    let job = jobs.remove("check").unwrap();
+    jobs.insert("other".into(), job);
+    let mut compatible = registry.clone();
+    compatible["caches"]["cargo"]["restore"] = json!("compatible");
+    let mut unverified = registry.clone();
+    unverified["caches"]["cargo"]["verify_contents"] = json!(false);
+    let mut no_recovery = registry.clone();
+    no_recovery["recover_unconfirmed_restores"] = json!(false);
+    for (config, plan, error) in [
+        (&no_writer, &registry, "writers require protected_save"),
+        (
+            &wrong_repo,
+            &registry,
+            "requires a repository ID and literal branch",
+        ),
+        (
+            &wrong_branch,
+            &registry,
+            "requires a repository ID and literal branch",
+        ),
+        (
+            &wrong_job,
+            &registry,
+            "invalid persistent cache consumer for job other",
+        ),
+        (&normal, &compatible, "requires exact, verified restores"),
+        (&normal, &unverified, "requires exact, verified restores"),
+        (&normal, &no_recovery, "requires exact, verified restores"),
+    ] {
+        write(dir, CONFIG, &config.to_string());
+        write(dir, REGISTRY, &plan.to_string());
+        for verify in [false, true] {
+            let actual = chrono_ci::generate(dir, CONFIG, verify).unwrap_err();
+            assert!(actual.contains(error), "{actual}");
+        }
+        let actual = chrono_ci::init(dir, &dir.join(CONFIG)).unwrap_err();
+        assert!(actual.contains(error), "{actual}");
+        assert!(!dir.join(".chrono-harness/ci/github.json").exists());
+        assert!(!dir.join(SINGLE_WORKFLOW).exists());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn native_host_command_has_one_writer_and_verify_preserves_drift() {
     let root = tempdir().unwrap();
