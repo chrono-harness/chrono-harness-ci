@@ -258,7 +258,7 @@ fn prefix(c: &Config, id: &str, domain: &str) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 240c907f4ec30d5a1a1efd28a16f052f4eca9152322f3a00c752b67e3bf039c8 Emits native YAML restore and save steps after download_projection, download_domain and saves_download.
+// verus-boundary 2098dfec335f0c420b41a6b6eaae5fa6b5059a6e0f19a63a269936dbe854d0b2 Emits native YAML download steps and binds the verified protected save guard to the exact ref check.
 pub(crate) fn project(
     parent: &cache::Config,
     job: &str,
@@ -303,7 +303,20 @@ pub(crate) fn project(
     }
     let mut restore = String::new();
     let mut save = String::new();
-    let event_guard = policy::cache_save_event_guard(parent.save_on_push_only);
+    let has_writer = selected
+        .iter()
+        .any(|(_, entry)| saves_download(entry.save_job.as_deref(), job));
+    let event_guard = if let Some(source) = parent.protected_save.as_ref().filter(|_| has_writer) {
+        let guard = cache::protected_save_guard(&source.repository_id.to_string(), &source.branch);
+        let expected = shell(&format!("refs/heads/{}", source.branch));
+        // GitHub expression string comparisons fold case.
+        save.push_str(&format!(
+            "      - name: Confirm protected download cache writer\n        id: chrono_download_writer\n        if: ${{{{ {guard}success() }}}}\n        shell: bash\n        run: |\n          if [ \"$GITHUB_REF\" = {expected} ]; then\n            printf 'allowed=true\\n' >> \"$GITHUB_OUTPUT\"\n          fi\n"
+        ));
+        format!("{guard}steps.chrono_download_writer.outputs.allowed == 'true' && ")
+    } else {
+        policy::cache_save_event_guard(parent.save_on_push_only).to_owned()
+    };
     for (index, (id, entry)) in selected.iter().enumerate() {
         let compatibility = hash(&entry.compatibility_files);
         let (domain, restore_guard, pin, save_status) = match download_domain(
@@ -342,6 +355,11 @@ pub(crate) fn project(
                     "release install layout requires one lock file: {id}"
                 ));
             }
+        };
+        let save_status = if parent.protected_save.is_some() {
+            "success()"
+        } else {
+            save_status
         };
         let stem = prefix(c, id, &domain);
         let key = format!("{stem}{pin}{}", hash(&entry.source_files));

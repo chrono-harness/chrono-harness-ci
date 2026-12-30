@@ -32,6 +32,8 @@ CI 在进程成功后核验 capture、capture-delta、pair 和 compose 的完整
 
 保存构建产物时，设置 `persistent_cache.protected_save`，例如 `{"repository_id":123,"branch":"dev"}`。只有该仓库向指定受保护分支的 push 才可保存成功生产并通过封存的产物。由 bootstrap 生产的缓存列入 `save_after_bootstrap`。只恢复的消费者设置 `save_caches: []`。对同一配置运行上文的 `generate` 和 `verify`。
 
+设置 `protected_save` 后，下载缓存的 `save_job` 也须在该仓库向指定受保护分支 push 的成功作业中运行。缓存仍在准备与 bootstrap 前恢复。安装器按自己的固定版本与摘要验证下载内容。
+
 可复用的单元工作流在 `collection.workflow_call_only` 设置 `true`，并在顶层登记 `reusable_caller`，例如 `{"workflow":".github/workflows/verify-files.yml","job":"files"}`。其中 `job` 是调用作业在 GitHub 上显示的名称。调用方授予 `contents: read` 和 `actions: read`。汇总按调用方工作流和完整作业名称收取原始执行记录。
 
 完整单元宿主可在 `chrono-github-units/v2` 顶层填写 `standalone_profile`，指向已有的 `chrono-ci-check/v3` 检查配方。生成工作流在创建分支或手工运行时执行裸 `chrono-harness check`。首次提交盘点候选树。创建有历史的分支时使用登记的基线，手工运行接受完整的 `base` 和 `candidate`，或 `initial=true` 与无父的 `candidate`。普通 PR 和落地推送执行登记的完整单元与汇总。Runner 需要支持按该字段选择裸检查配方。 独立作业复用 aggregate 已登记的组件安装 Action。
