@@ -747,6 +747,22 @@ fn json_errors_retain_the_original_decoding_observation() {
     assert(syntax@ == "["@ && encoding@ == "bad byte"@);
 }
 
+fn printability_queries_only_the_non_ascii_scalar() {
+    use policy::landed_report::python_printable;
+    let unused = |_: char| -> bool requires false, { false };
+    let below = python_printable('\u{1f}', unused);
+    let space = python_printable(' ', unused);
+    let first = python_printable('!', unused);
+    let last = python_printable('~', unused);
+    let delete = python_printable('\u{7f}', unused);
+    assert(!below && space && first && last && !delete);
+    let control = python_printable('\u{80}', |c: char| -> (out: bool)
+        requires c == '\u{80}', ensures !out, { false });
+    let letter = python_printable('λ', |c: char| -> (out: bool)
+        requires c == 'λ', ensures out, { true });
+    assert(!control && letter);
+}
+
 fn nested_members_preserve_the_separator_and_writer_error() {
     use policy::landed_report::member_separator;
     let reject = |text: &'static str| -> (r: Result<(), &'static str>)
@@ -6671,6 +6687,7 @@ fn python_child_error_quotes_nonprinting_unicode_in_command_arguments() {
     use chrono_ci::landed_report::child_diagnostic;
 
     for (runner, capability, expected_arguments) in [
+        ("\u{1f} !~\u{7f}", "\u{80}é", r"['\x1f !~\x7f', '\x80é']"),
         (
             "λ\u{200b}\u{e000}\u{378}",
             "\u{a0}\u{f0000}",

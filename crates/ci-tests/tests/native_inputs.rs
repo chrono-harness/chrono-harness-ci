@@ -5397,6 +5397,9 @@ mod native {
                         "encoding-first" => std::io::stdout().write_all(b"[1234,\xff]").unwrap(),
                         "missing" => println!("{{}}"),
                         "nested" => println!("{}", json!({"Err":{"key":[null,true,"x",{},[]]}})),
+                        "printable" => {
+                            println!("{}", json!({"Err":["\u{1f} !~\u{7f}\u{80}é\u{1fae8}"]}))
+                        }
                         "ok-null" => println!(r#"{{"Ok":null,"Err":"ignored"}}"#),
                         _ => panic!("unexpected reply fixture"),
                     }
@@ -5538,6 +5541,7 @@ mod native {
             ("exit", "non-zero exit status 7"),
             ("missing", "KeyError: 'Err'"),
             ("nested", "ValueError: {'key': [None, True, 'x', {}, []]}"),
+            ("printable", r"ValueError: ['\x1f !~\x7f\x80é\U0001fae8']"),
             ("ok-null", "expected a JSON string"),
         ] {
             fs::write(root.join("runner-reply"), mode).unwrap();
@@ -5545,6 +5549,7 @@ mod native {
             fs::write(&output, "").unwrap();
             let reply = run(&output);
             assert_eq!(reply.status.code(), Some(1));
+            assert!(reply.stdout.is_empty());
             let diagnostic = String::from_utf8(reply.stderr).unwrap();
             assert!(diagnostic.contains(error), "{mode}: {diagnostic}");
             assert_eq!(
@@ -5781,6 +5786,93 @@ mod native {
                 .contains("KeyError: 'canonical_check'")
         );
         assert_eq!(fs::read(&target).unwrap(), expected);
+    }
+
+    fn check_configuration_trailing_comma() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let harness = root.join(".chrono-harness");
+        let bin = harness.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        symlink(env::current_exe().unwrap(), bin.join("chrono-harness")).unwrap();
+        let config = harness.join("config.json");
+        let watched = root.join("watch-runner");
+        let output = root.join("output");
+        let json = root.join("json");
+        fs::create_dir(&json).unwrap();
+        // The tracer reads source lines for traceback attribution. These
+        // fixtures are never executed, and the expectations below are literal.
+        fs::write(
+            json.join("__init__.py"),
+            "def loads(s):\n    return _default_decoder.decode(s)\n",
+        )
+        .unwrap();
+        fs::write(
+            json.join("decoder.py"),
+            concat!(
+                "def decode(s):\n",
+                "    obj, end = self.raw_decode(s, idx=_w(s, 0).end())\n",
+                "def raw_decode(s):\n",
+                "    obj, end = self.scan_once(s, idx)\n",
+                "    raise JSONDecodeError(\"Expecting value\", s, err.value) from None\n",
+            ),
+        )
+        .unwrap();
+        fs::write(&watched, b"").unwrap();
+
+        let cases = [
+            (
+                "[\"é\", \n]",
+                "Expecting value: line 2 column 1 (char 7)",
+                "Illegal trailing comma before end of array: line 1 column 5 (char 4)",
+            ),
+            (
+                "{\"k\":{\"é\":0,\t\r}}",
+                "Expecting property name enclosed in double quotes: line 1 column 15 (char 14)",
+                "Illegal trailing comma before end of object: line 1 column 12 (char 11)",
+            ),
+            (
+                "[\"é\", }]",
+                "Expecting value: line 1 column 7 (char 6)",
+                "Expecting value: line 1 column 7 (char 6)",
+            ),
+        ];
+        for (document, legacy, modern) in cases {
+            fs::write(&config, document).unwrap();
+            for (version, expected) in [("3.12.16", legacy), ("3.13.0", modern)] {
+                let result = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
+                    .current_dir(root)
+                    .env("GITHUB_OUTPUT", &output)
+                    .args([
+                        "landed-report-python-trace",
+                        "registration",
+                        "/fixed/reader.py",
+                        root.join("pathlib.py").to_str().unwrap(),
+                        version,
+                        "0",
+                        "/unused/os.py",
+                        "plain",
+                        "base",
+                        "candidate",
+                    ])
+                    .output()
+                    .unwrap();
+                assert_eq!(result.status.code(), Some(1));
+                assert!(result.stdout.is_empty());
+                let stderr = String::from_utf8(result.stderr).unwrap();
+                assert!(
+                    stderr.contains("in loads\n") && stderr.contains("in raw_decode\n"),
+                    "{version} {document:?}: {stderr}"
+                );
+                assert_eq!(
+                    stderr.lines().last(),
+                    Some(format!("json.decoder.JSONDecodeError: {expected}").as_str()),
+                    "{version} {document:?}: {stderr}"
+                );
+                assert!(fs::read(&watched).unwrap().is_empty());
+                assert!(!output.exists());
+            }
+        }
     }
 
     fn protected_registration_qualifies_only_its_declared_default_baseline() {
@@ -9645,6 +9737,7 @@ mod native {
                     check_native_inputs(PushCase::Promotion(fail)).unwrap();
                 }
                 check_traced_report_boundary();
+                check_configuration_trailing_comma();
                 cross_platform_judges();
                 let executable = env::current_exe().unwrap();
                 for case in [
