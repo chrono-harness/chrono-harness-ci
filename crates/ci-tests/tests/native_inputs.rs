@@ -2007,6 +2007,15 @@ mod native {
             ("stderr-order", Some("listing binaries differ:")),
             ("duplicate", Some("malformed/duplicate libtest listing")),
             ("short-suite", Some("incomplete libtest listing")),
+            ("capture", Some("failed listing: all: read error")),
+            (
+                "partial",
+                Some("failed listing: all: incomplete observed command streams"),
+            ),
+            ("nonzero", Some("failed listing: all exit 23")),
+            ("bad-path", Some("symlink path is not allowed:")),
+            ("managed", None),
+            ("refused", Some("write refused")),
             ("valid", None),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -2037,6 +2046,13 @@ mod native {
             });
             publish(&root.join("projects.json"), projects.to_string().as_bytes());
             publish(&root.join("inventory.json"), config.to_string().as_bytes());
+            let managed = matches!(case, "managed" | "refused" | "bad-path");
+            let directory = if managed { "reports-owned" } else { "reports" };
+            let reports = root.join(directory);
+            if case == "bad-path" {
+                fs::create_dir(&reports).unwrap();
+                symlink(root.join("never-written"), reports.join("all.stdout")).unwrap();
+            }
             let output = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
                 .env_clear()
                 .env("MOCK_CASE", "inventory")
@@ -2046,6 +2062,59 @@ mod native {
                 .args(["--config", "inventory.json"])
                 .output()
                 .unwrap();
+            if managed {
+                let actions = fs::read_to_string(root.join("writes")).unwrap_or_default();
+                assert_eq!(
+                    actions,
+                    match case {
+                        "bad-path" => "",
+                        "refused" => "all.stdout\nall.stderr\n",
+                        _ => concat!(
+                            "all.stdout\nall.stderr\nreceipts.json\n",
+                            "all-ignored.stdout\nall-ignored.stderr\nreceipts.json\n",
+                            "group.stdout\ngroup.stderr\nreceipts.json\ninventory.json\n",
+                        ),
+                    },
+                    "{case}"
+                );
+                assert!(!root.join("never-written").exists());
+                assert!(!root.join("reports").exists());
+                assert_eq!(
+                    fs::read_to_string(root.join("sealed")).unwrap(),
+                    if error.is_none() { "passed" } else { "failed" }
+                );
+            }
+            if matches!(case, "capture" | "partial" | "nonzero") {
+                let bytes = fs::read(reports.join("all.stdout")).unwrap();
+                let err = fs::read(reports.join("all.stderr")).unwrap();
+                assert_eq!(bytes, b"\xff");
+                assert_eq!(err, b"\xfe");
+                let rows: Vec<Value> =
+                    serde_json::from_slice(&fs::read(reports.join("receipts.json")).unwrap())
+                        .unwrap();
+                assert_eq!(rows.len(), 1);
+                let row = &rows[0];
+                assert_eq!(row["stdout"], "reports/all.stdout");
+                assert_eq!(row["stderr"], "reports/all.stderr");
+                assert_eq!(row["stdout_sha256"], digest(&bytes));
+                assert_eq!(row["stderr_sha256"], digest(&err));
+                assert_eq!(row["exit_code"], 23);
+                assert_eq!(row["stdout_complete"], case == "nonzero");
+                assert_eq!(row["stderr_complete"], true);
+                assert_eq!(
+                    row["error"],
+                    if case == "capture" {
+                        json!("read error")
+                    } else {
+                        Value::Null
+                    }
+                );
+                assert!(!reports.join("all-ignored.stdout").exists());
+                assert_eq!(
+                    fs::read(root.join("listing-calls")).unwrap(),
+                    b"inventory-all\n"
+                );
+            }
             if let Some(expected) = error {
                 let error = String::from_utf8(output.stderr).unwrap();
                 assert_eq!(output.status.code(), Some(1), "{case}: {error}");
@@ -2054,18 +2123,26 @@ mod native {
                     error.starts_with(&format!("E_CI: {expected}")),
                     "{case}: {error}"
                 );
-                assert!(!root.join("reports/inventory.json").exists(), "{case}");
+                assert!(!reports.join("inventory.json").exists(), "{case}");
                 assert_eq!(
-                    root.join("reports/all.stderr").exists(),
-                    !matches!(case, "tool" | "argv"),
+                    reports.join("all.stderr").exists(),
+                    !matches!(case, "tool" | "argv" | "refused" | "bad-path"),
                     "{case}"
                 );
+                if case == "refused" {
+                    assert!(reports.join("all.stdout").is_file());
+                    assert!(!reports.join("receipts.json").exists());
+                }
             } else {
                 assert!(output.status.success(), "{:?}", output);
                 assert!(output.stderr.is_empty(), "{:?}", output.stderr);
                 let report: Value =
-                    serde_json::from_slice(&fs::read(root.join("reports/inventory.json")).unwrap())
+                    serde_json::from_slice(&fs::read(reports.join("inventory.json")).unwrap())
                         .unwrap();
+                assert_eq!(
+                    report["receipts"][0]["stdout"],
+                    format!("{directory}/all.stdout")
+                );
                 assert_eq!(
                     report["complete"],
                     json!(["alpha::one", "beta::two, 0 benchmarks"])
@@ -3023,6 +3100,12 @@ mod native {
         let response;
         match args[0].as_str() {
             action @ ("inventory-all" | "inventory-group") if script == "inventory" => {
+                let mut calls = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("listing-calls")
+                    .unwrap();
+                writeln!(calls, "{action}").unwrap();
                 let program = env::current_dir().unwrap().join("./inventory-stub");
                 assert_eq!(command["program"], json!(program));
                 assert_eq!(
@@ -3045,6 +3128,13 @@ mod native {
                     b"0 tests, 0 benchmarks\n\n0 tests, 0 benchmarks\n"
                 } else {
                     match env["INVENTORY_CASE"].as_str().unwrap() {
+                        kind @ ("capture" | "partial" | "nonzero") => {
+                            exit = 23;
+                            out_done = kind == "nonzero";
+                            failure = (kind == "capture").then_some("read error");
+                            stderr = b"\xfe";
+                            b"\xff"
+                        }
                         "stderr-order" => {
                             stderr = b"     Running tests/beta.rs (target/beta-00ae)\n     Running tests/alpha.rs (target/alpha-deadbeef)\n";
                             b"unexpected row\n"
@@ -9170,7 +9260,10 @@ mod native {
                                     q,
                                     json!({"operation":"accepts","producer":"check-original","path":"reports-"})
                                 );
-                                json!(false)
+                                json!(matches!(
+                                    env::var("INVENTORY_CASE").unwrap().as_str(),
+                                    "managed" | "refused" | "bad-path"
+                                ))
                             }
                             Some("inventory") => {
                                 assert_eq!(q["fact"]["action"], "adoption");
@@ -9223,6 +9316,53 @@ mod native {
                                     fs::read_to_string(q["path"].as_str().unwrap()).unwrap();
                                 assert!(bytes.len() as u64 <= q["limit"].as_u64().unwrap());
                                 json!(bytes)
+                            }
+                            Some("publication") if case == "inventory" => {
+                                let a = &q["action"];
+                                let dir = "reports-owned";
+                                match a["kind"].as_str() {
+                                    Some("create") => {
+                                        assert_eq!(a["parent"], "");
+                                        assert_eq!(a["prefix"], "reports-");
+                                        assert_eq!(a["producer"], "check-original");
+                                        assert_eq!(a["outcome"]["status"], "running");
+                                        fs::create_dir_all(dir).unwrap();
+                                        json!({"path":dir,"adopted":true})
+                                    }
+                                    Some("reserve-write") => {
+                                        assert_eq!(a["path"], dir);
+                                        let name = a["name"].as_str().unwrap();
+                                        let mut log = fs::OpenOptions::new()
+                                            .create(true)
+                                            .append(true)
+                                            .open("writes")
+                                            .unwrap();
+                                        writeln!(log, "{name}").unwrap();
+                                        if env::var("INVENTORY_CASE").unwrap() == "refused"
+                                            && name == "all.stderr"
+                                        {
+                                            println!("{}", json!({"Err":"write refused"}));
+                                            continue;
+                                        }
+                                        json!(env::current_dir().unwrap().join(dir).join(name))
+                                    }
+                                    Some("complete") => {
+                                        assert_eq!(a["path"], dir);
+                                        assert_eq!(a["seal"], true);
+                                        fs::write(
+                                            "sealed",
+                                            a["outcome"]["status"].as_str().unwrap(),
+                                        )
+                                        .unwrap();
+                                        Value::Null
+                                    }
+                                    Some("retain-diagnostic") => {
+                                        assert_eq!(a["path"], dir);
+                                        assert!(Path::new("sealed").exists());
+                                        Value::Null
+                                    }
+                                    _ => panic!("unexpected inventory publication {a}"),
+                                }
                             }
                             Some("publication") => match q["action"]["kind"].as_str() {
                                 Some("create") => {
