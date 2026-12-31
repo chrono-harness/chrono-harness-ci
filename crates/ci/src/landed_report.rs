@@ -912,6 +912,19 @@ fn scan_document(bytes: &[u8]) -> (result: (JsonFailure, usize))
     scan_json(bytes, 0, false, 0, None)
 }
 
+/// Runner replies and embedded text accept one UTF-8 signature. Configuration
+/// files have already passed through config_text before the shared parser.
+pub(crate) fn json_payload(bytes: &[u8]) -> (body: &[u8])
+    ensures body@ == if bytes@.len() >= 3 && bytes@[0] == 239 && bytes@[1] == 187 && bytes@[2] == 191 {
+        bytes@.subrange(3, bytes@.len() as int)
+    } else { bytes@ },
+{
+    match config_encoding(bytes) {
+        (JsonEncoding::Utf8, 3) => member_slice(bytes, 3, bytes.len()),
+        _ => bytes,
+    }
+}
+
 /// Consume one complete value and leave the containing object's delimiter untouched.
 fn value_end(bytes: &[u8], start: usize) -> (end: Option<usize>)
     requires start <= bytes.len(),
@@ -1398,6 +1411,47 @@ fn push_decimal_position(out: &mut String, position: usize)
     }
     out.push(digit);
     assert(out@ =~= old(out)@ + decimal_position(position as nat));
+}
+
+spec fn integer_error(limit: usize, width: usize) -> Seq<char> {
+    "Exceeds the limit ("@ + decimal_position(limit as nat)
+        + " digits) for integer string conversion: value has "@ + decimal_position(width as nat)
+        + " digits; use sys.set_int_max_str_digits() to increase the limit"@
+}
+
+/// The interpreter decodes the entire input before applying its integer limit.
+/// Leave malformed encoding and all other parse errors to the regular decoder.
+fn check_json_integers<F: FnOnce() -> bool>(
+    bytes: &[u8], limit: usize, valid_encoding: F,
+) -> (result: Result<(), String>)
+    requires limit > 0 && bytes.len() > limit ==> valid_encoding.requires(()),
+    ensures if limit == 0 || bytes.len() <= limit {
+        result is Ok
+    } else {
+        exists|valid: bool| #[trigger] valid_encoding.ensures((), valid) &&
+            if valid {
+                match document_error(bytes@, 0, Expect::Value, Seq::empty(), false, limit, None).0 {
+                    JsonFailure::IntegerLimit(width) =>
+                        result matches Err(message) && message@ == integer_error(limit, width),
+                    _ => result is Ok,
+                }
+            } else { result is Ok }
+    },
+{
+    if limit == 0 { return Ok(()); }
+    let scan = scanner_needed(bytes.len(), limit, valid_encoding);
+    if !scan { return Ok(()); }
+    let (failure, _) = scan_json(bytes, 0, false, limit, None);
+    if let JsonFailure::IntegerLimit(width) = failure {
+        let mut error = "Exceeds the limit (".to_owned();
+        push_decimal_position(&mut error, limit);
+        error.push_str(" digits) for integer string conversion: value has ");
+        push_decimal_position(&mut error, width);
+        error.push_str(" digits; use sys.set_int_max_str_digits() to increase the limit");
+        Err(error)
+    } else {
+        Ok(())
+    }
 }
 
 // The decoder gives a half-open byte range. Python displays an inclusive end
@@ -3082,27 +3136,14 @@ mod native {
         )
     }
 
-    // verus-boundary b9f5e199887bcbb5156e204aa22c07ec4b1b9718b05599a8b30f4f2a2b0a1cbf Strips the UTF-8 byte order mark before JSON decoding.
+    // verus-boundary 4967fbf6be5d3e32f22d47aba1452ec517408c88a55b24b03a53ff95cca7dc73 Pass the bytes selected by json_payload and the original digit limit to the serde adapter.
     fn parse_json(bytes: &[u8], max_digits: usize) -> Result<Value, ReportError> {
-        parse_json_contents(
-            bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes),
-            max_digits,
-        )
+        parse_json_contents(json_payload(bytes), max_digits)
     }
 
-    // verus-boundary 34af677e52cd34e6d87cdf22ad3cb69b8e603b53f1f3c5c47d0a775a1c1ced09 Calls serde after scanner_needed and scan_json enforce numeric limits.
+    // verus-boundary 8ee0b6373bbcf2914287652865f1e34f2da998bb6e9b6a735a5e7ff9f6f20545 Supply standard UTF-8 validity to check_json_integers and render serde or decoding failures.
     fn parse_json_contents(bytes: &[u8], max_digits: usize) -> Result<Value, ReportError> {
-        if max_digits > 0
-            && scanner_needed(bytes.len(), max_digits, || {
-                std::str::from_utf8(bytes).is_ok()
-            })
-        {
-            if let (JsonFailure::IntegerLimit(width), _) =
-                scan_json(bytes, 0, false, max_digits, None)
-            {
-                return Err(format!("Exceeds the limit ({max_digits} digits) for integer string conversion: value has {width} digits; use sys.set_int_max_str_digits() to increase the limit").into());
-            }
-        }
+        check_json_integers(bytes, max_digits, || std::str::from_utf8(bytes).is_ok())?;
         serde_json::from_slice(bytes).map_err(|error| {
             let python = match std::str::from_utf8(bytes) {
                 Ok(text) => json_diagnostic(text),

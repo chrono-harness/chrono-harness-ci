@@ -719,6 +719,22 @@ fn protected_cache_shell_guards_keep_the_quoted_ref_and_effect() {
         + " ]; then\n            printf 'allowed=true\\n' >> \"$GITHUB_OUTPUT\"\n          fi\n"@);
 }
 
+fn runner_json_accepts_one_utf8_signature_only() {
+    use policy::landed_report::{json_payload, scanner_needed};
+    let marked = [239u8, 187, 191, 239, 187, 191, 123, 125];
+    let body = json_payload(&marked);
+    assert(body@ =~= seq![239u8, 187, 191, 123, 125]);
+    let incomplete = [239u8, 187];
+    let unmarked = json_payload(&incomplete);
+    assert(unmarked@ == incomplete@);
+    let wide = [255u8, 254, 123, 0];
+    let other = json_payload(&wide);
+    assert(other@ == wide@);
+    let exact = scanner_needed(4, 4, || -> bool requires false, { false });
+    let invalid = scanner_needed(5, 4, || -> (valid: bool) ensures !valid { false });
+    assert(!exact && !invalid);
+}
+
 fn nested_members_preserve_the_separator_and_writer_error() {
     use policy::landed_report::member_separator;
     let reject = |text: &'static str| -> (r: Result<(), &'static str>)
