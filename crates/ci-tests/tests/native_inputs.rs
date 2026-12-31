@@ -5659,6 +5659,50 @@ mod native {
                 )
             );
         }
+
+        // Keep a slash inside one branch name, but separate the components of a file path.
+        let nested = ProtectedBaselineRegistration {
+            branch: "release/v2+中".into(),
+            commit: CANDIDATE.into(),
+            path: "ci/a b/100%+é.json".into(),
+        };
+        let mut replies = [
+            json!({"id":77, "default_branch":"main"}),
+            json!({"name":nested.branch, "protected":true, "commit":{"sha":CANDIDATE}}),
+            declaration,
+        ]
+        .into_iter();
+        let mut calls = Vec::new();
+        nested
+            .qualify(
+                |args| {
+                    calls.push(args.to_vec());
+                    Ok(serde_json::to_vec(&replies.next().unwrap()).unwrap())
+                },
+                repository,
+                77,
+                workflow,
+                "ci",
+                &source,
+            )
+            .unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0], ["api", "repos/org/project"]);
+        assert_eq!(
+            calls[1],
+            ["api", "repos/org/project/branches/release%2Fv2%2B%E4%B8%AD"]
+        );
+        assert_eq!(
+            calls[2],
+            [
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw+json",
+                &format!(
+                    "repos/org/project/contents/ci/a%20b/100%25%2B%C3%A9.json?ref={CANDIDATE}"
+                ),
+            ]
+        );
     }
 
     const TRANSPORT_ERROR: &str =

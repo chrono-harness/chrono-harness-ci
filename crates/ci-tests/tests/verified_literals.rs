@@ -2128,6 +2128,19 @@ fn initial_inventory_rejects_unregistered_files_and_collection_avoids_extra_acqu
     assert(empty == 1 && selected == 2);
 }
 
+#[cfg(verus_keep_ghost)]
+fn artifact_completion_reads_a_conclusion_only_for_a_completed_row() {
+    let missing = policy::completed_successfully(None,
+        || -> Option<&'static str> requires false, { None });
+    assert(!missing);
+    let good = policy::completed_successfully(Some("completed"),
+        || -> (value: Option<&'static str>) ensures value == Some("success"), { Some("success") });
+    assert(good);
+    let incomplete = policy::completed_successfully(Some("completed"),
+        || -> (value: Option<&'static str>) ensures value is None, { None });
+    assert(!incomplete);
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn native_job_terminal_outcomes_never_select_another_detail() {
     proof {
