@@ -1401,7 +1401,7 @@ spec fn decimal_position(position: nat) -> Seq<char>
     else { decimal_position(position / 10).push(digit) }
 }
 
-fn push_decimal_position(out: &mut String, position: usize)
+fn push_decimal_position(out: &mut String, position: u128)
     ensures final(out)@ == old(out)@ + decimal_position(position as nat),
     decreases position,
 {
@@ -1444,9 +1444,9 @@ fn check_json_integers<F: FnOnce() -> bool>(
     let (failure, _) = scan_json(bytes, 0, false, limit, None);
     if let JsonFailure::IntegerLimit(width) = failure {
         let mut error = "Exceeds the limit (".to_owned();
-        push_decimal_position(&mut error, limit);
+        push_decimal_position(&mut error, limit as u128);
         error.push_str(" digits) for integer string conversion: value has ");
-        push_decimal_position(&mut error, width);
+        push_decimal_position(&mut error, width as u128);
         error.push_str(" digits; use sys.set_int_max_str_digits() to increase the limit");
         Err(error)
     } else {
@@ -1455,10 +1455,10 @@ fn check_json_integers<F: FnOnce() -> bool>(
 }
 
 /// Only a well-formed byte stream has a JSON syntax location.
-pub(crate) fn rejected_json<'a, E, Syntax, Encoding>(
+pub(crate) fn rejected_json<'a, E, D, Syntax, Encoding>(
     decoded: Result<&'a str, E>, syntax: Syntax, encoding: Encoding,
-) -> (diagnostic: String)
-    where Syntax: FnOnce(&'a str) -> String, Encoding: FnOnce(E) -> String,
+) -> (diagnostic: D)
+    where Syntax: FnOnce(&'a str) -> D, Encoding: FnOnce(E) -> D,
     requires match decoded {
         Ok(text) => syntax.requires((text,)),
         Err(error) => encoding.requires((error,)),
@@ -1502,12 +1502,12 @@ fn unicode_decode_error(
         out.push_str("byte 0x");
         push_repr_hex(&mut out, bytes[first] as u32, 2);
         out.push_str(" in position ");
-        push_decimal_position(&mut out, first);
+        push_decimal_position(&mut out, first as u128);
     } else {
         out.push_str("bytes in position ");
-        push_decimal_position(&mut out, first);
+        push_decimal_position(&mut out, first as u128);
         out.push_str("-");
-        push_decimal_position(&mut out, end - 1);
+        push_decimal_position(&mut out, (end - 1) as u128);
     }
     out.push_str(": ");
     out.push_str(reason);
@@ -1534,13 +1534,91 @@ fn utf8_decode_error(
     unicode_decode_error(bytes, "utf-8", first, end, reason)
 }
 
-fn select_trailing_comma(token: char, value_error: bool, key_error: bool) -> (kind: Option<&'static str>)
-    ensures kind.is_some() == ((token == ']' && value_error) || (token == '}' && key_error)),
-        kind.is_some() ==> kind.unwrap()@ == (if token == ']' { "array"@ } else { "object"@ }),
-{
-    if token == ']' && value_error { Some("array") }
-    else if token == '}' && key_error { Some("object") }
+spec fn trailing_comma_kind(token: u8, failure: JsonFailure) -> Option<Seq<char>> {
+    if token == 93 && failure == JsonFailure::Value { Some("array"@) }
+    else if token == 125 && failure == JsonFailure::Key { Some("object"@) }
     else { None }
+}
+
+fn select_trailing_comma(token: u8, failure: JsonFailure) -> (kind: Option<&'static str>)
+    ensures (match kind { Some(name) => Some(name@), None => None })
+        == trailing_comma_kind(token, failure),
+{
+    if token == b']' && failure == JsonFailure::Value { Some("array") }
+    else if token == b'}' && failure == JsonFailure::Key { Some("object") }
+    else { None }
+}
+
+spec fn before_json_space(bytes: Seq<u8>, end: int) -> int
+    decreases end,
+{
+    if end > 0 && json_space(bytes[end - 1]) {
+        before_json_space(bytes, end - 1)
+    } else { end }
+}
+
+fn trim_json_end(bytes: &[u8], end: usize) -> (trimmed: usize)
+    requires end <= bytes.len(),
+    ensures trimmed <= end, trimmed as int == before_json_space(bytes@, end as int),
+{
+    let mut trimmed = end;
+    while trimmed > 0
+        invariant trimmed <= end <= bytes.len(),
+            before_json_space(bytes@, end as int) == before_json_space(bytes@, trimmed as int),
+        decreases trimmed,
+    {
+        proof { reveal(before_json_space); }
+        if !matches!(bytes[trimmed - 1], b' ' | b'\n' | b'\r' | b'\t') {
+            return trimmed;
+        }
+        assert(before_json_space(bytes@, trimmed as int) == before_json_space(bytes@, (trimmed - 1) as int));
+        trimmed -= 1;
+    }
+    trimmed
+}
+
+spec fn trailing_comma_text(kind: Seq<char>, pos: (int, int, int)) -> Seq<char> {
+    "json.decoder.JSONDecodeError: Illegal trailing comma before end of "@ + kind
+        + ": line "@ + decimal_position(pos.0 as nat)
+        + " column "@ + decimal_position(pos.1 as nat)
+        + " (char "@ + decimal_position(pos.2 as nat) + ")"@
+}
+
+// The scanner identifies the first invalid token. The modern diagnostic
+// points to the preceding comma when only JSON whitespace separates them.
+fn trailing_comma_diagnostic(bytes: &[u8], failure: JsonFailure, offset: usize)
+    -> (diagnostic: Option<String>)
+    requires offset <= bytes.len(),
+    ensures (match diagnostic { Some(text) => Some(text@), None => None }) == (
+        if offset == bytes.len() { None }
+        else {
+            let end = before_json_space(bytes@, offset as int);
+            match trailing_comma_kind(bytes@[offset as int], failure) {
+                Some(kind) if end > 0 && bytes@[end - 1] == 44 =>
+                    Some(trailing_comma_text(kind, position_after(bytes@.take(end - 1), end - 1))),
+                _ => None,
+            }
+        }
+    ),
+{
+    if offset == bytes.len() { return None; }
+    let Some(kind) = select_trailing_comma(bytes[offset], failure) else { return None; };
+    let end = trim_json_end(bytes, offset);
+    if end == 0 || bytes[end - 1] != b',' { return None; }
+    let prefix = member_slice(bytes, 0, end - 1);
+    assert(prefix@ =~= bytes@.take((end - 1) as int));
+    let (line, column, character) = diagnostic_position(prefix);
+    let mut message = "json.decoder.JSONDecodeError: Illegal trailing comma before end of ".to_owned();
+    message.push_str(kind);
+    message.push_str(": line ");
+    push_decimal_position(&mut message, line);
+    message.push_str(" column ");
+    push_decimal_position(&mut message, column);
+    message.push_str(" (char ");
+    push_decimal_position(&mut message, character);
+    message.push_str(")");
+    assert(message@ =~= trailing_comma_text(kind@, position_after(prefix@, prefix@.len() as int)));
+    Some(message)
 }
 
 // The path is evidence even if metadata cannot be read. A failed runner
@@ -2865,7 +2943,7 @@ mod native {
         max_depth: Option<usize>,
     }
 
-    // verus-boundary a3a8c7dff9c1d00ca12af2b4d7e6a8077ce092952663881f89b45dbe2b0a84d3 Reads filesystem bytes and maps wide_decode_error, scanner_needed and scan_json outcomes to the original error sites.
+    // verus-boundary c0377f2d3b0d9f4cfd12e3ede35069b06ca072adc79038f2b2dd166898ed8b73 Reads filesystem bytes and attaches configuration error sites to decoder and scanner observations.
     fn read_json(
         root: &Path,
         path: &Path,
@@ -2933,20 +3011,20 @@ mod native {
                 }
             }
         }
-        let parsed = parse_json_contents(bytes, max_digits).map_err(|e| {
+        let host = relative == Path::new(HOST_CONFIG);
+        let parsed = parse_json_contents(bytes, max_digits, Some(host)).map_err(|e| {
             if e.python.starts_with("UnicodeDecodeError: ") {
                 return e.at(ReportSite::ConfigDecode(
-                    relative == Path::new(HOST_CONFIG),
+                    host,
                     utf8_signature.then_some("utf-8-sig"),
                 ));
             }
-            let modern = trailing_comma_diagnostic(bytes, &e.python);
-            e.at(ReportSite::ConfigJson(
-                relative == Path::new(HOST_CONFIG),
-                modern,
-            ))
+            if matches!(e.site, ReportSite::ConfigJson(..)) {
+                e
+            } else {
+                e.at(ReportSite::ConfigJson(host, None))
+            }
         });
-        let host = relative == Path::new(HOST_CONFIG);
         if host || project_settings {
             // A successfully decoded serde number can still represent a Python integer
             // (a rounded large integer or negative zero). Only its token fixes its type.
@@ -2971,33 +3049,6 @@ mod native {
             };
         }
         parsed
-    }
-
-    // CPython 3.13 reports the comma itself when a closing bracket follows it.
-    // verus-boundary 32f44ba2352fdf7caf2d01fc1b628bbdca46e4de0177fbf8eee6bdd189934a14 Maps select_trailing_comma and native token locations into a JSON diagnostic.
-    fn trailing_comma_diagnostic(bytes: &[u8], previous: &str) -> Option<String> {
-        let reason = previous.strip_prefix("json.decoder.JSONDecodeError: ")?;
-        let offset: usize = reason
-            .rsplit_once(" (char ")?
-            .1
-            .strip_suffix(')')?
-            .parse()
-            .ok()?;
-        let source =
-            std::str::from_utf8(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes)).ok()?;
-        let (end, token) = source.char_indices().nth(offset)?;
-        let kind = select_trailing_comma(
-            token,
-            reason.starts_with("Expecting value:"),
-            reason.starts_with("Expecting property name enclosed in double quotes:"),
-        )?;
-        let prefix = source[..end]
-            .trim_end_matches([' ', '\n', '\r', '\t'])
-            .strip_suffix(',')?;
-        let (line, column, character) = diagnostic_position(prefix.as_bytes());
-        Some(format!(
-            "json.decoder.JSONDecodeError: Illegal trailing comma before end of {kind}: line {line} column {column} (char {character})"
-        ))
     }
 
     // CPython str.isprintable excludes separators and other characters except
@@ -3156,21 +3207,29 @@ mod native {
         )
     }
 
-    // verus-boundary 4967fbf6be5d3e32f22d47aba1452ec517408c88a55b24b03a53ff95cca7dc73 Pass the bytes selected by json_payload and the original digit limit to the serde adapter.
+    // verus-boundary 2c57bb60feb9f41de3e5a7eb23ab99d075a60bbbf28218f9035501e463268d24 Passes the bytes selected by json_payload and the original digit limit to the serde adapter.
     fn parse_json(bytes: &[u8], max_digits: usize) -> Result<Value, ReportError> {
-        parse_json_contents(json_payload(bytes), max_digits)
+        parse_json_contents(json_payload(bytes), max_digits, None)
     }
 
-    // verus-boundary 5eef1c53f14c9bc444c9b5a6007436017fe17a19c189c3a598e91e61e9da37e9 Supply UTF-8 and serde observations to check_json_integers and rejected_json.
-    fn parse_json_contents(bytes: &[u8], max_digits: usize) -> Result<Value, ReportError> {
+    // verus-boundary aa189c204ae5842bcc0f29d933be4f0d4926267df05edd6a81fe725633158a0e Supplies UTF-8 and serde observations to check_json_integers and rejected_json and attaches the configuration site.
+    fn parse_json_contents(
+        bytes: &[u8],
+        max_digits: usize,
+        config_host: Option<bool>,
+    ) -> Result<Value, ReportError> {
         check_json_integers(bytes, max_digits, || std::str::from_utf8(bytes).is_ok())?;
         serde_json::from_slice(bytes).map_err(|error| {
-            let python = rejected_json(std::str::from_utf8(bytes), json_diagnostic, |failure| {
-                invalid_utf8(bytes, failure)
-            });
+            let (python, modern) = rejected_json(
+                std::str::from_utf8(bytes),
+                |text| json_diagnostic(text, config_host.is_some()),
+                |failure| (invalid_utf8(bytes, failure), None),
+            );
             ReportError {
                 native: error.to_string(),
-                site: ReportSite::Unknown,
+                site: config_host.map_or(ReportSite::Unknown, |host| {
+                    ReportSite::ConfigJson(host, modern)
+                }),
                 python,
             }
         })
@@ -3178,12 +3237,15 @@ mod native {
 
     // On a syntax failure serde_json reports a byte position after scanning the token.
     // The original command reports the character where the Python JSON token began.
-    // verus-boundary 0217e117f04cf71dbfa7c9c54b51ccb095f783cb950c6559ac79e3801643fe59 Translates scan_document and diagnostic_position results to the command error format.
-    fn json_diagnostic(text: &str) -> String {
+    // verus-boundary 30e0d7a674204bcca757a293541dec5322bfa01668ea23d6d9f32ef67db10cfb Formats the legacy diagnostic and passes the same scanner outcome to the verified modern diagnostic.
+    fn json_diagnostic(text: &str, configuration: bool) -> (String, Option<String>) {
         let (failure, offset) = scan_document(text.as_bytes());
         let reason = match failure {
             JsonFailure::Rejected => {
-                return "ValueError: the installed reader rejected this JSON document".into();
+                return (
+                    "ValueError: the installed reader rejected this JSON document".into(),
+                    None,
+                );
             }
             JsonFailure::IntegerLimit(_) | JsonFailure::Recursion(_) => {
                 unreachable!("syntax diagnostics use the unbounded scanner")
@@ -3199,9 +3261,15 @@ mod native {
             JsonFailure::UnicodeEscape => "Invalid \\uXXXX escape",
         };
         let (line, column, character) = diagnostic_position(&text.as_bytes()[..offset]);
-        format!(
+        let previous = format!(
             "json.decoder.JSONDecodeError: {reason}: line {line} column {column} (char {character})"
-        )
+        );
+        let modern = if configuration {
+            trailing_comma_diagnostic(text.as_bytes(), failure, offset)
+        } else {
+            None
+        };
+        (previous, modern)
     }
 
     // verus-boundary ed9343526c0a971d138f7c5863f51d37e9f8d754fe17dbb9d0fa65c1cb62c5dd Borrows the serde member and renders the verified diagnostic as a report error.
