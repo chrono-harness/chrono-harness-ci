@@ -5387,6 +5387,14 @@ mod native {
                             std::io::stderr().write_all(b"\xc3\xa9\xe2").unwrap();
                             std::process::exit(7)
                         }
+                        "bom" => print!("\u{feff}{{\"Err\":\"decoded\"}}"),
+                        "bom-inline" => println!("{}", json!({"Ok":"\u{feff}{}"})),
+                        "double-bom" => print!("\u{feff}\u{feff}{{}}"),
+                        "prefix" => std::io::stdout().write_all(b"\xef\xbb").unwrap(),
+                        "integer" => print!(r#"{{"Err":-1234}}"#),
+                        "quoted" => print!(r#"{{"Err":"-1234"}}"#),
+                        "large" => print!("[{}]", "9".repeat(641)),
+                        "encoding-first" => std::io::stdout().write_all(b"[1234,\xff]").unwrap(),
                         "missing" => println!("{{}}"),
                         "nested" => println!("{}", json!({"Err":{"key":[null,true,"x",{},[]]}})),
                         "ok-null" => println!(r#"{{"Ok":null,"Err":"ignored"}}"#),
@@ -5497,7 +5505,7 @@ mod native {
         let profile = r#"{"canonical_check":{"profile":"profileé.json"}}"#;
         fs::write(&config, profile).unwrap();
         fs::write(root.join("profileé.json"), r#"{"policy":{}}"#).unwrap();
-        let run = |target: &Path| {
+        let run_with_limits = |target: &Path, settings: &str| {
             Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
                 .current_dir(root)
                 .env("GITHUB_OUTPUT", target)
@@ -5507,7 +5515,7 @@ mod native {
                     "/fixed/reader.py",
                     "/unused/pathlib.py",
                     "3.9.6",
-                    "0",
+                    settings,
                     "/unused/os.py",
                     "plain",
                     "base",
@@ -5516,6 +5524,7 @@ mod native {
                 .output()
                 .unwrap()
         };
+        let run = |target: &Path| run_with_limits(target, "0");
         check_missing_verdict_tracebacks(root);
         let output = run(root);
         assert_eq!(output.status.code(), Some(1));
@@ -5543,21 +5552,52 @@ mod native {
                 b"paths<<LANDED_CHECK_PATHS\nhost/.chrono-harness/state\nLANDED_CHECK_PATHS\n"
             );
         }
-        fs::remove_file(root.join("runner-reply")).unwrap();
-        for (mode, diagnostic) in [
+        for (mode, limits, diagnostic) in [
+            ("bom", "0", "ValueError: decoded"),
+            ("bom-inline", "0", "KeyError: 'schema'"),
+            (
+                "double-bom",
+                "0",
+                "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
+            ),
+            (
+                "prefix",
+                "0",
+                "UnicodeDecodeError: 'utf-8' codec can't decode bytes in position 0-1: unexpected end of data",
+            ),
+            ("integer", "0/4", "ValueError: -1234"),
+            (
+                "integer",
+                "0/3",
+                "ValueError: Exceeds the limit (3 digits) for integer string conversion: value has 4 digits; use sys.set_int_max_str_digits() to increase the limit",
+            ),
+            ("quoted", "0/3", "ValueError: -1234"),
+            (
+                "large",
+                "0/640",
+                "ValueError: Exceeds the limit (640 digits) for integer string conversion: value has 641 digits; use sys.set_int_max_str_digits() to increase the limit",
+            ),
+            (
+                "encoding-first",
+                "0/3",
+                "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 6: invalid start byte",
+            ),
+            ("integer", "0/0", "ValueError: -1234"),
             (
                 "utf8-both",
+                "0",
                 "UnicodeDecodeError: 'utf-8' codec can't decode bytes in position 2-3: invalid continuation byte",
             ),
             (
                 "utf8-stderr",
+                "0",
                 "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xe2 in position 2: unexpected end of data",
             ),
         ] {
             fs::write(root.join("runner-reply"), mode).unwrap();
             let output = root.join("runner-output");
             fs::write(&output, b"").unwrap();
-            let reply = run(&output);
+            let reply = run_with_limits(&output, limits);
             assert_eq!(reply.status.code(), Some(1));
             assert!(reply.stdout.is_empty());
             let stderr = String::from_utf8(reply.stderr).unwrap();
