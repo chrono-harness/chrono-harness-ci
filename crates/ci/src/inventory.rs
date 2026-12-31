@@ -40,6 +40,82 @@ pub fn inventory_summary<S, E, P>(listing: Result<S, E>, publication: Result<(),
     }
 }
 
+/// Destination checks apply even to writes delegated to managed storage.
+/// Only a successful write may publish its relative path in a receipt.
+pub(crate) fn write_inventory<D, E, Check, Managed, Local>(
+    directory: &str, name: &str, bytes: &[u8], published: bool,
+    check: Check, managed: Managed, local: Local,
+) -> (out: Result<String, E>)
+    where Check: FnOnce(&str) -> Result<D, E>,
+        Managed: FnOnce(&str, &str, &[u8]) -> Result<(), E>,
+        Local: FnOnce(D, &[u8]) -> Result<(), E>,
+    requires
+        forall|p: &str| p@ == directory@ + "/"@ + name@ ==> #[trigger] check.requires((p,)),
+        forall|p: &str, d: D| p@ == directory@ + "/"@ + name@
+            && #[trigger] check.ensures((p,), Ok(d)) ==>
+            if published { managed.requires((directory, name, bytes)) }
+            else { local.requires((d, bytes)) },
+    ensures
+        exists|path: &str, target: Result<D, E>|
+            path@ == directory@ + "/"@ + name@ && #[trigger] check.ensures((path,), target)
+            && match target {
+                Err(e) => out == Err::<String, E>(e),
+                Ok(d) => {
+                    let saved = match out { Ok(_) => Ok(()), Err(e) => Err(e) };
+                    &&& out is Ok ==> out->Ok_0@ == path@
+                    &&& if published { managed.ensures((directory, name, bytes), saved) }
+                        else { local.ensures((d, bytes), saved) }
+                },
+            },
+{
+    let mut path = directory.to_owned();
+    path.push_str("/");
+    path.push_str(name);
+    let relative = path.as_str();
+    let target = check(relative);
+    assert(check.ensures((relative,), target));
+    let destination = target?;
+    if published {
+        managed(directory, name, bytes)?;
+    } else {
+        local(destination, bytes)?;
+    }
+    Ok(path)
+}
+
+/// Retain both original streams in order before serializing the receipt.
+pub(crate) fn write_listing_streams<E, Write: Fn(&str, &[u8]) -> Result<String, E>>(
+    label: &str, stdout: &[u8], stderr: &[u8], write: Write,
+) -> (out: Result<(String, String), E>)
+    requires
+        forall|p: &str| p@ == label@ + ".stdout"@ ==> #[trigger] write.requires((p, stdout)),
+        forall|p: &str, x: String, q: &str| p@ == label@ + ".stdout"@
+            && #[trigger] write.ensures((p, stdout), Ok(x)) && q@ == label@ + ".stderr"@
+            ==> #[trigger] write.requires((q, stderr)),
+    ensures
+        exists|first: &str, a: Result<String, E>|
+            first@ == label@ + ".stdout"@ && #[trigger] write.ensures((first, stdout), a)
+            && match a {
+                Err(e) => out == Err::<(String, String), E>(e),
+                Ok(x) => exists|second: &str, b: Result<String, E>|
+                    second@ == label@ + ".stderr"@ && #[trigger] write.ensures((second, stderr), b)
+                    && out == match b { Err(e) => Err(e), Ok(y) => Ok((x, y)) },
+            },
+{
+    let mut first = label.to_owned();
+    first.push_str(".stdout");
+    let first = first.as_str();
+    let a = write(first, stdout);
+    assert(write.ensures((first, stdout), a));
+    let x = a?;
+    let mut second = label.to_owned();
+    second.push_str(".stderr");
+    let second = second.as_str();
+    let b = write(second, stderr);
+    assert(write.ensures((second, stderr), b));
+    Ok((x, b?))
+}
+
 pub(crate) fn required_inventory_string(text: Option<&str>) -> (out: Result<&str, &'static str>)
     ensures out == match text {
         Some(value) => Ok(value),
@@ -249,25 +325,27 @@ struct Inventory<'a> {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Inventory<'_> {
-    // verus-boundary 2033b76885863063932bf26d5c7971c7af827cea58a6f452afe75483a1646e0d Publishes original bytes to managed storage or an unpublished output directory.
+    // verus-boundary 284c8977d4ca7489d22d1e109815e0c9102557ee02d733779cf280592e6aba6d Supplies path inspection, storage replacement and local filesystem writes to write_inventory.
     fn write(&self, name: &str, bytes: &[u8]) -> Result<String, String> {
-        let path = format!("{}/{name}", self.config.report_directory);
-        let destination = no_symlink_parents(self.root, &path)?;
-        if self.published {
-            self.storage
-                .replace(&self.config.report_directory, name, bytes)?;
-            return Ok(path);
-        }
-        fs::create_dir_all(
-            destination
-                .parent()
-                .ok_or("inventory output parent missing")?,
+        write_inventory(
+            &self.config.report_directory,
+            name,
+            bytes,
+            self.published,
+            |path| no_symlink_parents(self.root, path),
+            |directory, name, bytes| self.storage.replace(directory, name, bytes),
+            |destination, bytes| {
+                fs::create_dir_all(
+                    destination
+                        .parent()
+                        .ok_or("inventory output parent missing")?,
+                )
+                .map_err(|e| e.to_string())?;
+                fs::write(destination, bytes).map_err(|e| e.to_string())
+            },
         )
-        .map_err(|e| e.to_string())?;
-        fs::write(destination, bytes).map_err(|e| e.to_string())?;
-        Ok(path)
     }
-    // verus-boundary 797c5edf68859caf8fe26e14763613872462356b052ee4036c12cc27a36db0c0 Runs the registered listing tool and retains streams and process receipts before checking capture_error and parsing.
+    // verus-boundary cc3982a8f96dc7554bd9401e757c83e3a356f267765be299e8a6c6e49d6c31ec Runs the registered tool, passes its bytes to write_listing_streams and stores the JSON receipt before query_reply and parsing.
     fn listing(&mut self, action: &str, ignored: bool) -> Result<BTreeSet<String>, String> {
         let row = &self.project["actions"][action];
         let tool = string(&row["tool"])?;
@@ -318,8 +396,12 @@ impl Inventory<'_> {
             &file_identity(&executable)?.0,
             Duration::from_secs_f64(self.config.timeout_seconds),
         )?;
-        let stdout = self.write(&format!("{label}.stdout"), &process.stdout_bytes)?;
-        let stderr = self.write(&format!("{label}.stderr"), &process.stderr_bytes)?;
+        let (stdout, stderr) = write_listing_streams(
+            &label,
+            &process.stdout_bytes,
+            &process.stderr_bytes,
+            |name, bytes| self.write(name, bytes),
+        )?;
         self.receipts.push(
             json!({"action":action,"operation":string(&row["operation"])?,
             "argv":argv,"exit_code":process.exit_code,"error":process.failure,
@@ -331,17 +413,19 @@ impl Inventory<'_> {
             "receipts.json",
             &serde_json::to_vec_pretty(&self.receipts).map_err(|e| e.to_string())?,
         )?;
-        if let Some(failure) = process.capture_error() {
-            return Err(format!("failed listing: {label}: {failure}"));
-        }
-        if process.exit_code != 0 {
-            return Err(format!(
-                "failed listing: {label} exit {}",
-                process.exit_code
-            ));
-        }
+        use crate::requirements::{Reply, query_reply};
+        let output = match query_reply(
+            process.capture_error(),
+            process.exit_code,
+            &process.stdout_bytes,
+            &process.stderr_bytes,
+        ) {
+            Reply::Failed(failure) => return Err(format!("failed listing: {label}: {failure}")),
+            Reply::Exited(code, _) => return Err(format!("failed listing: {label} exit {code}")),
+            Reply::Output(bytes) => bytes,
+        };
         parse_listing(
-            std::str::from_utf8(&process.stdout_bytes).map_err(|e| e.to_string())?,
+            std::str::from_utf8(output).map_err(|e| e.to_string())?,
             std::str::from_utf8(&process.stderr_bytes).map_err(|e| e.to_string())?,
             self.config
                 .binaries

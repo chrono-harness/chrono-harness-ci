@@ -29,6 +29,55 @@ fn expect_true(actual: bool)
     if !actual { panic!(); }
 }
 
+fn checked_destination_controls_the_only_write(data: &[u8], published: bool) {
+    use policy::inventory_output::write_inventory;
+    let refused = write_inventory("reports", "all.stdout", data, published,
+        |_: &str| -> (r: Result<u8, u8>) ensures r == Err::<u8,u8>(1), { Err(1) },
+        |_: &str, _: &str, _: &[u8]| -> Result<(), u8> requires false, { Ok(()) },
+        |_: u8, _: &[u8]| -> Result<(), u8> requires false, { Ok(()) });
+    assert(refused == Err::<String,u8>(1));
+
+    let managed = write_inventory("dir", "file", data, true,
+        |p: &str| -> (r: Result<u8, u8>) requires p@ == "dir"@ + "/"@ + "file"@,
+            ensures r == Ok::<u8,u8>(7), { Ok(7) },
+        |d: &str, n: &str, b: &[u8]| -> (r: Result<(), u8>)
+            requires d@ == "dir"@, n@ == "file"@, b == data,
+            ensures r == Err::<(),u8>(2), { Err(2) },
+        |_: u8, _: &[u8]| -> Result<(), u8> requires false, { Ok(()) });
+    assert(managed == Err::<String,u8>(2));
+
+    let local = write_inventory("dir", "file", data, false,
+        |_: &str| -> (r: Result<u8, u8>) ensures r == Ok::<u8,u8>(9), { Ok(9) },
+        |_: &str, _: &str, _: &[u8]| -> Result<(), u8> requires false, { Ok(()) },
+        |d: u8, b: &[u8]| -> (r: Result<(), u8>) requires d == 9, b == data,
+            ensures r == Ok::<(),u8>(()), { Ok(()) });
+    assert(local is Ok && local->Ok_0@ == "dir"@ + "/"@ + "file"@);
+}
+
+fn listing_keeps_stream_order_and_first_failure(out: &[u8], err: &[u8]) {
+    use policy::inventory_output::write_listing_streams;
+    let failed = write_listing_streams("all", out, err,
+        |p: &str, b: &[u8]| -> (r: Result<String, u8>)
+            requires p@ == "all"@ + ".stdout"@, b == out,
+            ensures r == Err::<String,u8>(3), { Err(3) });
+    assert(failed == Err::<(String, String),u8>(3));
+    let second = write_listing_streams("group", out, err,
+        |p: &str, b: &[u8]| -> (r: Result<String, u8>)
+            requires (p@ == "group"@ + ".stdout"@ && b == out)
+                || (p@ == "group"@ + ".stderr"@ && b == err),
+            ensures p@ == "group"@ + ".stdout"@ ==> r is Ok,
+                p@ == "group"@ + ".stderr"@ ==> r == Err::<String,u8>(4),
+        {
+            proof { reveal_strlit("group"); reveal_strlit(".stdout"); reveal_strlit(".stderr"); }
+            assert(("group"@ + ".stdout"@)[9] == 'o');
+            assert(("group"@ + ".stderr"@)[9] == 'e');
+            let mut name = "group".to_owned();
+            name.push_str(".stdout");
+            if str::eq(p, name.as_str()) { Ok(name) } else { Err(4) }
+        });
+    assert(second == Err::<(String,String),u8>(4));
+}
+
 fn listing_fields_preserve_original_strings_and_normalize_only_hex_suffixes<'a>(
     value: &'a str, clean: &'a str, name: &'a str,
 ) {
