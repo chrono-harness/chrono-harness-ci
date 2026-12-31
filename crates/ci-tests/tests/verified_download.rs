@@ -1519,6 +1519,41 @@ fn protected_download(
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn protected_artifacts_escape_query_and_branch_bytes_without_changing_identity() {
+    use serde_json::json;
+    use std::fs;
+    let (tmp, mut rows, mut request) = protected_fixture();
+    let name = "A-._~ +%&=é";
+    let branch = "release/v2+中";
+    request["artifact"] = json!(name);
+    request["branches"] = json!([branch]);
+    rows["artifacts"][0]["name"] = json!(name);
+    rows["artifacts"][0]["workflow_run"]["head_branch"] = json!(branch);
+    rows["branch"]["name"] = json!(branch);
+    rows["run"]["head_branch"] = json!(branch);
+    fs::write(
+        tmp.path().join("quoted-list"),
+        json!({"artifacts":rows["artifacts"]}).to_string(),
+    )
+    .unwrap();
+    fs::write(tmp.path().join("quoted-branch"), rows["branch"].to_string()).unwrap();
+    let (receipt, calls, stderr) = protected_download(tmp.path(), &rows, &request);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        calls,
+        "quoted-list\nquoted-branch\nrun\nhistory\njobs\n12\n"
+    );
+    assert_eq!(receipt["archives"].as_array().unwrap().len(), 1);
+    assert_eq!(receipt["archives"][0]["producer"]["branch"], branch);
+    let staged = std::path::Path::new(receipt["path"].as_str().unwrap());
+    assert_eq!(
+        fs::read(staged.join(receipt["archives"][0]["name"].as_str().unwrap())).unwrap(),
+        b"published archive"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
     use serde_json::{Value, json};
     use std::fs;
@@ -1601,6 +1636,32 @@ fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
         ("/artifacts/0/name", json!("other"), "list"),
         ("/artifacts/0/expired", json!(true), "list"),
         ("/artifacts/0/digest", json!(""), "list"),
+        (
+            "/artifacts/0/digest",
+            json!(format!("sha256:{}", "a".repeat(63))),
+            "list",
+        ),
+        (
+            "/artifacts/0/digest",
+            json!(format!("sha256:{}", "F".repeat(64))),
+            "list",
+        ),
+        (
+            "/artifacts/0/workflow_run/head_sha",
+            json!("a".repeat(41)),
+            "list",
+        ),
+        (
+            "/artifacts/0/workflow_run/head_sha",
+            json!("A".repeat(40)),
+            "list",
+        ),
+        // Zeros pass the width check. The run then disagrees with the advertised head.
+        (
+            "/artifacts/0/workflow_run/head_sha",
+            json!("0".repeat(40)),
+            run_lookup,
+        ),
         ("/artifacts/0/size_in_bytes", json!(65), "list"),
         ("/artifacts/0/workflow_run/repository_id", json!(7), "list"),
         (
@@ -1614,6 +1675,7 @@ fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
         ("/run/head_repository/id", json!(7), run_lookup),
         ("/run/event", json!("pull_request"), run_lookup),
         ("/run/status", json!("in_progress"), run_lookup),
+        ("/run/conclusion", json!(true), run_lookup),
         ("/run/conclusion", json!("failure"), run_lookup),
         (
             "/run/path",
@@ -1631,6 +1693,8 @@ fn protected_artifacts_bind_the_job_attempt_digest_and_protected_branch() {
         ("/job/run_id", json!(3), jobs),
         ("/job/run_attempt", json!(1), jobs),
         ("/job/head_sha", json!("0".repeat(40)), jobs),
+        ("/job/status", json!("in_progress"), jobs),
+        ("/job/conclusion", json!(null), jobs),
         ("/job/conclusion", json!("skipped"), jobs),
         ("/job/steps", json!([]), jobs),
         ("/job/steps/0/conclusion", json!("failure"), jobs),

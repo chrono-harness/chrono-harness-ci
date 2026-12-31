@@ -4,8 +4,63 @@
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+pub(crate) open spec fn unreserved(b: u8) -> bool {
+    48 <= b <= 57 || 65 <= b <= 90 || 97 <= b <= 122
+        || b == 45 || b == 46 || b == 95 || b == 126
+}
+
+pub(crate) open spec fn upper_hex(n: int) -> char {
+    if n < 10 { ((48 + n) as u8) as char } else { ((55 + n) as u8) as char }
+}
+
+fn hex_char(n: u8) -> (digit: char)
+    requires n < 16,
+    ensures digit == upper_hex(n as int),
+{
+    if n < 10 { (b'0' + n) as char } else { (b'A' + (n - 10)) as char }
+}
+
+pub(crate) open spec fn encoded_prefix(bytes: Seq<u8>, end: int) -> Seq<char>
+    decreases end,
+{
+    if end <= 0 { Seq::empty() } else {
+        let prefix = encoded_prefix(bytes, end - 1);
+        let b = bytes[end - 1];
+        if unreserved(b) { prefix.push(b as char) } else {
+            prefix.push('%').push(upper_hex(b as int / 16)).push(upper_hex(b as int % 16))
+        }
+    }
+}
+
+/// Encode one GitHub path segment or one query value, byte by byte.
+pub(crate) fn encode(value: &str) -> (out: String)
+    ensures out@ == encoded_prefix(value.spec_bytes(), value.spec_bytes().len() as int),
+{
+    let bytes = value.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len()
+        invariant i <= bytes.len(), out@ == encoded_prefix(bytes@, i as int),
+        decreases bytes.len() - i,
+    {
+        let b = bytes[i];
+        if (b'0' <= b && b <= b'9') || (b'A' <= b && b <= b'Z') || (b'a' <= b && b <= b'z')
+            || b == b'-' || b == b'.' || b == b'_' || b == b'~' {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(hex_char(b / 16));
+            out.push(hex_char(b % 16));
+        }
+        i += 1;
+    }
+    out
+}
+
 pub fn one_worker() -> (n:usize)
     ensures n == 1,
 { 1 }
@@ -55,7 +110,8 @@ pub fn published_job(run: u64, attempt: u64, job_run: Option<u64>, job_attempt: 
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{fits_artifact, one_worker, published_job, reserve_artifact};
+    use super::{encode, fits_artifact, one_worker, published_job, reserve_artifact};
+    use crate::verified_literals::hex_at_width as hex;
     use crate::{files, observed};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
@@ -85,20 +141,6 @@ mod native {
         max_candidates: usize,
         #[serde(default = "one_worker")]
         provenance_workers: usize,
-    }
-
-    // verus-boundary ae57e390f31792c45a53aa1183279ea042d144242625ca76db43ffcdf518d678 Formats GitHub path and query bytes with uppercase percent escapes.
-    pub(crate) fn encode(value: &str) -> String {
-        use std::fmt::Write;
-        let mut out = String::new();
-        for ch in value.bytes() {
-            if ch.is_ascii_alphanumeric() || b"-._~".contains(&ch) {
-                out.push(char::from(ch));
-            } else {
-                write!(out, "%{ch:02X}").unwrap();
-            }
-        }
-        out
     }
 
     struct Api<'a> {
@@ -277,13 +319,11 @@ mod native {
         }
     }
 
-    // verus-boundary 057bc15a05c95249d865cdbfbd374c20a1d0397230cd9ad24ecd77a65366e777 Extracts the GitHub completed/success tuple from a JSON object.
+    // verus-boundary 8babb213431d931143ac496bb2561cc310c97abdf073ffcb5d0ebd6f014d09c4 Project the GitHub status and, on demand, conclusion from a JSON object.
     fn completed(row: &Value) -> bool {
-        row["status"] == "completed" && row["conclusion"] == "success"
-    }
-    // verus-boundary 5f28a5a4a511d3f386a3b0eabde8d81847f52f34f3955134908a97a925963220 Adapts string lengths and bytes to hex_content.
-    fn hex(s: &str, len: usize) -> bool {
-        s.len() == len && crate::verified_literals::hex_content(s.as_bytes()).is_some()
+        crate::verified_literals::completed_successfully(row["status"].as_str(), || {
+            row["conclusion"].as_str()
+        })
     }
 
     #[derive(Deserialize)]
@@ -472,4 +512,4 @@ pub(crate) fn run(parent: &str) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::encode as github_path_segment;
+pub(crate) use encode as github_path_segment;

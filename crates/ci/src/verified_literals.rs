@@ -244,6 +244,15 @@ pub fn hex_content(bytes: &[u8]) -> (result: Option<bool>)
     Some(nonzero)
 }
 
+/// Artifact metadata accepts fixed-width lowercase hex, including all zeros.
+pub(crate) fn hex_at_width(s: &str, width: usize) -> (valid: bool)
+    ensures valid == (s.spec_bytes().len() == width && forall|i: int| 0 <= i < width
+        ==> hex_digit(#[trigger] s.spec_bytes()[i])),
+{
+    let bytes = s.as_bytes();
+    bytes.len() == width && hex_content(bytes).is_some()
+}
+
 pub open spec fn object_id(bytes: Seq<u8>) -> bool {
     (bytes.len() == 40 || bytes.len() == 64)
         && (forall|i: int| 0 <= i < bytes.len() ==> hex_digit(#[trigger] bytes[i]))
@@ -283,6 +292,21 @@ pub fn text_is(value: Option<&str>, expected: &str) -> (same: bool)
     ensures same == optional_text_is(value, expected),
 {
     match value { Some(value) => str::eq(value, expected), None => false }
+}
+
+pub(crate) fn completed_successfully<'a, F: FnOnce() -> Option<&'a str>>(
+    status: Option<&str>, conclusion: F,
+) -> (ok: bool)
+    requires optional_text_is(status, "completed") ==> conclusion.requires(()),
+    ensures if optional_text_is(status, "completed") {
+        exists|result: Option<&'a str>| #[trigger] conclusion.ensures((), result)
+            && ok == optional_text_is(result, "success")
+    } else { !ok },
+{
+    if !text_is(status, "completed") { return false; }
+    let result = conclusion();
+    assert(conclusion.ensures((), result));
+    text_is(result, "success")
 }
 
 /// The native PR source must be present, nonempty and equal to the context branch.

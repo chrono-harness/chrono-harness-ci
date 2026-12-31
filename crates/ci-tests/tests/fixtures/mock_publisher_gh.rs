@@ -101,7 +101,9 @@ fn observed(args: &[String]) {
     };
     let (name, exit) = match endpoint.strip_prefix("repos/example/project/").unwrap() {
         "actions/artifacts?name=results&per_page=100" => ("list", 0),
+        "actions/artifacts?name=A-._~%20%2B%25%26%3D%C3%A9&per_page=100" => ("quoted-list", 0),
         "branches/dev" => ("branch", 0),
+        "branches/release%2Fv2%2B%E4%B8%AD" => ("quoted-branch", 0),
         "branches/integration-one" => ("integration", 0),
         "actions/runs/7" => ("run", 0),
         "actions/runs/8" => ("unavailable", 2),
