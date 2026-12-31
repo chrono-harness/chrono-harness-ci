@@ -8,6 +8,15 @@ use std::{
     process::ExitCode,
 };
 
+fn record_comparison_request(number: &str) {
+    let mut log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(".git/comparison-order")
+        .unwrap();
+    writeln!(log, "{number}").unwrap();
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     let argv: Vec<_> = args.iter().map(String::as_str).collect();
@@ -19,8 +28,24 @@ fn main() -> ExitCode {
         let first = "b".repeat(40);
         let head = "c".repeat(40);
         let endpoint = format!("repos/example/test/compare/{base}...{head}");
+        let schedule = Path::new(".git/comparison-pages");
+        let scheduled = schedule.is_dir();
         let paged = Path::new(".git/comparison-page-1").exists();
-        let page = if paged {
+        let page = if scheduled {
+            assert!(!paged);
+            let order = fs::read_to_string(schedule.join("requests")).unwrap();
+            let received = fs::read_to_string(".git/comparison-order").unwrap_or_default();
+            let page = argv.get(7).copied().unwrap_or_default();
+            let number = page.strip_prefix("page=");
+            record_comparison_request(number.unwrap_or("missing page"));
+            assert!(order.starts_with(&received));
+            let next = order[received.len()..]
+                .lines()
+                .next()
+                .expect("unexpected page request");
+            assert_eq!(number, Some(next));
+            page
+        } else if paged {
             let page = argv[7];
             assert!(matches!(page, "page=1" | "page=2"));
             page
@@ -43,15 +68,15 @@ fn main() -> ExitCode {
             ]
         );
         fs::write(".git/compared", endpoint).unwrap();
-        let response = if paged {
+        let response = if scheduled || paged {
             let number = page.strip_prefix("page=").unwrap();
-            let mut log = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(".git/comparison-order")
-                .unwrap();
-            writeln!(log, "{number}").unwrap();
-            fs::read_to_string(format!(".git/comparison-page-{number}")).unwrap()
+            let path = if scheduled {
+                schedule.join(number)
+            } else {
+                record_comparison_request(number);
+                format!(".git/comparison-page-{number}").into()
+            };
+            fs::read_to_string(path).unwrap()
         } else {
             fs::read_to_string(".git/comparison").unwrap_or_else(|_| {
                 serde_json::json!({"base":base,"total":2,"commits":[first,head]}).to_string()

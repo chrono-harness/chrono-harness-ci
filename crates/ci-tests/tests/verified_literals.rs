@@ -2100,6 +2100,55 @@ fn comparison_base_requires_a_full_id_and_retains_the_first_base(prior: &str, ne
 }
 
 #[cfg(verus_keep_ghost)]
+fn comparison_page_does_not_read_base_or_rows_after_bad_total(page: &u8, count: usize) {
+    use policy::branch_creation::accept_comparison_page;
+    let out = accept_comparison_page(page, count, None, 0u8,
+        |input: &u8| -> (total: Option<u64>)
+            requires input == page, ensures total is None, { None },
+        |_: &u8| -> Option<&str> requires false, { None },
+        |_: &u8, _: u8| -> Result<u8, String> requires false, { Ok(0) });
+    assert(out matches Err(error) && error@ == "comparison count differs from push payload"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn comparison_page_does_not_read_rows_when_its_base_changes<'a>(
+    page: &'a u8, base: &'a str, prior: &str,
+)
+    requires
+        base.spec_bytes().len() == 40,
+        policy::object_id(base.spec_bytes()),
+        base@ != prior@,
+{
+    use policy::branch_creation::accept_comparison_page;
+    let out = accept_comparison_page(page, 101, Some(prior), 0u8,
+        |input: &u8| -> (total: Option<u64>)
+            requires input == page, ensures total == Some(101), { Some(101) },
+        |input: &'a u8| -> (selected: Option<&'a str>)
+            requires input == page, ensures selected == Some(base), { Some(base) },
+        |_: &u8, _: u8| -> Result<u8, String> requires false, { Ok(0) });
+    assert(out matches Err(error) && error@ == "comparison pages disagree on the merge base"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn comparison_page_preserves_the_bound_rows_and_their_result<'a>(
+    page: &'a u8, base: &'a str, seen: u8, rows: Result<u8, String>,
+)
+    requires
+        base.spec_bytes().len() == 40,
+        policy::object_id(base.spec_bytes()),
+{
+    use policy::branch_creation::accept_comparison_page;
+    let out = accept_comparison_page(page, 101, Some(base), seen,
+        |input: &u8| -> (total: Option<u64>)
+            requires input == page, ensures total == Some(101), { Some(101) },
+        |input: &'a u8| -> (selected: Option<&'a str>)
+            requires input == page, ensures selected == Some(base), { Some(base) },
+        |input: &u8, previous: u8| -> (result: Result<u8, String>)
+            requires input == page, previous == seen, ensures result == rows, { rows });
+    assert(out == match rows { Ok(next) => Ok((next, base)), Err(error) => Err(error) });
+}
+
+#[cfg(verus_keep_ghost)]
 fn a_nonzero_push_cannot_substitute_another_detected_base(before: &str, expected: &str)
     requires before@ != "0000000000000000000000000000000000000000"@, before@ != expected@,
 {
@@ -4471,6 +4520,10 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
             Some(b"E_CI: comparison pages disagree on the merge base\n".as_slice()),
         ),
         (
+            json!({"base":head,"total":ids.len(),"commits": &ids[100..]}),
+            Some(b"E_CI: comparison pages disagree on the merge base\n".as_slice()),
+        ),
+        (
             json!({"base":null,"total":ids.len(),"commits": &ids[100..]}),
             Some(b"E_CI: comparison has no merge base\n".as_slice()),
         ),
@@ -4500,10 +4553,115 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
     fs::remove_file(first_page).unwrap();
     fs::remove_file(meta.join("comparison-page-2")).unwrap();
 
+    let pages = meta.join("comparison-pages");
+    fs::create_dir(&pages).unwrap();
+    let schedule = pages.join("requests");
+    let write_page = |number: usize, page: Value| {
+        fs::write(pages.join(number.to_string()), page.to_string()).unwrap();
+    };
+    let calls = |expected: &str| {
+        assert_eq!(fs::read(&page_order).unwrap(), expected.as_bytes());
+        fs::remove_file(&page_order).unwrap();
+    };
+    // The immutable full-OID range can reach Remote with an empty inventory.
+    // Its single response must name the head as the merge base.
+    let mut empty_remote = existing.clone();
+    empty_remote["compare"] = json!(format!("{url}/compare/{base}...{head}"));
+    empty_remote.as_object_mut().unwrap().remove("head_commit");
+    empty_remote["size"] = json!(0);
+    empty_remote["distinct_size"] = json!(0);
+    fs::remove_file(&read_commit).unwrap();
+    fs::write(&schedule, "1\n").unwrap();
+    write_page(1, json!({"base":head,"total":0,"commits":[]}));
+    accept(&empty_remote, &zero, &head, b"");
+    calls("1\n");
+    assert_eq!(
+        fs::read_to_string(meta.join("compared")).unwrap(),
+        format!("repos/example/test/compare/{base}...{head}")
+    );
+    assert!(!read_commit.exists());
+    assert!(!meta.join("fetched").exists());
+    fs::remove_file(meta.join("compared")).unwrap();
+
+    let boundary_ids = |count: usize| -> Vec<String> {
+        std::iter::once(tip.clone())
+            .chain((1..(count - 1)).map(|index| format!("{index:040x}")))
+            .chain(std::iter::once(head.clone()))
+            .collect()
+    };
+    let boundary_event = |ids: &[String]| {
+        let mut event = range.clone();
+        event["size"] = json!(ids.len());
+        event["distinct_size"] = json!(ids.len());
+        event["commits"] = json!(
+            ids.iter()
+                .map(|id| json!({"id":id,"distinct":true}))
+                .collect::<Vec<_>>()
+        );
+        event
+    };
+    let full_page = boundary_ids(100);
+    write_page(1, json!({"base":base,"total":100,"commits":full_page}));
+    accept(&boundary_event(&full_page), &zero, &base, b"a\nb\0");
+    calls("1\n");
+    compared();
+
+    let below_cap = boundary_ids(2047);
+    for (i, rows) in below_cap.chunks(100).enumerate() {
+        write_page(i + 1, json!({"base":base,"total":2047,"commits":rows}));
+    }
+    let event_below_cap = boundary_event(&below_cap);
+    fs::write(&schedule, "1\n2\n").unwrap();
+    for (bad_page, expected) in [
+        (
+            json!({"base":head,"total":null,"commits":null}),
+            b"E_CI: comparison count differs from push payload\n".as_slice(),
+        ),
+        (
+            json!({"base":head,"total":2046,"commits":null}),
+            b"E_CI: comparison count differs from push payload\n".as_slice(),
+        ),
+        (
+            json!({"base":head,"total":2047,"commits":null}),
+            b"E_CI: comparison pages disagree on the merge base\n".as_slice(),
+        ),
+    ] {
+        write_page(2, bad_page);
+        assert_eq!(reject(&event_below_cap), expected);
+        calls("1\n2\n");
+        compared();
+    }
+    write_page(
+        2,
+        json!({"base":base,"total":2047,"commits": &below_cap[100..200]}),
+    );
+    let every_page: String = (1..=21).map(|page| format!("{page}\n")).collect();
+    fs::write(&schedule, &every_page).unwrap();
+    accept(&event_below_cap, &zero, &base, b"a\nb\0");
+    calls(&every_page);
+    compared();
+
+    fs::remove_file(&read_commit).unwrap();
+    fs::write(&schedule, "").unwrap();
+    let mut at_cap = below_cap;
+    at_cap.insert(at_cap.len() - 1, format!("{:040x}", 2046));
+    assert_eq!(
+        reject(&boundary_event(&at_cap)),
+        b"E_CI: incomplete push commit inventory\n"
+    );
+    assert!(!read_commit.exists());
+    assert!(!meta.join("fetched").exists());
+    assert!(!meta.join("compared").exists());
+    assert!(!page_order.exists());
+    for number in 1..=21 {
+        fs::remove_file(pages.join(number.to_string())).unwrap();
+    }
+    fs::remove_file(schedule).unwrap();
+    fs::remove_dir(pages).unwrap();
+
     // In A -> B -> H the first introduced commit B, not H, supplies the parent.
     let object = meta.join("head-object");
     fs::write(&object, format!("tree {head}\nparent {tip}\n\nlast")).unwrap();
-    fs::remove_file(&read_commit).unwrap();
     let span = required(&range, &zero);
     assert_eq!(fs::read_to_string(&read_commit).unwrap(), tip);
     accepted(span, &range, &base, b"a\nb\0");
