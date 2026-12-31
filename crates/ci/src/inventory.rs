@@ -83,6 +83,56 @@ pub(crate) fn write_inventory<D, E, Check, Managed, Local>(
     Ok(path)
 }
 
+/// Preserve the complete registered invocation. Only a standalone separator
+/// switches from Cargo options to libtest arguments.
+fn has_listing_separator(argv: &[String]) -> (found: bool)
+    ensures found == (exists|i: int| 0 <= i < argv.len() && argv@[i]@ == "--"@),
+{
+    let mut i = 0;
+    while i < argv.len()
+        invariant
+            i <= argv.len(),
+            forall|j: int| 0 <= j < i ==> argv@[j]@ != "--"@,
+        decreases argv.len() - i,
+    {
+        if str::eq(argv[i].as_str(), "--") {
+            assert(argv@[i as int]@ == "--"@);
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn listing_request(original: Vec<String>, action: &str, ignored: bool)
+    -> (request: (Vec<String>, String))
+    ensures
+        ({
+            let argv = request.0@;
+            let n = original.len() as int;
+            let present = exists|i: int| 0 <= i < n && original@[i]@ == "--"@;
+            let start = if present { n } else { n + 1 };
+            &&& argv.len() == start + if ignored { 2int } else { 1int }
+            &&& forall|i: int| 0 <= i < n ==> argv[i] == original@[i]
+            &&& !present ==> argv[n]@ == "--"@
+            &&& ignored ==> argv[start]@ == "--ignored"@
+            &&& argv.last()@ == "--list"@
+        }),
+        request.1@ == if ignored { action@ + "-ignored"@ } else { action@ },
+{
+    let mut argv = original;
+    if !has_listing_separator(&argv) {
+        argv.push("--".to_owned());
+    }
+    let mut label = action.to_owned();
+    if ignored {
+        argv.push("--ignored".to_owned());
+        label.push_str("-ignored");
+    }
+    argv.push("--list".to_owned());
+    (argv, label)
+}
+
 /// Retain both original streams in order before serializing the receipt.
 pub(crate) fn write_listing_streams<E, Write: Fn(&str, &[u8]) -> Result<String, E>>(
     label: &str, stdout: &[u8], stderr: &[u8], write: Write,
@@ -345,7 +395,7 @@ impl Inventory<'_> {
             },
         )
     }
-    // verus-boundary cc3982a8f96dc7554bd9401e757c83e3a356f267765be299e8a6c6e49d6c31ec Runs the registered tool, passes its bytes to write_listing_streams and stores the JSON receipt before query_reply and parsing.
+    // verus-boundary 20800fe541bf8a2770ad0e3263cb770c619c172e42d8830f188985c26211ca17 Supply registered strings to listing_request, run its command and retain both original streams and the receipt before interpreting the response.
     fn listing(&mut self, action: &str, ignored: bool) -> Result<BTreeSet<String>, String> {
         let row = &self.project["actions"][action];
         let tool = string(&row["tool"])?;
@@ -361,16 +411,9 @@ impl Inventory<'_> {
         {
             argv.push(string(arg)?.to_owned());
         }
-        if !argv.iter().any(|arg| arg == "--") {
-            argv.push("--".into());
-        }
-        if ignored {
-            argv.push("--ignored".into());
-        }
-        argv.push("--list".into());
         // Action IDs also name retained original files; validate before spawning.
         crate::files::relative_path(action)?;
-        let label = format!("{action}{}", if ignored { "-ignored" } else { "" });
+        let (argv, label) = listing_request(argv, action, ignored);
         let environment: BTreeMap<_, _> = std::env::vars().collect();
         let executable = crate::files::resolve_program(
             self.root,
