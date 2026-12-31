@@ -5287,6 +5287,16 @@ mod native {
                             println!("not json");
                             std::process::exit(7)
                         }
+                        "utf8-both" => {
+                            std::io::stdout().write_all(b"\xc3\xa9\xe2\x82A").unwrap();
+                            std::io::stderr().write_all(b"\xff").unwrap();
+                            std::process::exit(7)
+                        }
+                        "utf8-stderr" => {
+                            std::io::stdout().write_all(b"{}").unwrap();
+                            std::io::stderr().write_all(b"\xc3\xa9\xe2").unwrap();
+                            std::process::exit(7)
+                        }
                         "missing" => println!("{{}}"),
                         "nested" => println!("{}", json!({"Err":{"key":[null,true,"x",{},[]]}})),
                         "ok-null" => println!(r#"{{"Ok":null,"Err":"ignored"}}"#),
@@ -5444,6 +5454,30 @@ mod native {
             );
         }
         fs::remove_file(root.join("runner-reply")).unwrap();
+        for (mode, diagnostic) in [
+            (
+                "utf8-both",
+                "UnicodeDecodeError: 'utf-8' codec can't decode bytes in position 2-3: invalid continuation byte",
+            ),
+            (
+                "utf8-stderr",
+                "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xe2 in position 2: unexpected end of data",
+            ),
+        ] {
+            fs::write(root.join("runner-reply"), mode).unwrap();
+            let output = root.join("runner-output");
+            fs::write(&output, b"").unwrap();
+            let reply = run(&output);
+            assert_eq!(reply.status.code(), Some(1));
+            assert!(reply.stdout.is_empty());
+            let stderr = String::from_utf8(reply.stderr).unwrap();
+            assert_eq!(stderr.lines().last(), Some(diagnostic), "{mode}: {stderr}");
+            assert_eq!(
+                fs::read(output).unwrap(),
+                b"paths<<LANDED_CHECK_PATHS\nhost/.chrono-harness/state\nLANDED_CHECK_PATHS\n"
+            );
+        }
+        fs::remove_file(root.join("runner-reply")).unwrap();
         fs::write(root.join("invalid-slot"), b"").unwrap();
         let absent = root.join("absent");
         for (origin, start, slot, path) in [("registration", 95, 34, 26), ("copier", 113, 40, 32)] {
@@ -5479,6 +5513,36 @@ mod native {
         // Keep the last raw value even when serde represents both as floats.
         let watched = root.join("watch-runner");
         fs::write(&watched, b"").unwrap();
+        for (document, diagnostic) in [
+            (&b"{\x80"[..], "byte 0x80 in position 1: invalid start byte"),
+            (
+                &b"\"\xc3\xa9\xe2A"[..],
+                "byte 0xe2 in position 3: invalid continuation byte",
+            ),
+            (
+                &b"\"\xc3\xa9\xe2\x82"[..],
+                "bytes in position 3-4: unexpected end of data",
+            ),
+            (
+                &b"\xef\xbb\xbf{\"longkey\":\xff"[..],
+                "byte 0xff in position 11: invalid start byte",
+            ),
+        ] {
+            fs::write(&config, document).unwrap();
+            let result = run(&absent);
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert_eq!(
+                stderr.lines().last(),
+                Some(
+                    format!("UnicodeDecodeError: 'utf-8' codec can't decode {diagnostic}").as_str()
+                ),
+                "{stderr}"
+            );
+            assert!(fs::read(&watched).unwrap().is_empty());
+            assert!(!absent.exists());
+        }
         for (document, error) in [
             (
                 r#"{"canonical\u005fcheck":{},"unused":NaN,"canonical_check":false}"#,
