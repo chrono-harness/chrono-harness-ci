@@ -3,10 +3,12 @@
 use super::cache_action::{has_part, path_part};
 #[cfg(verus_keep_ghost)]
 use super::identifier;
+#[cfg(verus_keep_ghost)]
+use super::visit;
 #[cfg(not(verus_keep_ghost))]
 use crate::cache_action::has_part;
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_literals::identifier;
+use crate::verified_literals::{identifier, visit};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -77,17 +79,104 @@ pub fn single_check_saves(saves: usize, protected: bool) -> (allowed: bool)
     saves == 0 || protected
 }
 
+pub open spec fn restore_allowed(
+    mode: Option<&str>, verified: bool, failed: bool, unconfirmed: bool, refresh: bool,
+) -> bool {
+    mode matches Some(name) && verified && failed && unconfirmed
+        && (name@ == "exact"@ || (name@ == "compatible"@ && refresh))
+}
+
 pub fn verified_restore(
     mode: Option<&str>, verified: bool, failed: bool, unconfirmed: bool, refresh: bool,
 ) -> (allowed: bool)
-    ensures allowed == (mode matches Some(name) && verified && failed && unconfirmed
-        && (name@ == "exact"@ || (name@ == "compatible"@ && refresh))),
+    ensures allowed == restore_allowed(mode, verified, failed, unconfirmed, refresh),
 {
     match mode {
         Some(name) => verified && failed && unconfirmed
             && (str::eq(name, "exact") || (str::eq(name, "compatible") && refresh)),
         None => false,
     }
+}
+
+pub(crate) struct RestoreFields<'a> {
+    pub(crate) mode: Option<&'a str>,
+    pub(crate) verified: bool,
+    pub(crate) refresh: bool,
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn restore_step<'a, S, N: Fn(S) -> (S, Option<&'a str>),
+    R: Fn(&'a str) -> RestoreFields<'a>>(
+    cursor: S, next: N, read: R, failed: bool, unconfirmed: bool,
+    out: Result<S, Option<&'a str>>,
+) -> bool {
+    exists|following: S, id: Option<&'a str>|
+        #[trigger] next.ensures((cursor,), (following, id)) && match id {
+            None => out == Err::<S, _>(None),
+            Some(cache) => exists|row: RestoreFields<'a>| #[trigger] read.ensures((cache,), row)
+                && out == if restore_allowed(row.mode, row.verified, failed, unconfirmed, row.refresh) {
+                    Ok(following)
+                } else {
+                    Err(Some(cache))
+                },
+        }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn restore_trace<'a, S, N: Fn(S) -> (S, Option<&'a str>),
+    R: Fn(&'a str) -> RestoreFields<'a>>(
+    path: Seq<S>, start: S, count: usize, next: N, read: R, failed: bool, unconfirmed: bool,
+    out: Result<S, Option<&'a str>>,
+) -> bool {
+    0 < path.len() && path[0] == start
+        && (forall|i: int| 0 <= i < path.len()-1 ==>
+            #[trigger] restore_step(path[i], next, read, failed, unconfirmed, Ok(path[i+1])))
+        && match out {
+            Ok(last) => path.len() == count+1 && last == path.last(),
+            Err(id) => path.len() <= count
+                && restore_step(path.last(), next, read, failed, unconfirmed, Err(id)),
+        }
+}
+
+/// Carry the original cursor and use its key for both lookup and rejection.
+/// An absent key fails the traversal before any registry fields are looked up.
+pub(crate) fn check_selected_restores<'a, S, N: Fn(S) -> (S, Option<&'a str>) + Copy,
+    R: Fn(&'a str) -> RestoreFields<'a> + Copy>(
+    start: S, count: usize, next: N, read: R, failed: bool, unconfirmed: bool,
+) -> (out: Result<S, Option<&'a str>>)
+    requires
+        forall|cursor: S| #[trigger] next.requires((cursor,)),
+        forall|cursor: S, following: S, id: &'a str|
+            #[trigger] next.ensures((cursor,), (following, Some(id))) ==> read.requires((id,)),
+    ensures exists|path: Seq<S>| #[trigger] restore_trace(path, start, count, next, read, failed, unconfirmed, out),
+{
+    let step = |cursor: S, _: usize| -> (out: Result<S, Option<&'a str>>)
+        ensures restore_step(cursor, next, read, failed, unconfirmed, out),
+    {
+        let (following, id) = next(cursor);
+        assert(next.ensures((cursor,), (following, id)));
+        let Some(cache) = id else { return Err(None); };
+        let row = read(cache);
+        assert(read.ensures((cache,), row));
+        if verified_restore(row.mode, row.verified, failed, unconfirmed, row.refresh) {
+            Ok(following)
+        } else {
+            Err(Some(cache))
+        }
+    };
+    let out = visit(start, count, step);
+    proof {
+        let path = choose|path: Seq<S>| #[trigger] super::visited(step, start, path) && match out {
+            Ok(last) => path.len() == count+1 && last == path.last(),
+            Err(id) => path.len() <= count && step.ensures((path.last(), (path.len()-1) as usize), Err(id)),
+        };
+        assert forall|i: int| 0 <= i < path.len()-1 implies
+            #[trigger] restore_step(path[i], next, read, failed, unconfirmed, Ok(path[i+1])) by {
+            assert(step.ensures((path[i], i as usize), Ok(path[i+1])));
+        }
+        assert(restore_trace(path, start, count, next, read, failed, unconfirmed, out));
+    }
+    out
 }
 
 pub fn valid_protected_save(repository_id: u64, branch: &[u8]) -> (allowed: bool)
@@ -286,7 +375,7 @@ pub(crate) fn validate(c: &Config, jobs: &BTreeSet<String>) -> Result<(), String
 
 /// Resolve references against the host's single cache registry before projecting.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f114776a1e6b45d975e40fae74805cb75eb754b78660707568db0fe218813ed6 Reads the planner registry for schema, verified restore policy and consumer cache set checks.
+// verus-boundary 200de3f2851ce9f230c44e24165967c1f400a4f6d821a8db6551098925c7b4cd Reads the planner registry and supplies the original ordered cache keys and corresponding fields to the restore check after validating the consumer cache set.
 pub(crate) fn validate_registry(
     root: &Path,
     c: Option<&Config>,
@@ -348,21 +437,31 @@ pub(crate) fn validate_registry(
             ));
         }
         optional(require_verified.then_some(selected), |selected| {
-            for id in selected {
-                let row = &caches[id];
-                if !verified_restore(
-                    row["restore"].as_str(),
-                    row["verify_contents"] == true,
-                    registry["recover_failed_restores"] == true,
-                    registry["recover_unconfirmed_restores"] == true,
-                    row["refresh_sources"] == true,
-                ) {
-                    return Err(format!(
-                        "single-check cache {id} requires verified restores with failed and unconfirmed recovery, and source refresh for compatible restores"
-                    ));
-                }
-            }
-            Ok(())
+            let count = selected.len();
+            check_selected_restores(
+                selected.into_iter(),
+                count,
+                |mut cursor| {
+                    let id = cursor.next();
+                    (cursor, id)
+                },
+                |id| {
+                    let row = &caches[id];
+                    RestoreFields {
+                        mode: row["restore"].as_str(),
+                        verified: row["verify_contents"] == true,
+                        refresh: row["refresh_sources"] == true,
+                    }
+                },
+                registry["recover_failed_restores"] == true,
+                registry["recover_unconfirmed_restores"] == true,
+            )
+            .map_err(|failure| match failure {
+                Some(id) => format!(
+                    "single-check cache {id} requires verified restores with failed and unconfirmed recovery, and source refresh for compatible restores"
+                ),
+                None => "selected cache iterator ended early".into(),
+            })
         })?;
     }
     Ok(())

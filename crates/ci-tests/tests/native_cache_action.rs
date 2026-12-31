@@ -1,4 +1,8 @@
 #[cfg(verus_keep_ghost)]
+use super::policy::cache_projection::{
+    RestoreFields, check_selected_restores, restore_step, restore_trace,
+};
+#[cfg(verus_keep_ghost)]
 use super::policy::single_projection as output_policy;
 #[cfg(not(verus_keep_ghost))]
 use chrono_ci as output_policy;
@@ -21,6 +25,62 @@ fn expect_output(actual: bool)
     if !actual {
         panic!();
     }
+}
+
+#[cfg(verus_keep_ghost)]
+proof fn selected_restore_step_at<'a, N: Fn(bool) -> (bool, Option<&'a str>),
+    R: Fn(&'a str) -> RestoreFields<'a>>(
+    path: Seq<bool>, index: int, next: N, read: R, out: Result<bool, Option<&'a str>>,
+)
+    requires restore_trace(path, false, 2, next, read, true, true, out), 0 <= index < path.len()-1,
+    ensures restore_step(path[index], next, read, true, true, Ok(path[index+1])),
+{}
+
+#[cfg(verus_keep_ghost)]
+fn selected_restore_uses_the_second_key_and_reports_its_failure() {
+    let next = |cursor: bool| -> (out: (bool, Option<&'static str>))
+        ensures out == (true, Some(if cursor { "b" } else { "a" })),
+    {
+        (true, Some(if cursor { "b" } else { "a" }))
+    };
+    let read = |id: &'static str| -> (row: RestoreFields<'static>)
+        ensures row.verified, !row.refresh,
+            row.mode == Some(if id@ == "a"@ { "exact" } else { "compatible" }),
+    {
+        RestoreFields {
+            mode: Some(if str::eq(id, "a") { "exact" } else { "compatible" }),
+            verified: true,
+            refresh: false,
+        }
+    };
+    let out = check_selected_restores(false, 2, next, read, true, true);
+    proof {
+        assert forall|cursor: bool, result: Result<bool, Option<&'static str>>|
+            #[trigger] restore_step(cursor, next, read, true, true, result) implies
+            result == if cursor { Err(Some("b")) } else { Ok(true) } by {
+            let key = if cursor { "b" } else { "a" };
+            let row = choose|row: RestoreFields<'static>| #[trigger] read.ensures((key,), row)
+                && result == if super::policy::cache_projection::restore_allowed(row.mode, row.verified, true, true, row.refresh) {
+                    Ok(true)
+                } else {
+                    Err(Some(key))
+                };
+            assert(read.ensures((key,), row));
+        }
+        let path = choose|path: Seq<bool>| #[trigger] restore_trace(path, false, 2, next, read, true, true, out);
+        if path.len() == 1 {
+            assert(restore_step(false, next, read, true, true, out));
+            assert(out is Err);
+        }
+        selected_restore_step_at(path, 0, next, read, out);
+        assert(path[1]);
+        if path.len() == 3 {
+            selected_restore_step_at(path, 1, next, read, out);
+            assert(false);
+        }
+        assert(restore_step(true, next, read, true, true, out));
+    }
+    assert(out == Err::<bool, _>(Some("b")));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
@@ -680,6 +740,72 @@ fn planner_registry_errors_follow_validation_and_consumer_order() {
     registry["recover_failed_restores"] = json!(true);
     write(dir, REGISTRY, &registry.to_string());
     assert!(!chrono_ci::generate(dir, CONFIG, true).unwrap());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn single_check_validates_each_selected_restore_before_publication() {
+    use serde_json::json;
+
+    const ADOPTED: &str = ".chrono-harness/ci/github.json";
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    let mut config = single_check();
+    let mut registry = exact_registry();
+    write(dir, CONFIG, &config.to_string());
+    write(dir, REGISTRY, &registry.to_string());
+    assert!(chrono_ci::generate(dir, CONFIG, false).unwrap());
+    let workflow = dir.join(SINGLE_WORKFLOW);
+    let original = fs::read(&workflow).unwrap();
+
+    let job = &mut config["persistent_cache"]["jobs"]["check"];
+    job["caches"] = json!(["a"]);
+    job["save_after_bootstrap"] = json!(["a"]);
+    write(dir, CONFIG, &config.to_string());
+
+    let assert_unpublished = || {
+        assert_eq!(fs::read(&workflow).unwrap(), original);
+        assert!(!dir.join(ADOPTED).exists());
+    };
+    let reject = |expected| {
+        for verify in [false, true] {
+            assert_eq!(
+                chrono_ci::generate(dir, CONFIG, verify).unwrap_err(),
+                expected
+            );
+            assert_unpublished();
+        }
+        assert_eq!(
+            chrono_ci::init(dir, &dir.join(CONFIG)).unwrap_err(),
+            expected
+        );
+        assert_unpublished();
+    };
+
+    registry["caches"] = json!({
+        "a": {"consumers":["build"], "restore":"exact", "verify_contents":true},
+        "a-extra": {"consumers":["other"], "restore":"compatible", "verify_contents":true},
+        "b": {"consumers":["build"], "restore":"compatible", "verify_contents":true},
+    });
+    write(dir, REGISTRY, &registry.to_string());
+    reject("persistent cache references differ from consumer build");
+
+    config["persistent_cache"]["jobs"]["check"]["caches"] = json!(["a", "b"]);
+    write(dir, CONFIG, &config.to_string());
+    reject(
+        "single-check cache b requires verified restores with failed and unconfirmed recovery, and source refresh for compatible restores",
+    );
+
+    registry["caches"]["b"]["refresh_sources"] = json!(true);
+    write(dir, REGISTRY, &registry.to_string());
+    assert!(chrono_ci::generate(dir, CONFIG, false).unwrap());
+    let generated = fs::read_to_string(&workflow).unwrap();
+    assert!(generated.contains("Restore registered cache a\n"));
+    assert!(generated.contains("Restore registered cache b\n"));
+    assert!(!generated.contains("Restore registered cache a-extra\n"));
+    assert!(!chrono_ci::generate(dir, CONFIG, true).unwrap());
+    assert!(chrono_ci::init(dir, &dir.join(CONFIG)).unwrap());
+    assert!(!chrono_ci::generate(dir, ADOPTED, true).unwrap());
 }
 
 #[cfg(not(verus_keep_ghost))]
