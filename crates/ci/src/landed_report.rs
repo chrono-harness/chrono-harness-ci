@@ -11,6 +11,8 @@ use super::cache_action::path_part;
 use super::path_units::{complete_component, invalid_separator};
 use super::path_units::{component_is, valid_separators};
 #[cfg(verus_keep_ghost)]
+use vstd::std_specs::{btree::btree_map_inv, cmp::OrdSpec};
+#[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
@@ -1689,8 +1691,23 @@ impl ConfigShape {
         first != b'{' && matches!(self, Self::Canonical | Self::Policy | Self::Limits)
     }
 
+    spec fn selection(self, key: Seq<char>) -> Option<Self> {
+        match self {
+            Self::Host if key == "schema"@ || key == "schema_version"@ => Some(Self::Leaf),
+            Self::Host if key == "canonical_check"@ => Some(Self::Canonical),
+            Self::Host if key == "policy"@ => Some(Self::Policy),
+            Self::Host if key == "registries"@ => Some(Self::Registries),
+            Self::Canonical if key == "profile"@ => Some(Self::Leaf),
+            Self::Limits if key == "report_bytes"@ => Some(Self::Leaf),
+            Self::Registries if key == "judges"@ => Some(Self::Leaf),
+            Self::Policy if key == "collection_limits"@ => Some(Self::Limits),
+            _ => None,
+        }
+    }
+
     fn member(self, key: &str) -> (child: Option<Self>)
         ensures
+            child == self.selection(key@),
             (child == Some(Self::Canonical)) == (self == Self::Host && key@ == "canonical_check"@),
             (child == Some(Self::Policy)) == (self == Self::Host && key@ == "policy"@),
             (child == Some(Self::Registries)) == (self == Self::Host && key@ == "registries"@),
@@ -1713,6 +1730,138 @@ impl ConfigShape {
             Policy if key == "collection_limits" => Some(Limits),
             _ => None,
         }
+    }
+}
+
+/// Each step starts at the first non-space byte of a member. A successful
+/// insertion keeps the last selected value, even if the map keeps the first
+/// allocation for two keys with equal decoded text.
+type Fields<'a> = std::collections::BTreeMap<String, (ConfigShape, &'a [u8])>;
+#[cfg(verus_keep_ghost)]
+type FieldState<'a> = (int, Map<String, (ConfigShape, &'a [u8])>);
+
+spec fn member_update(
+    shape: ConfigShape, decoded: Option<String>, source: Seq<u8>,
+    before: Map<String, (ConfigShape, &[u8])>, after: Map<String, (ConfigShape, &[u8])>,
+) -> bool {
+    match decoded {
+        None => after == before,
+        Some(key) => match shape.selection(key@) {
+            None => after == before,
+            Some(child) => exists|stored: String, value: &[u8]|
+                after == #[trigger] before.insert(stored, (child, value))
+                && stored@ == key@ && value@ == source,
+        },
+    }
+}
+
+#[verifier::prophetic]
+spec fn config_step<Decode: Fn(&[u8]) -> Option<String>>(
+    bytes: Seq<u8>, shape: ConfigShape, decode: Decode,
+    before: FieldState, after: FieldState,
+) -> bool {
+    match member_ranges(bytes, before.0) {
+        None => false,
+        Some((key_end, start, end, next)) => {
+            &&& before.0 < key_end < start < end <= next <= bytes.len()
+            &&& next == after.0
+            &&& exists|raw: &[u8], key: Option<String>| #[trigger] decode.ensures((raw,), key)
+                && raw@ == bytes.subrange(before.0, key_end)
+                && member_update(shape, key, bytes.subrange(start, end), before.1, after.1)
+        },
+    }
+}
+
+#[verifier::prophetic]
+spec fn config_scan<Decode: Fn(&[u8]) -> Option<String>>(
+    bytes: Seq<u8>, shape: ConfigShape, decode: Decode, trace: Seq<FieldState>, out: Option<Fields>,
+) -> bool {
+    let last = trace.last();
+    &&& trace.len() > 0
+    &&& trace[0] == (whitespace_end(bytes, 1), Map::empty())
+    &&& forall|i: int| 0 <= i < trace.len() - 1 ==>
+        #[trigger] config_step(bytes, shape, decode, trace[i], trace[i+1])
+    &&& if byte_at(bytes, last.0) == 125 {
+        out matches Some(fields) && btree_map_inv(&fields) && fields@ == last.1
+    } else {
+        out is None && member_ranges(bytes, last.0) is None
+    }
+}
+
+fn member_slice(bytes: &[u8], start: usize, end: usize) -> (part: &[u8])
+    requires start <= end <= bytes.len(),
+    ensures part@ == bytes@.subrange(start as int, end as int),
+{
+    let part = bytes.split_at(end).0.split_at(start).1;
+    assert(part@ =~= bytes@.subrange(start as int, end as int));
+    part
+}
+
+fn selected_members<Decode: Fn(&[u8]) -> Option<String>>(
+    bytes: &[u8], shape: ConfigShape, decode: Decode,
+) -> (out: Option<Fields<'_>>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),
+        forall|raw: &[u8]| decode.requires((raw,)),
+    ensures if bytes.len() == 0 { out is None } else {
+        exists|trace: Seq<FieldState>| #[trigger] config_scan(bytes@, shape, decode, trace, out)
+    },
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<String>());
+    }
+    if bytes.is_empty() { return None; }
+    let mut retained: Fields = std::collections::BTreeMap::new();
+    let mut cursor = skip_json_space(bytes, 1);
+    let ghost mut trace = seq![(cursor as int, retained@)];
+    loop
+        invariant 0 < bytes.len(), cursor <= bytes.len(),
+            vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            btree_map_inv(&retained), forall|raw: &[u8]| decode.requires((raw,)),
+            trace.len() > 0, trace[0] == (whitespace_end(bytes@, 1), Map::empty()),
+            trace.last() == (cursor as int, retained@),
+            forall|j: int| 0 <= j < trace.len() - 1 ==>
+                #[trigger] config_step(bytes@, shape, decode, trace[j], trace[j+1]),
+        decreases bytes.len() - cursor,
+    {
+        if peek(bytes, cursor) == b'}' {
+            let out = Some(retained);
+            assert(config_scan(bytes@, shape, decode, trace, out));
+            return out;
+        }
+        let Some(member) = scan_member(bytes, cursor) else {
+            assert(config_scan(bytes@, shape, decode, trace, None));
+            return None;
+        };
+        let raw = member_slice(bytes, cursor, member.key_end);
+        let decoded = decode(raw);
+        assert(decode.ensures((raw,), decoded));
+        let ghost before = trace.last();
+        if let Some(key) = decoded {
+            if let Some(child) = shape.member(key.as_str()) {
+                let value = member_slice(bytes, member.value_start, member.value_end);
+                let _prior = retained.insert(key, (child, value));
+                proof {
+                    if _prior.is_some() {
+                        let stored = choose|k: String| before.1.contains_key(k)
+                            && key.cmp_spec(&k) is Equal && retained@ == before.1.insert(k, (child, value));
+                        assert(stored@ == key@);
+                    } else {
+                        assert(retained@ == before.1.insert(key, (child, value)));
+                    }
+                }
+            }
+        }
+        proof {
+            assert(member_update(shape, decoded,
+                bytes@.subrange(member.value_start as int, member.value_end as int), before.1, retained@));
+            let after = (member.next as int, retained@);
+            assert(config_step(bytes@, shape, decode, before, after));
+            trace = trace.push(after);
+        }
+        cursor = member.next;
     }
 }
 
@@ -2447,24 +2596,11 @@ mod native {
         }
     }
 
-    // verus-boundary bc1a0119659edc2bf2468750f43fde57eeb894447f9dbf4e1babfd87e5359e3e Decodes keys and retains borrowed field slices at scan_member offsets with ConfigShape::member.
-    fn config_members(
-        bytes: &[u8],
-        shape: ConfigShape,
-    ) -> Option<std::collections::BTreeMap<String, (ConfigShape, &[u8])>> {
-        let mut retained = std::collections::BTreeMap::new();
-        let mut cursor = skip_json_space(bytes, 1);
-        while bytes.get(cursor) != Some(&b'}') {
-            let member = scan_member(bytes, cursor)?;
-            let key = serde_json::from_slice::<String>(&bytes[cursor..member.key_end]).ok();
-            if let Some((key, child)) =
-                key.and_then(|key| shape.member(&key).map(|child| (key, child)))
-            {
-                retained.insert(key, (child, &bytes[member.value_start..member.value_end]));
-            }
-            cursor = member.next;
-        }
-        Some(retained)
+    // verus-boundary d06952b42419efc90e71a74afa1fce544d876d5fd8676d2e5bc540a2e9905fcb Supplies serde key decoding and String ordering to selected_members.
+    fn config_members(bytes: &[u8], shape: ConfigShape) -> Option<Fields<'_>> {
+        selected_members(bytes, shape, |raw| {
+            serde_json::from_slice::<String>(raw).ok()
+        })
     }
 
     // verus-boundary 8544200ea5b0c8e43df7ca44cd3173ab09dd50f24fe17db3e623db0d5ffd65f9 Constructs native serde values from type_only_receiver and project_object projections.
