@@ -1550,8 +1550,8 @@ fn utf8_decode_error(
 }
 
 spec fn trailing_comma_kind(token: u8, failure: JsonFailure) -> Option<Seq<char>> {
-    if token == 93 && failure == JsonFailure::Value { Some("array"@) }
-    else if token == 125 && failure == JsonFailure::Key { Some("object"@) }
+    if token == 93 && failure is Value { Some("array"@) }
+    else if token == 125 && failure is Key { Some("object"@) }
     else { None }
 }
 
@@ -1559,8 +1559,8 @@ fn select_trailing_comma(token: u8, failure: JsonFailure) -> (kind: Option<&'sta
     ensures (match kind { Some(name) => Some(name@), None => None })
         == trailing_comma_kind(token, failure),
 {
-    if token == b']' && failure == JsonFailure::Value { Some("array") }
-    else if token == b'}' && failure == JsonFailure::Key { Some("object") }
+    if token == b']' && matches!(failure, JsonFailure::Value) { Some("array") }
+    else if token == b'}' && matches!(failure, JsonFailure::Key) { Some("object") }
     else { None }
 }
 
