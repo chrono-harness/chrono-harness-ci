@@ -166,6 +166,72 @@ pub(crate) fn write_listing_streams<E, Write: Fn(&str, &[u8]) -> Result<String, 
     Ok((x, b?))
 }
 
+/// Interpret the observation only after retaining the accumulated listing receipts.
+pub(crate) fn listing_after_receipts<'r, 'a, R, T, E, Save, Interpret>(
+    receipts: &'r R, stdout: &'a [u8], stderr: &'a [u8], save: Save, interpret: Interpret,
+) -> (out: Result<T, E>)
+    where Save: FnOnce(&'r R) -> Result<(), E>,
+        Interpret: FnOnce(&'a [u8], &'a [u8]) -> Result<T, E>,
+    requires save.requires((receipts,)),
+        save.ensures((receipts,), Ok(())) ==> interpret.requires((stdout, stderr)),
+    ensures exists|saved: Result<(), E>| #[trigger] save.ensures((receipts,), saved)
+        && match saved {
+            Err(error) => out == Err::<T, E>(error),
+            Ok(()) => interpret.ensures((stdout, stderr), out),
+        },
+{
+    let saved = save(receipts);
+    assert(save.ensures((receipts,), saved));
+    saved?;
+    interpret(stdout, stderr)
+}
+
+/// Decode the original streams in order before using the configured binary names.
+pub(crate) fn decode_listing<'a, 'b, T, E, Decode, Lookup, Parse>(
+    stdout: &'a [u8], stderr: &'a [u8], decode: Decode, lookup: Lookup, parse: Parse,
+) -> (out: Result<T, E>)
+    where Decode: Fn(&'a [u8]) -> Result<&'a str, E>,
+        Lookup: FnOnce() -> Result<&'b [String], E>,
+        Parse: FnOnce(&'a str, &'a str, &'b [String]) -> Result<T, E>,
+    requires
+        decode.requires((stdout,)),
+        forall|output: &'a str| #[trigger] decode.ensures((stdout,), Ok(output))
+            ==> decode.requires((stderr,)),
+        forall|output: &'a str, diagnostic: &'a str|
+            #[trigger] decode.ensures((stdout,), Ok(output))
+                && #[trigger] decode.ensures((stderr,), Ok(diagnostic)) ==> lookup.requires(()),
+        forall|output: &'a str, diagnostic: &'a str, binaries: &'b [String]|
+            #[trigger] decode.ensures((stdout,), Ok(output))
+                && #[trigger] decode.ensures((stderr,), Ok(diagnostic))
+                && #[trigger] lookup.ensures((), Ok(binaries))
+                ==> parse.requires((output, diagnostic, binaries)),
+    ensures
+        exists|decoded_stdout: Result<&'a str, E>| #[trigger] decode.ensures((stdout,), decoded_stdout)
+            && match decoded_stdout {
+                Err(error) => out == Err::<T, E>(error),
+                Ok(output) => exists|decoded_stderr: Result<&'a str, E>|
+                    #[trigger] decode.ensures((stderr,), decoded_stderr) && match decoded_stderr {
+                        Err(error) => out == Err::<T, E>(error),
+                        Ok(diagnostic) => exists|names: Result<&'b [String], E>|
+                            #[trigger] lookup.ensures((), names) && match names {
+                                Err(error) => out == Err::<T, E>(error),
+                                Ok(binaries) => parse.ensures((output, diagnostic, binaries), out),
+                            },
+                    },
+            },
+{
+    let decoded_stdout = decode(stdout);
+    assert(decode.ensures((stdout,), decoded_stdout));
+    let output = decoded_stdout?;
+    let decoded_stderr = decode(stderr);
+    assert(decode.ensures((stderr,), decoded_stderr));
+    let diagnostic = decoded_stderr?;
+    let names = lookup();
+    assert(lookup.ensures((), names));
+    let binaries = names?;
+    parse(output, diagnostic, binaries)
+}
+
 pub(crate) fn required_inventory_string(text: Option<&str>) -> (out: Result<&str, &'static str>)
     ensures out == match text {
         Some(value) => Ok(value),
@@ -395,7 +461,7 @@ impl Inventory<'_> {
             },
         )
     }
-    // verus-boundary 20800fe541bf8a2770ad0e3263cb770c619c172e42d8830f188985c26211ca17 Supply registered strings to listing_request, run its command and retain both original streams and the receipt before interpreting the response.
+    // verus-boundary b4571b6a09a9e9c99fc696fbd707c76e6676bae27d5df231109cc57d62322479 Binds the observed command and accumulated receipts to the ordered save, interpretation and parsing calls.
     fn listing(&mut self, action: &str, ignored: bool) -> Result<BTreeSet<String>, String> {
         let row = &self.project["actions"][action];
         let tool = string(&row["tool"])?;
@@ -439,10 +505,12 @@ impl Inventory<'_> {
             &file_identity(&executable)?.0,
             Duration::from_secs_f64(self.config.timeout_seconds),
         )?;
+        let stdout_bytes = process.stdout_bytes.as_slice();
+        let stderr_bytes = process.stderr_bytes.as_slice();
         let (stdout, stderr) = write_listing_streams(
             &label,
-            &process.stdout_bytes,
-            &process.stderr_bytes,
+            stdout_bytes,
+            stderr_bytes,
             |name, bytes| self.write(name, bytes),
         )?;
         self.receipts.push(
@@ -452,28 +520,46 @@ impl Inventory<'_> {
             "duration_seconds":start.elapsed().as_secs_f64(),"stdout":stdout,"stderr":stderr,
             "stdout_sha256":process.stdout_sha256,"stderr_sha256":process.stderr_sha256}),
         );
-        self.write(
-            "receipts.json",
-            &serde_json::to_vec_pretty(&self.receipts).map_err(|e| e.to_string())?,
-        )?;
-        use crate::requirements::{Reply, query_reply};
-        let output = match query_reply(
-            process.capture_error(),
-            process.exit_code,
-            &process.stdout_bytes,
-            &process.stderr_bytes,
-        ) {
-            Reply::Failed(failure) => return Err(format!("failed listing: {label}: {failure}")),
-            Reply::Exited(code, _) => return Err(format!("failed listing: {label} exit {code}")),
-            Reply::Output(bytes) => bytes,
-        };
-        parse_listing(
-            std::str::from_utf8(output).map_err(|e| e.to_string())?,
-            std::str::from_utf8(&process.stderr_bytes).map_err(|e| e.to_string())?,
-            self.config
-                .binaries
-                .get(action)
-                .ok_or("inventory action binaries missing")?,
+        listing_after_receipts(
+            &self.receipts,
+            stdout_bytes,
+            stderr_bytes,
+            |receipts| {
+                crate::scoped::write_evidence(
+                    "receipts.json",
+                    receipts,
+                    |rows| serde_json::to_vec_pretty(rows).map_err(|e| e.to_string()),
+                    |name, bytes| self.write(name, &bytes).map(|_| ()),
+                )
+            },
+            |stdout, stderr| {
+                use crate::requirements::{Reply, query_reply};
+                let output = match query_reply(
+                    process.capture_error(),
+                    process.exit_code,
+                    stdout,
+                    stderr,
+                ) {
+                    Reply::Failed(failure) => {
+                        return Err(format!("failed listing: {label}: {failure}"));
+                    }
+                    Reply::Exited(code, _) => return Err(format!("failed listing: {label} exit {code}")),
+                    Reply::Output(bytes) => bytes,
+                };
+                decode_listing(
+                    output,
+                    stderr,
+                    |bytes| std::str::from_utf8(bytes).map_err(|e| e.to_string()),
+                    || {
+                        self.config
+                            .binaries
+                            .get(action)
+                            .map(Vec::as_slice)
+                            .ok_or_else(|| "inventory action binaries missing".to_owned())
+                    },
+                    parse_listing,
+                )
+            },
         )
     }
     // verus-boundary 11495a196e051c8383ea78c3b811f0c17394e9da34ef6638146e1d206286633d Acquires full, ignored and grouped listings for check_inventory_partition and writes its report.
