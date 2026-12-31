@@ -139,12 +139,9 @@ fn exact_registry() -> serde_json::Value {
 const SINGLE_WORKFLOW: &str = ".github/workflows/file-checks.yml";
 
 #[cfg(not(verus_keep_ghost))]
-#[test]
-fn downloads_apply_the_registered_protected_writer() {
+fn download_check() -> serde_json::Value {
     use serde_json::json;
 
-    let root = tempdir().unwrap();
-    let dir = root.path();
     let mut config = single_check();
     let cache = config["persistent_cache"].as_object_mut().unwrap();
     cache.remove("program");
@@ -172,6 +169,110 @@ fn downloads_apply_the_registered_protected_writer() {
             }
         }),
     );
+    config
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn download_bindings_precede_compatibility_and_source_reads() {
+    use serde_json::json;
+
+    for direct in [true, false] {
+        let root = tempdir().unwrap();
+        let dir = root.path();
+        let mut config = download_check();
+        let registry = ".chrono-harness/artifacts.json";
+        if !direct {
+            let mut downloads = config["persistent_cache"]["downloads"].take();
+            downloads
+                .as_object_mut()
+                .unwrap()
+                .remove("artifact_registry");
+            config = single_check();
+            config["persistent_cache"]["downloads"] = downloads;
+            let mut planner = exact_registry();
+            planner["artifact_registry"] = json!(registry);
+            write(dir, REGISTRY, &planner.to_string());
+        }
+        let entry = &mut config["persistent_cache"]["downloads"]["entries"]["archive"];
+        entry["paths"] = json!(["out/one", "out/two"]);
+        entry["compatibility_files"] = json!(["pins", "abi"]);
+        entry["source_files"] = json!(["source"]);
+        let first =
+            json!({"path":"out/one","owner":"installer","tracked":false,"kind":"download-output"});
+        let mut second = first.clone();
+        second["path"] = json!("out/two");
+        let mut evidence = second.clone();
+        evidence["kind"] = json!("execution-evidence");
+        let mut other = second.clone();
+        other["owner"] = json!("other");
+        let mut rows = vec![first, evidence, other];
+        let register = |rows: &[serde_json::Value]| {
+            write(dir, registry, &json!({"artifacts":rows}).to_string());
+        };
+        write(dir, "pins", "available");
+        write(dir, CONFIG, &config.to_string());
+        let output = dir.join(SINGLE_WORKFLOW);
+        let reject = |expected: &str| {
+            for verify in [false, true] {
+                let error = chrono_ci::generate(dir, CONFIG, verify).unwrap_err();
+                assert_eq!(error, expected, "direct={direct}, verify={verify}");
+                assert!(!output.exists());
+            }
+        };
+        let binding = "download cache archive needs one registered non-evidence artifact: out/two";
+        register(&rows);
+        reject(binding);
+        rows.extend([second.clone(), second]);
+        register(&rows);
+        reject(binding);
+        rows.pop();
+        register(&rows);
+        for input in ["abi", "source"] {
+            let error = fs::read(dir.join(input)).unwrap_err();
+            reject(&format!("download cache archive input {input}: {error}"));
+            write(dir, input, "available");
+        }
+        assert!(chrono_ci::generate(dir, CONFIG, false).unwrap());
+        assert!(!chrono_ci::generate(dir, CONFIG, true).unwrap());
+        let before = fs::read(&output).unwrap();
+        for (field, expected) in [
+            ("paths", "invalid literal download cache path: out/*"),
+            (
+                "compatibility_files",
+                "invalid literal download cache path: abi/*",
+            ),
+            ("source_files", "invalid literal download cache path: src/*"),
+        ] {
+            let mut invalid = config.clone();
+            let entry = &mut invalid["persistent_cache"]["downloads"]["entries"]["archive"];
+            entry["source_files"] = json!(["src/*"]);
+            if field != "source_files" {
+                entry["compatibility_files"] = json!(["pins", "abi/*"]);
+            }
+            if field == "paths" {
+                entry["paths"] = json!(["out/one", "out/*"]);
+            }
+            write(dir, CONFIG, &invalid.to_string());
+            for verify in [false, true] {
+                assert_eq!(
+                    chrono_ci::generate(dir, CONFIG, verify).unwrap_err(),
+                    expected
+                );
+                assert_eq!(fs::read(&output).unwrap(), before);
+            }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn downloads_apply_the_registered_protected_writer() {
+    use serde_json::json;
+
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    let mut config = download_check();
     write(dir, "pins", "pinned component");
     write(
         dir,
