@@ -104,6 +104,69 @@ fn listing_keeps_stream_order_and_first_failure(out: &[u8], err: &[u8]) {
     assert(second == Err::<(String,String),u8>(4));
 }
 
+fn listing_uses_the_accumulated_receipts_and_original_streams(
+    receipts: &Vec<u64>, stdout: &[u8], stderr: &[u8], interpretation: Result<u64, u8>,
+) {
+    use policy::inventory_output::listing_after_receipts;
+    let refused = listing_after_receipts(receipts, stdout, stderr,
+        |rows: &Vec<u64>| -> (saved: Result<(), u8>)
+            requires rows == receipts, ensures saved == Err::<(), u8>(7), { Err(7) },
+        |_: &[u8], _: &[u8]| -> Result<u64, u8> requires false, { Ok(0) });
+    assert(refused == Err::<u64, u8>(7));
+
+    let saved = listing_after_receipts(receipts, stdout, stderr,
+        |rows: &Vec<u64>| -> (saved: Result<(), u8>)
+            requires rows == receipts, ensures saved == Ok::<(), u8>(()), { Ok(()) },
+        |out: &[u8], err: &[u8]| -> (result: Result<u64, u8>)
+            requires out == stdout, err == stderr, ensures result == interpretation, { interpretation });
+    assert(saved == interpretation);
+}
+
+fn listing_stops_at_the_first_bad_stream<'a>(stdout: &'a [u8], stderr: &'a [u8]) {
+    use policy::inventory_output::decode_listing;
+    let result = decode_listing(stdout, stderr,
+        |bytes: &'a [u8]| -> (decoded: Result<&'a str, u8>)
+            requires bytes == stdout, ensures decoded == Err::<&str, u8>(1), { Err(1) },
+        || -> Result<&[String], u8> requires false, { Err(2) },
+        |_: &str, _: &str, _: &[String]| -> Result<u64, u8> requires false, { Ok(0) });
+    assert(result == Err::<u64, u8>(1));
+}
+
+fn listing_decodes_stderr_before_looking_up_binary_names<'a>(
+    stdout: &'a [u8], stderr: &'a [u8], text: &'a str,
+)
+    requires stdout.len() == 1, stderr.len() == 2,
+{
+    use policy::inventory_output::decode_listing;
+    let result = decode_listing(stdout, stderr,
+        |bytes: &'a [u8]| -> (decoded: Result<&'a str, u8>)
+            requires bytes == stdout || bytes == stderr,
+            ensures decoded == if bytes.len() == 1 { Ok::<&str, u8>(text) } else { Err(2) },
+            { if bytes.len() == 1 { Ok(text) } else { Err(2) } },
+        || -> Result<&[String], u8> requires false, { Err(3) },
+        |_: &str, _: &str, _: &[String]| -> Result<u64, u8> requires false, { Ok(0) });
+    assert(result == Err::<u64, u8>(2));
+}
+
+fn listing_parses_the_decoded_streams_and_configured_names<'a, 'b>(
+    stdout: &'a [u8], stderr: &'a [u8], output: &'a str, diagnostic: &'a str,
+    names: Result<&'b [String], u8>, parsed: Result<u64, u8>,
+)
+    requires stdout.len() == 1, stderr.len() == 2,
+{
+    use policy::inventory_output::decode_listing;
+    let result = decode_listing(stdout, stderr,
+        |bytes: &'a [u8]| -> (decoded: Result<&'a str, u8>)
+            requires bytes == stdout || bytes == stderr,
+            ensures decoded == Ok::<&str, u8>(if bytes.len() == 1 { output } else { diagnostic }),
+            { Ok(if bytes.len() == 1 { output } else { diagnostic }) },
+        || -> (configured: Result<&'b [String], u8>) ensures configured == names, { names },
+        |out: &'a str, err: &'a str, binaries: &'b [String]| -> (result: Result<u64, u8>)
+            requires out == output, err == diagnostic, names == Ok(binaries),
+            ensures result == parsed, { parsed });
+    assert(result == match names { Err(error) => Err(error), Ok(_) => parsed });
+}
+
 fn listing_fields_preserve_original_strings_and_normalize_only_hex_suffixes<'a>(
     value: &'a str, clean: &'a str, name: &'a str,
 ) {

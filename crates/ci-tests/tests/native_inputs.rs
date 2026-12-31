@@ -1999,12 +1999,37 @@ mod native {
         out.write_all(bytes).unwrap();
     }
 
+    const INVENTORY_LISTING: &[u8] =
+        b"one: test\n1 test, 0 benchmarks\n\ntwo, 0 benchmarks: test\n1 test, 0 benchmarks\n";
+    const INVENTORY_BINARIES: &[u8] = concat!(
+        "     Running tests/alpha.rs (target/alpha-deadbeef)\n",
+        "     Running tests/beta.rs (target/beta-00ae)\n",
+    )
+    .as_bytes();
+    const INVENTORY_REVERSED_BINARIES: &[u8] = concat!(
+        "     Running tests/beta.rs (target/beta-00ae)\n",
+        "     Running tests/alpha.rs (target/alpha-deadbeef)\n",
+    )
+    .as_bytes();
+
     fn inventory_listing() {
         for (case, error) in [
             ("tool", Some("inventory string field missing")),
             ("argv", Some("inventory string field missing")),
             ("operation", Some("inventory string field missing")),
             ("stderr-order", Some("listing binaries differ:")),
+            (
+                "stdout-before-binaries",
+                Some("invalid utf-8 sequence of 1 bytes from index 1"),
+            ),
+            (
+                "stdout-before-stderr",
+                Some("invalid utf-8 sequence of 1 bytes from index 1"),
+            ),
+            (
+                "stderr-before-lookup",
+                Some("invalid utf-8 sequence of 1 bytes from index 0"),
+            ),
             ("duplicate", Some("malformed/duplicate libtest listing")),
             ("short-suite", Some("incomplete libtest listing")),
             ("capture", Some("failed listing: all: read error")),
@@ -2044,13 +2069,16 @@ mod native {
                 projects["projects"][0]["actions"]["group"]["argv"] =
                     json!(["inventory-group", "--quiet"]);
             }
-            let config = json!({
+            let mut config = json!({
                 "schema":"chrono-workflow-inventory/v1","projects":"projects.json","project":"ci",
                 "unfiltered_action":"all","groups":{"main":"group"},
                 "binaries":{"all":["alpha","beta"],"group":["alpha","beta"]},
                 "tools":{"cargo":"./inventory-stub"},"report_directory":"reports",
                 "timeout_seconds":2.0,"output_limit_bytes":8192
             });
+            if case == "stderr-before-lookup" {
+                config["binaries"].as_object_mut().unwrap().remove("all");
+            }
             publish(&root.join("projects.json"), projects.to_string().as_bytes());
             publish(&root.join("inventory.json"), config.to_string().as_bytes());
             let managed = matches!(case, "managed" | "refused" | "receipt-refused" | "bad-path");
@@ -2092,6 +2120,21 @@ mod native {
                     if error.is_none() { "passed" } else { "failed" }
                 );
             }
+            if case == "operation" {
+                assert_eq!(
+                    fs::read(reports.join("all.stdout")).unwrap(),
+                    INVENTORY_LISTING
+                );
+                assert_eq!(
+                    fs::read(reports.join("all.stderr")).unwrap(),
+                    INVENTORY_BINARIES
+                );
+                assert!(!reports.join("receipts.json").exists());
+                assert_eq!(
+                    fs::read(root.join("listing-calls")).unwrap(),
+                    b"inventory-all\n"
+                );
+            }
             if case == "receipt-refused" {
                 assert_eq!(fs::read(reports.join("all.stdout")).unwrap(), b"\xff");
                 assert_eq!(fs::read(reports.join("all.stderr")).unwrap(), b"\xfe");
@@ -2101,22 +2144,34 @@ mod native {
                     b"inventory-all\n"
                 );
             }
-            if matches!(case, "capture" | "partial" | "nonzero") {
+            let retained_failure: Option<(&[u8], &[u8], i32)> = match case {
+                "capture" | "partial" | "nonzero" => Some((b"\xff", b"\xfe", 23)),
+                "stdout-before-binaries" => Some((b"x\xff", INVENTORY_REVERSED_BINARIES, 0)),
+                "stdout-before-stderr" => Some((b"x\xff", b"\xfe", 0)),
+                "stderr-before-lookup" => Some((b"unexpected row\n", b"\xfe", 0)),
+                _ => None,
+            };
+            if let Some((expected_stdout, expected_stderr, exit)) = retained_failure {
                 let bytes = fs::read(reports.join("all.stdout")).unwrap();
                 let err = fs::read(reports.join("all.stderr")).unwrap();
-                assert_eq!(bytes, b"\xff");
-                assert_eq!(err, b"\xfe");
+                assert_eq!(bytes, expected_stdout);
+                assert_eq!(err, expected_stderr);
                 let rows: Vec<Value> =
                     serde_json::from_slice(&fs::read(reports.join("receipts.json")).unwrap())
                         .unwrap();
                 assert_eq!(rows.len(), 1);
                 let row = &rows[0];
+                assert_eq!(row["action"], "all");
+                assert_eq!(row["operation"], "list.all");
                 assert_eq!(row["stdout"], "reports/all.stdout");
                 assert_eq!(row["stderr"], "reports/all.stderr");
                 assert_eq!(row["stdout_sha256"], digest(&bytes));
                 assert_eq!(row["stderr_sha256"], digest(&err));
-                assert_eq!(row["exit_code"], 23);
-                assert_eq!(row["stdout_complete"], case == "nonzero");
+                assert_eq!(row["exit_code"], exit);
+                assert_eq!(
+                    row["stdout_complete"],
+                    !matches!(case, "capture" | "partial")
+                );
                 assert_eq!(row["stderr_complete"], true);
                 assert_eq!(
                     row["error"],
@@ -2127,6 +2182,7 @@ mod native {
                     }
                 );
                 assert!(!reports.join("all-ignored.stdout").exists());
+                assert!(!reports.join("group.stdout").exists());
                 assert_eq!(
                     fs::read(root.join("listing-calls")).unwrap(),
                     b"inventory-all\n"
@@ -3190,7 +3246,7 @@ mod native {
                     _ => vec![action, "", "--", "--list"],
                 };
                 assert_eq!(args, expected);
-                stderr = b"     Running tests/alpha.rs (target/alpha-deadbeef)\n     Running tests/beta.rs (target/beta-00ae)\n";
+                stderr = INVENTORY_BINARIES;
                 stdout = if ignored {
                     b"0 tests, 0 benchmarks\n\n0 tests, 0 benchmarks\n"
                 } else {
@@ -3203,12 +3259,24 @@ mod native {
                             b"\xff"
                         }
                         "stderr-order" => {
-                            stderr = b"     Running tests/beta.rs (target/beta-00ae)\n     Running tests/alpha.rs (target/alpha-deadbeef)\n";
+                            stderr = INVENTORY_REVERSED_BINARIES;
+                            b"unexpected row\n"
+                        }
+                        "stdout-before-binaries" => {
+                            stderr = INVENTORY_REVERSED_BINARIES;
+                            b"x\xff"
+                        }
+                        "stdout-before-stderr" => {
+                            stderr = b"\xfe";
+                            b"x\xff"
+                        }
+                        "stderr-before-lookup" => {
+                            stderr = b"\xfe";
                             b"unexpected row\n"
                         }
                         "duplicate" => b"one: test\none: test\n2 tests, 0 benchmarks\n",
                         "short-suite" => b"one: test\n1 test, 0 benchmarks\ntwo: test\n",
-                        _ => b"one: test\n1 test, 0 benchmarks\n\ntwo, 0 benchmarks: test\n1 test, 0 benchmarks\n",
+                        _ => INVENTORY_LISTING,
                     }
                 };
             }
