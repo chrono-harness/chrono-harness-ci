@@ -461,7 +461,7 @@ impl Inventory<'_> {
             },
         )
     }
-    // verus-boundary b4571b6a09a9e9c99fc696fbd707c76e6676bae27d5df231109cc57d62322479 Binds the observed command and accumulated receipts to the ordered save, interpretation and parsing calls.
+    // verus-boundary fccdde04291741f5eadacb2bb92632eccb4491b12d7628e081ea7be4e6646bb9 Binds the observed command and accumulated receipts to the ordered save, interpretation and parsing calls.
     fn listing(&mut self, action: &str, ignored: bool) -> Result<BTreeSet<String>, String> {
         let row = &self.project["actions"][action];
         let tool = string(&row["tool"])?;
@@ -507,12 +507,10 @@ impl Inventory<'_> {
         )?;
         let stdout_bytes = process.stdout_bytes.as_slice();
         let stderr_bytes = process.stderr_bytes.as_slice();
-        let (stdout, stderr) = write_listing_streams(
-            &label,
-            stdout_bytes,
-            stderr_bytes,
-            |name, bytes| self.write(name, bytes),
-        )?;
+        let (stdout, stderr) =
+            write_listing_streams(&label, stdout_bytes, stderr_bytes, |name, bytes| {
+                self.write(name, bytes)
+            })?;
         self.receipts.push(
             json!({"action":action,"operation":string(&row["operation"])?,
             "argv":argv,"exit_code":process.exit_code,"error":process.failure,
@@ -534,18 +532,16 @@ impl Inventory<'_> {
             },
             |stdout, stderr| {
                 use crate::requirements::{Reply, query_reply};
-                let output = match query_reply(
-                    process.capture_error(),
-                    process.exit_code,
-                    stdout,
-                    stderr,
-                ) {
-                    Reply::Failed(failure) => {
-                        return Err(format!("failed listing: {label}: {failure}"));
-                    }
-                    Reply::Exited(code, _) => return Err(format!("failed listing: {label} exit {code}")),
-                    Reply::Output(bytes) => bytes,
-                };
+                let output =
+                    match query_reply(process.capture_error(), process.exit_code, stdout, stderr) {
+                        Reply::Failed(failure) => {
+                            return Err(format!("failed listing: {label}: {failure}"));
+                        }
+                        Reply::Exited(code, _) => {
+                            return Err(format!("failed listing: {label} exit {code}"));
+                        }
+                        Reply::Output(bytes) => bytes,
+                    };
                 decode_listing(
                     output,
                     stderr,
