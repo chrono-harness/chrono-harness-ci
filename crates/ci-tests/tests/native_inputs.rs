@@ -2016,6 +2016,8 @@ mod native {
             ("bad-path", Some("symlink path is not allowed:")),
             ("managed", None),
             ("refused", Some("write refused")),
+            ("receipt-refused", Some("receipt refused")),
+            ("separator", None),
             ("valid", None),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -2030,13 +2032,18 @@ mod native {
             match case {
                 "tool" => all["tool"] = Value::Null,
                 "argv" => all["argv"][1] = json!(0),
+                "separator" => all["argv"] = json!(["inventory-all", "--", "--exact", ""]),
                 "operation" => {
                     all.as_object_mut().unwrap().remove("operation");
                 }
                 _ => {}
             };
-            let projects = json!({"projects":[{"id":"ci","test_groups":{"main":"group"},
+            let mut projects = json!({"projects":[{"id":"ci","test_groups":{"main":"group"},
                 "actions":{"all":all,"group":{"tool":"cargo","operation":"list.group","argv":["inventory-group",""]}}}]});
+            if case == "separator" {
+                projects["projects"][0]["actions"]["group"]["argv"] =
+                    json!(["inventory-group", "--quiet"]);
+            }
             let config = json!({
                 "schema":"chrono-workflow-inventory/v1","projects":"projects.json","project":"ci",
                 "unfiltered_action":"all","groups":{"main":"group"},
@@ -2046,7 +2053,7 @@ mod native {
             });
             publish(&root.join("projects.json"), projects.to_string().as_bytes());
             publish(&root.join("inventory.json"), config.to_string().as_bytes());
-            let managed = matches!(case, "managed" | "refused" | "bad-path");
+            let managed = matches!(case, "managed" | "refused" | "receipt-refused" | "bad-path");
             let directory = if managed { "reports-owned" } else { "reports" };
             let reports = root.join(directory);
             if case == "bad-path" {
@@ -2069,6 +2076,7 @@ mod native {
                     match case {
                         "bad-path" => "",
                         "refused" => "all.stdout\nall.stderr\n",
+                        "receipt-refused" => "all.stdout\nall.stderr\nreceipts.json\n",
                         _ => concat!(
                             "all.stdout\nall.stderr\nreceipts.json\n",
                             "all-ignored.stdout\nall-ignored.stderr\nreceipts.json\n",
@@ -2082,6 +2090,15 @@ mod native {
                 assert_eq!(
                     fs::read_to_string(root.join("sealed")).unwrap(),
                     if error.is_none() { "passed" } else { "failed" }
+                );
+            }
+            if case == "receipt-refused" {
+                assert_eq!(fs::read(reports.join("all.stdout")).unwrap(), b"\xff");
+                assert_eq!(fs::read(reports.join("all.stderr")).unwrap(), b"\xfe");
+                assert!(!reports.join("receipts.json").exists());
+                assert_eq!(
+                    fs::read(root.join("listing-calls")).unwrap(),
+                    b"inventory-all\n"
                 );
             }
             if matches!(case, "capture" | "partial" | "nonzero") {
@@ -2148,9 +2165,52 @@ mod native {
                     json!(["alpha::one", "beta::two, 0 benchmarks"])
                 );
                 assert_eq!(report["groups"]["main"], report["complete"]);
-                assert_eq!(report["receipts"][1]["argv"][3], "--");
-                assert_eq!(report["receipts"][1]["argv"][4], "--ignored");
-                assert_eq!(report["receipts"][1]["argv"][5], "--list");
+                if case == "separator" {
+                    let rows: Vec<Value> =
+                        serde_json::from_slice(&fs::read(reports.join("receipts.json")).unwrap())
+                            .unwrap();
+                    assert_eq!(report["receipts"], json!(rows));
+                    assert_eq!(rows.len(), 3);
+                    assert_eq!(
+                        rows[0]["argv"],
+                        json!([
+                            "./inventory-stub",
+                            "inventory-all",
+                            "--",
+                            "--exact",
+                            "",
+                            "--list"
+                        ])
+                    );
+                    assert_eq!(
+                        rows[1]["argv"],
+                        json!([
+                            "./inventory-stub",
+                            "inventory-all",
+                            "--",
+                            "--exact",
+                            "",
+                            "--ignored",
+                            "--list"
+                        ])
+                    );
+                    assert_eq!(
+                        rows[2]["argv"],
+                        json!([
+                            "./inventory-stub",
+                            "inventory-group",
+                            "--quiet",
+                            "--",
+                            "--list"
+                        ])
+                    );
+                    assert_eq!(rows[1]["stdout"], "reports/all-ignored.stdout");
+                    assert_eq!(rows[1]["stderr"], "reports/all-ignored.stderr");
+                } else {
+                    assert_eq!(report["receipts"][1]["argv"][3], "--");
+                    assert_eq!(report["receipts"][1]["argv"][4], "--ignored");
+                    assert_eq!(report["receipts"][1]["argv"][5], "--list");
+                }
             }
         }
     }
@@ -3114,21 +3174,28 @@ mod native {
                 );
                 assert_eq!(request["timeout"], json!({"secs":2,"nanos":0}));
                 assert_eq!(input.read(&mut [0]).unwrap(), 0);
-                let ignored = args.get(3).is_some_and(|arg| arg == "--ignored");
-                assert_eq!(
-                    args,
-                    if ignored {
-                        vec![action, "", "--", "--ignored", "--list"]
-                    } else {
-                        vec![action, "", "--", "--list"]
+                let ignored =
+                    fs::read("listing-calls").unwrap() == b"inventory-all\ninventory-all\n";
+                let expected = match (env["INVENTORY_CASE"].as_str(), action, ignored) {
+                    (Some("separator"), "inventory-all", false) => {
+                        vec![action, "--", "--exact", "", "--list"]
                     }
-                );
+                    (Some("separator"), "inventory-all", true) => {
+                        vec![action, "--", "--exact", "", "--ignored", "--list"]
+                    }
+                    (Some("separator"), "inventory-group", _) => {
+                        vec![action, "--quiet", "--", "--list"]
+                    }
+                    (_, _, true) => vec![action, "", "--", "--ignored", "--list"],
+                    _ => vec![action, "", "--", "--list"],
+                };
+                assert_eq!(args, expected);
                 stderr = b"     Running tests/alpha.rs (target/alpha-deadbeef)\n     Running tests/beta.rs (target/beta-00ae)\n";
                 stdout = if ignored {
                     b"0 tests, 0 benchmarks\n\n0 tests, 0 benchmarks\n"
                 } else {
                     match env["INVENTORY_CASE"].as_str().unwrap() {
-                        kind @ ("capture" | "partial" | "nonzero") => {
+                        kind @ ("capture" | "partial" | "nonzero" | "receipt-refused") => {
                             exit = 23;
                             out_done = kind == "nonzero";
                             failure = (kind == "capture").then_some("read error");
@@ -9302,7 +9369,7 @@ mod native {
                                 );
                                 json!(matches!(
                                     env::var("INVENTORY_CASE").unwrap().as_str(),
-                                    "managed" | "refused" | "bad-path"
+                                    "managed" | "refused" | "receipt-refused" | "bad-path"
                                 ))
                             }
                             Some("inventory") => {
@@ -9378,6 +9445,12 @@ mod native {
                                             .open("writes")
                                             .unwrap();
                                         writeln!(log, "{name}").unwrap();
+                                        if env::var("INVENTORY_CASE").unwrap() == "receipt-refused"
+                                            && name == "receipts.json"
+                                        {
+                                            println!("{}", json!({"Err":"receipt refused"}));
+                                            continue;
+                                        }
                                         if env::var("INVENTORY_CASE").unwrap() == "refused"
                                             && name == "all.stderr"
                                         {
