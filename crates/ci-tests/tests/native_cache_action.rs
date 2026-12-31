@@ -949,5 +949,32 @@ fn both_public_modes_reject_unregistered_combinations_and_leave_outputs_alone() 
     write(dir, CONFIG, &shared);
     let error = chrono_ci::generate(dir, CONFIG, true).unwrap_err();
     assert!(error.contains("distinct .github/actions"), "{error}");
-    assert_eq!(fs::read(output).unwrap(), before);
+    assert_eq!(fs::read(&output).unwrap(), before);
+
+    write(dir, CONFIG, &two);
+    let first = dir.join(".github/actions/a/action.yml");
+    let first_original = fs::read_to_string(&first).unwrap();
+    let first_drift = format!("{first_original}# local drift\n");
+    let second_unowned = b"# host-owned action\n";
+    fs::write(&first, &first_drift).unwrap();
+    fs::write(&output, second_unowned).unwrap();
+
+    assert_eq!(
+        chrono_ci::generate(dir, CONFIG, false).unwrap_err(),
+        "unowned workflow collision: .github/actions/b/action.yml"
+    );
+    assert_eq!(fs::read(&first).unwrap(), first_drift.as_bytes());
+    assert_eq!(fs::read(&output).unwrap(), second_unowned);
+    assert_eq!(
+        chrono_ci::generate(dir, CONFIG, true).unwrap_err(),
+        "generated native cache action drift: .github/actions/a/action.yml"
+    );
+    assert_eq!(fs::read(&first).unwrap(), first_drift.as_bytes());
+    assert_eq!(fs::read(&output).unwrap(), second_unowned);
+
+    fs::write(&output, &before).unwrap();
+    assert!(chrono_ci::generate(dir, CONFIG, false).unwrap());
+    assert_eq!(fs::read(&first).unwrap(), first_original.as_bytes());
+    assert_eq!(fs::read(&output).unwrap(), before);
+    assert!(!chrono_ci::generate(dir, CONFIG, true).unwrap());
 }
