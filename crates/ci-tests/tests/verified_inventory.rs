@@ -29,6 +29,32 @@ fn expect_true(actual: bool)
     if !actual { panic!(); }
 }
 
+fn listing_keeps_the_separator_and_filter_before_ignored_mode(filter: String) {
+    use policy::inventory_output::listing_request;
+    let mut args = Vec::new();
+    args.push("cargo".to_owned());
+    args.push("--".to_owned());
+    args.push(filter);
+    assert(args@[1]@ == "--"@);
+    let (argv, name) = listing_request(args, "all", true);
+    assert(argv.len() == 5);
+    assert(argv@[0]@ == "cargo"@ && argv@[1]@ == "--"@ && argv@[2] == filter);
+    assert(argv@[3]@ == "--ignored"@ && argv@[4]@ == "--list"@);
+    assert(name@ == "all"@ + "-ignored"@);
+}
+
+fn listing_inserts_a_separator_after_options_and_empty_arguments() {
+    use policy::inventory_output::listing_request;
+    proof { reveal_strlit("--quiet"); reveal_strlit("--"); reveal_strlit(""); }
+    let mut args = Vec::new();
+    args.push("--quiet".to_owned());
+    args.push("".to_owned());
+    let (argv, name) = listing_request(args, "group", false);
+    assert(argv.len() == 4);
+    assert(argv@[0]@ == "--quiet"@ && argv@[1]@ == ""@);
+    assert(argv@[2]@ == "--"@ && argv@[3]@ == "--list"@ && name@ == "group"@);
+}
+
 fn checked_destination_controls_the_only_write(data: &[u8], published: bool) {
     use policy::inventory_output::write_inventory;
     let refused = write_inventory("reports", "all.stdout", data, published,
