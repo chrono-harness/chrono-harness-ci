@@ -735,6 +735,18 @@ fn runner_json_accepts_one_utf8_signature_only() {
     assert(!exact && !invalid);
 }
 
+fn json_errors_retain_the_original_decoding_observation() {
+    use policy::landed_report::rejected_json;
+    let syntax = rejected_json(Ok::<&str, u8>("["), |text: &str| -> (out: String)
+        ensures out@ == text@
+    { text.to_owned() }, |_: u8| -> String requires false, { String::new() });
+    let encoding = rejected_json(Err::<&str, u8>(255),
+        |_: &str| -> String requires false, { String::new() },
+        |bad: u8| -> (out: String) requires bad == 255, ensures out@ == "bad byte"@
+        { "bad byte".to_owned() });
+    assert(syntax@ == "["@ && encoding@ == "bad byte"@);
+}
+
 fn nested_members_preserve_the_separator_and_writer_error() {
     use policy::landed_report::member_separator;
     let reject = |text: &'static str| -> (r: Result<(), &'static str>)

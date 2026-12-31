@@ -1454,6 +1454,26 @@ fn check_json_integers<F: FnOnce() -> bool>(
     }
 }
 
+/// Only a well-formed byte stream has a JSON syntax location.
+pub(crate) fn rejected_json<'a, E, Syntax, Encoding>(
+    decoded: Result<&'a str, E>, syntax: Syntax, encoding: Encoding,
+) -> (diagnostic: String)
+    where Syntax: FnOnce(&'a str) -> String, Encoding: FnOnce(E) -> String,
+    requires match decoded {
+        Ok(text) => syntax.requires((text,)),
+        Err(error) => encoding.requires((error,)),
+    },
+    ensures match decoded {
+        Ok(text) => syntax.ensures((text,), diagnostic),
+        Err(error) => encoding.ensures((error,), diagnostic),
+    },
+{
+    match decoded {
+        Ok(text) => syntax(text),
+        Err(error) => encoding(error),
+    }
+}
+
 // The decoder gives a half-open byte range. Python displays an inclusive end
 // for a range and the offending byte for a single position.
 spec fn decode_diagnostic(
@@ -3141,14 +3161,13 @@ mod native {
         parse_json_contents(json_payload(bytes), max_digits)
     }
 
-    // verus-boundary 8ee0b6373bbcf2914287652865f1e34f2da998bb6e9b6a735a5e7ff9f6f20545 Supply standard UTF-8 validity to check_json_integers and render serde or decoding failures.
+    // verus-boundary 5eef1c53f14c9bc444c9b5a6007436017fe17a19c189c3a598e91e61e9da37e9 Supply UTF-8 and serde observations to check_json_integers and rejected_json.
     fn parse_json_contents(bytes: &[u8], max_digits: usize) -> Result<Value, ReportError> {
         check_json_integers(bytes, max_digits, || std::str::from_utf8(bytes).is_ok())?;
         serde_json::from_slice(bytes).map_err(|error| {
-            let python = match std::str::from_utf8(bytes) {
-                Ok(text) => json_diagnostic(text),
-                Err(error) => invalid_utf8(bytes, error),
-            };
+            let python = rejected_json(std::str::from_utf8(bytes), json_diagnostic, |failure| {
+                invalid_utf8(bytes, failure)
+            });
             ReportError {
                 native: error.to_string(),
                 site: ReportSite::Unknown,
