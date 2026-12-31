@@ -1366,14 +1366,98 @@ fn unicode_version(minor: u32) -> (version: (usize, &'static str))
     }
 }
 
+spec fn decode_reason_text(truncated: bool, lead: u8) -> Seq<char> {
+    if truncated { "unexpected end of data"@ }
+    else if 194 <= lead <= 244 { "invalid continuation byte"@ }
+    else { "invalid start byte"@ }
+}
+
 fn decode_reason(truncated: bool, lead: u8) -> (message: &'static str)
-    ensures message@ == if truncated { "unexpected end of data"@ }
-        else if 194 <= lead <= 244 { "invalid continuation byte"@ }
-        else { "invalid start byte"@ },
+    ensures message@ == decode_reason_text(truncated, lead),
 {
     if truncated { "unexpected end of data" }
     else if lead >= 0xc2 && lead <= 0xf4 { "invalid continuation byte" }
     else { "invalid start byte" }
+}
+
+spec fn decimal_position(position: nat) -> Seq<char>
+    decreases position,
+{
+    let digit = ((48 + position % 10) as u8) as char;
+    if position < 10 { seq![digit] }
+    else { decimal_position(position / 10).push(digit) }
+}
+
+fn push_decimal_position(out: &mut String, position: usize)
+    ensures final(out)@ == old(out)@ + decimal_position(position as nat),
+    decreases position,
+{
+    let digit = (b'0' + (position % 10) as u8) as char;
+    if position >= 10 {
+        push_decimal_position(out, position / 10);
+    }
+    out.push(digit);
+    assert(out@ =~= old(out)@ + decimal_position(position as nat));
+}
+
+// The decoder gives a half-open byte range. Python displays an inclusive end
+// for a range and the offending byte for a single position.
+spec fn decode_diagnostic(
+    bytes: Seq<u8>, encoding: Seq<char>, first: int, end: int, reason: Seq<char>,
+) -> Seq<char> {
+    let location = if first + 1 == end {
+        "byte 0x"@ + repr_hex(bytes[first] as int, 2) + " in position "@
+            + decimal_position(first as nat)
+    } else {
+        "bytes in position "@ + decimal_position(first as nat) + "-"@
+            + decimal_position((end - 1) as nat)
+    };
+    "UnicodeDecodeError: '"@ + encoding + "' codec can't decode "@ + location + ": "@ + reason
+}
+
+fn unicode_decode_error(
+    bytes: &[u8], encoding: &str, first: usize, end: usize, reason: &str,
+) -> (diagnostic: String)
+    requires first < end <= bytes.len(),
+    ensures diagnostic@ == decode_diagnostic(bytes@, encoding@, first as int, end as int, reason@),
+{
+    let mut out = "UnicodeDecodeError: '".to_owned();
+    out.push_str(encoding);
+    out.push_str("' codec can't decode ");
+    if end - first == 1 {
+        out.push_str("byte 0x");
+        push_repr_hex(&mut out, bytes[first] as u32, 2);
+        out.push_str(" in position ");
+        push_decimal_position(&mut out, first);
+    } else {
+        out.push_str("bytes in position ");
+        push_decimal_position(&mut out, first);
+        out.push_str("-");
+        push_decimal_position(&mut out, end - 1);
+    }
+    out.push_str(": ");
+    out.push_str(reason);
+    assert(out@ =~= decode_diagnostic(bytes@, encoding@, first as int, end as int, reason@));
+    out
+}
+
+fn utf8_decode_error(
+    bytes: &[u8], first: usize, error_len: Option<usize>,
+) -> (diagnostic: String)
+    requires first < bytes.len(),
+        error_len matches Some(len) ==> 0 < len <= bytes.len() - first,
+    ensures diagnostic@ == decode_diagnostic(
+        bytes@, "utf-8"@, first as int,
+        match error_len { Some(len) => first as int + len as int, None => bytes.len() as int },
+        decode_reason_text(error_len.is_none(), bytes@[first as int]),
+    ),
+{
+    let end = match error_len {
+        Some(len) => first + len,
+        None => bytes.len(),
+    };
+    let reason = decode_reason(error_len.is_none(), bytes[first]);
+    unicode_decode_error(bytes, "utf-8", first, end, reason)
 }
 
 fn select_trailing_comma(token: char, value_error: bool, key_error: bool) -> (kind: Option<&'static str>)
@@ -2919,28 +3003,9 @@ mod native {
         )
     }
 
-    // verus-boundary f3a4051b84dc578edcbb3958ae1981f98b844fc656bac3989a1fca740b5a9696 Uses the standard UTF-8 decoder offset and decode_reason to render invalid bytes.
+    // verus-boundary d4a4dd5e918619d3ee8f683c7f4f3bd06023473cb68b0d3fda58596e80a54092 Reads the first invalid offset and optional nonzero width from the standard decoder of these same bytes.
     fn invalid_utf8(bytes: &[u8], error: std::str::Utf8Error) -> String {
-        let first = error.valid_up_to();
-        let last = first + error.error_len().unwrap_or(bytes.len() - first) - 1;
-        let reason = decode_reason(error.error_len().is_none(), bytes[first]);
-        unicode_decode_error(bytes, "utf-8", first, last + 1, reason)
-    }
-
-    // verus-boundary 2cdceaa340c8fb99cc0e3d2ce92bd5fc617b7b844ed4a9b436923bbf7d3ee094 Formats the range of bytes reported by the native Unicode decoder.
-    fn unicode_decode_error(
-        bytes: &[u8],
-        encoding: &str,
-        first: usize,
-        end: usize,
-        reason: &str,
-    ) -> String {
-        let where_ = if end - first == 1 {
-            format!("byte 0x{:02x} in position {first}", bytes[first])
-        } else {
-            format!("bytes in position {first}-{}", end - 1)
-        };
-        format!("UnicodeDecodeError: '{encoding}' codec can't decode {where_}: {reason}")
+        utf8_decode_error(bytes, error.valid_up_to(), error.error_len())
     }
 
     // verus-boundary 1fb447ba2eab2ef8f40bce147a0af9ba8061904546bdf79631abfe0ee016079c Maps platform-specific rustix signal constants to their operating system names.
