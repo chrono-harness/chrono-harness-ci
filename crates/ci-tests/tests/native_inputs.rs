@@ -5397,6 +5397,9 @@ mod native {
                         "encoding-first" => std::io::stdout().write_all(b"[1234,\xff]").unwrap(),
                         "missing" => println!("{{}}"),
                         "nested" => println!("{}", json!({"Err":{"key":[null,true,"x",{},[]]}})),
+                        "printable" => {
+                            println!("{}", json!({"Err":["\u{1f} !~\u{7f}\u{80}é\u{1fae8}"]}))
+                        }
                         "ok-null" => println!(r#"{{"Ok":null,"Err":"ignored"}}"#),
                         _ => panic!("unexpected reply fixture"),
                     }
@@ -5538,6 +5541,7 @@ mod native {
             ("exit", "non-zero exit status 7"),
             ("missing", "KeyError: 'Err'"),
             ("nested", "ValueError: {'key': [None, True, 'x', {}, []]}"),
+            ("printable", r"ValueError: ['\x1f !~\x7f\x80é\U0001fae8']"),
             ("ok-null", "expected a JSON string"),
         ] {
             fs::write(root.join("runner-reply"), mode).unwrap();
@@ -5545,6 +5549,7 @@ mod native {
             fs::write(&output, "").unwrap();
             let reply = run(&output);
             assert_eq!(reply.status.code(), Some(1));
+            assert!(reply.stdout.is_empty());
             let diagnostic = String::from_utf8(reply.stderr).unwrap();
             assert!(diagnostic.contains(error), "{mode}: {diagnostic}");
             assert_eq!(

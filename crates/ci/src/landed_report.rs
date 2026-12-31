@@ -1015,8 +1015,23 @@ spec fn repr_body(chars: Seq<char>, quote: char, observations: Seq<bool>, count:
     }
 }
 
-/// The Unicode database classifies each scalar. Quoting, escaping and the
-/// order of the diagnostic characters are verified for every such observation.
+/// ASCII space and graphic characters are printable. Only the invoking
+/// interpreter's non-ASCII repertoire needs a Unicode observation.
+pub(crate) fn python_printable<F: FnOnce(char) -> bool>(c: char, unicode: F) -> (yes: bool)
+    requires c as int >= 128 ==> unicode.requires((c,)),
+    ensures if (c as int) < 128 { yes == (32 <= c as int <= 126) }
+        else { unicode.ensures((c,), yes) },
+{
+    let code = c as u32;
+    if code < 128 {
+        code == 32 || (33 <= code && code < 127)
+    } else {
+        unicode(c)
+    }
+}
+
+/// Quoting, escaping and the order of the diagnostic characters are verified
+/// for every printability observation.
 fn quoted_python_string<F: Fn(char) -> bool>(text: &str, printable: F) -> (out: String)
     requires forall|c: char| printable.requires((c,)),
     ensures exists|seen: Seq<bool>| {
@@ -3051,13 +3066,8 @@ mod native {
         parsed
     }
 
-    // CPython str.isprintable excludes separators and other characters except
-    // for ASCII space. The assigned set belongs to the invoking interpreter.
-    // verus-boundary 86ebd04ec82319a1ce36ed26f11ca1c698dc3fa5fac5a4b4654470bf9273b87c Uses Unicode properties and interpreter version to provide the printability callback.
-    fn python_printable(c: char, minor: u32) -> bool {
-        if c.is_ascii() {
-            return c == ' ' || c.is_ascii_graphic();
-        }
+    // verus-boundary 094c8d6b62405952d22c938f20543b25c0291d091a1741966681ee6587e39484 Observes the registered Unicode age and categories for non-ASCII scalars.
+    fn unicode_printable(c: char, minor: u32) -> bool {
         use std::sync::OnceLock;
         static PRINTABLE: [OnceLock<regex::Regex>; 5] = [const { OnceLock::new() }; 5];
         let (slot, age) = unicode_version(minor);
@@ -3068,9 +3078,11 @@ mod native {
         class.is_match(c.encode_utf8(&mut [0; 4]))
     }
 
-    // verus-boundary 9e56f61b7370d38e08815a3af338ffbb70116495f93320dcb013e9b6c54aaf5f Supplies native Unicode printability to the diagnostic quoting function.
+    // verus-boundary 8a60ad3c9bc0ba8019a971f2a7c16112aea8c37b85ec79515f1424268ecc277d Binds the invoking interpreter's Unicode table to python_printable when quoting diagnostics.
     fn python_string(value: &str, minor: u32) -> String {
-        quoted_python_string(value, |c| python_printable(c, minor))
+        quoted_python_string(value, |c| {
+            python_printable(c, |scalar| unicode_printable(scalar, minor))
+        })
     }
 
     // verus-boundary de379ca98f953d8c656282648c7dac328a4cd45ab2fec04360132f0e8158db41 Maps serde JSON variants to native scalar display and verified repr_member and repr_container formatting.
