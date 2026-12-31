@@ -244,10 +244,16 @@ pub(crate) fn comparison_pages(count: usize) -> (pages: usize)
     if count == 0 { 1 } else { (count - 1) / 100 + 1 }
 }
 
+pub(crate) open spec fn comparison_total_result(total: Option<u64>, count: usize)
+    -> Result<(), &'static str>
+{
+    if total matches Some(n) && n as int == count { Ok(()) }
+    else { Err("comparison count differs from push payload") }
+}
+
 /// Unlike the event counts, every comparison response must supply its total.
 pub(crate) fn comparison_total(total: Option<u64>, count: usize) -> (out: Result<(), &'static str>)
-    ensures out == if total matches Some(n) && n as int == count { Ok(()) }
-        else { Err("comparison count differs from push payload") },
+    ensures out == comparison_total_result(total, count),
 {
     match total {
         Some(n) if n == count as u64 => Ok(()),
@@ -255,16 +261,22 @@ pub(crate) fn comparison_total(total: Option<u64>, count: usize) -> (out: Result
     }
 }
 
-/// Keep the same full merge-base ID on every page.
-pub(crate) fn comparison_base<'a>(selected: Option<&'a str>, prior: Option<&str>)
-    -> (out: Result<&'a str, &'static str>)
-    ensures out == match selected {
+pub(crate) open spec fn comparison_base_result<'a>(selected: Option<&'a str>, prior: Option<&str>)
+    -> Result<&'a str, &'static str>
+{
+    match selected {
         Some(id) if id.spec_bytes().len() == 40 && object_id(id.spec_bytes()) => {
             if prior is None || prior.unwrap()@ == id@ { Ok(id) }
             else { Err("comparison pages disagree on the merge base") }
         },
         _ => Err("comparison has no merge base"),
-    },
+    }
+}
+
+/// Keep the same full merge-base ID on every page.
+pub(crate) fn comparison_base<'a>(selected: Option<&'a str>, prior: Option<&str>)
+    -> (out: Result<&'a str, &'static str>)
+    ensures out == comparison_base_result(selected, prior),
 {
     match selected {
         Some(id) if github_oid(id) => {
@@ -273,6 +285,53 @@ pub(crate) fn comparison_base<'a>(selected: Option<&'a str>, prior: Option<&str>
         },
         _ => Err("comparison has no merge base"),
     }
+}
+
+/// Validate the total and merge base before visiting the same page's commits.
+pub(crate) fn accept_comparison_page<'a, Page, S, Total, Base, Rows>(
+    page: &'a Page, count: usize, prior: Option<&str>, seen: S,
+    read_total: Total, read_base: Base, visit_rows: Rows,
+) -> (out: Result<(S, &'a str), String>)
+    where Total: FnOnce(&'a Page) -> Option<u64>,
+        Base: FnOnce(&'a Page) -> Option<&'a str>,
+        Rows: FnOnce(&'a Page, S) -> Result<S, String>,
+    requires
+        read_total.requires((page,)),
+        forall|total: Option<u64>| #[trigger] read_total.ensures((page,), total)
+            && comparison_total_result(total, count) is Ok ==> read_base.requires((page,)),
+        forall|total: Option<u64>, selected: Option<&'a str>|
+            #[trigger] read_total.ensures((page,), total) && comparison_total_result(total, count) is Ok
+            && #[trigger] read_base.ensures((page,), selected) && comparison_base_result(selected, prior) is Ok
+            ==> visit_rows.requires((page, seen)),
+    ensures
+        exists|total: Option<u64>| #[trigger] read_total.ensures((page,), total)
+            && match comparison_total_result(total, count) {
+                Err(error) => out matches Err(message) && message@ == error@,
+                Ok(()) => exists|selected: Option<&'a str>| #[trigger] read_base.ensures((page,), selected)
+                    && match comparison_base_result(selected, prior) {
+                        Err(error) => out matches Err(message) && message@ == error@,
+                        Ok(base) => exists|rows: Result<S, String>| #[trigger] visit_rows.ensures((page, seen), rows)
+                            && out == match rows {
+                                Ok(next) => Ok((next, base)),
+                                Err(error) => Err(error),
+                            },
+                    },
+            },
+{
+    let total = read_total(page);
+    assert(read_total.ensures((page,), total));
+    if let Err(error) = comparison_total(total, count) {
+        return Err(String::from_str(error));
+    }
+    let selected = read_base(page);
+    assert(read_base.ensures((page,), selected));
+    let base = match comparison_base(selected, prior) {
+        Ok(base) => base,
+        Err(error) => return Err(String::from_str(error)),
+    };
+    let rows = visit_rows(page, seen);
+    assert(visit_rows.ensures((page, seen), rows));
+    Ok((rows?, base))
 }
 }
 
@@ -288,7 +347,7 @@ mod native {
     use serde_json::Value;
     use std::{collections::HashSet, env, fs, path::Path, process::Command};
 
-    // verus-boundary 60e21d31c0af1527bf0f94e79a1c4894f1948b59ac71cd71460cf3a1c8557892 Runs the fixed comparison request and projects JSON totals, bases and commit IDs to the verified page decisions.
+    // verus-boundary 67cb6ddb51ddbd889c90a34f4eacd1248f4d386a42fb1a8c56a837210463249a Runs the fixed comparison request and supplies one decoded page and its original rows to accept_comparison_page.
     fn compare(
         repository: &str,
         before: &str,
@@ -308,20 +367,28 @@ mod native {
                 if !response.status.success() {
                     return Err(format!("cannot read pinned comparison {before}...{head}"));
                 }
-                let data = codec::json(&response.stdout)?;
-                super::comparison_total(data["total"].as_u64(), commits.len())?;
-                let selected = super::comparison_base(data["base"].as_str(), base.as_deref())?;
-                let rows = data["commits"]
-                    .as_array()
-                    .ok_or("missing comparison commits")?;
-                let observed = visit(observed, rows.len(), |mut seen, j| {
-                    let id = rows[j].as_str().ok_or("invalid comparison commit")?;
-                    require_all(
-                        &[commits.contains(id), seen.insert(id.to_owned())],
-                        "comparison commits differ from push payload",
-                    )?;
-                    Ok::<_, String>(seen)
-                })?;
+                let data: Value = codec::json(&response.stdout)?;
+                let (observed, selected) = super::accept_comparison_page(
+                    &data,
+                    commits.len(),
+                    base.as_deref(),
+                    observed,
+                    |page| page["total"].as_u64(),
+                    |page| page["base"].as_str(),
+                    |page, observed| {
+                        let rows = page["commits"]
+                            .as_array()
+                            .ok_or("missing comparison commits")?;
+                        visit(observed, rows.len(), |mut seen, j| {
+                            let id = rows[j].as_str().ok_or("invalid comparison commit")?;
+                            require_all(
+                                &[commits.contains(id), seen.insert(id.to_owned())],
+                                "comparison commits differ from push payload",
+                            )?;
+                            Ok::<_, String>(seen)
+                        })
+                    },
+                )?;
                 Ok((observed, Some(selected.to_owned())))
             },
         )?;
