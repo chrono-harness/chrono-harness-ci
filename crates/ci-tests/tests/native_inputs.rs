@@ -5244,6 +5244,9 @@ mod native {
     // Exercise the public reader and its subprocess protocol with this Rust test
     // executable acting as the exact runner deployed below the host root.
     fn traced_report_runner() {
+        if Path::new("watch-runner").is_file() {
+            fs::write("watch-runner", b"started").unwrap();
+        }
         let raw = std::io::stdin().lock().lines().next().unwrap().unwrap();
         let retained = Path::new("ordered-reference").is_file();
         let request = serde_json::from_str::<Value>(&raw).unwrap();
@@ -5472,6 +5475,34 @@ mod native {
             assert!(!absent.exists());
         }
         fs::remove_file(root.join("invalid-slot")).unwrap();
+        // An escaped and an ordinary spelling can refer to the same field.
+        // Keep the last raw value even when serde represents both as floats.
+        let watched = root.join("watch-runner");
+        fs::write(&watched, b"").unwrap();
+        for (document, error) in [
+            (
+                r#"{"canonical\u005fcheck":{},"unused":NaN,"canonical_check":false}"#,
+                "TypeError: 'bool' object is not subscriptable",
+            ),
+            (
+                r#"{"canonical_check":-0.0,"canonical\u005fcheck":-0}"#,
+                "TypeError: 'int' object is not subscriptable",
+            ),
+            (
+                r#"{"canonical\u005fcheck":-0,"canonical_check":-0.0}"#,
+                "TypeError: 'float' object is not subscriptable",
+            ),
+        ] {
+            fs::write(&config, document).unwrap();
+            let result = run(&absent);
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            let diagnostic = String::from_utf8(result.stderr).unwrap();
+            assert_eq!(diagnostic.lines().last(), Some(error), "{diagnostic}");
+            assert!(fs::read(&watched).unwrap().is_empty());
+            assert!(!absent.exists());
+        }
+        fs::remove_file(watched).unwrap();
         for (receiver, error) in [
             ("{}", "KeyError: 'profile'"),
             (
