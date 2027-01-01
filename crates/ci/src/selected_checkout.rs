@@ -1,19 +1,76 @@
 //! Verify a disposable GitHub checkout and determine whether a job should run.
 #[cfg(verus_keep_ghost)]
+use super::path_units::{has_include, includes, selects_path};
+#[cfg(verus_keep_ghost)]
 use super::{full_oid, hex_content, hex_digit, object_id};
+#[cfg(not(verus_keep_ghost))]
+use crate::path_units::{has_include, selects_path};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_literals::{full_oid, hex_content};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(not(verus_keep_ghost))]
+use vstd::string::StringExecFns;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+
+pub(crate) enum Scope<T> {
+    Registered(T),
+    ShellPatterns(Vec<String>),
+}
+
+/// Blank lines and comments do not contribute scope patterns after trimming.
+pub(crate) fn scope_rule(line: &str) -> (keep: bool)
+    ensures keep == (line@.len() > 0 && line@[0] != '#'),
+{
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    let mut chars = line.chars();
+    matches!(chars.next(), Some(first) if first != '#')
+}
+
+/// Only rules with an include reach the compiler. The shell uses the original rule order.
+pub(crate) fn compile_checkout_scope<T, Compile>(lines: Vec<String>, compile: Compile)
+    -> (out: Result<Scope<T>, String>)
+    where Compile: FnOnce(&[String]) -> Result<T, String>,
+    requires
+        forall|rules: &[String]| rules@ == lines@ && includes(lines@)
+            ==> #[trigger] compile.requires((rules,)),
+    ensures
+        if !includes(lines@) {
+            out matches Err(error) && error@ == "path scope has no include"@
+        } else {
+            exists|rules: &[String], compiled: Result<T, String>|
+                rules@ == lines@ && #[trigger] compile.ensures((rules,), compiled)
+                && match compiled {
+                    Ok(scope) => out == Ok(Scope::Registered(scope)),
+                    Err(_) => out == Ok(Scope::ShellPatterns(lines)),
+                }
+        },
+{
+    let rules = lines.as_slice();
+    if !has_include(rules) {
+        return Err(String::from_str("path scope has no include"));
+    }
+    let compiled = compile(rules);
+    assert(compile.ensures((rules,), compiled));
+    Ok(match compiled {
+        Ok(scope) => Scope::Registered(scope),
+        Err(_) => Scope::ShellPatterns(lines),
+    })
+}
+
+pub open spec fn valid_scope_frame(success: bool, bytes: Seq<u8>, entries: usize) -> bool {
+    success && bytes.len() == 2 * entries && forall|i:int| 0 <= i < bytes.len()
+        ==> 48 <= #[trigger] bytes[i] <= 49
+}
+
 pub fn scope_bytes(success:bool,bytes:&[u8],entries:usize) -> (valid:bool)
-    ensures valid == (success && bytes.len() == 2 * entries && forall|i:int| 0 <= i < bytes.len()
-        ==> 48 <= #[trigger] bytes@[i] <= 49),
+    ensures valid == valid_scope_frame(success, bytes@, entries),
 {
     if !success || bytes.len()/2 != entries || bytes.len()%2 != 0 { return false; }
     let mut i = 0;
@@ -25,6 +82,64 @@ pub fn scope_bytes(success:bool,bytes:&[u8],entries:usize) -> (valid:bool)
         i += 1;
     }
     true
+}
+
+pub(crate) open spec fn scope_path_hit(bytes: Seq<u8>, path: int) -> bool {
+    bytes[2 * path] == 49 && bytes[2 * path + 1] == 48
+}
+
+/// Check the complete Bash frame before matching an include and exclude from one path.
+pub(crate) fn bash_scope_hit(success: bool, bytes: &[u8], entries: usize)
+    -> (out: Result<bool, String>)
+    ensures if valid_scope_frame(success, bytes@, entries) {
+        out == Ok(exists|path: int| 0 <= path < entries
+            && #[trigger] scope_path_hit(bytes@, path))
+    } else {
+        out matches Err(error) && error@ == "could not match the supplied Bash path patterns"@
+    },
+{
+    if !scope_bytes(success, bytes, entries) {
+        return Err(String::from_str("could not match the supplied Bash path patterns"));
+    }
+    let len = bytes.len();
+    let mut observations = Vec::with_capacity(len / 2);
+    let mut i = 0;
+    while i < entries
+        invariant
+            i <= entries, len == bytes@.len(), len as int == 2 * (entries as int),
+            observations@.len() == i,
+            forall|path: int| 0 <= path < i ==>
+                #[trigger] observations@[path] == (bytes@[2 * path] == 49, bytes@[2 * path + 1] == 49),
+        decreases entries - i,
+    {
+        assert(2 * (i as int) + 1 < len as int);
+        let slot = 2 * i;
+        observations.push((bytes[slot] == b'1', bytes[slot + 1] == b'1'));
+        i += 1;
+    }
+    let pairs = observations.as_slice();
+    let hit = selects_path(pairs);
+    proof {
+        let from_frame = exists|path: int| 0 <= path < entries
+            && #[trigger] scope_path_hit(bytes@, path);
+        assert(hit == from_frame) by {
+            if hit {
+                let path = choose|path: int| 0 <= path < pairs.len()
+                    && #[trigger] pairs@[path].0 && !pairs@[path].1;
+                assert(observations@[path] == pairs@[path]);
+                assert(48 <= bytes@[2 * path + 1] <= 49);
+                assert(scope_path_hit(bytes@, path));
+            }
+            if from_frame {
+                let path = choose|path: int| 0 <= path < entries
+                    && #[trigger] scope_path_hit(bytes@, path);
+                assert(observations@[path] == pairs@[path]);
+                assert(pairs@[path].0 && !pairs@[path].1);
+                assert(hit);
+            }
+        }
+    }
+    Ok(hit)
 }
 
 pub fn replay(mode:&str,value:&str,head:&str) -> (historical:Option<bool>)
@@ -44,19 +159,74 @@ pub fn disposable(count:usize) -> (ok:bool)
     count == 1
 }
 
-pub fn base_matches(expected:Option<&str>,base:Option<&str>) -> (ok:bool)
-    ensures ok == match expected {
+pub open spec fn expected_base_matches(expected: Option<&str>, base: Option<&str>) -> bool {
+    match expected {
         None => true,
-        Some(e) => match base { Some(b) => b@ == e@,None => e@ == ""@ },
-    },
+        Some(want) => match base { Some(found) => found@ == want@, None => want@ == ""@ },
+    }
+}
+
+pub fn base_matches(expected:Option<&str>,base:Option<&str>) -> (ok:bool)
+    ensures ok == expected_base_matches(expected, base),
 {
     match expected { None => true,Some(e) => match base { Some(b) => b == e,None => e == "" } }
 }
 
+/// Publish exactly the paths read from the admitted base and candidate.
+pub(crate) fn prepare_required_manifest<'a, M: Copy, Diff, Write>(
+    expected: Option<&str>, base: Option<&'a str>, candidate: &'a str, manifest: M,
+    diff: Diff, write: Write,
+) -> (out: Result<bool, String>)
+    where Diff: FnOnce(&'a str, &'a str) -> Result<Vec<String>, String>,
+        Write: FnOnce(M, &[String]) -> Result<(), String>,
+    requires
+        forall|base_id: &'a str| expected_base_matches(expected, base) && base == Some(base_id)
+            ==> #[trigger] diff.requires((base_id, candidate)),
+        forall|base_id: &'a str, changed: Vec<String>, paths: &[String]|
+            expected_base_matches(expected, base) && base == Some(base_id)
+                && #[trigger] diff.ensures((base_id, candidate), Ok(changed)) && paths@ == changed@
+            ==> #[trigger] write.requires((manifest, paths)),
+    ensures if !expected_base_matches(expected, base) {
+        out matches Err(error) && error@ == "candidate base differs from detection"@
+    } else {
+        match base {
+            None => out == Ok(true),
+            Some(base_id) => exists|read: Result<Vec<String>, String>|
+                #[trigger] diff.ensures((base_id, candidate), read)
+                && match read {
+                    Err(error) => out == Err(error),
+                    Ok(changed) => exists|paths: &[String], written: Result<(), String>|
+                        paths@ == changed@ && #[trigger] write.ensures((manifest, paths), written)
+                        && out == match written {
+                            Err(error) => Err(error),
+                            Ok(()) => Ok(changed@.len() != 0),
+                        },
+                },
+        }
+    },
+{
+    if !base_matches(expected, base) {
+        return Err(String::from_str("candidate base differs from detection"));
+    }
+    let Some(base_id) = base else { return Ok(true); };
+    let read = diff(base_id, candidate);
+    assert(diff.ensures((base_id, candidate), read));
+    let changed = read?;
+    let paths = changed.as_slice();
+    let written = write(manifest, paths);
+    assert(write.ensures((manifest, paths), written));
+    written?;
+    Ok(!paths.is_empty())
+}
+
 /// The before field may be all zeros on branch creation.
+pub open spec fn valid_push_before(value: &str) -> bool {
+    value.spec_bytes().len() == 40
+        && forall|i: int| 0 <= i < value.spec_bytes().len() ==> hex_digit(#[trigger] value.spec_bytes()[i])
+}
+
 pub fn github_push_before(value: &str) -> (ok: bool)
-    ensures ok == (value.spec_bytes().len() == 40
-        && forall|i: int| 0 <= i < value.spec_bytes().len() ==> hex_digit(#[trigger] value.spec_bytes()[i])),
+    ensures ok == valid_push_before(value),
 {
     value.len() == 40 && hex_content(value.as_bytes()).is_some()
 }
@@ -68,12 +238,44 @@ pub fn github_checkout_matches(candidate: &str, head: &str) -> (ok: bool)
 }
 
 /// A normal push agrees with the detected base; a branch creation uses the detected base.
+pub open spec fn detected_push_agrees(before: &str, expected: &str) -> bool {
+    expected.spec_bytes().len() == 40 && object_id(expected.spec_bytes())
+        && (before@ == expected@ || before@ == "0000000000000000000000000000000000000000"@)
+}
+
 pub fn agrees_with_detected_push(before: &str, expected: &str) -> (ok: bool)
-    ensures ok == (expected.spec_bytes().len() == 40 && object_id(expected.spec_bytes())
-        && (before@ == expected@ || before@ == "0000000000000000000000000000000000000000"@)),
+    ensures ok == detected_push_agrees(before, expected),
 {
     expected.len() == 40 && full_oid(expected)
         && (str::eq(before, expected) || str::eq(before, "0000000000000000000000000000000000000000"))
+}
+
+/// After admission, use the detector's exact base for the probe and any fetch.
+pub(crate) fn detected_push_base<'a, Fetch>(before: &str, expected: &'a str, fetch: Fetch)
+    -> (out: Result<&'a str, String>)
+    where Fetch: FnOnce(&'a str) -> Result<(), String>,
+    requires valid_push_before(before) && detected_push_agrees(before, expected)
+        ==> fetch.requires((expected,)),
+    ensures
+        if !valid_push_before(before) {
+            out matches Err(error) && error@ == "invalid push before commit"@
+        } else if !detected_push_agrees(before, expected) {
+            out matches Err(error) && error@ == "push base differs from detection"@
+        } else {
+            exists|fetched: Result<(), String>| #[trigger] fetch.ensures((expected,), fetched)
+                && out == match fetched { Ok(()) => Ok(expected), Err(error) => Err(error) }
+        },
+{
+    if !github_push_before(before) {
+        return Err(String::from_str("invalid push before commit"));
+    }
+    if !agrees_with_detected_push(before, expected) {
+        return Err(String::from_str("push base differs from detection"));
+    }
+    let fetched = fetch(expected);
+    assert(fetch.ensures((expected,), fetched));
+    fetched?;
+    Ok(expected)
 }
 
 /// A missing pin can delegate to the source command only on an eligible replay.
@@ -86,11 +288,169 @@ pub fn source_tool_pinned(present: bool, historical: bool) -> (route: Option<boo
     if present { Some(true) } else if historical { Some(false) } else { None }
 }
 
+pub(crate) enum SourceProfileError<E> {
+    NotTrackedRegular,
+    Read(E),
+}
+
+/// Require agreement between the complete Git mode frame and the observed file.
+pub(crate) fn source_profile_presence<E>(
+    mode: &str, metadata: Result<bool, (bool, E)>,
+) -> (out: Result<bool, SourceProfileError<E>>)
+    ensures out == match metadata {
+        Ok(regular) => if regular && (mode@ == "100644\0"@ || mode@ == "100755\0"@) {
+            Ok(true)
+        } else {
+            Err(SourceProfileError::NotTrackedRegular)
+        },
+        Err((missing, error)) => if missing && mode@ == ""@ {
+            Ok(false)
+        } else {
+            Err(SourceProfileError::Read(error))
+        },
+    },
+{
+    match metadata {
+        Ok(regular) => {
+            if regular && (str::eq(mode, "100644\0") || str::eq(mode, "100755\0")) {
+                Ok(true)
+            } else {
+                Err(SourceProfileError::NotTrackedRegular)
+            }
+        },
+        Err((missing, error)) => {
+            if missing && str::eq(mode, "") { Ok(false) } else { Err(SourceProfileError::Read(error)) }
+        },
+    }
+}
+
 /// A publication probe with no comparable base must take the conservative route.
 pub fn optional_hit(observation: Option<bool>) -> (hit: bool)
     ensures hit == (observation != Some(false)),
 {
     !matches!(observation, Some(false))
+}
+
+/// A successful probe needs no fetch. On failure fetch exactly the supplied base.
+pub(crate) fn fetch_after_failed_probe<'a, Fetch>(
+    base: &'a str, probe: Result<String, String>, fetch: Fetch,
+) -> (out: Result<(), String>)
+    where Fetch: FnOnce(&'a str) -> Result<(), String>,
+    requires probe is Err ==> fetch.requires((base,)),
+    ensures match probe {
+        Ok(_) => out == Ok(()),
+        Err(_) => fetch.ensures((base,), out),
+    },
+{
+    match probe {
+        Ok(_) => Ok(()),
+        Err(_) => fetch(base),
+    }
+}
+
+/// Prepare the checkout before releasing any shared Git state.
+pub(crate) fn isolate_after_clear<T, Prepare, Worktrees, Remotes, Refs>(
+    cleared: Result<(), String>, prepare: Prepare, worktrees: Worktrees,
+    remove_remotes: Remotes, remove_refs: Refs,
+) -> (out: Result<T, String>)
+    where Prepare: FnOnce() -> Result<T, String>,
+        Worktrees: FnOnce() -> Result<usize, String>,
+        Remotes: FnOnce() -> Result<(), String>,
+        Refs: FnOnce() -> Result<(), String>,
+    requires
+        cleared is Ok ==> prepare.requires(()),
+        forall|prepared: Result<T, String>|
+            cleared is Ok && prepared is Ok && #[trigger] prepare.ensures((), prepared)
+            ==> worktrees.requires(()),
+        forall|prepared: Result<T, String>, count: Result<usize, String>|
+            cleared is Ok && prepared is Ok && #[trigger] prepare.ensures((), prepared)
+            && (count matches Ok(n) && n == 1) && #[trigger] worktrees.ensures((), count)
+            ==> remove_remotes.requires(()),
+        forall|prepared: Result<T, String>, count: Result<usize, String>, remotes: Result<(), String>|
+            cleared is Ok && prepared is Ok && #[trigger] prepare.ensures((), prepared)
+            && (count matches Ok(n) && n == 1) && #[trigger] worktrees.ensures((), count)
+            && remotes is Ok && #[trigger] remove_remotes.ensures((), remotes)
+            ==> remove_refs.requires(()),
+    ensures match cleared {
+        Err(error) => out == Err(error),
+        Ok(()) => exists|prepared: Result<T, String>| #[trigger] prepare.ensures((), prepared)
+            && match prepared {
+                Err(error) => out == Err(error),
+                Ok(value) => exists|count: Result<usize, String>| #[trigger] worktrees.ensures((), count)
+                    && match count {
+                        Err(error) => out == Err(error),
+                        Ok(n) if n != 1 => out matches Err(error) &&
+                            error@ == "remote removal requires a disposable checkout without linked worktrees"@,
+                        Ok(_) => exists|remotes: Result<(), String>| #[trigger] remove_remotes.ensures((), remotes)
+                            && match remotes {
+                                Err(error) => out == Err(error),
+                                Ok(()) => exists|refs: Result<(), String>| #[trigger] remove_refs.ensures((), refs)
+                                    && out == match refs { Err(error) => Err(error), Ok(()) => Ok(value) },
+                            },
+                    },
+            },
+    },
+{
+    cleared?;
+    let prepared = prepare();
+    assert(prepare.ensures((), prepared));
+    let value = prepared?;
+    let count = worktrees();
+    assert(worktrees.ensures((), count));
+    if !disposable(count?) {
+        return Err(String::from_str("remote removal requires a disposable checkout without linked worktrees"));
+    }
+    let remotes = remove_remotes();
+    assert(remove_remotes.ensures((), remotes));
+    remotes?;
+    let refs = remove_refs();
+    assert(remove_refs.ensures((), refs));
+    refs?;
+    Ok(value)
+}
+
+/// Admit each isolate command only at its own arity and borrow its original argument slots.
+pub(crate) fn route_isolation<'a, T, Selected, Optional, Required>(
+    args: &'a [String], selected: Selected, optional: Optional, required: Required,
+) -> (out: Result<T, String>)
+    where
+        Selected: FnOnce(&'a String, &'a String, &'a String) -> Result<T, String>,
+        Optional: FnOnce(&'a String, &'a String, &'a String, &'a String) -> Result<T, String>,
+        Required: FnOnce(&'a String, &'a String, &'a String, Option<&'a String>, &'a String)
+            -> Result<T, String>,
+    requires
+        args.len() == 4 && args[0]@ == "isolate-selected-job"@ ==>
+            selected.requires((&args[1], &args[2], &args[3])),
+        args.len() == 5 && args[0]@ == "isolate-optional-job"@ ==>
+            optional.requires((&args[1], &args[2], &args[3], &args[4])),
+        args.len() == 5 && args[0]@ == "isolate-required-job"@ ==>
+            required.requires((&args[1], &args[2], &args[3], None, &args[4])),
+        args.len() == 6 && args[0]@ == "isolate-detected-job"@ ==>
+            required.requires((&args[1], &args[2], &args[3], Some(&args[4]), &args[5])),
+    ensures
+        if args.len() == 4 && args[0]@ == "isolate-selected-job"@ {
+            selected.ensures((&args[1], &args[2], &args[3]), out)
+        } else if args.len() == 5 && args[0]@ == "isolate-optional-job"@ {
+            optional.ensures((&args[1], &args[2], &args[3], &args[4]), out)
+        } else if args.len() == 5 && args[0]@ == "isolate-required-job"@ {
+            required.ensures((&args[1], &args[2], &args[3], None, &args[4]), out)
+        } else if args.len() == 6 && args[0]@ == "isolate-detected-job"@ {
+            required.ensures((&args[1], &args[2], &args[3], Some(&args[4]), &args[5]), out)
+        } else {
+            out matches Err(error) && error@ == "expected isolate-required-job EVENT CANDIDATE EVENT_REVISION CHANGED_PATHS, isolate-detected-job EVENT CANDIDATE EVENT_REVISION EXPECTED_BASE CHANGED_PATHS, isolate-selected-job EVENT CANDIDATE EVENT_REVISION or isolate-optional-job EVENT CANDIDATE EVENT_REVISION PATTERNS"@
+        },
+{
+    if args.len() == 4 && args[0].as_str() == "isolate-selected-job" {
+        selected(&args[1], &args[2], &args[3])
+    } else if args.len() == 5 && args[0].as_str() == "isolate-optional-job" {
+        optional(&args[1], &args[2], &args[3], &args[4])
+    } else if args.len() == 5 && args[0].as_str() == "isolate-required-job" {
+        required(&args[1], &args[2], &args[3], None, &args[4])
+    } else if args.len() == 6 && args[0].as_str() == "isolate-detected-job" {
+        required(&args[1], &args[2], &args[3], Some(&args[4]), &args[5])
+    } else {
+        Err(String::from_str("expected isolate-required-job EVENT CANDIDATE EVENT_REVISION CHANGED_PATHS, isolate-detected-job EVENT CANDIDATE EVENT_REVISION EXPECTED_BASE CHANGED_PATHS, isolate-selected-job EVENT CANDIDATE EVENT_REVISION or isolate-optional-job EVENT CANDIDATE EVENT_REVISION PATTERNS"))
+    }
 }
 
 }
@@ -105,36 +465,25 @@ mod native {
     use std::process::Command;
 
     use super::{
-        agrees_with_detected_push, github_checkout_matches, github_push_before, optional_hit,
+        Scope, detected_push_base, github_checkout_matches, github_push_before, optional_hit,
         source_tool_pinned,
     };
     use crate::event_git::{git_text as git, pull_request_base};
-    use crate::path_units::{PathScope, selects_path};
+    use crate::path_units::PathScope;
 
-    enum Scope {
-        Registered(PathScope),
-        ShellPatterns(Vec<String>),
-    }
-
-    impl Scope {
-        // verus-boundary 481240f26444a21fdecf8db2f56b1f1600ddb4fdd8b63eda98d5de96b0ff14d2 Decodes scope lines and retains the Bash fallback after has_include accepts the scope.
+    impl Scope<PathScope> {
+        // verus-boundary da3f15754af762b43576c2844e88ccf0c04d329c962f5a3f2003ed1b3b808314 Supplies the ordered, trimmed scope lines and registered compiler to compile_checkout_scope.
         fn new(text: &str) -> Result<Self, String> {
             let lines: Vec<String> = text
                 .lines()
                 .map(str::trim)
-                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .filter(|line| super::scope_rule(line))
                 .map(str::to_owned)
                 .collect();
-            if !crate::path_units::has_include(&lines) {
-                return Err("path scope has no include".into());
-            }
-            Ok(match PathScope::from_lines(&lines) {
-                Ok(scope) => Self::Registered(scope),
-                Err(_) => Self::ShellPatterns(lines),
-            })
+            super::compile_checkout_scope(lines, PathScope::from_lines)
         }
 
-        // verus-boundary f07c97c9e1d49465ceb3624d423ae0ec075cfc8a64b821e42c9cdad63fd09076 Validates the Bash response using scope_bytes and supplies matching pairs to selects_path.
+        // verus-boundary 3d77663a13350f962973f22583975e9a62d98b7e521074ba664d883e53cba237 Delegates registered scopes and supplies Bash status, original stdout and the NUL path count to bash_scope_hit.
         fn selects(&self, list: &str) -> Result<bool, String> {
             let patterns = match self {
                 Self::Registered(scope) => return scope.selects(list.as_bytes()),
@@ -173,39 +522,32 @@ done
                 .output()
                 .map_err(|e| e.to_string())?;
             let count = list.as_bytes().iter().filter(|c| **c == 0).count();
-            if !super::scope_bytes(output.status.success(), &output.stdout, count) {
-                return Err("could not match the supplied Bash path patterns".into());
-            }
-            let observations: Vec<_> = output
-                .stdout
-                .chunks_exact(2)
-                .map(|m| (m[0] == b'1', m[1] == b'1'))
-                .collect();
-            Ok(selects_path(&observations))
+            super::bash_scope_hit(output.status.success(), &output.stdout, count)
         }
     }
 
     enum Checkout<'a> {
         Selected,
-        Optional(Scope),
+        Optional(Scope<PathScope>),
         Required {
             expected: Option<&'a str>,
             manifest: &'a Path,
         },
     }
 
-    // verus-boundary 39678a2e78ea9e3e228d242584dd3f62b295fa71d1d0659cab4377a02ca262f6 Fetches a missing comparison commit through the registered Git executable.
+    // verus-boundary 81415adfec0b6ce70488120b272d21b2dbc93270a1c94495767aed7173cd5c2b Supplies the commit probe and exact shallow fetch of the same base to fetch_after_failed_probe.
     pub(crate) fn fetch_base(root: &Path, base: &str) -> Result<(), String> {
-        if git(root, &["cat-file", "-e", &format!("{base}^{{commit}}")]).is_err() {
+        let probe = git(root, &["cat-file", "-e", &format!("{base}^{{commit}}")]);
+        super::fetch_after_failed_probe(base, probe, |base| {
             git(
                 root,
                 &["fetch", "--quiet", "--no-tags", "--depth=1", "origin", base],
-            )?;
-        }
-        Ok(())
+            )
+            .map(|_| ())
+        })
     }
 
-    // verus-boundary d6a851cd53dd21f9ff362344ba773e289e79b6f33dbed6fa4d592329aaebb169 Supplies Git checkout and event facts for pull_request_base, base_matches, optional_hit and disposable before isolating the native checkout.
+    // verus-boundary c7226e85432b997719d7b64baf8c2f8f83fb46424fe15aa98d9c5bf9d8d82782 Supplies the stale manifest clear result, prepared selection, Git worktree count and ordered release callbacks.
     fn isolate(
         root: &Path,
         event: &str,
@@ -213,13 +555,55 @@ done
         revision: &str,
         mode: Checkout,
     ) -> Result<String, String> {
-        if let Checkout::Required { manifest, .. } = &mode {
+        let cleared = if let Checkout::Required { manifest, .. } = &mode {
             match fs::remove_file(manifest) {
-                Ok(()) => (),
-                Err(e) if e.kind() == ErrorKind::NotFound => (),
-                Err(e) => return Err(format!("clear {}: {e}", manifest.display())),
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("clear {}: {e}", manifest.display())),
             }
-        }
+        } else {
+            Ok(())
+        };
+        let (hit, base) = super::isolate_after_clear(
+            cleared,
+            || prepare_checkout(root, event, candidate, revision, mode),
+            || {
+                // Remote configuration belongs to the common repository, including linked worktrees.
+                let worktrees = git(root, &["worktree", "list", "--porcelain", "-z"])?;
+                Ok(worktrees
+                    .split("\0\0")
+                    .filter(|entry| !entry.is_empty())
+                    .count())
+            },
+            || {
+                for remote in git(root, &["remote"])?.lines() {
+                    git(root, &["remote", "remove", "--", remote])?;
+                }
+                Ok(())
+            },
+            || {
+                for reference in git(
+                    root,
+                    &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+                )?
+                .lines()
+                {
+                    git(root, &["update-ref", "--no-deref", "-d", reference])?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(format!("hit={hit}\nbase={base}\n"))
+    }
+
+    // verus-boundary 44639da995c1c52094a7920f502e69d8ba7f1f074412350a0cd5fb716b4d9d48 Supplies checkout facts, the detected push before and expected base, and binds the Required diff and manifest write to their original arguments.
+    fn prepare_checkout(
+        root: &Path,
+        event: &str,
+        candidate: &str,
+        revision: &str,
+        mode: Checkout,
+    ) -> Result<(bool, String), String> {
         let head = git(root, &["rev-parse", "--verify", "HEAD"])?;
         if !github_checkout_matches(candidate, head.trim_end()) {
             return Err("checkout differs from the GitHub event commit".into());
@@ -234,54 +618,50 @@ done
                     .ok_or("candidate must have the triggering head as its second parent")?;
                 Some(base.to_owned())
             }
-            "push" => {
-                if !github_push_before(revision) {
+            "push" => match &mode {
+                Checkout::Required {
+                    expected: Some(expected),
+                    ..
+                } => Some(
+                    detected_push_base(revision, expected, |base| fetch_base(root, base))?
+                        .to_owned(),
+                ),
+                _ if !github_push_before(revision) => {
                     return Err("invalid push before commit".into());
                 }
-                match &mode {
-                    Checkout::Required {
-                        expected: Some(expected),
-                        ..
-                    } => {
-                        if !agrees_with_detected_push(revision, expected) {
-                            return Err("push base differs from detection".into());
-                        }
-                        fetch_base(root, expected)?;
-                        Some((*expected).to_owned())
-                    }
-                    Checkout::Required { expected: None, .. } => {
-                        let base = if revision.bytes().all(|b| b == b'0') {
-                            crate::branch_creation::new_branch_base(root, candidate)?
-                        } else {
-                            revision.to_owned()
-                        };
-                        fetch_base(root, &base)?;
-                        Some(base)
-                    }
-                    Checkout::Optional(_)
-                        if revision.bytes().any(|b| b != b'0')
-                            && fetch_base(root, revision).is_ok() =>
-                    {
-                        Some(revision.to_owned())
-                    }
-                    _ => None,
+                Checkout::Required { expected: None, .. } => {
+                    let base = if revision.bytes().all(|b| b == b'0') {
+                        crate::branch_creation::new_branch_base(root, candidate)?
+                    } else {
+                        revision.to_owned()
+                    };
+                    fetch_base(root, &base)?;
+                    Some(base)
                 }
-            }
+                Checkout::Optional(_)
+                    if revision.bytes().any(|b| b != b'0')
+                        && fetch_base(root, revision).is_ok() =>
+                {
+                    Some(revision.to_owned())
+                }
+                _ => None,
+            },
             _ => None,
         };
-        let expected = match &mode {
-            Checkout::Required { expected, .. } => *expected,
-            _ => None,
-        };
-        if !super::base_matches(expected, base.as_deref()) {
-            return Err("candidate base differs from detection".into());
+        if let Checkout::Required { expected, manifest } = &mode {
+            let hit = super::prepare_required_manifest(
+                *expected,
+                base.as_deref(),
+                candidate,
+                *manifest,
+                |base, candidate| {
+                    crate::worktree_manifest::changed_paths(root, base, Some(candidate))
+                },
+                crate::worktree_manifest::write_manifest,
+            )?;
+            return Ok((hit, base.unwrap_or_default()));
         }
         let observation = match (base.as_deref(), mode) {
-            (Some(base), Checkout::Required { manifest, .. }) => {
-                let paths = crate::worktree_manifest::changed_paths(root, base, Some(candidate))?;
-                crate::worktree_manifest::write_manifest(manifest, &paths)?;
-                Some(!paths.is_empty())
-            }
             (Some(base), mode) => {
                 let changes = git(
                     root,
@@ -304,36 +684,10 @@ done
             }
             (None, _) => None,
         };
-        let hit = optional_hit(observation);
-        let base = base.unwrap_or_default();
-
-        // Remote configuration belongs to the common repository, including all linked worktrees.
-        let worktrees = git(root, &["worktree", "list", "--porcelain", "-z"])?;
-        if !super::disposable(
-            worktrees
-                .split("\0\0")
-                .filter(|entry| !entry.is_empty())
-                .count(),
-        ) {
-            return Err(
-                "remote removal requires a disposable checkout without linked worktrees".into(),
-            );
-        }
-        for remote in git(root, &["remote"])?.lines() {
-            git(root, &["remote", "remove", "--", remote])?;
-        }
-        for reference in git(
-            root,
-            &["for-each-ref", "--format=%(refname)", "refs/remotes"],
-        )?
-        .lines()
-        {
-            git(root, &["update-ref", "--no-deref", "-d", reference])?;
-        }
-        Ok(format!("hit={hit}\nbase={base}\n"))
+        Ok((optional_hit(observation), base.unwrap_or_default()))
     }
 
-    // verus-boundary c2ed8f20c44f2ae2fb8bbe1af792c8f1a0a085e8aa527dc15d6ca8bf3d18c007 Reads tracked profile metadata for replay and source_tool_pinned.
+    // verus-boundary 344e8a1eb8454bc0327a1290e886ac210b9cc5544f0c93cef68a2595065476ff Supplies Git mode bytes and observed filesystem metadata to source_profile_presence after replay admission.
     pub(crate) fn source_tool(args: &[String]) -> Result<String, String> {
         let [_, profile, mode, value] = args else {
             return Err(
@@ -362,16 +716,18 @@ done
                 profile,
             ],
         )?;
-        let present = match fs::metadata(&path) {
-            Ok(info) if info.is_file() && matches!(mode.as_str(), "100644\0" | "100755\0") => true,
-            Err(error) if error.kind() == ErrorKind::NotFound && mode.is_empty() => false,
-            Err(error) => return Err(format!("read source profile {profile}: {error}")),
-            Ok(_) => {
-                return Err(format!(
-                    "expected a tracked regular source profile: {profile}"
-                ));
-            }
-        };
+        let metadata = fs::metadata(&path)
+            .map(|info| info.is_file())
+            .map_err(|error| (error.kind() == ErrorKind::NotFound, error));
+        let present =
+            super::source_profile_presence(&mode, metadata).map_err(|error| match error {
+                super::SourceProfileError::Read(error) => {
+                    format!("read source profile {profile}: {error}")
+                }
+                super::SourceProfileError::NotTrackedRegular => {
+                    format!("expected a tracked regular source profile: {profile}")
+                }
+            })?;
         match source_tool_pinned(present, historical) {
             Some(true) => Ok("route=pinned\n".into()),
             Some(false) => Ok("route=historical\n".into()),
@@ -379,21 +735,35 @@ done
         }
     }
 
-    // verus-boundary b509e4317a945b632d044ed802527a54c4a9ff7c75d3b69e58991f1b0b61d60f Decodes the CLI signatures into the requested Git checkout and manifest operations.
+    // verus-boundary e30cf83a1f4c4904ac10946bda16401178fe84bc6731ae9d769d4a93e29b8dd8 Supplies native checkout operations to route_isolation and converts only the admitted scope and manifest arguments.
     pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
-        match args {
-            [command, event, candidate, revision] if command == "isolate-selected-job" =>
-                isolate(Path::new("."), event, candidate, revision, Checkout::Selected),
-            [command, event, candidate, revision, rules] if command == "isolate-optional-job" => {
-                isolate(Path::new("."), event, candidate, revision, Checkout::Optional(Scope::new(rules)?))
-            }
-            [command, event, candidate, revision, expected, manifest] if command == "isolate-detected-job" => {
-                isolate(Path::new("."), event, candidate, revision, Checkout::Required { expected: Some(expected), manifest: Path::new(manifest) })
-            }
-            [command, event, candidate, revision, manifest] if command == "isolate-required-job" => {
-                isolate(Path::new("."), event, candidate, revision, Checkout::Required { expected: None, manifest: Path::new(manifest) })
-            }
-            _ => Err("expected isolate-required-job EVENT CANDIDATE EVENT_REVISION CHANGED_PATHS, isolate-detected-job EVENT CANDIDATE EVENT_REVISION EXPECTED_BASE CHANGED_PATHS, isolate-selected-job EVENT CANDIDATE EVENT_REVISION or isolate-optional-job EVENT CANDIDATE EVENT_REVISION PATTERNS".into()),
-        }
+        let root = Path::new(".");
+        super::route_isolation(
+            args,
+            |event, candidate, revision| {
+                isolate(root, event, candidate, revision, Checkout::Selected)
+            },
+            |event, candidate, revision, rules| {
+                isolate(
+                    root,
+                    event,
+                    candidate,
+                    revision,
+                    Checkout::Optional(Scope::new(rules)?),
+                )
+            },
+            |event, candidate, revision, expected, manifest| {
+                isolate(
+                    root,
+                    event,
+                    candidate,
+                    revision,
+                    Checkout::Required {
+                        expected: expected.map(String::as_str),
+                        manifest: Path::new(manifest),
+                    },
+                )
+            },
+        )
     }
 }

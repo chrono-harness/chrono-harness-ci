@@ -167,6 +167,8 @@ fn route(args: &[&str]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
             "absent" => (),
+            "no-terminator" => print!("100644"),
+            "two-records" => print!("100644\x00100755\x00"),
             mode => print!("{mode}\0"),
         }
     }
@@ -186,6 +188,23 @@ fn patterns(args: &[&str]) -> ExitCode {
     );
     assert_eq!(args[4], "scope");
     assert!(env::var_os("BASH_ENV").is_none());
+    if Path::new(".git/record-optional-checkout").exists() {
+        fs::write(".git/optional-bash-called", "").unwrap();
+        assert_eq!(&args[5..], ["[ab]*", "!*skip"]);
+        let input = io::read_to_string(io::stdin()).unwrap();
+        if let Ok(frame) = fs::read_to_string(".git/bash-frame") {
+            assert_eq!(input, "a\nb\0b file\0");
+            print!("{frame}");
+            if Path::new(".git/bash-failed").exists() {
+                eprintln!("fixture Bash failure");
+                return ExitCode::from(3);
+            }
+            return ExitCode::SUCCESS;
+        }
+        assert_eq!(input, "a\nb\0");
+        print!("10");
+        return ExitCode::SUCCESS;
+    }
     assert_eq!(io::read_to_string(io::stdin()).unwrap(), "a\nb\0");
     match &args[5..] {
         ["[ab]*"] => print!("10"),
@@ -196,6 +215,15 @@ fn patterns(args: &[&str]) -> ExitCode {
 }
 
 fn checkout(args: &[&str]) -> ExitCode {
+    let record_checkout = Path::new(".git/record-checkout").exists();
+    if record_checkout || Path::new(".git/record-optional-checkout").exists() {
+        let mut calls = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(".git/checkout-calls")
+            .unwrap();
+        writeln!(calls, "{}", args.join(" ")).unwrap();
+    }
     let base = "a".repeat(40);
     let tip = "b".repeat(40);
     let head = fs::read_to_string(".git/HEAD").unwrap();
@@ -203,7 +231,12 @@ fn checkout(args: &[&str]) -> ExitCode {
     let remote = Path::new(".git/remote");
     let orphan = Path::new(".git/orphan");
     match args {
-        ["rev-parse", "--verify", "HEAD"] => println!("{head}"),
+        ["rev-parse", "--verify", "HEAD"] => {
+            if record_checkout {
+                assert!(!Path::new("changed").exists());
+            }
+            println!("{head}");
+        }
         ["show", "-s", "--format=%P", oid] if *oid == head => println!("{base} {tip}"),
         ["cat-file", "commit", oid] if *oid == head => {
             fs::write(".git/read-commit", oid).unwrap();
@@ -229,6 +262,21 @@ fn checkout(args: &[&str]) -> ExitCode {
         ["cat-file", "-e", commit] if *commit == format!("{missing}^{{commit}}") => {
             return ExitCode::from(128);
         }
+        ["cat-file", "-e", commit]
+            if *commit == format!("{base}^{{commit}}")
+                && Path::new(".git/base-probe-fault").exists() =>
+        {
+            eprintln!("fixture probe unavailable");
+            return ExitCode::from(17);
+        }
+        ["fetch", "--quiet", "--no-tags", "--depth=1", "origin", oid]
+            if *oid == base && Path::new(".git/base-probe-fault").exists() =>
+        {
+            if Path::new(".git/base-fetch-fault").exists() {
+                eprintln!("fixture fetch refused");
+                return ExitCode::from(23);
+            }
+        }
         ["cat-file", "-e", commit] => assert!(
             [&base, &head]
                 .iter()
@@ -251,6 +299,9 @@ fn checkout(args: &[&str]) -> ExitCode {
         ] if *new == head => {
             if *old == base {
                 print!("a\nb\0");
+                if Path::new(".git/bash-frame").exists() {
+                    print!("b file\0");
+                }
             } else {
                 assert_eq!(*old, head);
             }
@@ -266,6 +317,14 @@ fn checkout(args: &[&str]) -> ExitCode {
             new,
             "--",
         ] if *new == head => {
+            if *old == base && Path::new(".git/diff-fault").exists() {
+                print!("A\0a\nb\0");
+                eprintln!("fixture diff refused");
+                return ExitCode::from(27);
+            }
+            if *old == base && Path::new(".git/manifest-write-blocked").exists() {
+                fs::create_dir("changed").unwrap();
+            }
             if *old == base && Path::new(".git/rename-then-add").exists() {
                 print!("R100\0renamed\0a\0A\0b\0");
             } else if *old == base {
@@ -275,6 +334,9 @@ fn checkout(args: &[&str]) -> ExitCode {
             }
         }
         ["worktree", "list", "--porcelain", "-z"] => {
+            if record_checkout {
+                assert_eq!(fs::read("changed").unwrap(), b"a\nb\0");
+            }
             print!("worktree /checkout\0HEAD {head}\0detached\0\0");
             if Path::new(".git/linked").exists() {
                 print!("worktree /other\0HEAD {base}\0detached\0\0");
@@ -287,12 +349,38 @@ fn checkout(args: &[&str]) -> ExitCode {
         }
         ["remote", "remove", "--", "origin"] => fs::remove_file(remote).unwrap(),
         ["for-each-ref", "--format=%(refname)", "refs/remotes"] => {
-            if orphan.exists() {
-                println!("refs/remotes/orphan/old");
+            for (file, reference) in [
+                ("orphan", "refs/remotes/orphan/old"),
+                ("refused", "refs/remotes/orphan/refused"),
+                ("remaining", "refs/remotes/orphan/remaining"),
+            ] {
+                if Path::new(".git").join(file).exists() {
+                    println!("{reference}");
+                }
             }
         }
         ["update-ref", "--no-deref", "-d", "refs/remotes/orphan/old"] => {
             fs::remove_file(orphan).unwrap()
+        }
+        [
+            "update-ref",
+            "--no-deref",
+            "-d",
+            "refs/remotes/orphan/refused",
+        ] => {
+            if Path::new(".git/ref-removal-fault").exists() {
+                eprintln!("fixture refused remote-tracking ref deletion");
+                return ExitCode::from(128);
+            }
+            fs::remove_file(".git/refused").unwrap();
+        }
+        [
+            "update-ref",
+            "--no-deref",
+            "-d",
+            "refs/remotes/orphan/remaining",
+        ] => {
+            fs::remove_file(".git/remaining").unwrap();
         }
         _ => panic!("unexpected checkout command {args:?}"),
     }

@@ -803,6 +803,257 @@ fn two_ended_git_records() {
     assert(renamed == 2 && copied == 2 && removed == 1 && !truncated && !malformed && !linked);
 }
 
+fn checkout_scope_compiles_only_includes_and_retains_shell_rule_order() {
+    use policy::selected_checkout::{Scope, compile_checkout_scope, scope_rule};
+    let blank = scope_rule("");
+    let comment = scope_rule("# omitted");
+    let exclusion = scope_rule("!*skip");
+    let include = scope_rule("[ab]*");
+    proof {
+        reveal_strlit(""); reveal_strlit("# omitted"); reveal_strlit("!*skip"); reveal_strlit("[ab]*");
+        assert(!blank && !comment && exclusion && include);
+    }
+
+    let rejected = compile_checkout_scope(vec!["!*skip".to_string()],
+        |_: &[String]| -> Result<u8, String> requires false, { Ok(0) });
+    assert(rejected matches Err(error) && error@ == "path scope has no include"@);
+
+    let native_rules = vec!["[ab]*".to_string(), "!*skip".to_string()];
+    proof {
+        reveal_strlit("[ab]*");
+        assert(!policy::path_units::negative(native_rules@[0]@));
+        assert(policy::path_units::includes(native_rules@));
+    }
+    let native = compile_checkout_scope(native_rules,
+        |_: &[String]| -> (out: Result<u8, String>)
+            ensures out == Ok(17u8),
+            { Ok(17) });
+    assert(native matches Ok(Scope::Registered(value)) && value == 17);
+    let rules = vec!["[ab]*".to_string(), "!*skip".to_string()];
+    assert(!policy::path_units::negative(rules@[0]@)) by { reveal_strlit("[ab]*"); }
+    assert(policy::path_units::includes(rules@));
+    let ghost expected = rules@;
+    let extended = compile_checkout_scope(rules,
+        |observed: &[String]| -> (out: Result<u8, String>)
+            requires observed@ == expected, ensures out is Err,
+            { Err(String::new()) });
+    assert(extended matches Ok(Scope::ShellPatterns(kept)) && kept@ == expected);
+}
+
+fn checkout_bash_frame_rejects_untrusted_pairs_before_selection() {
+    use policy::selected_checkout::{bash_scope_hit, scope_path_hit, valid_scope_frame};
+    let malformed = bash_scope_hit(true, &[49, 48, 49, 50], 2);
+    let short = bash_scope_hit(true, &[49, 48], 2);
+    let failed = bash_scope_hit(false, &[48, 49, 49, 48], 2);
+    assert(malformed matches Err(error) && error@ == "could not match the supplied Bash path patterns"@);
+    assert(short matches Err(error) && error@ == "could not match the supplied Bash path patterns"@);
+    assert(failed matches Err(error) && error@ == "could not match the supplied Bash path patterns"@);
+
+    let included: &[u8] = &[48, 49, 49, 48];
+    let hit = bash_scope_hit(true, included, 2);
+    assert(hit == Ok(true)) by {
+        assert(valid_scope_frame(true, included@, 2));
+        assert(scope_path_hit(included@, 1));
+        assert(exists|path: int| 0 <= path < 2 && #[trigger] scope_path_hit(included@, path));
+    }
+    let excluded = bash_scope_hit(true, &[49, 49, 48, 48], 2);
+    assert(excluded == Ok(false));
+}
+
+fn checkout_fetch_uses_the_original_base_only_after_a_failed_probe() {
+    use policy::selected_checkout::fetch_after_failed_probe;
+    let cached = fetch_after_failed_probe("original", Ok(String::new()),
+        |_: &str| -> Result<(), String> requires false, { Ok(()) });
+    assert(cached == Ok(()));
+    let fetch = |base: &str| -> (out: Result<(), String>)
+        ensures out matches Err(error) && error@ == base@,
+        { Err(String::from_str(base)) };
+    let failed = fetch_after_failed_probe("original", Err(String::from_str("probe refused")), fetch);
+    assert(failed matches Err(error) && error@ == "original"@);
+    let recovered = fetch_after_failed_probe("original", Err(String::from_str("probe refused")),
+        |_: &str| -> (out: Result<(), String>) ensures out == Ok(()), { Ok(()) });
+    assert(recovered == Ok(()));
+}
+
+fn source_profile_requires_agreement_of_git_and_the_filesystem() {
+    use policy::selected_checkout::{SourceProfileError, source_profile_presence};
+    let regular = source_profile_presence::<u8>("100644\0", Ok(true));
+    let executable = source_profile_presence::<u8>("100755\0", Ok(true));
+    let missing = source_profile_presence("", Err((true, 7u8)));
+    let tracked_missing = source_profile_presence("100644\0", Err((true, 7u8)));
+    let read_error = source_profile_presence("", Err((false, 9u8)));
+    let directory = source_profile_presence::<u8>("100644\0", Ok(false));
+    let short = source_profile_presence::<u8>("100644", Ok(true));
+    let extra = source_profile_presence::<u8>("100644\x00100755\x00", Ok(true));
+    let lone_nul = source_profile_presence("\0", Err((true, 5u8)));
+    proof {
+        reveal_strlit("100644\0"); reveal_strlit("100755\0"); reveal_strlit("");
+        reveal_strlit("100644"); reveal_strlit("100644\x00100755\x00"); reveal_strlit("\0");
+        assert(regular == Ok(true) && executable == Ok(true) && missing == Ok(false));
+        assert(tracked_missing == Err(SourceProfileError::Read(7)));
+        assert(read_error == Err(SourceProfileError::Read(9)));
+        assert(lone_nul == Err(SourceProfileError::Read(5)));
+        assert(directory == Err(SourceProfileError::NotTrackedRegular));
+        assert(short == Err(SourceProfileError::NotTrackedRegular));
+        assert(extra == Err(SourceProfileError::NotTrackedRegular));
+    }
+}
+
+fn isolation_cli_routes_the_original_borrowed_slots() {
+    use policy::selected_checkout::route_isolation;
+    proof {
+        reveal_strlit("isolate-required-job");
+        reveal_strlit("isolate-optional-job");
+    }
+    let selected = |event: &String, candidate: &String, revision: &String| -> (out: Result<u8, String>)
+        requires event@ == "event"@, candidate@ == "candidate"@, revision@ == "revision"@,
+        ensures out == Ok(1u8),
+        { Ok(1) };
+    let optional = |event: &String, candidate: &String, revision: &String, patterns: &String|
+        -> (out: Result<u8, String>)
+        requires event@ == "event"@, candidate@ == "candidate"@, revision@ == "revision"@,
+            patterns@ == "patterns"@,
+        ensures out == Ok(2u8),
+        { Ok(2) };
+    let required = |event: &String, candidate: &String, revision: &String,
+        expected: Option<&String>, manifest: &String| -> (out: Result<u8, String>)
+        requires event@ == "event"@, candidate@ == "candidate"@, revision@ == "revision"@,
+            manifest@ == "manifest"@, expected is Some ==> expected.unwrap()@ == "expected"@,
+        ensures out == Ok(if expected is Some { 4u8 } else { 3u8 }),
+        { Ok(if expected.is_some() { 4 } else { 3 }) };
+
+    let selected_args = vec!["isolate-selected-job".to_string(), "event".to_string(),
+        "candidate".to_string(), "revision".to_string()];
+    let selected_out = route_isolation(selected_args.as_slice(), selected, optional, required);
+    assert(selected_out == Ok(1));
+    let optional_args = vec!["isolate-optional-job".to_string(), "event".to_string(),
+        "candidate".to_string(), "revision".to_string(), "patterns".to_string()];
+    let optional_out = route_isolation(optional_args.as_slice(), selected, optional, required);
+    assert(optional_out == Ok(2));
+    let required_args = vec!["isolate-required-job".to_string(), "event".to_string(),
+        "candidate".to_string(), "revision".to_string(), "manifest".to_string()];
+    let required_out = route_isolation(required_args.as_slice(), selected, optional, required);
+    assert(required_out == Ok(3));
+    let detected_args = vec!["isolate-detected-job".to_string(), "event".to_string(),
+        "candidate".to_string(), "revision".to_string(), "expected".to_string(),
+        "manifest".to_string()];
+    let detected_out = route_isolation(detected_args.as_slice(), selected, optional, required);
+    assert(detected_out == Ok(4));
+}
+
+fn isolation_cli_rejects_other_signatures_before_calling_the_operations() {
+    use policy::selected_checkout::route_isolation;
+    let args = vec!["isolate-required-job".to_string(), "event".to_string(),
+        "candidate".to_string(), "revision".to_string(), "expected".to_string(),
+        "manifest".to_string()];
+    proof {
+        reveal_strlit("isolate-required-job");
+        reveal_strlit("isolate-detected-job");
+    }
+    let rejected = route_isolation(args.as_slice(),
+        |_: &String, _: &String, _: &String| -> Result<u8, String> requires false, { Ok(0) },
+        |_: &String, _: &String, _: &String, _: &String| -> Result<u8, String>
+            requires false, { Ok(0) },
+        |_: &String, _: &String, _: &String, _: Option<&String>, _: &String|
+            -> Result<u8, String> requires false, { Ok(0) });
+    assert(rejected is Err);
+}
+
+fn required_manifest_stops_at_the_first_error_and_writes_the_observed_paths() {
+    use policy::selected_checkout::prepare_required_manifest;
+
+    let skip_diff = |_: &str, _: &str| -> Result<Vec<String>, String>
+        requires false, { Ok(Vec::new()) };
+    let skip_write = |_: u8, _: &[String]| -> Result<(), String>
+        requires false, { Ok(()) };
+    proof {
+        reveal_strlit("wanted");
+        reveal_strlit("actual");
+        reveal_strlit("");
+        reveal_strlit("base");
+        reveal_strlit("head");
+        reveal_strlit("elsewhere");
+    }
+    let mismatch = prepare_required_manifest(
+        Some("wanted"), Some("actual"), "head", 17u8, skip_diff, skip_write,
+    );
+    assert(mismatch matches Err(error) && error@ == "candidate base differs from detection"@);
+    let no_base = prepare_required_manifest(Some(""), None, "head", 17u8, skip_diff, skip_write);
+    assert(no_base == Ok(true));
+
+    let diff_failed = prepare_required_manifest(None, Some("base"), "head", 17u8,
+        |base: &str, head: &str| -> (out: Result<Vec<String>, String>)
+            requires base@ == "base"@, head@ == "head"@,
+            ensures out matches Err(error) && error@ == "diff refused"@,
+            { Err(String::from_str("diff refused")) },
+        skip_write,
+    );
+    assert(diff_failed matches Err(error) && error@ == "diff refused"@);
+
+    let diff = |base: &str, head: &str| -> (out: Result<Vec<String>, String>)
+        requires base@ == "base"@, head@ == "head"@,
+        ensures out matches Ok(paths) && paths@.len() == 1 && paths@[0]@ == "elsewhere"@,
+        { Ok(vec!["elsewhere".to_string()]) };
+    let write_failed = prepare_required_manifest(Some("base"), Some("base"), "head", 17u8, diff,
+        |manifest: u8, paths: &[String]| -> (out: Result<(), String>)
+            requires manifest == 17, paths@.len() == 1, paths@[0]@ == "elsewhere"@,
+            ensures out matches Err(error) && error@ == "write refused"@,
+            { Err(String::from_str("write refused")) },
+    );
+    assert(write_failed matches Err(error) && error@ == "write refused"@);
+
+    let empty = prepare_required_manifest(None, Some("base"), "head", 17u8,
+        |_: &str, _: &str| -> (out: Result<Vec<String>, String>)
+            ensures out matches Ok(paths) && paths@.len() == 0,
+            { Ok(Vec::new()) },
+        |manifest: u8, paths: &[String]| -> (out: Result<(), String>)
+            requires manifest == 17, paths@.len() == 0,
+            ensures out == Ok(()),
+            { Ok(()) },
+    );
+    assert(empty == Ok(false));
+}
+
+fn isolation_preserves_the_first_failure_and_then_the_prepared_selection() {
+    use policy::selected_checkout::isolate_after_clear;
+    let skip_prepare = || -> Result<u8, String> requires false, { Ok(0) };
+    let skip_count = || -> Result<usize, String> requires false, { Ok(0) };
+    let skip_removal = || -> Result<(), String> requires false, { Ok(()) };
+    let prepare = || -> (out: Result<u8, String>) ensures out == Ok(7u8), { Ok(7) };
+    let cleared = isolate_after_clear(
+        Err(String::from_str("clear refused")), skip_prepare, skip_count, skip_removal, skip_removal,
+    );
+    assert(cleared matches Err(error) && error@ == "clear refused"@);
+
+    let preparation = isolate_after_clear(
+        Ok(()),
+        || -> (out: Result<u8, String>) ensures out matches Err(error) && error@ == "write refused"@,
+            { Err(String::from_str("write refused")) },
+        skip_count, skip_removal, skip_removal,
+    );
+    assert(preparation matches Err(error) && error@ == "write refused"@);
+
+    let linked = isolate_after_clear(
+        Ok(()), prepare,
+        || -> (out: Result<usize, String>) ensures out == Ok(2usize), { Ok(2) },
+        skip_removal, skip_removal,
+    );
+    assert(linked matches Err(error)
+        && error@ == "remote removal requires a disposable checkout without linked worktrees"@);
+
+    let disposable = || -> (out: Result<usize, String>) ensures out == Ok(1usize), { Ok(1) };
+    let removed = || -> (out: Result<(), String>) ensures out is Ok, { Ok(()) };
+    let refused = || -> (out: Result<(), String>)
+        ensures out matches Err(error) && error@ == "release refused"@,
+        { Err(String::from_str("release refused")) };
+    let bad_remote = isolate_after_clear(Ok(()), prepare, disposable, refused, skip_removal);
+    assert(bad_remote matches Err(error) && error@ == "release refused"@);
+    let bad_ref = isolate_after_clear(Ok(()), prepare, disposable, removed, refused);
+    assert(bad_ref matches Err(error) && error@ == "release refused"@);
+    let ready = isolate_after_clear(Ok(()), prepare, disposable, removed, removed);
+    assert(ready == Ok::<u8, String>(7));
+}
+
 fn activity_cursor_is_not_a_url(repo:&str, branch:&str) {
     use policy::full_profile::{activity,valid_cursor};
     let args = activity(repo,branch,Some("A%2B~"));
@@ -2154,6 +2405,49 @@ fn a_nonzero_push_cannot_substitute_another_detected_base(before: &str, expected
 {
     let accepted = policy::selected_checkout::agrees_with_detected_push(before, expected);
     assert(!accepted);
+}
+
+#[cfg(verus_keep_ghost)]
+fn detected_push_rejects_bad_before_and_mismatch_without_fetch(before: &str, expected: &str)
+    requires
+        policy::selected_checkout::valid_push_before(before),
+        before@ != "0000000000000000000000000000000000000000"@,
+        before@ != expected@,
+{
+    use policy::selected_checkout::detected_push_base;
+    let forbidden = |_: &str| -> Result<(), String> requires false, { Ok(()) };
+    let wrong_base = detected_push_base(before, expected, forbidden);
+    assert(wrong_base matches Err(error) && error@ == "push base differs from detection"@);
+
+    let malformed = "bad";
+    proof {
+        reveal_strlit("bad");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("bad"));
+        assert("bad".spec_bytes().len() == 3);
+    }
+    let invalid = detected_push_base(malformed, expected, forbidden);
+    assert(invalid matches Err(error) && error@ == "invalid push before commit"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn detected_push_fetches_and_returns_the_exact_expected_base(before: &str, expected: &str)
+    requires
+        policy::selected_checkout::valid_push_before(before),
+        policy::selected_checkout::detected_push_agrees(before, expected),
+{
+    use policy::selected_checkout::detected_push_base;
+    let ghost original = expected@;
+    let denied = detected_push_base(before, expected, |base: &str| -> (out: Result<(), String>)
+        requires base@ == original,
+        ensures out matches Err(error) && error@ == "fetch refused"@,
+        { Err("fetch refused".to_string()) });
+    assert(denied matches Err(error) && error@ == "fetch refused"@);
+    let accepted = detected_push_base(before, expected, |base: &str| -> (out: Result<(), String>)
+        requires base@ == original,
+        ensures out == Ok(()),
+        { Ok(()) });
+    assert(accepted == Ok(expected));
 }
 
 #[cfg(verus_keep_ghost)]
@@ -4112,6 +4406,19 @@ fn source_tool_route_uses_the_selected_checkout_and_declared_replay() {
                 b"E_CI: git --literal-pathspecs: cannot read fixture mode\n"
             );
         }
+        if matches!(entry, "no-terminator" | "two-records") {
+            assert_eq!(
+                result.stderr,
+                b"E_CI: expected a tracked regular source profile: pin.toml\n"
+            );
+        }
+        if entry.is_empty() {
+            assert!(
+                result
+                    .stderr
+                    .starts_with(b"E_CI: read source profile pin.toml: ")
+            );
+        }
     };
 
     call("--controller", &head, "absent", 2, "");
@@ -4119,6 +4426,7 @@ fn source_tool_route_uses_the_selected_checkout_and_declared_replay() {
     call("--exact", "true", "absent", 0, "route=historical\n");
     call("--exact", "false", "absent", 2, "");
     call("--exact", "true", "100644", 2, "");
+    call("--exact", "true", "", 2, "");
     call("--exact", "true", "error", 2, "");
     call("--exact", "yes", "absent", 2, "");
     call("--controller", "invalid", "absent", 2, "");
@@ -4126,9 +4434,14 @@ fn source_tool_route_uses_the_selected_checkout_and_declared_replay() {
     fs::write(&profile, "").unwrap();
     call("--controller", &head, "100644", 0, "route=pinned\n");
     call("--controller", &older, "100755", 0, "route=pinned\n");
+    call("--controller", &older, "no-terminator", 2, "");
+    call("--controller", &older, "two-records", 2, "");
     call("--exact", "true", "absent", 2, "");
     call("--exact", "false", "040000", 2, "");
     fs::remove_file(&profile).unwrap();
+    fs::create_dir(&profile).unwrap();
+    call("--controller", &older, "100644", 2, "");
+    fs::remove_dir(&profile).unwrap();
     std::os::unix::fs::symlink("missing", &profile).unwrap();
     call("--exact", "true", "absent", 2, "");
 }
@@ -4144,6 +4457,490 @@ fn git_fixture() -> tempfile::TempDir {
         .unwrap();
     }
     bin
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn isolate_cli_distinguishes_name_and_arity_before_checkout() {
+    use std::{fs, process::Command};
+
+    let bin = git_fixture();
+    let root = tempfile::tempdir().unwrap();
+    let meta = root.path().join(".git");
+    let manifest = root.path().join("changed");
+    let base = "a".repeat(40);
+    let head = "c".repeat(40);
+    let old_manifest = b"old\0manifest\0";
+    fs::create_dir(&meta).unwrap();
+    fs::write(meta.join("HEAD"), &head).unwrap();
+    fs::write(meta.join("remote"), b"origin").unwrap();
+    fs::write(meta.join("orphan"), &base).unwrap();
+    fs::write(meta.join("record-optional-checkout"), b"").unwrap();
+    fs::write(&manifest, old_manifest).unwrap();
+
+    let run = |name: &str, tail: &[&str]| {
+        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.path())
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("CI_GIT_CASE", "checkout")
+            .args([name, "push", head.as_str()])
+            .args(tail)
+            .output()
+            .unwrap()
+    };
+    let invalid: &[(&str, &[&str])] = &[
+        ("isolate-selected-job", &[]),
+        ("isolate-selected-job", &[&base, "changed"]),
+        ("isolate-optional-job", &[&base]),
+        ("isolate-optional-job", &[&base, "[ab]*", "changed"]),
+        ("isolate-required-job", &[&base]),
+        ("isolate-required-job", &[&base, &base, "changed"]),
+        ("isolate-detected-job", &[&base, "changed"]),
+        ("isolate-detected-job", &[&base, &base, "changed", "extra"]),
+    ];
+    let usage = concat!(
+        "E_CI: expected isolate-required-job EVENT CANDIDATE EVENT_REVISION CHANGED_PATHS, ",
+        "isolate-detected-job EVENT CANDIDATE EVENT_REVISION EXPECTED_BASE CHANGED_PATHS, ",
+        "isolate-selected-job EVENT CANDIDATE EVENT_REVISION or ",
+        "isolate-optional-job EVENT CANDIDATE EVENT_REVISION PATTERNS\n",
+    );
+    for &(name, tail) in invalid {
+        let output = run(name, tail);
+        assert_eq!(output.status.code(), Some(2), "{name} {tail:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{name} {tail:?}");
+        assert_eq!(output.stderr, usage.as_bytes(), "{name} {tail:?}");
+        assert_eq!(fs::read(&manifest).unwrap(), old_manifest);
+        assert_eq!(fs::read(meta.join("HEAD")).unwrap(), head.as_bytes());
+        assert_eq!(fs::read(meta.join("remote")).unwrap(), b"origin");
+        assert_eq!(fs::read(meta.join("orphan")).unwrap(), base.as_bytes());
+        assert!(!meta.join("checkout-calls").exists());
+        assert!(!meta.join("optional-bash-called").exists());
+    }
+
+    let optional = run("isolate-optional-job", &[&base, "changed"]);
+    assert_eq!(optional.status.code(), Some(0), "{optional:?}");
+    assert_eq!(
+        optional.stdout,
+        format!("hit=false\nbase={base}\n").as_bytes()
+    );
+    assert_eq!(fs::read(&manifest).unwrap(), old_manifest);
+    assert!(meta.join("checkout-calls").is_file());
+    fs::write(meta.join("remote"), b"origin").unwrap();
+    fs::write(meta.join("orphan"), &base).unwrap();
+    let required = run("isolate-required-job", &[&base, "changed"]);
+    assert_eq!(required.status.code(), Some(0), "{required:?}");
+    assert_eq!(
+        required.stdout,
+        format!("hit=true\nbase={base}\n").as_bytes()
+    );
+    assert_eq!(fs::read(&manifest).unwrap(), b"a\nb\0");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn checkout_fetch_keeps_the_required_error_and_optional_fallback() {
+    use std::{fs, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let bin = git_fixture();
+    let meta = root.path().join(".git");
+    let base = "a".repeat(40);
+    let head = "c".repeat(40);
+    let manifest = root.path().join("changed");
+    let calls = meta.join("checkout-calls");
+    let remote = meta.join("remote");
+    let orphan = meta.join("orphan");
+    fs::create_dir(&meta).unwrap();
+    fs::write(meta.join("HEAD"), &head).unwrap();
+    fs::write(meta.join("record-optional-checkout"), "").unwrap();
+    let run = |required: bool| {
+        let mut command = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap());
+        command
+            .current_dir(root.path())
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("CI_GIT_CASE", "checkout");
+        if required {
+            command
+                .args(["isolate-required-job", "push", &head, &base])
+                .arg(&manifest);
+        } else {
+            command.args(["isolate-optional-job", "push", &head, &base, "x*"]);
+        }
+        command.output().unwrap()
+    };
+    fs::write(&remote, "origin").unwrap();
+    fs::write(&orphan, &base).unwrap();
+    let cached = run(true);
+    assert_eq!(cached.status.code(), Some(0), "{cached:?}");
+    assert!(!fs::read_to_string(&calls).unwrap().contains("fetch "));
+
+    fs::write(&remote, "origin").unwrap();
+    fs::write(&orphan, &base).unwrap();
+    fs::write(meta.join("base-probe-fault"), "").unwrap();
+    fs::write(meta.join("base-fetch-fault"), "").unwrap();
+    fs::write(&manifest, "stale").unwrap();
+    fs::remove_file(&calls).unwrap();
+    let failed = run(true);
+    let fetched = format!(
+        "rev-parse --verify HEAD\ncat-file -e {base}^{{commit}}\nfetch --quiet --no-tags --depth=1 origin {base}\n"
+    );
+    assert_eq!(failed.status.code(), Some(2), "{failed:?}");
+    assert!(failed.stdout.is_empty());
+    assert_eq!(failed.stderr, b"E_CI: git fetch: fixture fetch refused\n");
+    assert!(!manifest.exists());
+    assert_eq!(fs::read_to_string(&calls).unwrap(), fetched);
+    assert!(remote.exists() && orphan.exists());
+
+    fs::remove_file(&calls).unwrap();
+    let optional = run(false);
+    assert_eq!(optional.status.code(), Some(0), "{optional:?}");
+    assert!(optional.stderr.is_empty());
+    assert_eq!(optional.stdout, b"hit=true\nbase=\n");
+    let optional_calls = fs::read_to_string(&calls).unwrap();
+    assert!(optional_calls.starts_with(&fetched));
+    assert!(!optional_calls.contains("diff "));
+    assert!(!remote.exists() && !orphan.exists());
+    assert_eq!(fs::read_to_string(meta.join("HEAD")).unwrap(), head);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn required_checkout_reports_the_observed_prefix_of_failed_isolation() {
+    use std::{fs, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let bin = git_fixture();
+    let meta = root.path().join(".git");
+    let base = "a".repeat(40);
+    let head = "c".repeat(40);
+    let manifest = root.path().join("changed");
+    let calls = meta.join("checkout-calls");
+    fs::create_dir(&meta).unwrap();
+    fs::write(meta.join("HEAD"), &head).unwrap();
+    fs::write(meta.join("remote"), "origin").unwrap();
+    fs::write(meta.join("orphan"), &base).unwrap();
+    fs::write(meta.join("record-checkout"), "").unwrap();
+
+    let run = || {
+        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.path())
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("CI_GIT_CASE", "checkout")
+            .args(["isolate-required-job", "push", &head, &base])
+            .arg(&manifest)
+            .output()
+            .unwrap()
+    };
+    let check_failure = |output: &std::process::Output| {
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(fs::read_to_string(meta.join("HEAD")).unwrap(), head);
+    };
+    let check_refs_untouched = || {
+        assert_eq!(fs::read_to_string(meta.join("remote")).unwrap(), "origin");
+        assert_eq!(fs::read_to_string(meta.join("orphan")).unwrap(), base);
+    };
+    let prefix = format!(
+        concat!(
+            "rev-parse --verify HEAD\n",
+            "cat-file -e {}^{{commit}}\n",
+            "diff --no-ext-diff --no-textconv --name-status -z --find-renames {} {} --\n",
+            "worktree list --porcelain -z\n",
+        ),
+        base, base, head
+    );
+
+    fs::create_dir(&manifest).unwrap();
+    let blocked_clear = run();
+    check_failure(&blocked_clear);
+    assert!(
+        blocked_clear
+            .stderr
+            .starts_with(format!("E_CI: clear {}: ", manifest.display()).as_bytes()),
+        "{blocked_clear:?}"
+    );
+    assert!(manifest.is_dir());
+    assert!(!calls.exists());
+    check_refs_untouched();
+
+    fs::remove_dir(&manifest).unwrap();
+    fs::write(&manifest, b"stale").unwrap();
+    fs::write(meta.join("linked"), "").unwrap();
+    let linked = run();
+    check_failure(&linked);
+    assert_eq!(
+        linked.stderr,
+        b"E_CI: remote removal requires a disposable checkout without linked worktrees\n"
+    );
+    assert_eq!(fs::read(&manifest).unwrap(), b"a\nb\0");
+    assert_eq!(fs::read_to_string(&calls).unwrap(), prefix);
+    check_refs_untouched();
+
+    fs::remove_file(meta.join("linked")).unwrap();
+    fs::remove_file(&calls).unwrap();
+    fs::write(&manifest, b"stale again").unwrap();
+    for marker in ["refused", "remaining", "ref-removal-fault"] {
+        fs::write(meta.join(marker), &base).unwrap();
+    }
+    let partial = run();
+    check_failure(&partial);
+    assert_eq!(
+        partial.stderr,
+        b"E_CI: git update-ref: fixture refused remote-tracking ref deletion\n"
+    );
+    assert_eq!(fs::read(&manifest).unwrap(), b"a\nb\0");
+    assert!(!meta.join("remote").exists());
+    assert!(!meta.join("orphan").exists());
+    for marker in ["refused", "remaining"] {
+        assert_eq!(fs::read_to_string(meta.join(marker)).unwrap(), base);
+    }
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        format!(
+            "{prefix}{}",
+            concat!(
+                "remote\nremote remove -- origin\nfor-each-ref --format=%(refname) refs/remotes\n",
+                "update-ref --no-deref -d refs/remotes/orphan/old\n",
+                "update-ref --no-deref -d refs/remotes/orphan/refused\n",
+            )
+        )
+    );
+
+    fs::remove_file(meta.join("ref-removal-fault")).unwrap();
+    let restored = run();
+    assert_eq!(restored.status.code(), Some(0), "{restored:?}");
+    assert!(restored.stderr.is_empty(), "{restored:?}");
+    assert_eq!(
+        restored.stdout,
+        format!("hit=true\nbase={base}\n").as_bytes()
+    );
+    assert_eq!(fs::read(&manifest).unwrap(), b"a\nb\0");
+    assert_eq!(fs::read_to_string(meta.join("HEAD")).unwrap(), head);
+    for marker in ["remote", "orphan", "refused", "remaining"] {
+        assert!(!meta.join(marker).exists(), "{marker}");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn required_checkout_stops_before_diff_write_or_release_on_the_first_error() {
+    use std::{fs, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let bin = git_fixture();
+    let meta = root.path().join(".git");
+    let manifest = root.path().join("changed");
+    let calls = meta.join("checkout-calls");
+    let base = "a".repeat(40);
+    let tip = "b".repeat(40);
+    let head = "c".repeat(40);
+    fs::create_dir(&meta).unwrap();
+    fs::write(meta.join("HEAD"), &head).unwrap();
+    fs::write(meta.join("remote"), "origin").unwrap();
+    fs::write(meta.join("orphan"), &base).unwrap();
+    fs::write(meta.join("record-optional-checkout"), "").unwrap();
+
+    let run = |event: &str, revision: &str, expected: &str| {
+        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.path())
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("CI_GIT_CASE", "checkout")
+            .args(["isolate-detected-job", event, &head, revision, expected])
+            .arg(&manifest)
+            .output()
+            .unwrap()
+    };
+    let check_failure = |output: &std::process::Output, prefix: &str, diagnostic: &str| {
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(output.stderr, diagnostic.as_bytes());
+        assert_eq!(fs::read_to_string(&calls).unwrap(), prefix);
+        assert_eq!(fs::read_to_string(meta.join("HEAD")).unwrap(), head);
+        assert_eq!(fs::read_to_string(meta.join("remote")).unwrap(), "origin");
+        assert_eq!(fs::read_to_string(meta.join("orphan")).unwrap(), base);
+        fs::remove_file(&calls).unwrap();
+    };
+    let read_parents = format!("rev-parse --verify HEAD\nshow -s --format=%P {head}\n");
+    let diff = format!(
+        "{read_parents}diff --no-ext-diff --no-textconv --name-status -z --find-renames {base} {head} --\n"
+    );
+
+    fs::write(&manifest, b"stale").unwrap();
+    let mismatch = run("pull_request", &tip, &tip);
+    check_failure(
+        &mismatch,
+        &read_parents,
+        "E_CI: candidate base differs from detection\n",
+    );
+    assert!(!manifest.exists());
+
+    fs::write(&manifest, b"stale").unwrap();
+    fs::write(meta.join("diff-fault"), b"").unwrap();
+    let diff_failed = run("pull_request", &tip, &base);
+    check_failure(
+        &diff_failed,
+        &diff,
+        "E_CI: git diff: fixture diff refused\n",
+    );
+    assert!(!manifest.exists());
+    fs::remove_file(meta.join("diff-fault")).unwrap();
+
+    fs::write(&manifest, b"stale").unwrap();
+    fs::write(meta.join("manifest-write-blocked"), b"").unwrap();
+    let write_failed = run("pull_request", &tip, &base);
+    assert!(manifest.is_dir());
+    let write_error = fs::File::create(&manifest).unwrap_err();
+    assert_eq!(write_error.kind(), std::io::ErrorKind::IsADirectory);
+    check_failure(
+        &write_failed,
+        &diff,
+        &format!("E_CI: write {}: {write_error}\n", manifest.display()),
+    );
+    assert!(fs::read_dir(&manifest).unwrap().next().is_none());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn optional_checkout_checks_includes_before_git_and_keeps_shell_rules_in_order() {
+    use std::{fs, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let bin = git_fixture();
+    let meta = root.path().join(".git");
+    let base = "a".repeat(40);
+    let head = "c".repeat(40);
+    let remote = meta.join("remote");
+    let orphan = meta.join("orphan");
+    let calls = meta.join("checkout-calls");
+    let bash_called = meta.join("optional-bash-called");
+    fs::create_dir(&meta).unwrap();
+    fs::write(meta.join("HEAD"), &head).unwrap();
+    fs::write(meta.join("record-optional-checkout"), "").unwrap();
+    let reset_refs = || {
+        fs::write(&remote, "origin").unwrap();
+        fs::write(&orphan, &base).unwrap();
+    };
+    let run = |rules: &str| {
+        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.path())
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("CI_GIT_CASE", "checkout")
+            .env("BASH_ENV", "must-be-removed")
+            .args(["isolate-optional-job", "push", &head, &base, rules])
+            .output()
+            .unwrap()
+    };
+    let check_hit = |output: std::process::Output| {
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(output.stdout, format!("hit=true\nbase={base}\n").as_bytes());
+        assert!(!remote.exists());
+        assert!(!orphan.exists());
+        assert_eq!(fs::read_to_string(meta.join("HEAD")).unwrap(), head);
+    };
+    reset_refs();
+    let rejected = run("  # comment\r\n\n  !* \n");
+    assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+    assert!(rejected.stdout.is_empty(), "{rejected:?}");
+    assert_eq!(rejected.stderr, b"E_CI: path scope has no include\n");
+    assert!(!calls.exists());
+    assert!(!bash_called.exists());
+    assert_eq!(fs::read_to_string(&remote).unwrap(), "origin");
+    assert_eq!(fs::read_to_string(&orphan).unwrap(), base);
+
+    check_hit(run("  # comment\r\n\n  a* \n"));
+    assert!(!bash_called.exists());
+    reset_refs();
+    check_hit(run("  # comment\r\n\n  [ab]* \n !*skip \n"));
+    assert!(bash_called.is_file());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn optional_checkout_rejects_bad_bash_frames_before_releasing_refs() {
+    use std::{fs, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let bin = git_fixture();
+    let meta = root.path().join(".git");
+    let base = "a".repeat(40);
+    let head = "c".repeat(40);
+    let remote = meta.join("remote");
+    let orphan = meta.join("orphan");
+    let calls = meta.join("checkout-calls");
+    let bash_called = meta.join("optional-bash-called");
+    let failed = meta.join("bash-failed");
+    fs::create_dir(&meta).unwrap();
+    fs::write(meta.join("HEAD"), &head).unwrap();
+    fs::write(meta.join("record-optional-checkout"), "").unwrap();
+
+    for (frame, bash_failed, expected) in [
+        ("1012", false, None),
+        ("10", false, None),
+        ("0110", true, None),
+        ("0110", false, Some(true)),
+        ("1100", false, Some(false)),
+    ] {
+        fs::write(&remote, "origin").unwrap();
+        fs::write(&orphan, &base).unwrap();
+        fs::write(meta.join("bash-frame"), frame).unwrap();
+        if bash_failed {
+            fs::write(&failed, "").unwrap();
+        }
+        let result = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.path())
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("CI_GIT_CASE", "checkout")
+            .env("BASH_ENV", "must-be-removed")
+            .args([
+                "isolate-optional-job",
+                "push",
+                &head,
+                &base,
+                "[ab]*\n!*skip",
+            ])
+            .output()
+            .unwrap();
+        assert!(bash_called.is_file());
+        let git_calls = fs::read_to_string(&calls).unwrap();
+        if let Some(hit) = expected {
+            assert_eq!(result.status.code(), Some(0), "{frame}: {result:?}");
+            assert!(result.stderr.is_empty(), "{frame}: {result:?}");
+            assert_eq!(
+                result.stdout,
+                format!("hit={hit}\nbase={base}\n").as_bytes()
+            );
+            assert!(!remote.exists());
+            assert!(!orphan.exists());
+        } else {
+            assert_eq!(result.status.code(), Some(2), "{frame}: {result:?}");
+            assert!(result.stdout.is_empty(), "{frame}: {result:?}");
+            assert_eq!(
+                result.stderr,
+                b"E_CI: could not match the supplied Bash path patterns\n"
+            );
+            assert_eq!(
+                git_calls,
+                format!(
+                    "rev-parse --verify HEAD\ncat-file -e {base}^{{commit}}\ndiff --no-ext-diff --no-textconv --no-renames --name-only -z {base} {head} --\n"
+                )
+            );
+            assert_eq!(fs::read_to_string(&remote).unwrap(), "origin");
+            assert_eq!(fs::read_to_string(&orphan).unwrap(), base);
+        }
+        assert_eq!(fs::read_to_string(meta.join("HEAD")).unwrap(), head);
+        fs::remove_file(&calls).unwrap();
+        fs::remove_file(&bash_called).unwrap();
+        if bash_failed {
+            fs::remove_file(&failed).unwrap();
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -4216,6 +5013,27 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         assert!(!manifest.exists());
         untouched();
     }
+
+    let record = meta.join("record-optional-checkout");
+    let probe_fault = meta.join("base-probe-fault");
+    let fetch_fault = meta.join("base-fetch-fault");
+    for flag in [&record, &probe_fault, &fetch_fault] {
+        fs::write(flag, b"").unwrap();
+    }
+    fs::write(&manifest, "stale").unwrap();
+    let rejected = detected("push", &tip, &base);
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(rejected.stdout.is_empty());
+    assert_eq!(rejected.stderr, b"E_CI: push base differs from detection\n");
+    let calls = meta.join("checkout-calls");
+    assert_eq!(fs::read(&calls).unwrap(), b"rev-parse --verify HEAD\n");
+    assert!(!manifest.exists());
+    assert_eq!(fs::read(meta.join("HEAD")).unwrap(), head.as_bytes());
+    untouched();
+    for path in [&calls, &record, &probe_fault, &fetch_fault] {
+        fs::remove_file(path).unwrap();
+    }
+
     fs::write(meta.join("linked"), "").unwrap();
     let linked = isolate("pull_request", &head, &tip);
     assert_eq!(linked.status.code(), Some(2));
