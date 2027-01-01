@@ -638,7 +638,7 @@ done
         })
     }
 
-    // verus-boundary c7226e85432b997719d7b64baf8c2f8f83fb46424fe15aa98d9c5bf9d8d82782 Supplies the stale manifest clear result, prepared selection, Git worktree count and ordered release callbacks.
+    // verus-boundary 6c2239fa2974ba08f65868973d6bf5cb331828ac6fdc95e868c192a0f3144a46 Supplies the original Required manifest removal and NotFound observation, then prepares the returned mode before Git release.
     fn isolate(
         root: &Path,
         event: &str,
