@@ -596,7 +596,7 @@ done
         Ok(format!("hit={hit}\nbase={base}\n"))
     }
 
-    // verus-boundary db2d32163ba2caf0f3acb4075b80dc783135c0915e9398b3b37cd0315223d920 Supplies checkout facts, the detected push before and expected base, and native fetch and manifest operations.
+    // verus-boundary 44639da995c1c52094a7920f502e69d8ba7f1f074412350a0cd5fb716b4d9d48 Supplies checkout facts, the detected push before and expected base, and binds the Required diff and manifest write to their original arguments.
     fn prepare_checkout(
         root: &Path,
         event: &str,
