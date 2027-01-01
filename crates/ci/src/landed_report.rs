@@ -4476,7 +4476,7 @@ mod native {
         .map_err(|error| error.native)
     }
 
-    // verus-boundary d1d1bb37fc6585a4303cce880938fb6f0d8dac52b0ffd3f8d9936977fe77a24e Supplies selected profile, settings and slot observations to scope_with_slot, scoped_limit, scoped_report and ordered_range_verdict.
+    // verus-boundary de5707b1c40a511fb53a9db2dcab193453d5270c10a3a1a7035e7a7cf7985a2d Supplies selected profile, settings and slot observations to scope_with_slot, scoped_limit, scoped_report and ordered_range_verdict.
     fn collect_report(
         root: &Path,
         limits: ConfigLimits,
@@ -4549,7 +4549,7 @@ mod native {
             .map_err(|error| error.at(ReportSite::SettingsPolicy("settings[\"policy\"]")))?;
         let limit = scoped_limit(
             policy,
-            |policy| {
+            |policy| -> Result<_, ReportError> {
                 Ok(settings_members(policy, "settings[\"policy\"].get")?.get("collection_limits"))
             },
             |limits| {
