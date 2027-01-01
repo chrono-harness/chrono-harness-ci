@@ -959,6 +959,61 @@ fn isolation_cli_rejects_other_signatures_before_calling_the_operations() {
     assert(rejected is Err);
 }
 
+fn required_manifest_stops_at_the_first_error_and_writes_the_observed_paths() {
+    use policy::selected_checkout::prepare_required_manifest;
+
+    let skip_diff = |_: &str, _: &str| -> Result<Vec<String>, String>
+        requires false, { Ok(Vec::new()) };
+    let skip_write = |_: u8, _: &[String]| -> Result<(), String>
+        requires false, { Ok(()) };
+    proof {
+        reveal_strlit("wanted");
+        reveal_strlit("actual");
+        reveal_strlit("");
+        reveal_strlit("base");
+        reveal_strlit("head");
+        reveal_strlit("elsewhere");
+    }
+    let mismatch = prepare_required_manifest(
+        Some("wanted"), Some("actual"), "head", 17u8, skip_diff, skip_write,
+    );
+    assert(mismatch matches Err(error) && error@ == "candidate base differs from detection"@);
+    let no_base = prepare_required_manifest(Some(""), None, "head", 17u8, skip_diff, skip_write);
+    assert(no_base == Ok(true));
+
+    let diff_failed = prepare_required_manifest(None, Some("base"), "head", 17u8,
+        |base: &str, head: &str| -> (out: Result<Vec<String>, String>)
+            requires base@ == "base"@, head@ == "head"@,
+            ensures out matches Err(error) && error@ == "diff refused"@,
+            { Err(String::from_str("diff refused")) },
+        skip_write,
+    );
+    assert(diff_failed matches Err(error) && error@ == "diff refused"@);
+
+    let diff = |base: &str, head: &str| -> (out: Result<Vec<String>, String>)
+        requires base@ == "base"@, head@ == "head"@,
+        ensures out matches Ok(paths) && paths@.len() == 1 && paths@[0]@ == "elsewhere"@,
+        { Ok(vec!["elsewhere".to_string()]) };
+    let write_failed = prepare_required_manifest(Some("base"), Some("base"), "head", 17u8, diff,
+        |manifest: u8, paths: &[String]| -> (out: Result<(), String>)
+            requires manifest == 17, paths@.len() == 1, paths@[0]@ == "elsewhere"@,
+            ensures out matches Err(error) && error@ == "write refused"@,
+            { Err(String::from_str("write refused")) },
+    );
+    assert(write_failed matches Err(error) && error@ == "write refused"@);
+
+    let empty = prepare_required_manifest(None, Some("base"), "head", 17u8,
+        |_: &str, _: &str| -> (out: Result<Vec<String>, String>)
+            ensures out matches Ok(paths) && paths@.len() == 0,
+            { Ok(Vec::new()) },
+        |manifest: u8, paths: &[String]| -> (out: Result<(), String>)
+            requires manifest == 17, paths@.len() == 0,
+            ensures out == Ok(()),
+            { Ok(()) },
+    );
+    assert(empty == Ok(false));
+}
+
 fn isolation_preserves_the_first_failure_and_then_the_prepared_selection() {
     use policy::selected_checkout::isolate_after_clear;
     let skip_prepare = || -> Result<u8, String> requires false, { Ok(0) };
@@ -4667,6 +4722,85 @@ fn required_checkout_reports_the_observed_prefix_of_failed_isolation() {
     for marker in ["remote", "orphan", "refused", "remaining"] {
         assert!(!meta.join(marker).exists(), "{marker}");
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn required_checkout_stops_before_diff_write_or_release_on_the_first_error() {
+    use std::{fs, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let bin = git_fixture();
+    let meta = root.path().join(".git");
+    let manifest = root.path().join("changed");
+    let calls = meta.join("checkout-calls");
+    let base = "a".repeat(40);
+    let tip = "b".repeat(40);
+    let head = "c".repeat(40);
+    fs::create_dir(&meta).unwrap();
+    fs::write(meta.join("HEAD"), &head).unwrap();
+    fs::write(meta.join("remote"), "origin").unwrap();
+    fs::write(meta.join("orphan"), &base).unwrap();
+    fs::write(meta.join("record-optional-checkout"), "").unwrap();
+
+    let run = |event: &str, revision: &str, expected: &str| {
+        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.path())
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("CI_GIT_CASE", "checkout")
+            .args(["isolate-detected-job", event, &head, revision, expected])
+            .arg(&manifest)
+            .output()
+            .unwrap()
+    };
+    let check_failure = |output: &std::process::Output, prefix: &str, diagnostic: &str| {
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(output.stderr, diagnostic.as_bytes());
+        assert_eq!(fs::read_to_string(&calls).unwrap(), prefix);
+        assert_eq!(fs::read_to_string(meta.join("HEAD")).unwrap(), head);
+        assert_eq!(fs::read_to_string(meta.join("remote")).unwrap(), "origin");
+        assert_eq!(fs::read_to_string(meta.join("orphan")).unwrap(), base);
+        fs::remove_file(&calls).unwrap();
+    };
+    let read_parents = format!("rev-parse --verify HEAD\nshow -s --format=%P {head}\n");
+    let diff = format!(
+        "{read_parents}diff --no-ext-diff --no-textconv --name-status -z --find-renames {base} {head} --\n"
+    );
+
+    fs::write(&manifest, b"stale").unwrap();
+    let mismatch = run("pull_request", &tip, &tip);
+    check_failure(
+        &mismatch,
+        &read_parents,
+        "E_CI: candidate base differs from detection\n",
+    );
+    assert!(!manifest.exists());
+
+    fs::write(&manifest, b"stale").unwrap();
+    fs::write(meta.join("diff-fault"), b"").unwrap();
+    let diff_failed = run("pull_request", &tip, &base);
+    check_failure(
+        &diff_failed,
+        &diff,
+        "E_CI: git diff: fixture diff refused\n",
+    );
+    assert!(!manifest.exists());
+    fs::remove_file(meta.join("diff-fault")).unwrap();
+
+    fs::write(&manifest, b"stale").unwrap();
+    fs::write(meta.join("manifest-write-blocked"), b"").unwrap();
+    let write_failed = run("pull_request", &tip, &base);
+    assert!(manifest.is_dir());
+    let write_error = fs::File::create(&manifest).unwrap_err();
+    assert_eq!(write_error.kind(), std::io::ErrorKind::IsADirectory);
+    check_failure(
+        &write_failed,
+        &diff,
+        &format!("E_CI: write {}: {write_error}\n", manifest.display()),
+    );
+    assert!(fs::read_dir(&manifest).unwrap().next().is_none());
 }
 
 #[cfg(not(verus_keep_ghost))]

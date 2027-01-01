@@ -317,6 +317,14 @@ fn checkout(args: &[&str]) -> ExitCode {
             new,
             "--",
         ] if *new == head => {
+            if *old == base && Path::new(".git/diff-fault").exists() {
+                print!("A\0a\nb\0");
+                eprintln!("fixture diff refused");
+                return ExitCode::from(27);
+            }
+            if *old == base && Path::new(".git/manifest-write-blocked").exists() {
+                fs::create_dir("changed").unwrap();
+            }
             if *old == base && Path::new(".git/rename-then-add").exists() {
                 print!("R100\0renamed\0a\0A\0b\0");
             } else if *old == base {

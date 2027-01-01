@@ -159,13 +159,64 @@ pub fn disposable(count:usize) -> (ok:bool)
     count == 1
 }
 
-pub fn base_matches(expected:Option<&str>,base:Option<&str>) -> (ok:bool)
-    ensures ok == match expected {
+pub open spec fn expected_base_matches(expected: Option<&str>, base: Option<&str>) -> bool {
+    match expected {
         None => true,
-        Some(e) => match base { Some(b) => b@ == e@,None => e@ == ""@ },
-    },
+        Some(want) => match base { Some(found) => found@ == want@, None => want@ == ""@ },
+    }
+}
+
+pub fn base_matches(expected:Option<&str>,base:Option<&str>) -> (ok:bool)
+    ensures ok == expected_base_matches(expected, base),
 {
     match expected { None => true,Some(e) => match base { Some(b) => b == e,None => e == "" } }
+}
+
+/// Publish exactly the paths read from the admitted base and candidate.
+pub(crate) fn prepare_required_manifest<'a, M: Copy, Diff, Write>(
+    expected: Option<&str>, base: Option<&'a str>, candidate: &'a str, manifest: M,
+    diff: Diff, write: Write,
+) -> (out: Result<bool, String>)
+    where Diff: FnOnce(&'a str, &'a str) -> Result<Vec<String>, String>,
+        Write: FnOnce(M, &[String]) -> Result<(), String>,
+    requires
+        forall|base_id: &'a str| expected_base_matches(expected, base) && base == Some(base_id)
+            ==> #[trigger] diff.requires((base_id, candidate)),
+        forall|base_id: &'a str, changed: Vec<String>, paths: &[String]|
+            expected_base_matches(expected, base) && base == Some(base_id)
+                && #[trigger] diff.ensures((base_id, candidate), Ok(changed)) && paths@ == changed@
+            ==> #[trigger] write.requires((manifest, paths)),
+    ensures if !expected_base_matches(expected, base) {
+        out matches Err(error) && error@ == "candidate base differs from detection"@
+    } else {
+        match base {
+            None => out == Ok(true),
+            Some(base_id) => exists|read: Result<Vec<String>, String>|
+                #[trigger] diff.ensures((base_id, candidate), read)
+                && match read {
+                    Err(error) => out == Err(error),
+                    Ok(changed) => exists|paths: &[String], written: Result<(), String>|
+                        paths@ == changed@ && #[trigger] write.ensures((manifest, paths), written)
+                        && out == match written {
+                            Err(error) => Err(error),
+                            Ok(()) => Ok(changed@.len() != 0),
+                        },
+                },
+        }
+    },
+{
+    if !base_matches(expected, base) {
+        return Err(String::from_str("candidate base differs from detection"));
+    }
+    let Some(base_id) = base else { return Ok(true); };
+    let read = diff(base_id, candidate);
+    assert(diff.ensures((base_id, candidate), read));
+    let changed = read?;
+    let paths = changed.as_slice();
+    let written = write(manifest, paths);
+    assert(write.ensures((manifest, paths), written));
+    written?;
+    Ok(!paths.is_empty())
 }
 
 /// The before field may be all zeros on branch creation.
@@ -597,19 +648,20 @@ done
             },
             _ => None,
         };
-        let expected = match &mode {
-            Checkout::Required { expected, .. } => *expected,
-            _ => None,
-        };
-        if !super::base_matches(expected, base.as_deref()) {
-            return Err("candidate base differs from detection".into());
+        if let Checkout::Required { expected, manifest } = &mode {
+            let hit = super::prepare_required_manifest(
+                *expected,
+                base.as_deref(),
+                candidate,
+                *manifest,
+                |base, candidate| {
+                    crate::worktree_manifest::changed_paths(root, base, Some(candidate))
+                },
+                crate::worktree_manifest::write_manifest,
+            )?;
+            return Ok((hit, base.unwrap_or_default()));
         }
         let observation = match (base.as_deref(), mode) {
-            (Some(base), Checkout::Required { manifest, .. }) => {
-                let paths = crate::worktree_manifest::changed_paths(root, base, Some(candidate))?;
-                crate::worktree_manifest::write_manifest(manifest, &paths)?;
-                Some(!paths.is_empty())
-            }
             (Some(base), mode) => {
                 let changes = git(
                     root,
