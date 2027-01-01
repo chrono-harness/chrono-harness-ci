@@ -325,6 +325,54 @@ fn test_rows_never_consult_suite_counts_and_unexpected_text_stays_distinct(name:
     assert(blank == ListingRow::Empty && unexpected == ListingRow::Unexpected);
 }
 
+fn listing_completion_requires_both_a_closed_suite_and_no_unfinished_tests()
+    requires vstd::laws_cmp::obeys_cmp::<&'static str>(),
+        vstd::laws_cmp::obeys_cmp::<String>(),
+{
+    use policy::inventory_output::{LibtestListing, ListingRow, libtest_test_names};
+    let binaries = ["alpha".to_owned()];
+
+    let missing = LibtestListing::new().finish(binaries.as_slice());
+    assert(missing matches Err(error) && error@ == "incomplete libtest listing"@);
+
+    let empty = LibtestListing::new();
+    assert(empty.pending_names() =~= Seq::<&str>::empty());
+    assert(libtest_test_names(empty.pending_names()) =~= Set::<Seq<char>>::empty());
+    let closed = empty.accept("0 tests, 0 benchmarks", ListingRow::Suite(0, 0));
+    assert(closed is Ok);
+    let closed = closed.unwrap();
+    assert(closed.closed_suites().len() == binaries@.len());
+
+    let pending = closed.accept("leftover: test", ListingRow::Test("leftover"));
+    assert(pending is Ok);
+    let pending = pending.unwrap();
+    assert(pending.closed_suites().len() == binaries@.len());
+    assert(pending.pending_names().len() == 1);
+    let unfinished = pending.finish(binaries.as_slice());
+    assert(unfinished matches Err(error) && error@ == "incomplete libtest listing"@);
+}
+
+fn listing_rejects_repeated_names_and_preserves_the_original_unexpected_line()
+    requires vstd::laws_cmp::obeys_cmp::<&'static str>(),
+{
+    use policy::inventory_output::{LibtestListing, ListingRow, libtest_test_names};
+    proof { reveal_strlit("same"); }
+    let empty = LibtestListing::new();
+    let first = empty.accept("same: test", ListingRow::Test("same"));
+    assert(first is Ok);
+    let first = first.unwrap();
+    let repeated = first.accept("same: test", ListingRow::Test("same"));
+    assert(repeated is Ok);
+    let repeated = repeated.unwrap();
+    assert(repeated.pending_names() =~= seq!["same", "same"]);
+    assert(libtest_test_names(repeated.pending_names()) =~= set!["same"@]);
+    let invalid = repeated.accept("2 tests, 0 benchmarks", ListingRow::Suite(2, 0));
+    assert(invalid matches Err(error) && error@ == "malformed/duplicate libtest listing"@);
+
+    let bad = LibtestListing::new().accept("  unexpected row \t", ListingRow::Unexpected);
+    assert(bad matches Err(error) && error@ == "unexpected libtest listing: "@ + "  unexpected row \t"@);
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[test]
 #[should_panic]

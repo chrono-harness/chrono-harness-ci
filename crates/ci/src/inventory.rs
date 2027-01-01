@@ -1,16 +1,21 @@
 //! Verify explicit Cargo/libtest groups; never discover dependencies or select tests.
 #![allow(unexpected_cfgs)]
 #[cfg(verus_keep_ghost)]
-use super::{binary_hash_suffix, string_comparison_uses_text, valid_binary_hash_suffix};
+use super::{
+    binary_hash_suffix, complete_listing, member_count, string_comparison_uses_text,
+    suite_counts_valid, valid_binary_hash_suffix, valid_complete_listing, valid_suite_counts,
+};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_inventory::valid_binary_hash_suffix;
+use crate::verified_inventory::{
+    valid_binary_hash_suffix, valid_complete_listing, valid_suite_counts,
+};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
-use vstd::std_specs::btree::{btree_map_inv, btree_map_wf};
+use vstd::std_specs::btree::{btree_map_inv, btree_map_wf, btree_set_inv};
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::cmp::OrdSpec;
 #[cfg(verus_keep_ghost)]
@@ -19,6 +24,8 @@ use vstd::std_specs::iter::IteratorSpec;
 use vstd::string::StringExecFns;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
+#[cfg(verus_keep_ghost)]
+use vstd::view::DeepView;
 
 verus! {
 pub fn inventory_config(schema:&str, duration:bool, positive:bool, limit:usize) -> (ok:Result<(),&'static str>)
@@ -825,6 +832,260 @@ pub(crate) fn listing_row<'a, F: FnOnce() -> Option<(usize, usize)>>(
         None => ListingRow::Unexpected,
     }
 }
+
+pub(crate) struct LibtestListing<'a> {
+    pub(crate) pending: Vec<&'a str>,
+    pub(crate) suites: Vec<Vec<&'a str>>,
+}
+
+pub(crate) open spec fn libtest_test_names(names: Seq<&str>) -> Set<Seq<char>> {
+    names.map_values(|name: &str| name@).to_set()
+}
+
+fn libtest_distinct_count<'a>(names: &[&'a str]) -> (count: usize)
+    requires vstd::laws_cmp::obeys_cmp::<&'a str>(),
+    ensures count as nat == libtest_test_names(names@).len(),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    proof {
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        reveal(vstd::laws_cmp::obeys_cmp_partial_ord);
+        assert(vstd::laws_cmp::obeys_cmp_deep_eq::<&'a str>());
+    }
+    let mut distinct = BTreeSet::new();
+    let mut position = 0usize;
+    assert(names@.take(0) =~= Seq::<&str>::empty());
+    assert(libtest_test_names(names@.take(0)) =~= Set::<Seq<char>>::empty());
+    while position < names.len()
+        invariant
+            position <= names.len(),
+            btree_set_inv(&distinct),
+            vstd::laws_cmp::obeys_cmp::<&'a str>(),
+            vstd::laws_cmp::obeys_cmp_deep_eq::<&'a str>(),
+            distinct.deep_view() == libtest_test_names(names@.take(position as int)),
+        decreases names.len() - position,
+    {
+        let name = names[position];
+        distinct.insert(name);
+        proof {
+            let prefix = names@.take(position as int);
+            let next = names@.take(position as int + 1);
+            names@.lemma_take_succ_push(position as int);
+            assert(next =~= prefix.push(name));
+            prefix.lemma_push_map_commute(|item: &str| item@, name);
+            prefix.map_values(|item: &str| item@).lemma_push_to_set_commute(name@);
+            assert(libtest_test_names(next) =~= libtest_test_names(prefix).insert(name@));
+        }
+        position += 1;
+    }
+    assert(names@.take(position as int) =~= names@);
+    proof { member_count(&distinct); }
+    distinct.len()
+}
+
+/// The two indices describe a prefix of the flattened, qualified listing.
+pub(crate) open spec fn libtest_members_prefix(
+    suites: Seq<Vec<&str>>, binaries: Seq<String>, suite: int, name: int,
+) -> Set<Seq<char>> {
+    Set::new(|member: Seq<char>| exists|i: int, j: int|
+        #![trigger suites[i]@[j]]
+        0 <= i < suites.len() && i < binaries.len()
+            && 0 <= j < suites[i]@.len() && (i < suite || (i == suite && j < name))
+            && member == binaries[i]@ + "::"@ + suites[i]@[j]@)
+}
+
+proof fn libtest_prefix_add(suites: Seq<Vec<&str>>, binaries: Seq<String>, suite: int, name: int)
+    requires
+        0 <= suite < suites.len(), suite < binaries.len(), 0 <= name < suites[suite]@.len(),
+    ensures
+        libtest_members_prefix(suites, binaries, suite, name + 1)
+            =~= libtest_members_prefix(suites, binaries, suite, name)
+                .insert(binaries[suite]@ + "::"@ + suites[suite]@[name]@),
+{
+    let before = libtest_members_prefix(suites, binaries, suite, name);
+    let after = libtest_members_prefix(suites, binaries, suite, name + 1);
+    let added = binaries[suite]@ + "::"@ + suites[suite]@[name]@;
+    assert(after.contains(added));
+    assert forall|member: Seq<char>| after.contains(member)
+        implies before.insert(added).contains(member) by {
+        let (i, j) = choose|i: int, j: int|
+            #![trigger suites[i]@[j]]
+            0 <= i < suites.len() && i < binaries.len() && 0 <= j < suites[i]@.len()
+                && (i < suite || (i == suite && j < name + 1))
+                && member == binaries[i]@ + "::"@ + suites[i]@[j]@;
+        if i == suite && j == name {
+            assert(member == added);
+        } else {
+            assert(i < suite || (i == suite && j < name));
+            assert(before.contains(member));
+        }
+    }
+    assert forall|member: Seq<char>| before.insert(added).contains(member)
+        implies after.contains(member) by {
+        if member == added {
+            assert(after.contains(member));
+        } else {
+            let (i, j) = choose|i: int, j: int|
+                #![trigger suites[i]@[j]]
+                0 <= i < suites.len() && i < binaries.len() && 0 <= j < suites[i]@.len()
+                    && (i < suite || (i == suite && j < name))
+                    && member == binaries[i]@ + "::"@ + suites[i]@[j]@;
+            assert(i < suite || (i == suite && j < name + 1));
+            assert(after.contains(member));
+        }
+    }
+}
+
+proof fn libtest_prefix_close(suites: Seq<Vec<&str>>, binaries: Seq<String>, suite: int)
+    requires 0 <= suite < suites.len(),
+    ensures
+        libtest_members_prefix(suites, binaries, suite + 1, 0)
+            =~= libtest_members_prefix(suites, binaries, suite, suites[suite]@.len()),
+{
+    let end = suites[suite]@.len();
+    let before = libtest_members_prefix(suites, binaries, suite, end);
+    let after = libtest_members_prefix(suites, binaries, suite + 1, 0);
+    assert forall|member: Seq<char>| before.contains(member) implies after.contains(member) by {
+        let (i, j) = choose|i: int, j: int|
+            #![trigger suites[i]@[j]]
+            0 <= i < suites.len() && i < binaries.len() && 0 <= j < suites[i]@.len()
+                && (i < suite || (i == suite && j < end))
+                && member == binaries[i]@ + "::"@ + suites[i]@[j]@;
+        assert(i < suite + 1);
+        assert(after.contains(member));
+    }
+    assert forall|member: Seq<char>| after.contains(member) implies before.contains(member) by {
+        let (i, j) = choose|i: int, j: int|
+            #![trigger suites[i]@[j]]
+            0 <= i < suites.len() && i < binaries.len() && 0 <= j < suites[i]@.len()
+                && (i < suite + 1 || (i == suite + 1 && j < 0))
+                && member == binaries[i]@ + "::"@ + suites[i]@[j]@;
+        assert(i < suite || (i == suite && j < end));
+        assert(before.contains(member));
+    }
+}
+
+impl<'a> LibtestListing<'a> {
+    pub(crate) open spec fn pending_names(self) -> Seq<&'a str> {
+        self.pending@
+    }
+
+    pub(crate) open spec fn closed_suites(self) -> Seq<Vec<&'a str>> {
+        self.suites@
+    }
+
+    pub(crate) fn new() -> (state: Self)
+        ensures state.pending_names().len() == 0, state.closed_suites().len() == 0,
+    {
+        Self { pending: Vec::new(), suites: Vec::new() }
+    }
+
+    /// A summary closes the current suite. Earlier rows cannot be reconsidered.
+    pub(crate) fn accept(self, line: &str, row: ListingRow<'a>) -> (out: Result<Self, String>)
+        requires vstd::laws_cmp::obeys_cmp::<&'a str>(),
+        ensures match row {
+            ListingRow::Test(name) => out matches Ok(state)
+                && state.pending_names() == self.pending_names().push(name)
+                && state.closed_suites() == self.closed_suites(),
+            ListingRow::Suite(tests, benches) =>
+                if suite_counts_valid(tests as nat, benches as nat, self.pending_names().len(),
+                    libtest_test_names(self.pending_names()).len()) {
+                    out matches Ok(state) && state.pending_names().len() == 0
+                        && state.closed_suites().len() == self.closed_suites().len() + 1
+                        && state.closed_suites().drop_last() =~= self.closed_suites()
+                        && state.closed_suites().last()@ == self.pending_names()
+                } else {
+                    out matches Err(error) && error@ == "malformed/duplicate libtest listing"@
+                },
+            ListingRow::Empty => out == Ok(self),
+            ListingRow::Unexpected => out matches Err(error)
+                && error@ == "unexpected libtest listing: "@ + line@,
+        },
+    {
+        match row {
+            ListingRow::Test(name) => {
+                let mut state = self;
+                state.pending.push(name);
+                Ok(state)
+            },
+            ListingRow::Suite(tests, benches) => {
+                let ghost closed = self.closed_suites();
+                let Self { pending, mut suites } = self;
+                let count = libtest_distinct_count(pending.as_slice());
+                if !valid_suite_counts(tests, benches, pending.len(), count) {
+                    return Err(String::from_str("malformed/duplicate libtest listing"));
+                }
+                let ghost accepted = pending@;
+                suites.push(pending);
+                assert(suites@.drop_last() =~= closed);
+                assert(suites@.last()@ =~= accepted);
+                Ok(Self { pending: Vec::new(), suites })
+            },
+            ListingRow::Empty => Ok(self),
+            ListingRow::Unexpected => Err(String::from_str("unexpected libtest listing: ").concat(line)),
+        }
+    }
+
+    /// Every closed suite belongs to the binary at the same position.
+    pub(crate) fn finish(self, binaries: &[String]) -> (out: Result<BTreeSet<String>, String>)
+        requires vstd::laws_cmp::obeys_cmp::<String>(),
+        ensures
+            if complete_listing(self.pending_names().len() == 0, self.closed_suites().len(),
+                binaries@.len()) {
+                out matches Ok(names) && btree_set_inv(&names) && names.deep_view() ==
+                    libtest_members_prefix(self.closed_suites(), binaries@,
+                        self.closed_suites().len() as int, 0)
+            } else {
+                out matches Err(error) && error@ == "incomplete libtest listing"@
+            },
+    {
+        broadcast use vstd::std_specs::btree::group_btree_axioms;
+        proof { string_comparison_uses_text(); }
+        let Self { pending, suites } = self;
+        if !valid_complete_listing(pending.is_empty(), suites.len(), binaries.len()) {
+            return Err(String::from_str("incomplete libtest listing"));
+        }
+        let mut members = BTreeSet::new();
+        let mut suite = 0usize;
+        assert(libtest_members_prefix(suites@, binaries@, 0, 0) =~= Set::<Seq<char>>::empty());
+        while suite < suites.len()
+            invariant
+                suite <= suites.len(), suites.len() == binaries.len(),
+                btree_set_inv(&members),
+                vstd::laws_cmp::obeys_cmp::<String>(),
+                vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+                members.deep_view() == libtest_members_prefix(suites@, binaries@, suite as int, 0),
+            decreases suites.len() - suite,
+        {
+            let binary = binaries[suite].as_str();
+            let names = suites[suite].as_slice();
+            let mut name = 0usize;
+            while name < names.len()
+                invariant
+                    suite < suites.len(), suites.len() == binaries.len(), name <= names.len(),
+                    binary@ == binaries@[suite as int]@, names@ == suites@[suite as int]@,
+                    btree_set_inv(&members),
+                    vstd::laws_cmp::obeys_cmp::<String>(),
+                    vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+                    members.deep_view() == libtest_members_prefix(suites@, binaries@,
+                        suite as int, name as int),
+                decreases names.len() - name,
+            {
+                let qualified = String::from_str(binary).concat("::").concat(names[name]);
+                let ghost text = qualified@;
+                assert(text == binaries@[suite as int]@ + "::"@ + suites@[suite as int]@[name as int]@);
+                members.insert(qualified);
+                proof { libtest_prefix_add(suites@, binaries@, suite as int, name as int); }
+                assert(libtest_members_prefix(suites@, binaries@, suite as int, name as int + 1)
+                    =~= libtest_members_prefix(suites@, binaries@, suite as int, name as int).insert(text));
+                name += 1;
+            }
+            proof { libtest_prefix_close(suites@, binaries@, suite as int); }
+            suite += 1;
+        }
+        Ok(members)
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -915,55 +1176,25 @@ fn parse_listing(
     if !crate::verified_inventory::same_name_sequence(&observed, binaries) {
         return Err(format!("listing binaries differ: {observed:?}"));
     }
-    let mut suites = Vec::new();
-    let mut names = Vec::new();
-    for line in stdout.lines() {
-        let row = listing_row(line.strip_suffix(": test"), line.trim().is_empty(), || {
-            let (tests, benches) = line.split_once(", ")?;
-            let number = |text: &str, singular: &str, plural: &str| {
-                text.strip_suffix(singular)
-                    .or_else(|| text.strip_suffix(plural))?
-                    .parse::<usize>()
-                    .ok()
-            };
-            Some((
-                number(tests, " test", " tests")?,
-                number(benches, " benchmark", " benchmarks")?,
-            ))
-        });
-        match row {
-            ListingRow::Test(name) => names.push(name.to_owned()),
-            ListingRow::Suite(tests, benches) => {
-                if !crate::verified_inventory::valid_suite_counts(
-                    tests,
-                    benches,
-                    names.len(),
-                    names.iter().collect::<BTreeSet<_>>().len(),
-                ) {
-                    return Err("malformed/duplicate libtest listing".into());
-                }
-                suites.push(std::mem::take(&mut names));
-            }
-            ListingRow::Empty => {}
-            ListingRow::Unexpected => return Err(format!("unexpected libtest listing: {line}")),
-        }
-    }
-    if !crate::verified_inventory::valid_complete_listing(
-        names.is_empty(),
-        suites.len(),
-        binaries.len(),
-    ) {
-        return Err("incomplete libtest listing".into());
-    }
-    Ok(binaries
-        .iter()
-        .zip(suites)
-        .flat_map(|(binary, suite)| {
-            suite
-                .into_iter()
-                .map(move |name| format!("{binary}::{name}"))
-        })
-        .collect())
+    let listing = stdout
+        .lines()
+        .try_fold(LibtestListing::new(), |listing, line| {
+            let row = listing_row(line.strip_suffix(": test"), line.trim().is_empty(), || {
+                let (tests, benches) = line.split_once(", ")?;
+                let number = |text: &str, singular: &str, plural: &str| {
+                    text.strip_suffix(singular)
+                        .or_else(|| text.strip_suffix(plural))?
+                        .parse::<usize>()
+                        .ok()
+                };
+                Some((
+                    number(tests, " test", " tests")?,
+                    number(benches, " benchmark", " benchmarks")?,
+                ))
+            });
+            listing.accept(line, row)
+        })?;
+    listing.finish(binaries)
 }
 
 #[cfg(not(verus_keep_ghost))]

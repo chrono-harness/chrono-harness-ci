@@ -2032,6 +2032,12 @@ mod native {
             ),
             ("duplicate", Some("malformed/duplicate libtest listing")),
             ("short-suite", Some("incomplete libtest listing")),
+            ("unfinished-tests", Some("incomplete libtest listing")),
+            ("missing-suite", Some("incomplete libtest listing")),
+            (
+                "unexpected-row",
+                Some("unexpected libtest listing:   unexpected row \t"),
+            ),
             ("capture", Some("failed listing: all: read error")),
             (
                 "partial",
@@ -2331,6 +2337,16 @@ mod native {
             }
             if matches!(
                 case,
+                "unfinished-tests" | "missing-suite" | "unexpected-row"
+            ) {
+                assert_eq!(
+                    fs::read(root.join("listing-calls")).unwrap(),
+                    b"inventory-all\n",
+                    "{case}"
+                );
+            }
+            if matches!(
+                case,
                 "ignored-nonzero" | "group-omission" | "report-refused"
             ) {
                 let count = if case == "ignored-nonzero" { 2 } else { 3 };
@@ -2381,7 +2397,15 @@ mod native {
                 assert_eq!(output.status.code(), Some(1), "{case}: {error}");
                 assert!(output.stdout.is_empty(), "{case}");
                 if rejects_project
-                    || matches!(case, "not-adopted" | "complete-refused" | "retain-refused")
+                    || matches!(
+                        case,
+                        "not-adopted"
+                            | "complete-refused"
+                            | "retain-refused"
+                            | "unfinished-tests"
+                            | "missing-suite"
+                            | "unexpected-row"
+                    )
                 {
                     assert_eq!(error, format!("E_CI: {expected}\n"), "{case}");
                 } else {
@@ -3511,6 +3535,13 @@ mod native {
                         }
                         "duplicate" => b"one: test\none: test\n2 tests, 0 benchmarks\n",
                         "short-suite" => b"one: test\n1 test, 0 benchmarks\ntwo: test\n",
+                        "unfinished-tests" => {
+                            b"one: test\n1 test, 0 benchmarks\ntwo: test\n1 test, 0 benchmarks\nleftover: test\n"
+                        }
+                        "missing-suite" => b"one: test\n1 test, 0 benchmarks\n",
+                        "unexpected-row" => {
+                            b"one: test\n1 test, 0 benchmarks\n  unexpected row \t\n1 test, 1 benchmark\n"
+                        }
                         "group-omission" if action == "inventory-group" => {
                             b"one: test\n1 test, 0 benchmarks\n\n0 tests, 0 benchmarks\n"
                         }
