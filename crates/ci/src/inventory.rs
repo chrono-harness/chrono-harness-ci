@@ -15,6 +15,8 @@ use vstd::std_specs::btree::{btree_map_inv, btree_map_wf};
 use vstd::std_specs::cmp::OrdSpec;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::iter::IteratorSpec;
+#[cfg(not(verus_keep_ghost))]
+use vstd::string::StringExecFns;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
