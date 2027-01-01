@@ -1079,6 +1079,27 @@ fn worktree_frames_count_records_and_keep_path_newlines() {
     assert(!empty_admitted && single_admitted && !linked_admitted);
 }
 
+fn checkout_release_preserves_names_and_the_first_deletion_error() {
+    use policy::selected_checkout::release_items;
+
+    let empty = release_items(&[], |_: &str| -> Result<(), String> requires false, { Ok(()) });
+    assert(empty == Ok(()));
+
+    let entries = ["zulu", "beta", "alpha"];
+    let remove = |name: &str| -> (out: Result<(), String>)
+        ensures if name@ == "zulu"@ { out == Ok(()) }
+            else { out matches Err(error) && error@ == name@ },
+    {
+        if str::eq(name, "zulu") { Ok(()) } else { Err(String::from_str(name)) }
+    };
+    let rejected = release_items(&entries, remove);
+    assert(rejected matches Err(error) && error@ == "beta"@) by {
+        reveal_strlit("zulu");
+        reveal_strlit("beta");
+        reveal_strlit("alpha");
+    }
+}
+
 fn isolation_preserves_the_first_failure_and_then_the_prepared_selection() {
     use policy::selected_checkout::isolate_after_clear;
     let skip_prepare = |_: ()| -> Result<u8, String> requires false, { Ok(0) };
@@ -4952,6 +4973,143 @@ fn checkout_release_uses_the_original_worktree_frames_and_keeps_git_errors() {
             assert!(!remote.exists() && !orphan.exists());
         }
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn checkout_release_visits_remotes_and_refs_in_list_order() {
+    use std::{fs, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let bin = git_fixture();
+    let meta = root.path().join(".git");
+    let release = meta.join("release-fixture");
+    let calls = meta.join("checkout-calls");
+    let head = "c".repeat(40);
+    let refs = ["remaining", "orphan", "refused"];
+    let remotes = ["zeta", "beta", "alpha"];
+    fs::create_dir_all(&release).unwrap();
+    fs::write(meta.join("HEAD"), &head).unwrap();
+    fs::write(meta.join("record-optional-checkout"), "").unwrap();
+    fs::write(
+        release.join("for-each-ref-listing"),
+        "refs/remotes/orphan/remaining\r\nrefs/remotes/orphan/old\nrefs/remotes/orphan/refused",
+    )
+    .unwrap();
+
+    let run = |remote_listing: &str, refusal: Option<(&str, &str)>| {
+        fs::write(release.join("remote-listing"), remote_listing).unwrap();
+        for name in remotes {
+            fs::write(release.join(format!("remote-{name}")), name).unwrap();
+        }
+        for name in refs {
+            fs::write(meta.join(name), name).unwrap();
+        }
+        if let Some((flag, name)) = refusal {
+            fs::write(release.join(flag), name).unwrap();
+        }
+        let output = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.path())
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("CI_GIT_CASE", "checkout")
+            .args(["isolate-selected-job", "workflow_dispatch", &head, ""])
+            .output()
+            .unwrap();
+        if let Some((flag, _)) = refusal {
+            fs::remove_file(release.join(flag)).unwrap();
+        }
+        let observed = fs::read_to_string(&calls).unwrap();
+        fs::remove_file(&calls).unwrap();
+        assert_eq!(fs::read_to_string(meta.join("HEAD")).unwrap(), head);
+        (output, observed)
+    };
+    let check_state = |remote_remaining: &[&str], refs_remaining: bool| {
+        for name in remotes {
+            let path = release.join(format!("remote-{name}"));
+            if remote_remaining.contains(&name) {
+                assert_eq!(fs::read_to_string(path).unwrap(), name);
+            } else {
+                assert!(!path.exists(), "{name}");
+            }
+        }
+        for name in refs {
+            let path = meta.join(name);
+            if refs_remaining {
+                assert_eq!(fs::read_to_string(path).unwrap(), name);
+            } else {
+                assert!(!path.exists(), "{name}");
+            }
+        }
+    };
+    let check_error =
+        |output: std::process::Output, calls: String, prefix: &str, diagnostic: &str| {
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert_eq!(output.stderr, diagnostic.as_bytes());
+            assert_eq!(calls, prefix);
+        };
+
+    let listing = "zeta\r\nbeta\nalpha";
+    let head_and_listing = "rev-parse --verify HEAD\nworktree list --porcelain -z\nremote\n";
+    let remote_deletions = concat!(
+        "remote remove -- zeta\n",
+        "remote remove -- beta\n",
+        "remote remove -- alpha\n",
+        "for-each-ref --format=%(refname) refs/remotes\n",
+    );
+    let (output, calls) = run(listing, None);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stdout, b"hit=true\nbase=\n");
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        calls,
+        format!(
+            "{head_and_listing}{remote_deletions}{}",
+            concat!(
+                "update-ref --no-deref -d refs/remotes/orphan/remaining\n",
+                "update-ref --no-deref -d refs/remotes/orphan/old\n",
+                "update-ref --no-deref -d refs/remotes/orphan/refused\n",
+            )
+        )
+    );
+    check_state(&[], false);
+
+    let (output, calls) = run(listing, Some(("remote-error", "beta")));
+    check_error(
+        output,
+        calls,
+        &format!("{head_and_listing}remote remove -- zeta\nremote remove -- beta\n"),
+        "E_CI: git remote: fixture remote \"beta\" refused\n",
+    );
+    check_state(&["beta", "alpha"], true);
+
+    let (output, calls) = run("zeta\r\n\nalpha", Some(("remote-error", "")));
+    check_error(
+        output,
+        calls,
+        &format!("{head_and_listing}remote remove -- zeta\nremote remove -- \n"),
+        "E_CI: git remote: fixture remote \"\" refused\n",
+    );
+    check_state(&["beta", "alpha"], true);
+
+    let (output, calls) = run(listing, Some(("list-error", "remote")));
+    check_error(
+        output,
+        calls,
+        head_and_listing,
+        "E_CI: git remote: fixture remote listing refused\n",
+    );
+    check_state(&remotes, true);
+
+    let (output, calls) = run(listing, Some(("list-error", "for-each-ref")));
+    check_error(
+        output,
+        calls,
+        &format!("{head_and_listing}{remote_deletions}"),
+        "E_CI: git for-each-ref: fixture for-each-ref listing refused\n",
+    );
+    check_state(&[], true);
 }
 
 #[cfg(not(verus_keep_ghost))]
