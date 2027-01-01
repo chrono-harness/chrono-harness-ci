@@ -1080,23 +1080,56 @@ fn worktree_frames_count_records_and_keep_path_newlines() {
 }
 
 fn checkout_release_preserves_names_and_the_first_deletion_error() {
-    use policy::selected_checkout::release_items;
+    use policy::selected_checkout::{release_items, released_prefix};
 
-    let empty = release_items(&[], |_: &str| -> Result<(), String> requires false, { Ok(()) });
-    assert(empty == Ok(()));
+    let none: &[&str] = &[];
+    let no_remove = |_: &str| -> Result<(), String> requires false, { Ok(()) };
+    let empty = release_items(none, no_remove);
+    assert(empty == Ok(())) by {
+        assert(none.len() == 0);
+        if empty is Err {
+            let error = empty->Err_0;
+            let failed = choose|i: usize| i < none.len()
+                && #[trigger] released_prefix(none@, no_remove, i as int)
+                && no_remove.ensures((none@[i as int],), Err(error));
+            assert(failed < none.len());
+        }
+    }
 
-    let entries = ["zulu", "beta", "alpha"];
+    let entries: &[&str] = &["zulu", "beta", "alpha"];
     let remove = |name: &str| -> (out: Result<(), String>)
         ensures if name@ == "zulu"@ { out == Ok(()) }
             else { out matches Err(error) && error@ == name@ },
     {
         if str::eq(name, "zulu") { Ok(()) } else { Err(String::from_str(name)) }
     };
-    let rejected = release_items(&entries, remove);
+    let rejected = release_items(entries, remove);
     assert(rejected matches Err(error) && error@ == "beta"@) by {
         reveal_strlit("zulu");
         reveal_strlit("beta");
         reveal_strlit("alpha");
+        assert(entries.len() == 3);
+        assert(entries@[0]@ == "zulu"@ && entries@[1]@ == "beta"@ && entries@[2]@ == "alpha"@);
+        if rejected is Ok {
+            assert(released_prefix(entries@, remove, 3));
+            assert(remove.ensures((entries@[1],), Ok(())));
+            assert(false);
+        }
+        let error = rejected->Err_0;
+        let failed = choose|i: usize| i < entries.len()
+            && #[trigger] released_prefix(entries@, remove, i as int)
+            && remove.ensures((entries@[i as int],), Err(error));
+        if failed == 0 {
+            assert(remove.ensures((entries@[0],), Err(error)));
+            assert(false);
+        }
+        if failed == 2 {
+            assert(released_prefix(entries@, remove, 2));
+            assert(remove.ensures((entries@[1],), Ok(())));
+            assert(false);
+        }
+        assert(failed == 1);
+        assert(remove.ensures((entries@[1],), Err(error)));
     }
 }
 
