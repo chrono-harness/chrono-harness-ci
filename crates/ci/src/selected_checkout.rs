@@ -863,7 +863,7 @@ done
         })
     }
 
-    // verus-boundary a2756fe3061a813f64fc229137c57e2037dd12e50a51729ca0dac1934e7a38ee Supplies the original Required removal and NotFound observation, passes the successful Git worktree frames to the strict counter, and performs ordered release.
+    // verus-boundary a3eacdf987b7faabc99d11671063c3c6ef53c8dd951d2f13c64762be5fb0c73c Supplies the original Required removal and NotFound observation, passes the successful Git worktree frames to the strict counter, and performs ordered release.
     fn isolate(
         root: &Path,
         event: &str,
