@@ -747,6 +747,87 @@ fn json_errors_retain_the_original_decoding_observation() {
     assert(syntax@ == "["@ && encoding@ == "bad byte"@);
 }
 
+fn wide_config_codec_passes_only_the_body_in_its_detected_order() {
+    use policy::landed_report::{JsonEncoding, config_payload};
+    let bytes = [0u8, 0, 254, 255, 0, 0, 0, 123];
+    let (encoding, prefix, source) = config_payload(&bytes);
+    assert(encoding == JsonEncoding::Utf32Be && prefix == 4);
+    assert(source@ =~= seq![0u8,0,0,123]);
+}
+
+fn scoped_slot_failure_precedes_a_bad_profile_kind() {
+    use policy::landed_report::scoped_report;
+    let result = scoped_report(
+        0u8,
+        &13u8,
+        17,
+        |state: u8, slot: &u8, limit: u64| -> (out: (u8,Result<u8,u8>))
+            ensures out == (state, Err(if *slot == 13 && limit == 17 { 1u8 } else { 2u8 })),
+        { (state, Err(if *slot == 13 && limit == 17 { 1 } else { 2 })) },
+        || -> (out: Result<bool,u8>) ensures out == Err(3u8) { Err(3) },
+        |_: u8, _: &u8, _: u64, _: u8, _: bool| -> (out: Result<(),u8>)
+            ensures out == Err(4u8), { Err(4) },
+    );
+    assert(result == Err(1u8));
+}
+
+fn malformed_retained_document_stops_before_publication_and_streams() {
+    use policy::landed_report::retained_report;
+    let result = retained_report(
+        0u8,
+        |state: u8, operation: &'static str| -> (out: (u8,Result<u8,u8>))
+            ensures out == (state, Err(if operation@ == "read-original"@ { 1u8 } else { 2u8 })),
+        { (state, Err(if operation == "read-original" { 1 } else { 2 })) },
+        |state: u8, _: &u8| -> (out: (u8,Result<(),u8>))
+            ensures out == (state, Err(3u8)), { (state, Err(3)) },
+        |_: u8, _: &u8| -> (out: Result<u8,u8>) ensures out == Err(4u8) { Err(4) },
+    );
+    assert(result == Err(1u8));
+}
+
+fn failed_collection_still_publishes_the_observed_paths_and_chains_a_failure() {
+    use policy::landed_report::finish_report;
+    let result = finish_report(
+        0u8,
+        |_: u8| -> (out: (u8,Result<(),u8>)) ensures out == (2u8,Err(1u8)) { (2,Err(1)) },
+        |state: u8| -> (out: Result<(),u8>) ensures out == Err(state) { Err(state) },
+        |cause: u8, publication: u8| -> (out: u8)
+            ensures out == if cause == 1 && publication == 2 { 3u8 } else { 4u8 },
+        { if cause == 1 && publication == 2 { 3 } else { 4 } },
+    );
+    assert(result == Err(3u8));
+}
+
+fn invalid_child_stdout_has_priority_over_invalid_stderr() {
+    use policy::landed_report::child_stream_error;
+    let first = [255u8];
+    let second = [254u8];
+    let diagnostic = child_stream_error(&first, &second, |bytes: &[u8]| -> (out: Option<u8>)
+        ensures out == if bytes.len() == 1 { Some(bytes@[0]) } else { None },
+    { if bytes.len() == 1 { Some(bytes[0]) } else { None } });
+    assert(diagnostic == Some(255u8));
+}
+
+fn a_runner_write_failure_still_joins_the_same_child() {
+    use policy::landed_report::runner_exchange;
+    let request = [61u8];
+    let result = runner_exchange(
+        3u8,
+        &request,
+        |child: u8, request: &[u8]| -> (out: (u8,Result<(),u8>))
+            ensures out == (
+                if child == 3 && request.len() == 1 && request@[0] == 61 { 5u8 } else { 6u8 },
+                Err(7u8),
+            ),
+        {
+            let after = if child == 3 && request.len() == 1 && request[0] == 61 { 5 } else { 6 };
+            (after, Err(7))
+        },
+        |child: u8| -> (out: Result<(),u8>) ensures out == Err(child), { Err(child) },
+    );
+    assert(result == Err(5u8));
+}
+
 fn printability_queries_only_the_non_ascii_scalar() {
     use policy::landed_report::python_printable;
     let unused = |_: char| -> bool requires false, { false };
@@ -8001,7 +8082,11 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
     for p in [&stdout, &stderr, &launch, &report_path] {
         fs::write(root.join(p), b"x").unwrap();
     }
-    let execute = |originals, budget, head, report: &Value| {
+    let with_reply = |originals,
+                      budget,
+                      head,
+                      report: &Value,
+                      reply: Option<(usize, Option<Value>)>| {
         fs::write(
             root.join("profile.json"),
             json!({"policy":{"collection_limits":{"report_bytes":budget}}}).to_string(),
@@ -8016,6 +8101,11 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
             &mut paths,
             |query| {
                 operations.push(query.clone());
+                if let Some((index, result)) = &reply {
+                    if operations.len() == *index {
+                        return result.clone().ok_or_else(|| "original runner error".into());
+                    }
+                }
                 Ok(match query["operation"].as_str().unwrap() {
                     "scoped-check-profile" => {
                         assert_eq!(query["path"], "profile.json");
@@ -8051,6 +8141,8 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
         );
         (result, paths, operations)
     };
+    let execute =
+        |originals, budget, head, report: &Value| with_reply(originals, budget, head, report, None);
     let directory = PathBuf::from(format!("{state}/local"));
     let (ok, paths, operations) = execute(false, 4, "head", &inline);
     assert!(ok.is_ok(), "{ok:?}");
@@ -8113,6 +8205,50 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
         .map(PathBuf::from),
     );
     assert_eq!(paths, expected);
+    // A bad profile kind cannot hide a failure to read or decode its slot.
+    let mut paths = Vec::new();
+    let mut requests = Vec::new();
+    let result = collect(
+        root,
+        "base",
+        "head",
+        &mut paths,
+        |request| {
+            requests.push(request.clone());
+            match request["operation"].as_str() {
+                Some("scoped-check-profile") => Ok(json!({"report_path":slot})),
+                Some("read-bounded-text") => Err("slot read failed".into()),
+                _ => panic!("unexpected request {request}"),
+            }
+        },
+        |_| panic!("unexpected selected configuration"),
+    );
+    assert_eq!(result, Err("slot read failed".into()));
+    assert_eq!(paths, expected[..1]);
+    assert_eq!(requests, operations[..2]);
+    // Return malformed retained text or reject one runner operation without
+    // issuing any of the requests that follow it.
+    for (index, known, reply, error) in [
+        (
+            3,
+            3,
+            Some(json!("{")),
+            "EOF while parsing an object at line 1 column 1",
+        ),
+        (
+            4,
+            6,
+            Some(json!("{")),
+            "EOF while parsing an object at line 1 column 1",
+        ),
+        (5, 7, None, "original runner error"),
+    ] {
+        let (result, paths, requests) =
+            with_reply(true, 4, "head", &retained, Some((index, reply)));
+        assert_eq!(result, Err(error.into()));
+        assert_eq!(paths, expected[..known]);
+        assert_eq!(requests, operations[..index]);
+    }
     // Each of the four originals costs one byte. Stat and budget failure keep
     // the newly observed path, but must not request that original.
     for (budget, known) in [(0, 3), (1, 6), (2, 7), (3, 8)] {
@@ -8516,6 +8652,14 @@ fn python_child_error_quotes_nonprinting_unicode_in_command_arguments() {
             )
         );
     }
+    assert_eq!(
+        child_diagnostic("runner", "capability", 2, b"a\xff", b"\xfe"),
+        "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 1: invalid start byte"
+    );
+    assert_eq!(
+        child_diagnostic("runner", "capability", 2, b"a", b"\xfe"),
+        "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xfe in position 0: invalid start byte"
+    );
 }
 
 #[test]

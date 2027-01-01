@@ -318,6 +318,42 @@ pub fn final_result(report_ok: bool, output_ok: bool) -> (result: PublicationRes
     }
 }
 
+/// Publish the paths already observed even when collection fails.
+pub(crate) fn finish_report<S,E,R,P,C>(state: S, collect: R, publish: P, chain: C)
+    -> (out: Result<(),E>)
+    where R: FnOnce(S) -> (S,Result<(),E>), P: FnOnce(S) -> Result<(),E>,
+        C: FnOnce(E,E) -> E,
+    requires collect.requires((state,)),
+        forall|s:S| publish.requires((s,)),
+        forall|report:E, output:E| chain.requires((report,output)),
+    ensures exists|s:S, report:Result<(),E>, output:Result<(),E>|
+        #[trigger] collect.ensures((state,),(s,report)) &&
+        #[trigger] publish.ensures((s,),output) &&
+        match (report,output) {
+            (_,Ok(())) => out == report,
+            (Ok(()),Err(error)) => out == Err(error),
+            (Err(cause),Err(error)) => match out {
+                Err(chained) => chain.ensures((cause,error),chained),
+                Ok(()) => false,
+            },
+        },
+{
+    let (s, report) = collect(state);
+    assert(collect.ensures((state,),(s,report)));
+    let output = publish(s);
+    assert(publish.ensures((s,),output));
+    match final_result(report.is_ok(), output.is_ok()) {
+        PublicationResult::Success | PublicationResult::ReportFailed => report,
+        PublicationResult::PublishFailed => output,
+        PublicationResult::Chained => {
+            let (Err(cause), Err(error)) = (report,output) else {
+                unreachable!()
+            };
+            Err(chain(cause,error))
+        }
+    }
+}
+
 pub open spec fn json_space(byte: u8) -> bool {
     byte == 32 || byte == 9 || byte == 10 || byte == 13
 }
@@ -576,7 +612,7 @@ enum JsonFailure {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn { Stop(JsonFailure), Value, Key, Colon, Comma(bool), Open(bool), Close }
 
-spec fn byte_at(bytes: Seq<u8>, i: int) -> u8 {
+pub(crate) open spec fn byte_at(bytes: Seq<u8>, i: int) -> u8 {
     if 0 <= i < bytes.len() { bytes[i] } else { 0 }
 }
 
@@ -587,10 +623,10 @@ fn peek(bytes: &[u8], i: usize) -> (b: u8)
 }
 
 #[derive(Clone, Copy)]
-enum JsonEncoding { Utf8, Utf16Le, Utf16Be, Utf32Le, Utf32Be }
+pub(crate) enum JsonEncoding { Utf8, Utf16Le, Utf16Be, Utf32Le, Utf32Be }
 
 /// CPython json.detect_encoding gives four-byte BOMs precedence over two-byte BOMs.
-spec fn detected_encoding(bytes: Seq<u8>) -> (JsonEncoding, int) {
+pub(crate) open spec fn detected_encoding(bytes: Seq<u8>) -> (JsonEncoding, int) {
     let b0 = byte_at(bytes, 0); let b1 = byte_at(bytes, 1);
     let b2 = byte_at(bytes, 2); let b3 = byte_at(bytes, 3);
     if bytes.len() >= 4 && b0 == 255 && b1 == 254 && b2 == 0 && b3 == 0 { (JsonEncoding::Utf32Le, 4) }
@@ -632,6 +668,18 @@ fn config_encoding(bytes: &[u8]) -> (encoding: (JsonEncoding, usize))
     if bytes.len() == 2 && a == 0 { return (JsonEncoding::Utf16Be, 0); }
     if bytes.len() == 2 && b == 0 { return (JsonEncoding::Utf16Le, 0); }
     (JsonEncoding::Utf8, 0)
+}
+
+/// Select the original payload after the detected signature. Keep the
+/// encoding and offset to diagnose a codec failure on the same file.
+pub(crate) fn config_payload(bytes: &[u8]) -> (out: (JsonEncoding, usize, &[u8]))
+    ensures
+        (out.0, out.1 as int) == detected_encoding(bytes@),
+        out.1 <= bytes.len(),
+        out.2@ == bytes@.subrange(out.1 as int, bytes.len() as int),
+{
+    let (encoding, start) = config_encoding(bytes);
+    (encoding, start, member_slice(bytes, start, bytes.len()))
 }
 
 spec fn wide_failure(bytes: Seq<u8>, start: int, utf32: bool, little: bool) -> Option<(int, int, bool)>
@@ -910,6 +958,68 @@ fn scan_document(bytes: &[u8]) -> (result: (JsonFailure, usize))
         (result.0, result.1 as int) == document_error(bytes@, 0, Expect::Value, Seq::empty(), false, 0, None),
 {
     scan_json(bytes, 0, false, 0, None)
+}
+
+enum LegacyConfig<'a> { Rejected, Object(&'a [u8]), Operand(&'a [u8]) }
+
+/// A serde rejection can still be a valid Python document. Only a complete,
+/// UTF-8 document can supply the legacy object or operand.
+fn legacy_config_document(bytes: &[u8], utf8: bool, max_digits: usize)
+    -> (out: LegacyConfig<'_>)
+    ensures
+        match out {
+            LegacyConfig::Rejected => !utf8 ||
+                ({
+                    let start = whitespace_end(bytes@, 0);
+                    let end = before_json_space(bytes@, bytes.len() as int);
+                    start >= end || document_error(bytes@.subrange(start, end), 0,
+                        Expect::Value, Seq::empty(), false, max_digits, None).0 != JsonFailure::Rejected
+                }),
+            LegacyConfig::Object(doc) | LegacyConfig::Operand(doc) =>
+                utf8 && doc.len() > 0 &&
+                doc@ == bytes@.subrange(whitespace_end(bytes@, 0),
+                    before_json_space(bytes@, bytes.len() as int)) &&
+                document_error(doc@, 0, Expect::Value, Seq::empty(), false, max_digits, None).0
+                    == JsonFailure::Rejected &&
+                (out is Object) == (doc@[0] == 123),
+        },
+{
+    if !utf8 { return LegacyConfig::Rejected; }
+    let start = skip_json_space(bytes, 0);
+    let end = trim_json_end(bytes, bytes.len());
+    if start >= end { return LegacyConfig::Rejected; }
+    let doc = member_slice(bytes, start, end);
+    if !matches!(scan_json(doc, 0, false, max_digits, None).0, JsonFailure::Rejected) {
+        return LegacyConfig::Rejected;
+    }
+    if doc[0] == b'{' { LegacyConfig::Object(doc) } else { LegacyConfig::Operand(doc) }
+}
+
+/// Legacy config recovery is enabled only for the host and project settings.
+/// Registries keep the shared parser's original error and never recover it.
+fn config_parse<T,E,A,B>(parsed: Result<T,E>, host: bool, project_settings: bool,
+    project: A, recover: B) -> (out: Result<T,E>)
+    where A: FnOnce(T) -> T, B: FnOnce(E) -> Result<T,E>,
+    requires forall|value: T| project.requires((value,)),
+        forall|error: E| recover.requires((error,)),
+    ensures if !host && !project_settings { out == parsed } else {
+        match parsed {
+            Ok(value) => match out {
+                Ok(projected) => project.ensures((value,), projected),
+                Err(_) => false,
+            },
+            Err(error) => recover.ensures((error,), out),
+        }
+    },
+{
+    if host || project_settings {
+        match parsed {
+            Ok(value) => Ok(project(value)),
+            Err(error) => recover(error),
+        }
+    } else {
+        parsed
+    }
 }
 
 /// Runner replies and embedded text accept one UTF-8 signature. Configuration
@@ -1795,6 +1905,26 @@ fn publication_paths<'a, P, E, N: Fn(usize) -> Result<&'a str,E>,
 // process precedes both these decisions, and parsing comes after them.
 enum ProcessOutcome<E> { Write(E), Exit, Decode }
 
+/// Join the child after writing the request, including when the write failed.
+/// A wait error takes priority over the write or exit diagnosis.
+pub(crate) fn runner_exchange<C,W,O,E,S,J>(child: C, request: &[u8], send: S, join: J)
+    -> (out: Result<(W,O),E>)
+    where S: FnOnce(C,&[u8]) -> (C,W), J: FnOnce(C) -> Result<O,E>,
+    requires send.requires((child,request)), forall|c:C| join.requires((c,)),
+    ensures exists|c:C, written:W| #[trigger] send.ensures((child,request),(c,written)) &&
+        match out {
+            Err(error) => join.ensures((c,),Err(error)),
+            Ok((result,output)) => result == written && join.ensures((c,),Ok(output)),
+        },
+{
+    let (c,written) = send(child, request);
+    assert(send.ensures((child,request),(c,written)));
+    match join(c) {
+        Err(error) => Err(error),
+        Ok(output) => Ok((written,output)),
+    }
+}
+
 fn process_outcome<E>(error: Option<E>, broken_pipe: bool, success: bool)
     -> (step: ProcessOutcome<E>)
     ensures
@@ -1807,6 +1937,23 @@ fn process_outcome<E>(error: Option<E>, broken_pipe: bool, success: bool)
         if !broken_pipe { return ProcessOutcome::Write(e); }
     }
     if success { ProcessOutcome::Decode } else { ProcessOutcome::Exit }
+}
+
+/// Check both streams in the same order as the original text-mode child.
+pub(crate) fn child_stream_error<'a, E, F>(
+    stdout: &'a [u8], stderr: &'a [u8], inspect: F,
+) -> (error: Option<E>)
+    where F: Fn(&'a [u8]) -> Option<E>,
+    requires inspect.requires((stdout,)), inspect.requires((stderr,)),
+    ensures (error.is_some() && inspect.ensures((stdout,),error)) ||
+        (inspect.ensures((stdout,),None) && inspect.ensures((stderr,),error)),
+{
+    let first = inspect(stdout);
+    assert(inspect.ensures((stdout,),first));
+    match first {
+        Some(error) => Some(error),
+        None => inspect(stderr),
+    }
 }
 
 // Presence of Ok, including a JSON null, takes priority over Err. The
@@ -2524,6 +2671,42 @@ fn report_limit(setting: Option<Option<u64>>) -> (limit: Option<u64>)
     match setting { None => Some(64u64 << 20), Some(n) => n }
 }
 
+// Consume the bounded slot before inspecting its profile's report kind. The
+// retained consumer receives that same slot and limit, with the same reader.
+pub(crate) fn scoped_report<S,P,V,T,E,R,K,D>(
+    state: S, slot: &P, limit: u64, read: R, kind: K, decode: D,
+) -> (out: Result<T,E>)
+    where R: FnOnce(S,&P,u64) -> (S,Result<V,E>),
+        K: FnOnce() -> Result<bool,E>,
+        D: FnOnce(S,&P,u64,V,bool) -> Result<T,E>,
+    requires read.requires((state,slot,limit)), kind.requires(()),
+        forall|s:S, v:V, retained:bool| decode.requires((s,slot,limit,v,retained)),
+    ensures exists|s:S, value:Result<V,E>|
+        #[trigger] read.ensures((state,slot,limit), (s,value)) &&
+        match value {
+            Err(error) => out == Err(error),
+            Ok(check) => exists|selected: Result<bool,E>| #[trigger] kind.ensures((), selected) &&
+                match selected {
+                    Err(error) => out == Err(error),
+                    Ok(retained) => decode.ensures((s,slot,limit,check,retained), out),
+                },
+        },
+{
+    let (state_after_read, value) = read(state, slot, limit);
+    assert(read.ensures((state,slot,limit), (state_after_read,value)));
+    let check = match value { Ok(check) => check, Err(error) => return Err(error) };
+    match kind() {
+        Err(error) => {
+            assert(kind.ensures((), Err(error)));
+            Err(error)
+        }
+        Ok(retained) => {
+            assert(kind.ensures((), Ok(retained)));
+            decode(state_after_read, slot, limit, check, retained)
+        }
+    }
+}
+
 fn full_publication(version: bool, scope: bool, schema: bool, slot: bool, local: bool, report: bool)
     -> (ok: bool)
     ensures ok == (version && scope && schema && slot && local && report),
@@ -2624,6 +2807,45 @@ fn stream_complete<E, F: FnOnce() -> Result<bool, E>>(complete: bool, digest_mat
 
 #[derive(Clone, Copy)]
 enum JudgeStream { Stdout, Stderr, Launch }
+
+/// Read the published report before inspecting its publication. Only a valid
+/// publication supplies the judge streams, with the evidence collected so far.
+pub(crate) fn retained_report<S,V,E,R,P,T>(state: S, read: R, publication: P, streams: T)
+    -> (out: Result<(V,V),E>)
+    where R: FnOnce(S,&'static str) -> (S,Result<V,E>),
+        P: FnOnce(S,&V) -> (S,Result<(),E>),
+        T: FnOnce(S,&V) -> Result<V,E>,
+    requires read.requires((state,"read-original")),
+        forall|s:S, report:&V| publication.requires((s,report)),
+        forall|s:S, report:&V| streams.requires((s,report)),
+    ensures exists|s:S, value:Result<V,E>|
+        #[trigger] read.ensures((state,"read-original"),(s,value)) &&
+        match value {
+            Err(error) => out == Err(error),
+            Ok(report) => exists|t:S, observed:Result<(),E>|
+                #[trigger] publication.ensures((s,&report),(t,observed)) &&
+                match observed {
+                    Err(error) => out == Err(error),
+                    Ok(()) => match out {
+                        Err(error) => streams.ensures((t,&report),Err(error)),
+                        Ok((value,response)) => value == report &&
+                            streams.ensures((t,&report),Ok(response)),
+                    },
+                },
+        },
+{
+    let (s, value) = read(state, "read-original");
+    assert(read.ensures((state,"read-original"),(s,value)));
+    let report = match value { Ok(report) => report, Err(error) => return Err(error) };
+    assert(read.ensures((state,"read-original"),(s,Ok(report))));
+    let (t, observed) = publication(s, &report);
+    assert(publication.ensures((s,&report),(t,observed)));
+    if let Err(error) = observed { return Err(error); }
+    match streams(t, &report) {
+        Err(error) => Err(error),
+        Ok(response) => Ok((report,response)),
+    }
+}
 
 // Pass the same evidence, budget and reader through the successful prefix.
 // A failed observation returns the state it produced and stops the traversal.
@@ -2872,30 +3094,21 @@ mod native {
         )
     }
 
-    // verus-boundary 567f2681ec9bfabc298a452ca01e7635bba5e98e453ffe5eb233f128cfe86a44 Supplies native UTF-8 bytes and parser diagnostics to scan_json and the shape-specific field decoder.
+    // verus-boundary c86d1c7b87b244c6839d779e1b4bc50429d18aee09a781ce9bccb30ac96e57ec Supplies UTF-8 validity and builds values or preserves parser errors selected by legacy_config_document.
     fn legacy_config_json(
         bytes: &[u8],
         mut error: ReportError,
         max_digits: usize,
         host: bool,
     ) -> Result<Value, ReportError> {
-        if std::str::from_utf8(bytes).is_err() {
-            return Err(error);
-        }
-        let start = skip_json_space(bytes, 0);
-        let Some(end) = bytes.iter().rposition(|b| !matches!(*b, 9 | 10 | 13 | 32)) else {
-            return Err(error);
-        };
-        let doc = &bytes[start..=end];
-        if !matches!(
-            scan_json(doc, 0, false, max_digits, None).0,
-            JsonFailure::Rejected
-        ) {
-            return Err(error);
-        }
-        if doc[0] == b'{' {
-            return projected_config(doc, ConfigShape::Host).ok_or(error);
-        }
+        let doc =
+            match legacy_config_document(bytes, std::str::from_utf8(bytes).is_ok(), max_digits) {
+                LegacyConfig::Rejected => return Err(error),
+                LegacyConfig::Object(doc) => {
+                    return projected_config(doc, ConfigShape::Host).ok_or(error);
+                }
+                LegacyConfig::Operand(doc) => doc,
+            };
         // The first operation on the decoded root is subscripting with
         // "canonical_check". Its diagnostic needs the scalar kind, never its magnitude.
         let operand = subscript_operand(doc);
@@ -2907,47 +3120,49 @@ mod native {
         Err(error)
     }
 
-    // verus-boundary 8a652b18d15eb5e3f8c623f71f502489d24ef9e62099ce907dfaae55489f2348 Decodes UTF-8, UTF-16 or UTF-32 with standard codecs according to config_encoding.
-    fn config_text(bytes: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    // verus-boundary 1648344abf50bda2512035ce8c6004fb8ac88728c79a6a4854e9f9cbbba05172 Uses the standard codecs or borrows UTF-8 on the source suffix selected by config_payload.
+    fn config_text(bytes: &[u8]) -> ((JsonEncoding, usize), Option<std::borrow::Cow<'_, [u8]>>) {
         use std::borrow::Cow;
-        let (encoding, prefix) = config_encoding(bytes);
-        let source = &bytes[prefix..];
-        let text: String = match encoding {
-            JsonEncoding::Utf8 => return Some(Cow::Borrowed(source)),
-            JsonEncoding::Utf16Le | JsonEncoding::Utf16Be => {
-                let units = source.chunks_exact(2);
-                if !units.remainder().is_empty() {
-                    return None;
-                }
-                let decoded = units.map(|unit| {
-                    let word = [unit[0], unit[1]];
-                    if matches!(encoding, JsonEncoding::Utf16Le) {
-                        u16::from_le_bytes(word)
-                    } else {
-                        u16::from_be_bytes(word)
+        let (encoding, start, source) = config_payload(bytes);
+        let decoded = (|| {
+            let text: String = match encoding {
+                JsonEncoding::Utf8 => return Some(Cow::Borrowed(source)),
+                JsonEncoding::Utf16Le | JsonEncoding::Utf16Be => {
+                    let units = source.chunks_exact(2);
+                    if !units.remainder().is_empty() {
+                        return None;
                     }
-                });
-                char::decode_utf16(decoded).collect::<Result<_, _>>().ok()?
-            }
-            JsonEncoding::Utf32Le | JsonEncoding::Utf32Be => {
-                let units = source.chunks_exact(4);
-                if !units.remainder().is_empty() {
-                    return None;
-                }
-                units
-                    .map(|unit| {
-                        let word = [unit[0], unit[1], unit[2], unit[3]];
-                        let value = if matches!(encoding, JsonEncoding::Utf32Le) {
-                            u32::from_le_bytes(word)
+                    let decoded = units.map(|unit| {
+                        let word = [unit[0], unit[1]];
+                        if matches!(encoding, JsonEncoding::Utf16Le) {
+                            u16::from_le_bytes(word)
                         } else {
-                            u32::from_be_bytes(word)
-                        };
-                        char::from_u32(value)
-                    })
-                    .collect::<Option<_>>()?
-            }
-        };
-        Some(Cow::Owned(text.into_bytes()))
+                            u16::from_be_bytes(word)
+                        }
+                    });
+                    char::decode_utf16(decoded).collect::<Result<_, _>>().ok()?
+                }
+                JsonEncoding::Utf32Le | JsonEncoding::Utf32Be => {
+                    let units = source.chunks_exact(4);
+                    if !units.remainder().is_empty() {
+                        return None;
+                    }
+                    units
+                        .map(|unit| {
+                            let word = [unit[0], unit[1], unit[2], unit[3]];
+                            let value = if matches!(encoding, JsonEncoding::Utf32Le) {
+                                u32::from_le_bytes(word)
+                            } else {
+                                u32::from_be_bytes(word)
+                            };
+                            char::from_u32(value)
+                        })
+                        .collect::<Option<_>>()?
+                }
+            };
+            Some(Cow::Owned(text.into_bytes()))
+        })();
+        ((encoding, start), decoded)
     }
 
     #[derive(Clone, Copy, Default)]
@@ -2958,7 +3173,7 @@ mod native {
         max_depth: Option<usize>,
     }
 
-    // verus-boundary c0377f2d3b0d9f4cfd12e3ede35069b06ca072adc79038f2b2dd166898ed8b73 Reads filesystem bytes and attaches configuration error sites to decoder and scanner observations.
+    // verus-boundary a49f75d9969e6cb2787c4ea29be8cf9bd145404c2440353abdf66611c5d07866 Supplies filesystem bytes, parser observations and configuration diagnostics to config_parse.
     fn read_json(
         root: &Path,
         path: &Path,
@@ -2979,10 +3194,9 @@ mod native {
                 ..ReportError::file(relative, error, python_minor)
             }
         })?;
-        let utf8_signature = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
-        let decoded = config_text(&bytes);
+        let ((encoding, prefix), decoded) = config_text(&bytes);
+        let utf8_signature = matches!(encoding, JsonEncoding::Utf8) && prefix != 0;
         if decoded.is_none() {
-            let (encoding, prefix) = config_encoding(&bytes);
             let (name, utf32, little) = match encoding {
                 JsonEncoding::Utf16Le => ("utf-16-le", false, true),
                 JsonEncoding::Utf16Be => ("utf-16-be", false, false),
@@ -3040,30 +3254,30 @@ mod native {
                 e.at(ReportSite::ConfigJson(host, None))
             }
         });
-        if host || project_settings {
-            // A successfully decoded serde number can still represent a Python integer
-            // (a rounded large integer or negative zero). Only its token fixes its type.
-            return match parsed {
-                Ok(mut value) => {
-                    if value.is_f64() {
-                        return Ok(subscript_operand(bytes.trim_ascii()));
-                    }
-                    if let Some(operand) = value
-                        .get_mut("canonical_check")
-                        .filter(|v| host && v.is_f64())
-                    {
-                        let source = config_members(bytes.trim_ascii(), ConfigShape::Host)
-                            .and_then(|mut members| members.remove("canonical_check"));
-                        if let Some((_, source)) = source {
-                            *operand = subscript_operand(source);
-                        }
-                    }
-                    Ok(value)
+        config_parse(
+            parsed,
+            host,
+            project_settings,
+            |mut value| {
+                // A successfully decoded serde number can still represent a Python integer
+                // (a rounded large integer or negative zero). Only its token fixes its type.
+                if value.is_f64() {
+                    return subscript_operand(bytes.trim_ascii());
                 }
-                Err(error) => legacy_config_json(bytes, error, max_digits, host),
-            };
-        }
-        parsed
+                if let Some(operand) = value
+                    .get_mut("canonical_check")
+                    .filter(|v| host && v.is_f64())
+                {
+                    let source = config_members(bytes.trim_ascii(), ConfigShape::Host)
+                        .and_then(|mut members| members.remove("canonical_check"));
+                    if let Some((_, source)) = source {
+                        *operand = subscript_operand(source);
+                    }
+                }
+                value
+            },
+            |error| legacy_config_json(bytes, error, max_digits, host),
+        )
     }
 
     // verus-boundary 094c8d6b62405952d22c938f20543b25c0291d091a1741966681ee6587e39484 Observes the registered Unicode age and categories for non-ASCII scalars.
@@ -3190,7 +3404,7 @@ mod native {
         })
     }
 
-    // verus-boundary 89da198ded2be7d26bc1648940693890db3b4d004acb820938e32a8e01d116ea Formats child status and byte diagnostics with platform-specific signal names.
+    // verus-boundary 95409eb058733c05e785b43904bc8a21a1e214d7118322839c408db3e7d75815 Supplies UTF-8 errors to child_stream_error and formats native exit or signal observations.
     pub fn child_diagnostic(
         runner: &str,
         capability: &str,
@@ -3198,10 +3412,12 @@ mod native {
         stdout: &[u8],
         stderr: &[u8],
     ) -> String {
-        for bytes in [stdout, stderr] {
-            if let Err(error) = std::str::from_utf8(bytes) {
-                return invalid_utf8(bytes, error);
-            }
+        if let Some(error) = child_stream_error(stdout, stderr, |bytes| {
+            std::str::from_utf8(bytes)
+                .err()
+                .map(|error| invalid_utf8(bytes, error))
+        }) {
+            return error;
         }
         let status = if code >= 0 {
             format!("returned non-zero exit status {code}.")
@@ -3389,7 +3605,7 @@ mod native {
         )
     }
 
-    // verus-boundary 24e6b6a87b37a2e360e4cc48609108818a3a8d52e5489747d93a0ab6f2c527c9 Projects JSON into retained_publication, publication_paths and retained_streams with a shared byte budget.
+    // verus-boundary f084c8631913a97f711695425cf8caa605198efa7ebbb11c6d83e1b793ee13fe Supplies JSON and filesystem observations to retained_report, publication_paths and retained_streams.
     fn retained(
         root: &Path,
         check: &Value,
@@ -3411,119 +3627,130 @@ mod native {
         let source = path(root, text(field(reference, "path")?)?)
             .map_err(|e| ReportError::from(e).at(stage(InvalidSource)))?;
         paths.push(source.clone());
-        let report = decode(
-            max_digits,
-            original(
-                root,
-                reference,
-                "read-original",
-                OriginalUse::Report,
-                &mut limit,
-                limits.python_minor,
-                paths,
-                read,
-            )?,
-        )
-        .map_err(|e| e.at(stage(ReportJson)))?;
-        let published = retained_publication(|kind| -> Result<bool, ReportError> {
-            use PublicationField::*;
-            Ok(match kind {
-                Schema => field(&report, "schema")? == "chrono-check-report/v2",
-                Source => field(&report, "retained_report")? == &json!(source),
-                NoInlineResponse => report.get("response").is_none(),
-                Slot => field(field(&report, "publication")?, "slot")? == &json!(slot),
-            })
-        })?;
-        if !published {
-            return Err(
-                ReportError::from("unexpected retained check publication").at(stage(Publication))
-            );
-        }
-        let names = field(field(&report, "publication")?, "originals")?
-            .as_array()
-            .ok_or("expected publication originals")?;
-        publication_paths(
-            paths,
-            names.len(),
-            false,
-            |i| text(&names[i]).map_err(ReportError::from),
-            |name| {
-                let p = path(root, name)?;
-                if !root.join(&p).is_file() {
-                    return Err(
-                        ReportError::from(format!("missing publication original: {name}"))
-                            .at(stage(MissingOriginal)),
-                    );
-                }
-                let covered = p.starts_with(slot.parent().unwrap());
-                Ok((p, covered))
-            },
-        )?;
-        let judge = field(&report, "judge")?;
-        if !references_only(
-            judge.get("stdout").is_some(),
-            judge.get("stderr").is_some(),
-            judge.get("stdout_bytes").is_some(),
-            judge.get("stderr_bytes").is_some(),
-        ) {
-            return Err(ReportError::from(
-                "retained process contains a second stream representation",
-            )
-            .at(stage(StreamCopy)));
-        }
-        let launch = judge.get("launch_original").filter(|v| !v.is_null());
-        let (_, response) = retained_streams(
+        retained_report(
             (paths, &mut limit, read),
-            launch.is_some(),
-            |(paths, remaining, read), stream, operation| {
-                let value = (|| {
-                    let (name, source) = match stream {
-                        JudgeStream::Stdout => ("stdout", OriginalUse::Stdout),
-                        JudgeStream::Stderr => ("stderr", OriginalUse::Stderr),
-                        JudgeStream::Launch => {
-                            return original(
+            |(paths, remaining, read), operation| {
+                let value = original(
+                    root,
+                    reference,
+                    operation,
+                    OriginalUse::Report,
+                    remaining,
+                    limits.python_minor,
+                    paths,
+                    read,
+                )
+                .and_then(|value| decode(max_digits, value).map_err(|e| e.at(stage(ReportJson))));
+                ((paths, remaining, read), value)
+            },
+            |(paths, remaining, read), report| {
+                let publication = (|| {
+                    let published = retained_publication(|kind| -> Result<bool, ReportError> {
+                        use PublicationField::*;
+                        Ok(match kind {
+                            Schema => field(report, "schema")? == "chrono-check-report/v2",
+                            Source => field(report, "retained_report")? == &json!(source),
+                            NoInlineResponse => report.get("response").is_none(),
+                            Slot => field(field(report, "publication")?, "slot")? == &json!(slot),
+                        })
+                    })?;
+                    if !published {
+                        return Err(ReportError::from("unexpected retained check publication")
+                            .at(stage(Publication)));
+                    }
+                    let names = field(field(report, "publication")?, "originals")?
+                        .as_array()
+                        .ok_or("expected publication originals")?;
+                    publication_paths(
+                        paths,
+                        names.len(),
+                        false,
+                        |i| text(&names[i]).map_err(ReportError::from),
+                        |name| {
+                            let p = path(root, name)?;
+                            if !root.join(&p).is_file() {
+                                return Err(ReportError::from(format!(
+                                    "missing publication original: {name}"
+                                ))
+                                .at(stage(MissingOriginal)));
+                            }
+                            let covered = p.starts_with(slot.parent().unwrap());
+                            Ok((p, covered))
+                        },
+                    )?;
+                    Ok::<_, ReportError>(())
+                })();
+                ((paths, remaining, read), publication)
+            },
+            |(paths, remaining, read), report| {
+                let judge = field(report, "judge")?;
+                if !references_only(
+                    judge.get("stdout").is_some(),
+                    judge.get("stderr").is_some(),
+                    judge.get("stdout_bytes").is_some(),
+                    judge.get("stderr_bytes").is_some(),
+                ) {
+                    return Err(ReportError::from(
+                        "retained process contains a second stream representation",
+                    )
+                    .at(stage(StreamCopy)));
+                }
+                let launch = judge.get("launch_original").filter(|v| !v.is_null());
+                let (_, response) = retained_streams(
+                    (paths, remaining, read),
+                    launch.is_some(),
+                    |(paths, remaining, read), stream, operation| {
+                        let value = (|| {
+                            let (name, source) = match stream {
+                                JudgeStream::Stdout => ("stdout", OriginalUse::Stdout),
+                                JudgeStream::Stderr => ("stderr", OriginalUse::Stderr),
+                                JudgeStream::Launch => {
+                                    return original(
+                                        root,
+                                        launch.expect("only scheduled when present"),
+                                        operation,
+                                        OriginalUse::Launch,
+                                        remaining,
+                                        limits.python_minor,
+                                        paths,
+                                        read,
+                                    );
+                                }
+                            };
+                            let reference = field(judge, &format!("{name}_original"))?;
+                            let complete = field(judge, &format!("{name}_complete"))? == true;
+                            if !stream_complete(complete, || -> Result<bool, ReportError> {
+                                Ok(field(reference, "sha256")?
+                                    == field(judge, &format!("{name}_sha256"))?)
+                            })? {
+                                return Err(ReportError::from(format!(
+                                    "incomplete or mismatched judge {name}"
+                                ))
+                                .at(stage(Incomplete)));
+                            }
+                            let value = original(
                                 root,
-                                launch.expect("only scheduled when present"),
+                                reference,
                                 operation,
-                                OriginalUse::Launch,
+                                source,
                                 remaining,
                                 limits.python_minor,
                                 paths,
                                 read,
-                            );
-                        }
-                    };
-                    let reference = field(judge, &format!("{name}_original"))?;
-                    let complete = field(judge, &format!("{name}_complete"))? == true;
-                    if !stream_complete(complete, || -> Result<bool, ReportError> {
-                        Ok(field(reference, "sha256")? == field(judge, &format!("{name}_sha256"))?)
-                    })? {
-                        return Err(ReportError::from(format!(
-                            "incomplete or mismatched judge {name}"
-                        ))
-                        .at(stage(Incomplete)));
-                    }
-                    let value = original(
-                        root,
-                        reference,
-                        operation,
-                        source,
-                        remaining,
-                        limits.python_minor,
-                        paths,
-                        read,
-                    )?;
-                    match stream {
-                        JudgeStream::Stdout => {
-                            decode(max_digits, value).map_err(|e| e.at(stage(ResponseJson)))
-                        }
-                        _ => Ok(value),
-                    }
-                })();
-                ((paths, remaining, read), value)
+                            )?;
+                            match stream {
+                                JudgeStream::Stdout => {
+                                    decode(max_digits, value).map_err(|e| e.at(stage(ResponseJson)))
+                                }
+                                _ => Ok(value),
+                            }
+                        })();
+                        ((paths, remaining, read), value)
+                    },
+                );
+                response
             },
-        );
-        Ok((report, response?))
+        )
     }
 
     // The local, unscoped runner publishes one slot. CI unit and collection reports
@@ -3702,7 +3929,7 @@ mod native {
         .map_err(|error| error.native)
     }
 
-    // verus-boundary bd8206e99a6e9de537aee0011512c206e5e177b1419edeac7836916a572d9ec5 Reads the selected profile and report for scope_with_slot and ordered_range_verdict and supplies observed field values.
+    // verus-boundary 806eadd73abe34d983382fcf4d6c2e8a4b31eb7ca06a40f8100f27c57b5e34c3 Supplies selected profile and slot observations to scope_with_slot, scoped_report and ordered_range_verdict.
     fn collect_report(
         root: &Path,
         limits: ConfigLimits,
@@ -3786,16 +4013,25 @@ mod native {
         let configured = collection_limits.and_then(|limits| limits.get("report_bytes"));
         let limit =
             report_limit(configured.map(Value::as_u64)).ok_or("invalid report byte limit")?;
-        let check = decode(
-            max_digits,
-            read(json!({"operation":"read-bounded-text","path":slot,"limit":limit}))?,
-        )?;
-        let (report, response) = match field(&profile, "retained_reference")?
-            .as_bool()
-            .ok_or("missing retained_reference")?
-        {
-            true => retained(root, &check, &slot, limit, limits, paths, &mut read)?,
-            false => {
+        let (report, response) = scoped_report(
+            (paths, &mut read),
+            &slot,
+            limit,
+            |(paths, read), slot, limit| {
+                let result =
+                    read(json!({"operation":"read-bounded-text","path":slot,"limit":limit}))
+                        .and_then(|value| decode(max_digits, value));
+                ((paths, read), result)
+            },
+            || {
+                field(&profile, "retained_reference")?
+                    .as_bool()
+                    .ok_or_else(|| "missing retained_reference".into())
+            },
+            |(paths, read), slot, limit, check, is_retained| {
+                if is_retained {
+                    return retained(root, &check, slot, limit, limits, paths, read);
+                }
                 if field(&check, "schema")? != "chrono-check-report/v1" {
                     return Err(ReportError::from("expected an inline check report")
                         .at(ReportSite::InlineSchema));
@@ -3803,9 +4039,9 @@ mod native {
                 let response = field(&check, "response")
                     .map_err(|e| e.at(ReportSite::Response))?
                     .clone();
-                (check, response)
-            }
-        };
+                Ok((check, response))
+            },
+        )?;
         let confirmed = ordered_range_verdict(|kind| -> Result<bool, ReportError> {
             use RangeField::*;
             let (group, key) = kind.keys();
@@ -3937,7 +4173,7 @@ mod native {
         )
     }
 
-    // verus-boundary d2e3f5bcd24ff42aa2e13f47b77386b5a3e3a52f937955748d50522972415746 Executes the retained runner and decodes replies through process_outcome, runner_reply and ReferenceOrder.
+    // verus-boundary c3d02ebebb94162b94a3ac3340e9a46a88e72f5f5d64ca06644b1e5fec4ea506 Supplies child IO to runner_exchange and reply observations to process_outcome, runner_reply and ReferenceOrder.
     fn retained_query(
         root: &Path,
         limits: ConfigLimits,
@@ -3955,7 +4191,7 @@ mod native {
         let capability = "retained-artifacts-v1";
         use std::os::unix::process::CommandExt;
         let mut command = std::process::Command::new(root.join(runner));
-        let mut child = command
+        let child = command
             .arg0(runner)
             .current_dir(root)
             .arg(capability)
@@ -3970,8 +4206,15 @@ mod native {
             })
         });
         let request = python_request(&input, ordered);
-        let written = child.stdin.take().expect("piped stdin").write_all(&request);
-        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        let (written, output) = runner_exchange(
+            child,
+            &request,
+            |mut child, bytes| {
+                let written = child.stdin.take().expect("piped stdin").write_all(bytes);
+                (child, written)
+            },
+            |child| child.wait_with_output().map_err(|e| e.to_string()),
+        )?;
         let broken_pipe = matches!(&written, Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe);
         match process_outcome(written.err(), broken_pipe, output.status.success()) {
             ProcessOutcome::Write(error) => return Err(error.to_string().into()),
@@ -4046,7 +4289,7 @@ mod native {
             .map_err(|e| ReportError::file(target, e, minor))
     }
 
-    // verus-boundary f5ba024b1129790ea2cc665faec7e59fef664a6da5dce27c7efd548bfdfb4cbe Binds report collection and path publication IO to final_result and chained_diagnostic.
+    // verus-boundary b6d0f0500233644d13abc4688ec48d02c560049ef1b5b681fcc9f2cb71fb0c2a Supplies collection, publication and traceback construction to finish_report.
     fn run(
         root: &Path,
         base: &str,
@@ -4056,50 +4299,48 @@ mod native {
         python_limits: Option<ConfigLimits>,
     ) -> Result<(), ReportError> {
         let mut references = ReferenceOrder::new();
-        let mut paths = vec![];
-        let result = collect_report(
-            root,
-            python_limits.unwrap_or_default(),
-            base,
-            candidate,
-            &mut paths,
-            |input| {
-                if let Some(limits) = python_limits {
-                    retained_query(root, limits, runner, input, &mut references)
-                } else {
-                    crate::runtime_session::Session::query(
-                        root,
-                        runner,
-                        "retained-artifacts-v1",
-                        input,
-                    )
-                    .map_err(Into::into)
-                }
+        finish_report(
+            Vec::new(),
+            |mut paths| {
+                let result = collect_report(
+                    root,
+                    python_limits.unwrap_or_default(),
+                    base,
+                    candidate,
+                    &mut paths,
+                    |input| {
+                        if let Some(limits) = python_limits {
+                            retained_query(root, limits, runner, input, &mut references)
+                        } else {
+                            crate::runtime_session::Session::query(
+                                root,
+                                runner,
+                                "retained-artifacts-v1",
+                                input,
+                            )
+                            .map_err(Into::into)
+                        }
+                    },
+                    |file| {
+                        crate::runtime_session::Session::selected_config(root, runner, file)
+                            .map_err(Into::into)
+                    },
+                );
+                (paths, result)
             },
-            |file| {
-                crate::runtime_session::Session::selected_config(root, runner, file)
-                    .map_err(Into::into)
+            |paths| {
+                publish_paths(
+                    prefix,
+                    paths,
+                    python_limits.unwrap_or_default().python_minor,
+                )
             },
-        );
-        let publication = publish_paths(
-            prefix,
-            paths,
-            python_limits.unwrap_or_default().python_minor,
-        );
-        match final_result(result.is_ok(), publication.is_ok()) {
-            PublicationResult::Success | PublicationResult::ReportFailed => result,
-            PublicationResult::PublishFailed => publication,
-            PublicationResult::Chained => {
-                let (Err(cause), Err(publication)) = (result, publication) else {
-                    unreachable!("the two failed operations carry both diagnostics")
-                };
-                Err(ReportError {
-                    native: publication.native.clone(),
-                    python: chained_diagnostic(&cause.python, &publication.python),
-                    site: ReportSite::During(Box::new(cause), Box::new(publication)),
-                })
-            }
-        }
+            |cause, publication| ReportError {
+                native: publication.native.clone(),
+                python: chained_diagnostic(&cause.python, &publication.python),
+                site: ReportSite::During(Box::new(cause), Box::new(publication)),
+            },
+        )
     }
 
     // verus-boundary 8a8de9cca762eff6ce23738b039d941d99f2db126fe9fc39d30c77d01e3f4f63 Renders original argument errors for python_arguments or submits the selected range.
