@@ -1014,12 +1014,61 @@ fn required_manifest_stops_at_the_first_error_and_writes_the_observed_paths() {
     assert(empty == Ok(false));
 }
 
+fn required_clear_passes_the_original_checkout_to_prepare() {
+    use policy::selected_checkout::{Checkout, clear_checkout_manifest, isolate_after_clear};
+    let prepare = |mode: Checkout<'static, u8, u8>| -> (out: Result<u8, String>)
+        requires mode matches Checkout::Required { expected: Some(expected), manifest }
+            && expected@ == "base"@ && manifest == 17,
+        ensures out == Ok(7u8),
+        { Ok(7) };
+    let count = || -> (out: Result<usize, String>) ensures out == Ok(1usize), { Ok(1) };
+    let release = || -> (out: Result<(), String>) ensures out == Ok(()), { Ok(()) };
+
+    let removed = clear_checkout_manifest(
+        Checkout::Required { expected: Some("base"), manifest: 17u8 },
+        |manifest: u8| -> (out: Result<(), (bool, u8)>)
+            requires manifest == 17, ensures out == Ok(()),
+            { Ok(()) },
+    );
+    let prepared = isolate_after_clear(Ok(removed.unwrap()), prepare, count, release, release);
+    assert(prepared == Ok(7));
+
+    let absent = clear_checkout_manifest(
+        Checkout::Required { expected: Some("base"), manifest: 17u8 },
+        |manifest: u8| -> (out: Result<(), (bool, u8)>)
+            requires manifest == 17, ensures out == Err((true, 29u8)),
+            { Err((true, 29)) },
+    );
+    let prepared = isolate_after_clear(Ok(absent.unwrap()), prepare, count, release, release);
+    assert(prepared == Ok(7));
+}
+
+fn clear_keeps_the_required_error_and_skips_other_modes() {
+    use policy::selected_checkout::{Checkout, Scope, clear_checkout_manifest};
+    let required: Checkout<'static, u8, u8> =
+        Checkout::Required { expected: None, manifest: 17u8 };
+    let denied = clear_checkout_manifest(required,
+        |manifest: u8| -> (out: Result<(), (bool, u8)>)
+            requires manifest == 17, ensures out == Err((false, 29u8)),
+            { Err((false, 29)) },
+    );
+    assert(denied == Err((17u8, 29u8)));
+
+    let no_remove = |_: u8| -> Result<(), (bool, u8)> requires false, { Ok(()) };
+    let selected: Checkout<'static, u8, u8> = Checkout::Selected;
+    let selected = clear_checkout_manifest(selected, no_remove);
+    assert(selected matches Ok(Checkout::Selected));
+    let optional: Checkout<'static, u8, u8> = Checkout::Optional(Scope::Registered(5u8));
+    let optional = clear_checkout_manifest(optional, no_remove);
+    assert(optional matches Ok(Checkout::Optional(Scope::Registered(5u8))));
+}
+
 fn isolation_preserves_the_first_failure_and_then_the_prepared_selection() {
     use policy::selected_checkout::isolate_after_clear;
-    let skip_prepare = || -> Result<u8, String> requires false, { Ok(0) };
+    let skip_prepare = |_: ()| -> Result<u8, String> requires false, { Ok(0) };
     let skip_count = || -> Result<usize, String> requires false, { Ok(0) };
     let skip_removal = || -> Result<(), String> requires false, { Ok(()) };
-    let prepare = || -> (out: Result<u8, String>) ensures out == Ok(7u8), { Ok(7) };
+    let prepare = |_: ()| -> (out: Result<u8, String>) ensures out == Ok(7u8), { Ok(7) };
     let cleared = isolate_after_clear(
         Err(String::from_str("clear refused")), skip_prepare, skip_count, skip_removal, skip_removal,
     );
@@ -1027,7 +1076,7 @@ fn isolation_preserves_the_first_failure_and_then_the_prepared_selection() {
 
     let preparation = isolate_after_clear(
         Ok(()),
-        || -> (out: Result<u8, String>) ensures out matches Err(error) && error@ == "write refused"@,
+        |_: ()| -> (out: Result<u8, String>) ensures out matches Err(error) && error@ == "write refused"@,
             { Err(String::from_str("write refused")) },
         skip_count, skip_removal, skip_removal,
     );
@@ -5110,6 +5159,8 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         fs::remove_file(path).unwrap();
     }
 
+    let selected_sentinel = root.path().join("changed");
+    fs::write(&selected_sentinel, b"selected sentinel\0").unwrap();
     fs::write(meta.join("linked"), "").unwrap();
     let linked = isolate("pull_request", &head, &tip);
     assert_eq!(linked.status.code(), Some(2));
@@ -5123,6 +5174,10 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(result.stdout, format!("hit=true\nbase={base}\n").as_bytes());
+    assert_eq!(
+        fs::read(&selected_sentinel).unwrap(),
+        b"selected sentinel\0"
+    );
     assert!(!meta.join("remote").exists());
     assert!(!meta.join("orphan").exists());
     assert_eq!(fs::read_to_string(meta.join("HEAD")).unwrap(), head);
