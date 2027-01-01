@@ -462,6 +462,72 @@ pub fn optional_hit(observation: Option<bool>) -> (hit: bool)
     !matches!(observation, Some(false))
 }
 
+/// Only a comparable Optional push asks for its original before commit.
+pub(crate) fn nonrequired_push_base<'a, Fetch>(
+    before: &'a str, optional_scope: bool, fetch: Fetch,
+) -> (out: Result<Option<&'a str>, String>)
+    where Fetch: FnOnce(&'a str) -> Result<(), String>,
+    requires valid_push_before(before) && optional_scope
+        && before@ != "0000000000000000000000000000000000000000"@
+        ==> fetch.requires((before,)),
+    ensures if !valid_push_before(before) {
+        out matches Err(error) && error@ == "invalid push before commit"@
+    } else if !optional_scope || before@ == "0000000000000000000000000000000000000000"@ {
+        out == Ok(None)
+    } else {
+        exists|fetched: Result<(), String>| #[trigger] fetch.ensures((before,), fetched)
+            && out == Ok(if fetched is Ok { Some(before) } else { None })
+    },
+{
+    if !github_push_before(before) {
+        return Err(String::from_str("invalid push before commit"));
+    }
+    if !optional_scope || str::eq(before, "0000000000000000000000000000000000000000") {
+        return Ok(None);
+    }
+    let fetched = fetch(before);
+    assert(fetch.ensures((before,), fetched));
+    Ok(if fetched.is_ok() { Some(before) } else { None })
+}
+
+/// Compare the admitted endpoints and give only Optional the original path output.
+pub(crate) fn compare_nonrequired_checkout<'a, S, Read, Select>(
+    base: Option<&'a str>, candidate: &'a str, scope: Option<S>, read: Read, select: Select,
+) -> (out: Result<bool, String>)
+    where Read: FnOnce(&'a str, &'a str) -> Result<String, String>,
+        Select: FnOnce(S, String) -> Result<bool, String>,
+    requires
+        forall|from: &'a str| base == Some(from) ==> #[trigger] read.requires((from, candidate)),
+        forall|from: &'a str, scope_value: S, changes: String|
+            base == Some(from) && scope == Some(scope_value)
+                && #[trigger] read.ensures((from, candidate), Ok(changes))
+            ==> #[trigger] select.requires((scope_value, changes)),
+    ensures match base {
+        None => out == Ok(true),
+        Some(from) => exists|observed: Result<String, String>|
+            #[trigger] read.ensures((from, candidate), observed) && match observed {
+                Err(error) => out == Err(error),
+                Ok(changes) => match scope {
+                    Some(scope_value) => select.ensures((scope_value, changes), out),
+                    None => out == Ok(changes@ != ""@),
+                },
+            },
+    },
+{
+    let Some(from) = base else { return Ok(optional_hit(None)); };
+    let observed = read(from, candidate);
+    assert(read.ensures((from, candidate), observed));
+    let changes = observed?;
+    match scope {
+        Some(scope_value) => {
+            let hit = select(scope_value, changes);
+            assert(select.ensures((scope_value, changes), hit));
+            hit
+        }
+        None => Ok(!str::eq(changes.as_str(), "")),
+    }
+}
+
 /// A successful probe needs no fetch. On failure fetch exactly the supplied base.
 pub(crate) fn fetch_after_failed_probe<'a, Fetch>(
     base: &'a str, probe: Result<String, String>, fetch: Fetch,
@@ -623,10 +689,7 @@ mod native {
     use std::path::Path;
     use std::process::Command;
 
-    use super::{
-        CheckoutPlan, Scope, detected_push_base, github_push_before, optional_hit,
-        source_tool_pinned,
-    };
+    use super::{CheckoutPlan, Scope, detected_push_base, source_tool_pinned};
     use crate::event_git::git_text as git;
     use crate::path_units::PathScope;
 
@@ -743,7 +806,7 @@ done
         Ok(format!("hit={hit}\nbase={base}\n"))
     }
 
-    // verus-boundary 320a66372b27d479a746f851a055dd82db88a43f19e01cb55c30feedc3da9aeb Supplies trimmed HEAD and ordered Git parents to checkout_plan, then prepares the selected base and Required manifest.
+    // verus-boundary b8fd8a643277cc3074887e7fe2eca3afb5f3f731d76b1bab6f2f35d049caa8d0 Supplies observed HEAD and parents, Git base and diff reads, and the original checkout scope and Required manifest to the checkout contracts.
     fn prepare_checkout(
         root: &Path,
         event: &str,
@@ -765,6 +828,10 @@ done
                 .map(String::from)
                 .collect())
         })?;
+        let scope = match &mode {
+            Checkout::Optional(scope) => Some(scope),
+            _ => None,
+        };
         let base = match plan {
             CheckoutPlan::PullRequest(base) => Some(base),
             CheckoutPlan::Push => match &mode {
@@ -781,16 +848,10 @@ done
                     |head| crate::branch_creation::new_branch_base(root, head),
                     |base| fetch_base(root, base),
                 )?),
-                _ if !github_push_before(revision) => {
-                    return Err("invalid push before commit".into());
-                }
-                Checkout::Optional(_)
-                    if revision.bytes().any(|b| b != b'0')
-                        && fetch_base(root, revision).is_ok() =>
-                {
-                    Some(revision.to_owned())
-                }
-                _ => None,
+                _ => super::nonrequired_push_base(revision, scope.is_some(), |base| {
+                    fetch_base(root, base)
+                })?
+                .map(str::to_owned),
             },
             CheckoutPlan::Unbased => None,
         };
@@ -807,9 +868,12 @@ done
             )?;
             return Ok((hit, base.unwrap_or_default()));
         }
-        let observation = match (base.as_deref(), mode) {
-            (Some(base), mode) => {
-                let changes = git(
+        let hit = super::compare_nonrequired_checkout(
+            base.as_deref(),
+            candidate,
+            scope,
+            |base, candidate| {
+                git(
                     root,
                     &[
                         "diff",
@@ -822,15 +886,11 @@ done
                         candidate,
                         "--",
                     ],
-                )?;
-                Some(match mode {
-                    Checkout::Optional(scope) => scope.selects(&changes)?,
-                    _ => !changes.is_empty(),
-                })
-            }
-            (None, _) => None,
-        };
-        Ok((optional_hit(observation), base.unwrap_or_default()))
+                )
+            },
+            |scope, changes| scope.selects(&changes),
+        )?;
+        Ok((hit, base.unwrap_or_default()))
     }
 
     // verus-boundary 344e8a1eb8454bc0327a1290e886ac210b9cc5544f0c93cef68a2595065476ff Supplies Git mode bytes and observed filesystem metadata to source_profile_presence after replay admission.

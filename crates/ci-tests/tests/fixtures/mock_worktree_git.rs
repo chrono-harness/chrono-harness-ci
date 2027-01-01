@@ -318,9 +318,20 @@ fn checkout(args: &[&str]) -> ExitCode {
             "--",
         ] if *new == head => {
             if *old == base {
-                print!("a\nb\0");
-                if Path::new(".git/bash-frame").exists() {
-                    print!("b file\0");
+                if Path::new(".git/name-only-diff-fault").exists() {
+                    print!("a\nb\0");
+                    eprintln!("fixture name-only diff refused");
+                    return ExitCode::from(33);
+                }
+                if !Path::new(".git/name-only-diff-empty").exists() {
+                    if Path::new(".git/name-only-diff-unterminated").exists() {
+                        print!("a\nb");
+                    } else {
+                        print!("a\nb\0");
+                        if Path::new(".git/bash-frame").exists() {
+                            print!("b file\0");
+                        }
+                    }
                 }
             } else {
                 assert_eq!(*old, head);
