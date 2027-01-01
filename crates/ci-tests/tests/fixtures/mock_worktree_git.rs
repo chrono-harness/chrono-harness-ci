@@ -368,9 +368,18 @@ fn checkout(args: &[&str]) -> ExitCode {
             if record_checkout {
                 assert_eq!(fs::read("changed").unwrap(), b"a\nb\0");
             }
-            print!("worktree /checkout\0HEAD {head}\0detached\0\0");
-            if Path::new(".git/linked").exists() {
-                print!("worktree /other\0HEAD {base}\0detached\0\0");
+            let frame = Path::new(".git/worktree-list-frame");
+            if frame.exists() {
+                io::stdout().write_all(&fs::read(frame).unwrap()).unwrap();
+            } else {
+                print!("worktree /checkout\0HEAD {head}\0detached\0\0");
+                if Path::new(".git/linked").exists() {
+                    print!("worktree /other\0HEAD {base}\0detached\0\0");
+                }
+            }
+            if Path::new(".git/worktree-list-fault").exists() {
+                eprintln!("fixture worktree list refused");
+                return ExitCode::from(34);
             }
         }
         ["remote"] => {
