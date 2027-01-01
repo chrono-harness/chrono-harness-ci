@@ -665,11 +665,13 @@ pub(crate) fn release_items<'a, F: Fn(&'a str) -> Result<(), String> + Copy>(
             assert(step.ensures((states[i as int], i), Ok(states[i as int + 1])));
         }
         assert(released_prefix(items@, remove, end));
-        if let Err(error) = out {
-            let failed = end as usize;
-            assert(failed < items.len());
-            assert(remove.ensures((items@[failed as int],), Err(error)));
-        }
+        assert(match out {
+            Ok(()) => end == items.len(),
+            Err(error) => {
+                let failed = end as usize;
+                failed < items.len() && remove.ensures((items@[failed as int],), Err(error))
+            },
+        });
     }
     out
 }
