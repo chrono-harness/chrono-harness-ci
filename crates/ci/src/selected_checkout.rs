@@ -166,9 +166,9 @@ pub(crate) open spec fn worktree_frames_from(bytes: Seq<u8>, cursor: int, segmen
     decreases bytes.len() as int - cursor,
 {
     if cursor < 0 || cursor >= bytes.len() {
-        if segment_nonempty { 1 } else { 0 }
+        if segment_nonempty { 1int } else { 0int }
     } else if cursor + 1 < bytes.len() && bytes[cursor] == 0 && bytes[cursor + 1] == 0 {
-        (if segment_nonempty { 1 } else { 0 }) + worktree_frames_from(bytes, cursor + 2, false)
+        (if segment_nonempty { 1int } else { 0int }) + worktree_frames_from(bytes, cursor + 2, false)
     } else {
         worktree_frames_from(bytes, cursor + 1, true)
     }
@@ -184,7 +184,7 @@ pub(crate) fn worktree_frame_count(bytes: &[u8]) -> (frames: usize)
     while cursor < bytes.len()
         invariant
             cursor <= bytes.len(),
-            count as int + (if segment_nonempty { 1 } else { 0 }) <= cursor as int,
+            count as int + (if segment_nonempty { 1int } else { 0int }) <= cursor as int,
             count as int + worktree_frames_from(bytes@, cursor as int, segment_nonempty)
                 == worktree_frames_from(bytes@, 0, false),
         decreases bytes.len() - cursor,
@@ -192,7 +192,7 @@ pub(crate) fn worktree_frame_count(bytes: &[u8]) -> (frames: usize)
         let ghost remaining = worktree_frames_from(bytes@, cursor as int, segment_nonempty);
         let next = cursor + 1;
         if next < bytes.len() && bytes[cursor] == 0 && bytes[next] == 0 {
-            assert(remaining == (if segment_nonempty { 1 } else { 0 })
+            assert(remaining == (if segment_nonempty { 1int } else { 0int })
                 + worktree_frames_from(bytes@, next as int + 1, false));
             if segment_nonempty {
                 count += 1;
@@ -206,7 +206,7 @@ pub(crate) fn worktree_frame_count(bytes: &[u8]) -> (frames: usize)
         }
     }
     assert(worktree_frames_from(bytes@, cursor as int, segment_nonempty)
-        == (if segment_nonempty { 1 } else { 0 }));
+        == (if segment_nonempty { 1int } else { 0int }));
     if segment_nonempty { count + 1 } else { count }
 }
 
