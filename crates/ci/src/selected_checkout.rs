@@ -2,11 +2,11 @@
 #[cfg(verus_keep_ghost)]
 use super::path_units::{has_include, includes, selects_path};
 #[cfg(verus_keep_ghost)]
-use super::{full_oid, hex_content, hex_digit, object_id, pull_request_base};
+use super::{full_oid, hex_content, hex_digit, object_id, pull_request_base, visit, visited};
 #[cfg(not(verus_keep_ghost))]
 use crate::path_units::{has_include, selects_path};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_literals::{full_oid, hex_content, pull_request_base};
+use crate::verified_literals::{full_oid, hex_content, pull_request_base, visit};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -621,6 +621,61 @@ pub(crate) fn clear_checkout_manifest<'a, S, M: Copy, E, Remove>(
     }
 }
 
+#[verifier::prophetic]
+pub(crate) open spec fn released_prefix<'a, F: Fn(&'a str) -> Result<(), String>>(
+    items: Seq<&'a str>, remove: F, end: int,
+) -> bool {
+    0 <= end <= items.len()
+        && forall|i: usize| (i as int) < end ==>
+            #[trigger] remove.ensures((items[i as int],), Ok(()))
+}
+
+/// Release the listed names in order, returning the original first deletion error.
+pub(crate) fn release_items<'a, F: Fn(&'a str) -> Result<(), String> + Copy>(
+    items: &[&'a str], remove: F,
+) -> (out: Result<(), String>)
+    requires forall|i: usize| i < items.len() ==> #[trigger] remove.requires((items@[i as int],)),
+    ensures match out {
+        Ok(()) => released_prefix(items@, remove, items.len() as int),
+        Err(error) => exists|i: usize| i < items.len()
+            && #[trigger] released_prefix(items@, remove, i as int)
+            && remove.ensures((items@[i as int],), Err(error)),
+    },
+{
+    let step = |(): (), i: usize| -> (result: Result<(), String>)
+        requires i < items.len(),
+        ensures remove.ensures((items@[i as int],), result),
+    {
+        let item = items[i];
+        let result = remove(item);
+        assert(remove.ensures((item,), result));
+        result
+    };
+    let out = visit((), items.len(), step);
+    proof {
+        let states = choose|states: Seq<()>| #[trigger] visited(step, (), states)
+            && match out {
+                Ok(()) => states.len() == items.len() + 1,
+                Err(error) => states.len() <= items.len()
+                    && step.ensures((states.last(), (states.len() - 1) as usize), Err(error)),
+            };
+        let end = states.len() as int - 1;
+        assert forall|i: usize| (i as int) < end implies
+            #[trigger] remove.ensures((items@[i as int],), Ok(())) by {
+            assert(step.ensures((states[i as int], i), Ok(states[i as int + 1])));
+        }
+        assert(released_prefix(items@, remove, end));
+        assert(match out {
+            Ok(()) => end == items.len(),
+            Err(error) => {
+                let failed = end as usize;
+                failed < items.len() && remove.ensures((items@[failed as int],), Err(error))
+            },
+        });
+    }
+    out
+}
+
 /// Prepare the mode returned by clearing before releasing any shared Git state.
 pub(crate) fn isolate_after_clear<I, T, Prepare, Worktrees, Remotes, Refs>(
     cleared: Result<I, String>, prepare: Prepare, worktrees: Worktrees,
@@ -810,7 +865,7 @@ done
         })
     }
 
-    // verus-boundary a2756fe3061a813f64fc229137c57e2037dd12e50a51729ca0dac1934e7a38ee Supplies the original Required removal and NotFound observation, passes the successful Git worktree frames to the strict counter, and performs ordered release.
+    // verus-boundary a3eacdf987b7faabc99d11671063c3c6ef53c8dd951d2f13c64762be5fb0c73c Supplies the original Required removal and NotFound observation, passes the successful Git worktree frames to the strict counter, and performs ordered release.
     fn isolate(
         root: &Path,
         event: &str,
@@ -831,21 +886,21 @@ done
                 Ok(super::worktree_frame_count(worktrees.as_bytes()))
             },
             || {
-                for remote in git(root, &["remote"])?.lines() {
-                    git(root, &["remote", "remove", "--", remote])?;
-                }
-                Ok(())
+                let listing = git(root, &["remote"])?;
+                let names: Vec<_> = listing.lines().collect();
+                super::release_items(&names, |remote| {
+                    git(root, &["remote", "remove", "--", remote]).map(|_| ())
+                })
             },
             || {
-                for reference in git(
+                let listing = git(
                     root,
                     &["for-each-ref", "--format=%(refname)", "refs/remotes"],
-                )?
-                .lines()
-                {
-                    git(root, &["update-ref", "--no-deref", "-d", reference])?;
-                }
-                Ok(())
+                )?;
+                let names: Vec<_> = listing.lines().collect();
+                super::release_items(&names, |reference| {
+                    git(root, &["update-ref", "--no-deref", "-d", reference]).map(|_| ())
+                })
             },
         )?;
         Ok(format!("hit={hit}\nbase={base}\n"))

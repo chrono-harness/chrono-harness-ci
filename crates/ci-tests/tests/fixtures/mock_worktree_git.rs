@@ -230,6 +230,7 @@ fn checkout(args: &[&str]) -> ExitCode {
     let missing = "1".repeat(40);
     let remote = Path::new(".git/remote");
     let orphan = Path::new(".git/orphan");
+    let release = Path::new(".git/release-fixture");
     match args {
         ["rev-parse", "--verify", "HEAD"] => {
             if record_checkout {
@@ -381,6 +382,32 @@ fn checkout(args: &[&str]) -> ExitCode {
                 eprintln!("fixture worktree list refused");
                 return ExitCode::from(34);
             }
+        }
+        ["remote"] | ["for-each-ref", "--format=%(refname)", "refs/remotes"]
+            if release.is_dir() =>
+        {
+            let command = args[0];
+            let listing = fs::read(release.join(format!("{command}-listing"))).unwrap();
+            io::stdout().write_all(&listing).unwrap();
+            if fs::read_to_string(release.join("list-error"))
+                .ok()
+                .as_deref()
+                == Some(command)
+            {
+                eprintln!("fixture {command} listing refused");
+                return ExitCode::from(36);
+            }
+        }
+        ["remote", "remove", "--", name] if release.is_dir() => {
+            if fs::read_to_string(release.join("remote-error"))
+                .ok()
+                .as_deref()
+                == Some(*name)
+            {
+                eprintln!("fixture remote {name:?} refused");
+                return ExitCode::from(37);
+            }
+            fs::remove_file(release.join(format!("remote-{name}"))).unwrap();
         }
         ["remote"] => {
             if remote.exists() {
