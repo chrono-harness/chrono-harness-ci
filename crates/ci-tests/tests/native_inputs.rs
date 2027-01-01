@@ -2018,6 +2018,7 @@ mod native {
             ("argv", Some("inventory string field missing")),
             ("operation", Some("inventory string field missing")),
             ("stderr-order", Some("listing binaries differ:")),
+            ("malformed-cargo-row", Some("malformed listing executable")),
             (
                 "stdout-before-binaries",
                 Some("invalid utf-8 sequence of 1 bytes from index 1"),
@@ -2037,6 +2038,10 @@ mod native {
             (
                 "unexpected-row",
                 Some("unexpected libtest listing:   unexpected row \t"),
+            ),
+            (
+                "overflowing-count",
+                Some("unexpected libtest listing: 1 test, 184467440737095516160 benchmarks"),
             ),
             ("capture", Some("failed listing: all: read error")),
             (
@@ -2068,11 +2073,17 @@ mod native {
                 "ignored-nonzero",
                 Some("failed listing: all-ignored exit 23"),
             ),
+            (
+                "ignored-member",
+                Some("ignored tests cannot establish complete coverage"),
+            ),
             ("group-omission", Some("inventory omission/addition:")),
             ("report-refused", Some("inventory report refused")),
             ("refused", Some("write refused")),
             ("receipt-refused", Some("receipt refused")),
             ("separator", None),
+            ("listing-frames", None),
+            ("group-binary-order", None),
             ("valid", None),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -2134,6 +2145,9 @@ mod native {
             });
             if case == "stderr-before-lookup" {
                 config["binaries"].as_object_mut().unwrap().remove("all");
+            }
+            if case == "group-binary-order" {
+                config["binaries"]["group"] = json!(["beta", "alpha"]);
             }
             publish(&root.join("projects.json"), projects.to_string().as_bytes());
             publish(&root.join("inventory.json"), config.to_string().as_bytes());
@@ -2337,7 +2351,11 @@ mod native {
             }
             if matches!(
                 case,
-                "unfinished-tests" | "missing-suite" | "unexpected-row"
+                "unfinished-tests"
+                    | "missing-suite"
+                    | "unexpected-row"
+                    | "malformed-cargo-row"
+                    | "overflowing-count"
             ) {
                 assert_eq!(
                     fs::read(root.join("listing-calls")).unwrap(),
@@ -2347,7 +2365,7 @@ mod native {
             }
             if matches!(
                 case,
-                "ignored-nonzero" | "group-omission" | "report-refused"
+                "ignored-nonzero" | "ignored-member" | "group-omission" | "report-refused"
             ) {
                 let count = if case == "ignored-nonzero" { 2 } else { 3 };
                 let calls = if count == 2 {
@@ -2405,6 +2423,9 @@ mod native {
                             | "unfinished-tests"
                             | "missing-suite"
                             | "unexpected-row"
+                            | "malformed-cargo-row"
+                            | "overflowing-count"
+                            | "ignored-member"
                     )
                 {
                     assert_eq!(error, format!("E_CI: {expected}\n"), "{case}");
@@ -3504,6 +3525,8 @@ mod native {
                         exit = 23;
                         stderr = b"\xfe";
                         b"\xff"
+                    } else if env["INVENTORY_CASE"] == "ignored-member" {
+                        b"one: test\n1 test, 0 benchmarks\n0 tests, 0 benchmarks\n"
                     } else {
                         b"0 tests, 0 benchmarks\n\n0 tests, 0 benchmarks\n"
                     }
@@ -3519,6 +3542,11 @@ mod native {
                         }
                         "stderr-order" => {
                             stderr = INVENTORY_REVERSED_BINARIES;
+                            b"unexpected row\n"
+                        }
+                        "malformed-cargo-row" => {
+                            stderr = b"     Running tests/beta.rs (target/beta-00ae)\n\
+                                       Running tests/alpha.rs (target/alpha-deadbeef\n";
                             b"unexpected row\n"
                         }
                         "stdout-before-binaries" => {
@@ -3541,6 +3569,17 @@ mod native {
                         "missing-suite" => b"one: test\n1 test, 0 benchmarks\n",
                         "unexpected-row" => {
                             b"one: test\n1 test, 0 benchmarks\n  unexpected row \t\n1 test, 1 benchmark\n"
+                        }
+                        "overflowing-count" => b"one: test\n1 test, 184467440737095516160 benchmarks\n",
+                        "listing-frames" => {
+                            stderr = b"noise\r\n     Running tests/alpha.rs (legacy (target/alpha-deadbeef)\r\n\
+                                       \r\n     Running tests/beta.rs (target/beta-00ae)";
+                            b"one: test\r\n+01 tests, +0 benchmark\r\n\r\n\
+                              two, 0 benchmarks: test\r\n1 test, 0 benchmarks"
+                        }
+                        "group-binary-order" if action == "inventory-group" => {
+                            stderr = INVENTORY_REVERSED_BINARIES;
+                            b"two, 0 benchmarks: test\n1 test, 0 benchmarks\none: test\n1 test, 0 benchmarks\n"
                         }
                         "group-omission" if action == "inventory-group" => {
                             b"one: test\n1 test, 0 benchmarks\n\n0 tests, 0 benchmarks\n"

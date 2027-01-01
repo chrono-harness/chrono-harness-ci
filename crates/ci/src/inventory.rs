@@ -2,12 +2,13 @@
 #![allow(unexpected_cfgs)]
 #[cfg(verus_keep_ghost)]
 use super::{
-    binary_hash_suffix, complete_listing, member_count, string_comparison_uses_text,
-    suite_counts_valid, valid_binary_hash_suffix, valid_complete_listing, valid_suite_counts,
+    binary_hash_suffix, complete_listing, member_count, same_name_sequence, same_names,
+    string_comparison_uses_text, suite_counts_valid, valid_binary_hash_suffix,
+    valid_complete_listing, valid_suite_counts,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_inventory::{
-    valid_binary_hash_suffix, valid_complete_listing, valid_suite_counts,
+    same_name_sequence, valid_binary_hash_suffix, valid_complete_listing, valid_suite_counts,
 };
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(verus_keep_ghost))]
@@ -24,6 +25,11 @@ use vstd::std_specs::iter::IteratorSpec;
 use vstd::string::StringExecFns;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
+#[cfg(verus_keep_ghost)]
+use vstd::utf8::{
+    encode_utf8_valid_utf8, is_char_boundary, is_char_boundary_iff_not_is_continuation_byte,
+    length_of_first_scalar,
+};
 #[cfg(verus_keep_ghost)]
 use vstd::view::DeepView;
 
@@ -833,6 +839,576 @@ pub(crate) fn listing_row<'a, F: FnOnce() -> Option<(usize, usize)>>(
     }
 }
 
+pub(crate) open spec fn listing_marker_at(bytes: Seq<u8>, marker: Seq<u8>, at: int) -> bool {
+    0 <= at && at + marker.len() <= bytes.len()
+        && bytes.subrange(at, at + marker.len()) == marker
+}
+
+fn listing_marker_matches(bytes: &[u8], marker: &[u8], at: usize) -> (matches: bool)
+    requires at <= bytes@.len(), marker@.len() <= bytes@.len() - at,
+    ensures matches == listing_marker_at(bytes@, marker@, at as int),
+{
+    let mut i = 0usize;
+    while i < marker.len()
+        invariant
+            at <= bytes.len(), marker.len() <= bytes.len() - at, i <= marker.len(),
+            forall|j: int| 0 <= j < i ==> bytes@[at as int + j] == marker@[j],
+        decreases marker.len() - i,
+    {
+        assert(at as int + i < bytes.len());
+        if bytes[at + i] != marker[i] {
+            assert(bytes@.subrange(at as int, at + marker@.len())[i as int] != marker@[i as int]);
+            return false;
+        }
+        i += 1;
+    }
+    assert(bytes@.subrange(at as int, at + marker@.len()) =~= marker@);
+    true
+}
+
+fn find_listing_marker(bytes: &[u8], marker: &[u8]) -> (position: Option<usize>)
+    requires marker@.len() > 0,
+    ensures match position {
+        Some(at) => listing_marker_at(bytes@, marker@, at as int)
+            && forall|i: int| 0 <= i < at ==> !listing_marker_at(bytes@, marker@, i),
+        None => forall|i: int| 0 <= i ==> !listing_marker_at(bytes@, marker@, i),
+    },
+{
+    if marker.len() > bytes.len() { return None; }
+    let limit = bytes.len() - marker.len();
+    let mut at = 0usize;
+    while at <= limit
+        invariant
+            marker.len() > 0, limit == bytes.len() - marker.len(), limit < bytes.len(), at <= limit + 1,
+            forall|i: int| 0 <= i < at ==> !listing_marker_at(bytes@, marker@, i),
+        decreases limit + 1 - at,
+    {
+        if listing_marker_matches(bytes, marker, at) { return Some(at); }
+        at += 1;
+    }
+    None
+}
+
+fn last_listing_byte(bytes: &[u8], start: usize, target: u8) -> (position: Option<usize>)
+    requires start <= bytes@.len(),
+    ensures match position {
+        Some(at) => start <= at < bytes@.len() && bytes@[at as int] == target
+            && forall|i: int| at < i < bytes@.len() ==> bytes@[i] != target,
+        None => forall|i: int| start <= i < bytes@.len() ==> bytes@[i] != target,
+    },
+{
+    let mut end = bytes.len();
+    while end > start
+        invariant
+            start <= end <= bytes@.len(),
+            forall|i: int| end <= i < bytes@.len() ==> bytes@[i] != target,
+        decreases end - start,
+    {
+        end -= 1;
+        if bytes[end] == target { return Some(end); }
+    }
+    None
+}
+
+proof fn ascii_listing_boundary(text: &str, at: int)
+    requires 0 <= at < text.spec_bytes().len(), text.spec_bytes()[at] < 128,
+    ensures is_char_boundary(text.spec_bytes(), at),
+{
+    encode_utf8_valid_utf8(text@);
+    is_char_boundary_iff_not_is_continuation_byte(text.spec_bytes(), at);
+}
+
+fn after_listing_delimiter(text: &str, at: usize) -> (tail: &str)
+    requires 0 <= at < text.spec_bytes().len(), text.spec_bytes()[at as int] < 128,
+    ensures tail.spec_bytes() == text.spec_bytes().subrange(at + 1, text.spec_bytes().len() as int),
+{
+    let bytes = text.as_bytes();
+    proof { ascii_listing_boundary(text, at as int); }
+    let (_, delimiter) = text.split_at(at);
+    proof {
+        let d = delimiter.spec_bytes();
+        encode_utf8_valid_utf8(delimiter@);
+        assert(d[0] == bytes@[at as int]);
+        assert(length_of_first_scalar(d) == 1);
+        reveal_with_fuel(is_char_boundary, 2);
+        assert(is_char_boundary(d, 1));
+    }
+    let (_, tail) = delimiter.split_at(1);
+    assert(tail.spec_bytes() =~= text.spec_bytes().subrange(at + 1, text.spec_bytes().len() as int));
+    tail
+}
+
+pub(crate) open spec fn listing_line_step(input: &str, line: &str, rest: &str) -> bool {
+    let bytes = input.spec_bytes();
+    bytes.len() > 0 &&
+    if exists|i: int| 0 <= i < bytes.len() && bytes[i] == 10u8 {
+        exists|i: int| 0 <= i < bytes.len() && #[trigger] bytes[i] == 10u8
+            && (forall|j: int| 0 <= j < i ==> bytes[j] != 10u8)
+            && line.spec_bytes() == bytes.subrange(0, if i > 0 && bytes[i-1] == 13u8 { i-1 } else { i })
+            && rest.spec_bytes() == bytes.subrange(i + 1, bytes.len() as int)
+    } else {
+        line == input && rest.spec_bytes().len() == 0
+    }
+}
+
+fn first_listing_newline(bytes: &[u8]) -> (position: Option<usize>)
+    ensures match position {
+        Some(at) => at < bytes.len() && bytes@[at as int] == 10u8
+            && forall|i: int| 0 <= i < at ==> bytes@[i] != 10u8,
+        None => forall|i: int| 0 <= i < bytes.len() ==> bytes@[i] != 10u8,
+    },
+{
+    let mut at = 0usize;
+    while at < bytes.len()
+        invariant
+            at <= bytes.len(),
+            forall|i: int| 0 <= i < at ==> bytes@[i] != 10u8,
+        decreases bytes.len() - at,
+    {
+        if bytes[at] == b'\n' { return Some(at); }
+        at += 1;
+    }
+    None
+}
+
+/// Match Rust lines: a CR is removed only as part of a CRLF separator.
+pub(crate) fn next_inventory_line(input: &str) -> (out: Option<(&str, &str)>)
+    ensures match out {
+        Some((line, rest)) => listing_line_step(input, line, rest)
+            && rest.spec_bytes().len() < input.spec_bytes().len(),
+        None => input.spec_bytes().len() == 0,
+    },
+{
+    let bytes = input.as_bytes();
+    if bytes.is_empty() { return None; }
+    let Some(newline) = first_listing_newline(bytes) else {
+        proof { reveal_strlit(""); }
+        assert("".spec_bytes() =~= Seq::<u8>::empty());
+        assert(listing_line_step(input, input, ""));
+        return Some((input, ""));
+    };
+    let end = if newline > 0 && bytes[newline - 1] == b'\r' { newline - 1 } else { newline };
+    proof { ascii_listing_boundary(input, end as int); }
+    let (line, _) = input.split_at(end);
+    let rest = after_listing_delimiter(input, newline);
+    assert(listing_line_step(input, line, rest));
+    Some((line, rest))
+}
+
+pub(crate) open spec fn cargo_running_marker() -> Seq<u8> {
+    "Running ".spec_bytes()
+}
+
+pub(crate) open spec fn first_cargo_running(bytes: Seq<u8>, first: int) -> bool {
+    listing_marker_at(bytes, cargo_running_marker(), first)
+        && forall|i: int| 0 <= i < first ==> !listing_marker_at(bytes, cargo_running_marker(), i)
+}
+
+pub(crate) open spec fn cargo_path_open(bytes: Seq<u8>, first: int, open: int) -> bool {
+    first + cargo_running_marker().len() <= open < bytes.len() - 1
+        && bytes[open] == 40u8 && bytes.last() == 41u8
+        && forall|i: int| open < i < bytes.len() ==> bytes[i] != 40u8
+}
+
+pub(crate) open spec fn cargo_path_observation(line: &str, output: Result<Option<&str>, &'static str>) -> bool {
+    let bytes = line.spec_bytes();
+    match output {
+        Ok(None) => forall|i: int| 0 <= i ==> !listing_marker_at(bytes, cargo_running_marker(), i),
+        Ok(Some(path)) => exists|first: int, open: int| first_cargo_running(bytes, first)
+            && cargo_path_open(bytes, first, open)
+            && path.spec_bytes() == bytes.subrange(open + 1, bytes.len() - 1),
+        Err(error) => error@ == "malformed listing executable"@
+            && exists|first: int| first_cargo_running(bytes, first)
+                && forall|open: int| !cargo_path_open(bytes, first, open),
+    }
+}
+
+pub(crate) fn cargo_listing_path(line: &str) -> (path: Result<Option<&str>, &'static str>)
+    ensures cargo_path_observation(line, path),
+{
+    let bytes = line.as_bytes();
+    let marker = "Running ".as_bytes();
+    proof { reveal_strlit("Running "); }
+    assert(marker.len() > 0);
+    let Some(first) = find_listing_marker(bytes, marker) else { return Ok(None); };
+    assert(first_cargo_running(bytes@, first as int));
+    assert(first as int + marker.len() <= bytes.len());
+    let Some(open) = last_listing_byte(bytes, first + marker.len(), b'(') else {
+        assert forall|i: int| !cargo_path_open(bytes@, first as int, i) by {};
+        return Err("malformed listing executable");
+    };
+    let end = bytes.len() - 1;
+    assert(bytes@.last() == bytes@[end as int]);
+    if bytes[end] != b')' {
+        assert forall|i: int| !cargo_path_open(bytes@, first as int, i) by {};
+        return Err("malformed listing executable");
+    }
+    assert(open < end);
+    assert(cargo_path_open(bytes@, first as int, open as int));
+    proof { ascii_listing_boundary(line, end as int); }
+    let (prefix, _) = line.split_at(end);
+    let path = after_listing_delimiter(prefix, open);
+    assert(path.spec_bytes() =~= bytes@.subrange(open + 1, end as int));
+    Ok(Some(path))
+}
+
+pub(crate) open spec fn cargo_listing_name(full: &str, normalized: &str) -> bool {
+    let bytes = full.spec_bytes();
+    if exists|end: int| 0 <= end < bytes.len() && #[trigger] bytes[end] == 45u8
+        && (forall|i: int| end < i < bytes.len() ==> bytes[i] != 45u8)
+        && binary_hash_suffix(bytes.subrange(end + 1, bytes.len() as int)) {
+        exists|end: int| 0 <= end < bytes.len() && #[trigger] bytes[end] == 45u8
+            && (forall|i: int| end < i < bytes.len() ==> bytes[i] != 45u8)
+            && binary_hash_suffix(bytes.subrange(end + 1, bytes.len() as int))
+            && normalized.spec_bytes() == bytes.subrange(0, end)
+    } else {
+        normalized == full
+    }
+}
+
+pub(crate) fn normalize_cargo_listing_name(full: &str) -> (normalized: &str)
+    ensures cargo_listing_name(full, normalized),
+{
+    let bytes = full.as_bytes();
+    let Some(dash) = last_listing_byte(bytes, 0, b'-') else { return full; };
+    proof { ascii_listing_boundary(full, dash as int); }
+    let (name, _) = full.split_at(dash);
+    let suffix = after_listing_delimiter(full, dash);
+    let normalized = listing_binary_name(full, Some((name, suffix)));
+    assert(cargo_listing_name(full, normalized)) by {
+        if !binary_hash_suffix(suffix.spec_bytes()) {
+            assert forall|i: int| 0 <= i < bytes.len() && #[trigger] bytes@[i] == 45u8
+                && (forall|j: int| i < j < bytes.len() ==> bytes@[j] != 45u8)
+                implies !binary_hash_suffix(bytes@.subrange(i + 1, bytes.len() as int)) by {
+                assert(i == dash);
+            }
+        }
+    }
+    normalized
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn cargo_listing_step<'a, Base>(
+    names: Seq<String>, line: &'a str, basename: &Base, out: Result<Vec<String>, String>,
+) -> bool
+    where Base: Fn(&'a str) -> Option<&'a str>,
+{
+    exists|path: Result<Option<&'a str>, &'static str>| #[trigger] cargo_path_observation(line, path)
+        && match path {
+            Err(error) => out matches Err(message) && message@ == error@,
+            Ok(None) => out matches Ok(after) && after@ == names,
+            Ok(Some(path)) => exists|raw: Option<&'a str>| #[trigger] basename.ensures((path,), raw)
+                && match raw {
+                    None => out matches Err(message) && message@ == "malformed listing executable"@,
+                    Some(full) => out matches Ok(after) && after@.len() == names.len() + 1
+                        && after@.drop_last() =~= names
+                        && exists|name: &str| cargo_listing_name(full, name) && after@.last()@ == name@,
+                },
+        }
+}
+
+pub(crate) fn append_cargo_listing_name<'a, Base>(
+    mut names: Vec<String>, line: &'a str, basename: &Base,
+) -> (out: Result<Vec<String>, String>)
+    where Base: Fn(&'a str) -> Option<&'a str>,
+    requires forall|path: &'a str| #[trigger] basename.requires((path,)),
+    ensures cargo_listing_step(names@, line, basename, out),
+{
+    let ghost before = names@;
+    let path = cargo_listing_path(line);
+    assert(cargo_path_observation(line, path));
+    match path {
+        Err(error) => Err(String::from_str(error)),
+        Ok(None) => Ok(names),
+        Ok(Some(path)) => {
+            let full = basename(path);
+            assert(basename.ensures((path,), full));
+            let Some(full) = full else { return Err(String::from_str("malformed listing executable")); };
+            let name = normalize_cargo_listing_name(full);
+            names.push(name.to_owned());
+            assert(names@.drop_last() =~= before);
+            assert(names@.last()@ == name@);
+            Ok(names)
+        },
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn listing_fold_prefix<'a, S, E, Step>(
+    input: &'a str, initial: S, step: &Step,
+    remainders: Seq<&'a str>, lines: Seq<&'a str>, states: Seq<S>,
+) -> bool
+    where Step: Fn(S, &'a str) -> Result<S, E>,
+{
+    remainders.len() == lines.len() + 1 && states.len() == remainders.len()
+        && remainders[0] == input && states[0] == initial
+        && forall|i: int| 0 <= i < lines.len() ==>
+            (#[trigger] listing_line_step(remainders[i], lines[i], remainders[i + 1])
+            && step.ensures((states[i], lines[i]), Ok(states[i + 1])))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn listing_fold_result<'a, S, E, Step>(
+    input: &'a str, initial: S, step: &Step, output: Result<S, E>,
+) -> bool
+    where Step: Fn(S, &'a str) -> Result<S, E>,
+{
+    exists|remainders: Seq<&'a str>, lines: Seq<&'a str>, states: Seq<S>|
+        #[trigger] listing_fold_prefix(input, initial, step, remainders, lines, states)
+        && match output {
+            Ok(final_state) => remainders.last().spec_bytes().len() == 0 && final_state == states.last(),
+            Err(error) => exists|line: &'a str, rest: &'a str|
+                #[trigger] listing_line_step(remainders.last(), line, rest)
+                && step.ensures((states.last(), line), Err(error)),
+        }
+}
+
+/// Consume each actual row once and keep the error from the first failed row.
+pub(crate) fn fold_inventory_lines<'a, S, E, Step>(
+    input: &'a str, initial: S, step: &Step,
+) -> (output: Result<S, E>)
+    where Step: Fn(S, &'a str) -> Result<S, E>,
+    requires forall|s: S, line: &'a str| #[trigger] step.requires((s, line)),
+    ensures listing_fold_result(input, initial, step, output),
+{
+    let mut remaining = input;
+    let mut state = initial;
+    let ghost mut remainders = seq![input];
+    let ghost mut lines = Seq::<&'a str>::empty();
+    let ghost mut states = seq![initial];
+    loop
+        invariant
+            listing_fold_prefix(input, initial, step, remainders, lines, states),
+            remaining == remainders.last(), state == states.last(),
+            forall|s: S, line: &'a str| #[trigger] step.requires((s, line)),
+        decreases remaining.spec_bytes().len(),
+    {
+        let Some((line, rest)) = next_inventory_line(remaining) else {
+            return Ok(state);
+        };
+        let next = step(state, line);
+        assert(step.ensures((states.last(), line), next));
+        match next {
+            Err(error) => return Err(error),
+            Ok(next_state) => {
+                proof {
+                    let n = lines.len() as int;
+                    let more_lines = lines.push(line);
+                    let more_remainders = remainders.push(rest);
+                    let more_states = states.push(next_state);
+                    assert forall|i: int| 0 <= i < more_lines.len() implies
+                        #[trigger] listing_line_step(more_remainders[i], more_lines[i], more_remainders[i+1])
+                        && step.ensures((more_states[i], more_lines[i]), Ok(more_states[i+1])) by {
+                        if i < n {
+                            assert(listing_line_step(remainders[i], lines[i], remainders[i+1]));
+                            assert(step.ensures((states[i], lines[i]), Ok(states[i+1])));
+                        } else {
+                            assert(more_remainders[i] == remaining);
+                            assert(more_states[i] == states.last());
+                        }
+                    }
+                    assert(listing_fold_prefix(input, initial, step, more_remainders, more_lines, more_states));
+                    remainders = more_remainders;
+                    lines = more_lines;
+                    states = more_states;
+                }
+                state = next_state;
+                remaining = rest;
+            },
+        }
+    }
+}
+
+/// Compare the observed Cargo names before evaluating any libtest stdout.
+pub(crate) fn listing_for_cargo_names<'a, T, Parse, Describe>(
+    observed: &[String], expected: &'a [String], parse: Parse, describe: Describe,
+) -> (out: Result<T, String>)
+    where Parse: FnOnce(&'a [String]) -> Result<T, String>,
+        Describe: FnOnce(&[String]) -> String,
+    requires
+        same_names(observed@, expected@) ==> parse.requires((expected,)),
+        !same_names(observed@, expected@) ==> describe.requires((observed,)),
+    ensures
+        if same_names(observed@, expected@) { parse.ensures((expected,), out) }
+        else { out matches Err(error) && describe.ensures((observed,), error) },
+{
+    if same_name_sequence(observed, expected) {
+        parse(expected)
+    } else {
+        Err(describe(observed))
+    }
+}
+
+pub(crate) open spec fn listing_suffix(line: &str, suffix: &str, prefix: Option<&str>) -> bool {
+    let bytes = line.spec_bytes();
+    let token = suffix.spec_bytes();
+    let end = bytes.len() - token.len();
+    if listing_marker_at(bytes, token, end) {
+        prefix matches Some(prefix) && prefix.spec_bytes() == bytes.subrange(0, end)
+    } else {
+        prefix is None
+    }
+}
+
+fn strip_listing_suffix<'a>(line: &'a str, suffix: &str) -> (prefix: Option<&'a str>)
+    requires suffix.spec_bytes().len() > 0, suffix.spec_bytes()[0] < 128,
+    ensures listing_suffix(line, suffix, prefix),
+{
+    let bytes = line.as_bytes();
+    let token = suffix.as_bytes();
+    if token.len() > bytes.len() { return None; }
+    let end = bytes.len() - token.len();
+    if !listing_marker_matches(bytes, token, end) { return None; }
+    proof {
+        assert(bytes@[end as int] == token@[0]);
+        ascii_listing_boundary(line, end as int);
+    }
+    let (prefix, _) = line.split_at(end);
+    Some(prefix)
+}
+
+pub(crate) open spec fn listing_count_fields(line: &str, fields: Option<(&str, &str)>) -> bool {
+    let bytes = line.spec_bytes();
+    let separator = ", ".spec_bytes();
+    match fields {
+        Some((tests, benches)) => exists|i: int| #[trigger] listing_marker_at(bytes, separator, i)
+            && (forall|j: int| 0 <= j < i ==> !listing_marker_at(bytes, separator, j))
+            && tests.spec_bytes() == bytes.subrange(0, i)
+            && benches.spec_bytes() == bytes.subrange(i + separator.len(), bytes.len() as int),
+        None => forall|i: int| 0 <= i ==> !listing_marker_at(bytes, separator, i),
+    }
+}
+
+fn split_listing_counts(line: &str) -> (fields: Option<(&str, &str)>)
+    ensures listing_count_fields(line, fields),
+{
+    let bytes = line.as_bytes();
+    let sep = ", ".as_bytes();
+    proof {
+        reveal_strlit(", ");
+        vstd::string::is_ascii_spec_bytes(", ");
+        assert(sep@ =~= seq![44u8, 32u8]);
+    }
+    let Some(comma) = find_listing_marker(bytes, sep) else { return None; };
+    assert(bytes@.subrange(comma as int, comma + 2) =~= sep@);
+    assert(bytes@[comma as int] == b',');
+    proof { ascii_listing_boundary(line, comma as int); }
+    let (tests, _) = line.split_at(comma);
+    let space = after_listing_delimiter(line, comma);
+    assert(bytes@[comma + 1] == b' ');
+    assert(space.spec_bytes()[0] == b' ');
+    let benches = after_listing_delimiter(space, 0);
+    assert(benches.spec_bytes() =~= bytes@.subrange(comma + 2, bytes.len() as int));
+    Some((tests, benches))
+}
+
+pub(crate) open spec fn libtest_number_field(text: &str, singular: &str, plural: &str,
+    field: Option<&str>) -> bool {
+    listing_suffix(text, singular, field) && field is Some
+        || (listing_suffix(text, singular, None) && listing_suffix(text, plural, field))
+}
+
+fn strip_libtest_quantity<'a>(text: &'a str, singular: &str, plural: &str) -> (field: Option<&'a str>)
+    requires
+        singular.spec_bytes().len() > 0, singular.spec_bytes()[0] < 128,
+        plural.spec_bytes().len() > 0, plural.spec_bytes()[0] < 128,
+    ensures libtest_number_field(text, singular, plural, field),
+{
+    match strip_listing_suffix(text, singular) {
+        Some(number) => Some(number),
+        None => strip_listing_suffix(text, plural),
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn libtest_count_result<Number>(
+    line: &str, number: &Number, counts: Option<(usize, usize)>,
+) -> bool
+    where Number: Fn(&str) -> Option<usize>,
+{
+    exists|fields: Option<(&str, &str)>| #[trigger] listing_count_fields(line, fields)
+        && match fields {
+            None => counts is None,
+            Some((tests, benches)) =>
+                exists|field: Option<&str>| #[trigger] libtest_number_field(tests, " test", " tests", field)
+                    && match field {
+                        None => counts is None,
+                        Some(test_digits) => exists|parsed: Option<usize>| #[trigger] number.ensures((test_digits,), parsed)
+                            && match parsed {
+                                None => counts is None,
+                                Some(test_count) => exists|field: Option<&str>|
+                                    #[trigger] libtest_number_field(benches, " benchmark", " benchmarks", field)
+                                    && match field {
+                                        None => counts is None,
+                                        Some(bench_digits) => exists|parsed: Option<usize>|
+                                            #[trigger] number.ensures((bench_digits,), parsed)
+                                            && counts == match parsed {
+                                                None => None,
+                                                Some(bench_count) => Some((test_count, bench_count)),
+                                            },
+                                    },
+                            },
+                    },
+        }
+}
+
+fn libtest_counts<Number>(line: &str, number: &Number) -> (counts: Option<(usize, usize)>)
+    where Number: Fn(&str) -> Option<usize>,
+    requires forall|text: &str| #[trigger] number.requires((text,)),
+    ensures libtest_count_result(line, number, counts),
+{
+    proof {
+        reveal_strlit(" test");
+        reveal_strlit(" tests");
+        reveal_strlit(" benchmark");
+        reveal_strlit(" benchmarks");
+        vstd::string::is_ascii_spec_bytes(" test");
+        vstd::string::is_ascii_spec_bytes(" tests");
+        vstd::string::is_ascii_spec_bytes(" benchmark");
+        vstd::string::is_ascii_spec_bytes(" benchmarks");
+    }
+    let fields = split_listing_counts(line);
+    assert(listing_count_fields(line, fields));
+    let (tests, benches) = fields?;
+    let test_digits = strip_libtest_quantity(tests, " test", " tests");
+    assert(libtest_number_field(tests, " test", " tests", test_digits));
+    let test_digits = test_digits?;
+    let test_count = number(test_digits);
+    assert(number.ensures((test_digits,), test_count));
+    let test_count = test_count?;
+    let bench_digits = strip_libtest_quantity(benches, " benchmark", " benchmarks");
+    assert(libtest_number_field(benches, " benchmark", " benchmarks", bench_digits));
+    let bench_digits = bench_digits?;
+    let bench_count = number(bench_digits);
+    assert(number.ensures((bench_digits,), bench_count));
+    Some((test_count, bench_count?))
+}
+
+pub(crate) fn observed_libtest_row<'a, Number>(line: &'a str, blank: bool, number: &Number)
+    -> (row: ListingRow<'a>)
+    where Number: Fn(&str) -> Option<usize>,
+    requires forall|text: &str| #[trigger] number.requires((text,)),
+    ensures exists|name: Option<&'a str>| #[trigger] listing_suffix(line, ": test", name)
+        && match name {
+            Some(name) => row == ListingRow::Test(name),
+            None => exists|counts: Option<(usize, usize)>| #[trigger] libtest_count_result(line, number, counts)
+                && row == match counts {
+                    Some((tests, benches)) => ListingRow::Suite(tests, benches),
+                    None => if blank { ListingRow::Empty } else { ListingRow::Unexpected },
+                },
+        },
+{
+    proof {
+        reveal_strlit(": test");
+        vstd::string::is_ascii_spec_bytes(": test");
+    }
+    let name = strip_listing_suffix(line, ": test");
+    assert(listing_suffix(line, ": test", name));
+    listing_row(name, blank, || -> (out: Option<(usize, usize)>)
+        ensures libtest_count_result(line, number, out),
+        { libtest_counts(line, number) })
+}
+
 pub(crate) struct LibtestListing<'a> {
     pub(crate) pending: Vec<&'a str>,
     pub(crate) suites: Vec<Vec<&'a str>>,
@@ -1152,50 +1728,31 @@ fn string(value: &Value) -> Result<&str, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 48ab0f013cfe4e9e8d932bbc68b91ce78a93a1dcc4e3c37190aee12bdfd953a0 Supplies Cargo stderr names, libtest lines and native usize parsing to the checked listing state and positional qualification.
+// verus-boundary 8fa86b486be1108136726b6fd8000c62df4213882fb110b0ec65d9a697ecb0be Supplies Path basenames, Unicode blank observations, native usize conversion and mismatch formatting to the checked Cargo and libtest stream decisions.
 fn parse_listing(
     stdout: &str,
     stderr: &str,
     binaries: &[String],
 ) -> Result<BTreeSet<String>, String> {
-    let observed = stderr
-        .lines()
-        .filter_map(|line| line.split_once("Running "))
-        .map(|(_, line)| {
-            let path = line
-                .rsplit_once('(')
-                .and_then(|(_, path)| path.strip_suffix(')'))
-                .ok_or("malformed listing executable")?;
-            let name = Path::new(path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or("malformed listing executable")?;
-            let normalized = listing_binary_name(name, name.rsplit_once('-'));
-            Ok(normalized.to_owned())
+    let observed = fold_inventory_lines(stderr, Vec::new(), &|names, line| {
+        append_cargo_listing_name(names, line, &|path| {
+            Path::new(path).file_name().and_then(|name| name.to_str())
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    if !crate::verified_inventory::same_name_sequence(&observed, binaries) {
-        return Err(format!("listing binaries differ: {observed:?}"));
-    }
-    let listing = stdout
-        .lines()
-        .try_fold(LibtestListing::new(), |listing, line| {
-            let row = listing_row(line.strip_suffix(": test"), line.trim().is_empty(), || {
-                let (tests, benches) = line.split_once(", ")?;
-                let number = |text: &str, singular: &str, plural: &str| {
-                    text.strip_suffix(singular)
-                        .or_else(|| text.strip_suffix(plural))?
-                        .parse::<usize>()
-                        .ok()
-                };
-                Some((
-                    number(tests, " test", " tests")?,
-                    number(benches, " benchmark", " benchmarks")?,
-                ))
-            });
-            listing.accept(line, row)
-        })?;
-    listing.finish(binaries)
+    })?;
+    listing_for_cargo_names(
+        &observed,
+        binaries,
+        |binaries| {
+            let listing = fold_inventory_lines(stdout, LibtestListing::new(), &|listing, line| {
+                let row = observed_libtest_row(line, line.trim().is_empty(), &|text: &str| {
+                    text.parse::<usize>().ok()
+                });
+                listing.accept(line, row)
+            })?;
+            listing.finish(binaries)
+        },
+        |observed| format!("listing binaries differ: {observed:?}"),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

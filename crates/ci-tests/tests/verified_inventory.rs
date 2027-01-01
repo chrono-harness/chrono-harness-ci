@@ -325,6 +325,67 @@ fn test_rows_never_consult_suite_counts_and_unexpected_text_stays_distinct(name:
     assert(blank == ListingRow::Empty && unexpected == ListingRow::Unexpected);
 }
 
+fn cargo_path_uses_the_last_opening_and_requires_the_final_close() {
+    use policy::inventory_output::{cargo_listing_path, cargo_path_open, cargo_running_marker,
+        first_cargo_running, listing_marker_at};
+    proof {
+        reveal_strlit("x Running (a(b)");
+        reveal_strlit("x Running (a(b)!");
+        reveal_strlit("b");
+        vstd::string::is_ascii_spec_bytes("x Running (a(b)");
+        vstd::string::is_ascii_spec_bytes("x Running (a(b)!");
+        vstd::string::is_ascii_spec_bytes("b");
+        reveal_strlit("Running ");
+        vstd::string::is_ascii_spec_bytes("Running ");
+    }
+    let found = cargo_listing_path("x Running (a(b)");
+    let malformed = cargo_listing_path("x Running (a(b)!");
+    proof {
+        let good = "x Running (a(b)".spec_bytes();
+        let bad = "x Running (a(b)!".spec_bytes();
+        assert(good.subrange(2, 10) =~= cargo_running_marker());
+        assert(bad.subrange(2, 10) =~= cargo_running_marker());
+        assert(listing_marker_at(good, cargo_running_marker(), 2));
+        assert(listing_marker_at(bad, cargo_running_marker(), 2));
+        assert(cargo_running_marker()[0] == 82u8);
+        assert forall|i: int| 0 <= i < good.len() && #[trigger] good[i] == 82u8 implies i == 2 by {};
+        assert forall|first: int| #[trigger] first_cargo_running(good, first) implies first == 2 by {
+            assert(good.subrange(first, first + cargo_running_marker().len()) == cargo_running_marker());
+            assert(good[first] == cargo_running_marker()[0]);
+        }
+        assert(cargo_path_open(good, 2, 12));
+        assert forall|open: int| #[trigger] cargo_path_open(good, 2, open) implies open == 12 by {
+            if open < 12 {
+                assert(good[12] == 40u8);
+            } else if open > 12 {
+                assert(open == 13 && good[open] != 40u8);
+            }
+        }
+        assert(good.subrange(13, 14) =~= "b".spec_bytes());
+        assert(bad.last() != 41u8);
+    }
+    assert(found matches Ok(Some(path)) && path.spec_bytes() == "b".spec_bytes());
+    assert(malformed matches Err(error) && error@ == "malformed listing executable"@);
+}
+
+fn listing_mismatch_does_not_call_the_stdout_parser(observed: String, expected: String)
+    requires observed@ != expected@,
+{
+    use policy::inventory_output::listing_for_cargo_names;
+    let observed_names = [observed];
+    let expected_names = [expected];
+    let actual = observed_names.as_slice();
+    let expected = expected_names.as_slice();
+    let outcome = listing_for_cargo_names(actual, expected,
+        |_: &[String]| -> Result<u8, String> requires false, { Ok(4) },
+        |names: &[String]| -> (text: String)
+            requires names == actual,
+            ensures text@ == observed@,
+        { names[0].as_str().to_owned() },
+    );
+    assert(outcome matches Err(text) && text@ == observed@);
+}
+
 fn listing_completion_requires_both_a_closed_suite_and_no_unfinished_tests()
     requires vstd::laws_cmp::obeys_cmp::<&'static str>(),
         vstd::laws_cmp::obeys_cmp::<String>(),
