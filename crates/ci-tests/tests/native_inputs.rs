@@ -2017,6 +2017,7 @@ mod native {
             ("tool", Some("inventory string field missing")),
             ("argv", Some("inventory string field missing")),
             ("operation", Some("inventory string field missing")),
+            ("operation-write-refused", Some("write refused")),
             ("stderr-order", Some("listing binaries differ:")),
             ("malformed-cargo-row", Some("malformed listing executable")),
             (
@@ -2082,6 +2083,7 @@ mod native {
             ("refused", Some("write refused")),
             ("receipt-refused", Some("receipt refused")),
             ("separator", None),
+            ("fractional-timeout", None),
             ("listing-frames", None),
             ("group-binary-order", None),
             ("valid", None),
@@ -2099,7 +2101,7 @@ mod native {
                 "tool" => all["tool"] = Value::Null,
                 "argv" => all["argv"][1] = json!(0),
                 "separator" => all["argv"] = json!(["inventory-all", "--", "--exact", ""]),
-                "operation" => {
+                "operation" | "operation-write-refused" => {
                     all.as_object_mut().unwrap().remove("operation");
                 }
                 _ => {}
@@ -2141,7 +2143,8 @@ mod native {
                 "unfiltered_action":"all","groups":{"main":"group"},
                 "binaries":{"all":["alpha","beta"],"group":["alpha","beta"]},
                 "tools":{"cargo":"./inventory-stub"},"report_directory":"reports",
-                "timeout_seconds":2.0,"output_limit_bytes":8192
+                "timeout_seconds":if case == "fractional-timeout" { 1.25 } else { 2.0 },
+                "output_limit_bytes":8192
             });
             if case == "stderr-before-lookup" {
                 config["binaries"].as_object_mut().unwrap().remove("all");
@@ -2155,6 +2158,7 @@ mod native {
                 case,
                 "managed"
                     | "refused"
+                    | "operation-write-refused"
                     | "receipt-refused"
                     | "bad-path"
                     | "group-omission"
@@ -2184,7 +2188,7 @@ mod native {
                     actions,
                     match case {
                         "bad-path" => "",
-                        "refused" => "all.stdout\nall.stderr\n",
+                        "refused" | "operation-write-refused" => "all.stdout\nall.stderr\n",
                         "receipt-refused" | "complete-refused" => {
                             "all.stdout\nall.stderr\nreceipts.json\n"
                         }
@@ -2290,6 +2294,18 @@ mod native {
                     fs::read(reports.join("all.stderr")).unwrap(),
                     INVENTORY_BINARIES
                 );
+                assert!(!reports.join("receipts.json").exists());
+                assert_eq!(
+                    fs::read(root.join("listing-calls")).unwrap(),
+                    b"inventory-all\n"
+                );
+            }
+            if case == "operation-write-refused" {
+                assert_eq!(
+                    fs::read(reports.join("all.stdout")).unwrap(),
+                    INVENTORY_LISTING
+                );
+                assert!(!reports.join("all.stderr").exists());
                 assert!(!reports.join("receipts.json").exists());
                 assert_eq!(
                     fs::read(root.join("listing-calls")).unwrap(),
@@ -3501,7 +3517,15 @@ mod native {
                     request["expected_sha256"],
                     digest(b"inventory listing fixture")
                 );
-                assert_eq!(request["timeout"], json!({"secs":2,"nanos":0}));
+                let fractional = env["INVENTORY_CASE"] == "fractional-timeout";
+                let timeout = if fractional {
+                    json!({"secs":1,"nanos":250000000})
+                } else {
+                    json!({"secs":2,"nanos":0})
+                };
+                assert_eq!(request["timeout"], timeout);
+                assert_eq!(command["timeout_seconds"], 2);
+                assert_eq!(command["output_limit_bytes"], 8192);
                 assert_eq!(input.read(&mut [0]).unwrap(), 0);
                 let ignored =
                     fs::read("listing-calls").unwrap() == b"inventory-all\ninventory-all\n";
@@ -9960,6 +9984,7 @@ mod native {
                                     env::var("INVENTORY_CASE").unwrap().as_str(),
                                     "managed"
                                         | "refused"
+                                        | "operation-write-refused"
                                         | "receipt-refused"
                                         | "bad-path"
                                         | "group-omission"
@@ -10070,8 +10095,10 @@ mod native {
                                             );
                                             continue;
                                         }
-                                        if env::var("INVENTORY_CASE").unwrap() == "refused"
-                                            && name == "all.stderr"
+                                        if matches!(
+                                            env::var("INVENTORY_CASE").unwrap().as_str(),
+                                            "refused" | "operation-write-refused"
+                                        ) && name == "all.stderr"
                                         {
                                             println!("{}", json!({"Err":"write refused"}));
                                             continue;

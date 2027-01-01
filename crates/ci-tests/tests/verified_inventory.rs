@@ -55,6 +55,34 @@ fn listing_inserts_a_separator_after_options_and_empty_arguments() {
     assert(argv@[2]@ == "--"@ && argv@[3]@ == "--list"@ && name@ == "group"@);
 }
 
+fn listing_executes_the_original_tail_with_both_time_limits() {
+    use policy::inventory_output::observe_listing;
+    let argv = vec!["configured".to_owned(),"".to_owned(),"--list".to_owned()];
+    let result = observe_listing("resolved",&argv,1250u16,2,8192,
+        |program:&str,args:&[String],duration:u16,seconds:u64,limit:usize| -> (out:Result<(),u8>)
+            requires program@ == "resolved"@, args.len() == 2, args@[0]@ == ""@,
+                args@[1]@ == "--list"@, duration == 1250, seconds == 2, limit == 8192,
+            ensures out == Err(5u8),
+        { Err(5) });
+    assert(result == Err(5u8));
+}
+
+fn listing_keeps_stream_failure_ahead_of_a_missing_operation() {
+    use policy::inventory_output::listing_receipt;
+    let out = [1u8];
+    let err = [2u8];
+    let refused = listing_receipt(
+        "all",&out,&err,
+        |label:&str,stdout:&[u8],stderr:&[u8]| -> (out:Result<(String,String),u8>)
+            requires label@ == "all"@, stdout@ == seq![1u8], stderr@ == seq![2u8],
+            ensures out == Err(3u8),
+        { Err(3) },
+        || -> (out:Result<&'static str,u8>) ensures out == Err(4u8), { Err(4) },
+        |_:&'static str,_:String,_:String| -> (out:u8) ensures out == 5u8, { 5 },
+    );
+    assert(refused == Err(3u8));
+}
+
 fn checked_destination_controls_the_only_write(data: &[u8], published: bool) {
     use policy::inventory_output::write_inventory;
     let refused = write_inventory("reports", "all.stdout", data, published,

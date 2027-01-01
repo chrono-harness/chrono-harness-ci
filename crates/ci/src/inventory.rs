@@ -316,6 +316,127 @@ pub(crate) fn listing_request(original: Vec<String>, action: &str, ignored: bool
     (argv, label)
 }
 
+#[verifier::prophetic]
+pub(crate) open spec fn listing_argument_at<'a,T,F>(
+    declared:&'a [T], argv:Seq<String>, string:F, i:int,
+) -> bool
+    where F: Fn(&'a T) -> Option<&'a str>,
+{
+    exists|text:&'a str| #[trigger] string.ensures((&declared[i],),Some(text))
+        && argv[i + 1]@ == text@
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn string_argument_at<'a,T,F>(declared:&'a [T], string:F, i:int) -> bool
+    where F: Fn(&'a T) -> Option<&'a str>,
+{
+    exists|text:&'a str| #[trigger] string.ensures((&declared[i],),Some(text))
+}
+
+/// Retain every declared argument, including empty strings, after the
+/// resolved tool name. The first non-string declaration stops preparation.
+pub(crate) fn declared_listing_arguments<'a,T,F>(
+    program: &String, declared: &'a [T], string: F,
+) -> (out: Result<Vec<String>,&'static str>)
+    where F: Fn(&'a T) -> Option<&'a str>,
+    requires forall|i:int| 0 <= i < declared.len() ==> #[trigger] string.requires((&declared[i],)),
+    ensures match out {
+        Ok(argv) => argv.len() == declared.len() + 1 && argv@[0] == *program
+            && forall|i:int| 0 <= i < declared.len() ==>
+                #[trigger] listing_argument_at(declared,argv@,string,i),
+        Err(error) => error@ == "inventory string field missing"@ &&
+            exists|i:int| 0 <= i < declared.len() && #[trigger] string.ensures((&declared[i],), None)
+                && forall|j:int| 0 <= j < i ==> #[trigger] string_argument_at(declared,string,j),
+    },
+{
+    let mut argv = vec![program.clone()];
+    let mut i = 0usize;
+    while i < declared.len()
+        invariant
+            i <= declared.len(),
+            argv.len() == i + 1, argv@[0] == *program,
+            forall|j:int| 0 <= j < declared.len() ==> #[trigger] string.requires((&declared[j],)),
+            forall|j:int| 0 <= j < i ==> #[trigger] listing_argument_at(declared,argv@,string,j),
+        decreases declared.len() - i,
+    {
+        let observed = string(&declared[i]);
+        assert(string.ensures((&declared[i as int],),observed));
+        let text = match required_inventory_string(observed) {
+            Ok(text) => text,
+            Err(error) => {
+                assert(forall|j:int| 0 <= j < i ==> #[trigger] string_argument_at(declared,string,j)) by {
+                    assert forall|j:int| 0 <= j < i implies #[trigger] string_argument_at(declared,string,j) by {
+                        assert(listing_argument_at(declared,argv@,string,j));
+                    }
+                };
+                return Err(error);
+            }
+        };
+        let value = text.to_owned();
+        let ghost before = argv@;
+        argv.push(value);
+        proof {
+            assert forall|j:int| 0 <= j < i + 1 implies #[trigger] listing_argument_at(declared,argv@,string,j) by {
+                if j < i {
+                    assert(listing_argument_at(declared,before,string,j));
+                    assert(argv@[j + 1] == before[j + 1]);
+                } else {
+                    assert(j == i);
+                    assert(string.ensures((&declared[j],),Some(text)));
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(argv)
+}
+
+/// Retained argv includes the registered program name. The process receives
+/// the resolved executable and exactly the remaining arguments and bounds.
+pub(crate) fn observe_listing<T,O,E,F>(
+    program: &str, argv: &[String], timeout: T, seconds: u64, limit: usize, observe: F,
+) -> (out: Result<O,E>)
+    where F: FnOnce(&str,&[String],T,u64,usize) -> Result<O,E>,
+    requires argv.len() > 0,
+        forall|tail:&[String]| tail@ == argv@.skip(1) ==>
+            #[trigger] observe.requires((program,tail,timeout,seconds,limit)),
+    ensures exists|tail:&[String]| tail@ == argv@.skip(1)
+        && #[trigger] observe.ensures((program,tail,timeout,seconds,limit),out),
+{
+    let tail = argv.split_at(1).1;
+    assert(tail@ =~= argv@.skip(1));
+    let observed = observe(program,tail,timeout,seconds,limit);
+    assert(observe.ensures((program,tail,timeout,seconds,limit),observed));
+    observed
+}
+
+/// An operation name is needed for the receipt, after retaining both streams.
+pub(crate) fn listing_receipt<'a,V,E,W,O,R>(
+    label: &str, stdout: &[u8], stderr: &[u8], streams: W, operation: O, receipt: R,
+) -> (out: Result<V,E>)
+    where W: FnOnce(&str,&[u8],&[u8]) -> Result<(String,String),E>,
+        O: FnOnce() -> Result<&'a str,E>,
+        R: FnOnce(&'a str,String,String) -> V,
+    requires streams.requires((label,stdout,stderr)), operation.requires(()),
+        forall|op:&'a str,a:String,b:String| receipt.requires((op,a,b)),
+    ensures exists|saved:Result<(String,String),E>| #[trigger] streams.ensures((label,stdout,stderr),saved)
+        && match saved {
+            Err(error) => out == Err(error),
+            Ok((stdout_path,stderr_path)) => exists|op:Result<&'a str,E>| #[trigger] operation.ensures((),op)
+                && match op {
+                    Err(error) => out == Err(error),
+                    Ok(name) => out is Ok && receipt.ensures((name,stdout_path,stderr_path),out->Ok_0),
+                },
+        },
+{
+    let saved = streams(label,stdout,stderr);
+    assert(streams.ensures((label,stdout,stderr),saved));
+    let (stdout_path,stderr_path) = saved?;
+    let op = operation();
+    assert(operation.ensures((),op));
+    Ok(receipt(op?,stdout_path,stderr_path))
+}
+
 /// Retain both original streams in order before serializing the receipt.
 pub(crate) fn write_listing_streams<E, Write: Fn(&str, &[u8]) -> Result<String, E>>(
     label: &str, stdout: &[u8], stderr: &[u8], write: Write,
@@ -1786,7 +1907,7 @@ impl Inventory<'_> {
             },
         )
     }
-    // verus-boundary fccdde04291741f5eadacb2bb92632eccb4491b12d7628e081ea7be4e6646bb9 Binds the observed command and accumulated receipts to the ordered save, interpretation and parsing calls.
+    // verus-boundary a9a13a0c3b465163818ef9549b65d7737abaf9926a64e13c0eceeb7fa1f0b44e Supplies declarations, command observations and retained receipt bytes to the ordered inventory decisions.
     fn listing(&mut self, action: &str, ignored: bool) -> Result<BTreeSet<String>, String> {
         let row = &self.project["actions"][action];
         let tool = string(&row["tool"])?;
@@ -1795,13 +1916,10 @@ impl Inventory<'_> {
             .tools
             .get(tool)
             .ok_or_else(|| format!("inventory tool missing: {tool}"))?;
-        let mut argv = vec![program.clone()];
-        for arg in row["argv"]
+        let declared = row["argv"]
             .as_array()
-            .ok_or("inventory action argv missing")?
-        {
-            argv.push(string(arg)?.to_owned());
-        }
+            .ok_or("inventory action argv missing")?;
+        let argv = declared_listing_arguments(program, declared, Value::as_str)?;
         // Action IDs also name retained original files; validate before spawning.
         crate::files::relative_path(action)?;
         let (argv, label) = listing_request(argv, action, ignored);
@@ -1811,38 +1929,51 @@ impl Inventory<'_> {
             program,
             environment.get("PATH").map(String::as_str),
         )?;
-        let spec = CommandSpec {
-            program: executable
-                .to_str()
-                .ok_or("inventory executable UTF8")?
-                .into(),
-            args: argv[1..].to_vec(),
-            env: environment,
-            timeout_seconds: self.config.timeout_seconds.ceil() as u64,
-            output_limit_bytes: self.config.output_limit_bytes,
-        };
+        let resolved = executable.to_str().ok_or("inventory executable UTF8")?;
         let start = Instant::now();
-        let process = crate::observed::run(
-            self.root,
-            &crate::observed::installed(self.root)?,
-            &spec,
-            &[],
-            &file_identity(&executable)?.0,
+        let process = observe_listing(
+            resolved,
+            &argv,
             Duration::from_secs_f64(self.config.timeout_seconds),
+            self.config.timeout_seconds.ceil() as u64,
+            self.config.output_limit_bytes,
+            |program, args, timeout, timeout_seconds, output_limit_bytes| {
+                let spec = CommandSpec {
+                    program: program.into(),
+                    args: args.to_vec(),
+                    env: environment,
+                    timeout_seconds,
+                    output_limit_bytes,
+                };
+                crate::observed::run(
+                    self.root,
+                    &crate::observed::installed(self.root)?,
+                    &spec,
+                    &[],
+                    &file_identity(&executable)?.0,
+                    timeout,
+                )
+            },
         )?;
         let stdout_bytes = process.stdout_bytes.as_slice();
         let stderr_bytes = process.stderr_bytes.as_slice();
-        let (stdout, stderr) =
-            write_listing_streams(&label, stdout_bytes, stderr_bytes, |name, bytes| {
-                self.write(name, bytes)
-            })?;
-        self.receipts.push(
-            json!({"action":action,"operation":string(&row["operation"])?,
-            "argv":argv,"exit_code":process.exit_code,"error":process.failure,
-            "stdout_complete":process.stdout_complete,"stderr_complete":process.stderr_complete,
-            "duration_seconds":start.elapsed().as_secs_f64(),"stdout":stdout,"stderr":stderr,
-            "stdout_sha256":process.stdout_sha256,"stderr_sha256":process.stderr_sha256}),
-        );
+        let receipt = listing_receipt(
+            &label,
+            stdout_bytes,
+            stderr_bytes,
+            |label, stdout, stderr| {
+                write_listing_streams(label, stdout, stderr, |name, bytes| self.write(name, bytes))
+            },
+            || string(&row["operation"]),
+            |operation, stdout, stderr| {
+                json!({"action":action,"operation":operation,
+                    "argv":argv,"exit_code":process.exit_code,"error":process.failure,
+                    "stdout_complete":process.stdout_complete,"stderr_complete":process.stderr_complete,
+                    "duration_seconds":start.elapsed().as_secs_f64(),"stdout":stdout,"stderr":stderr,
+                    "stdout_sha256":process.stdout_sha256,"stderr_sha256":process.stderr_sha256})
+            },
+        )?;
+        self.receipts.push(receipt);
         listing_after_receipts(
             &self.receipts,
             stdout_bytes,
