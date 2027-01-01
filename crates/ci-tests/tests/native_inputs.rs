@@ -5782,7 +5782,16 @@ mod native {
         }
         let raw = std::io::stdin().lock().lines().next().unwrap().unwrap();
         let retained = Path::new("ordered-reference").is_file();
+        let complete_retained = Path::new("retained-flow").is_file();
         let request = serde_json::from_str::<Value>(&raw).unwrap();
+        if complete_retained {
+            let mut calls = fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open("retained-requests")
+                .unwrap();
+            writeln!(calls, "{}", request["operation"].as_str().unwrap()).unwrap();
+        }
         match request["operation"].as_str() {
             Some("scoped-check-profile") if request["path"].is_array() => {
                 assert_eq!(
@@ -5854,6 +5863,53 @@ mod native {
                 } else {
                     println!("{}", json!({"Err":"runner rejected report"}));
                 }
+            }
+            Some("read-original") if complete_retained => {
+                match request["original"]["path"].as_str() {
+                    Some(".chrono-harness/state/original") => {
+                        assert_eq!(
+                            raw,
+                            r#"{"operation": "read-original", "original": {"sha256": "abcd", "path": ".chrono-harness/state/original"}}"#
+                        );
+                        println!(
+                            "{}",
+                            json!({"Ok":fs::read_to_string("retained-flow").unwrap()})
+                        );
+                    }
+                    Some(".chrono-harness/state/stdout") => {
+                        assert_eq!(
+                            raw,
+                            r#"{"operation": "read-original", "original": {"sha256": "out", "path": ".chrono-harness/state/stdout"}}"#
+                        );
+                        println!(
+                            "{}",
+                            json!({"Ok":r#"{"request_id":"request","status":"passed"}"#})
+                        );
+                    }
+                    _ => panic!("unexpected retained read {raw}"),
+                }
+            }
+            Some("verify-original") if complete_retained => {
+                match request["original"]["path"].as_str() {
+                    Some(".chrono-harness/state/stderr") => {
+                        assert_eq!(
+                            raw,
+                            r#"{"operation": "verify-original", "original": {"sha256": "err", "path": ".chrono-harness/state/stderr"}}"#
+                        );
+                        if Path::new("reject-retained-stderr").is_file() {
+                            println!("{}", json!({"Err":"retained stderr rejected"}));
+                            return;
+                        }
+                    }
+                    Some(".chrono-harness/state/launch") => {
+                        assert_eq!(
+                            raw,
+                            r#"{"operation": "verify-original", "original": {"sha256": "start", "path": ".chrono-harness/state/launch"}}"#
+                        );
+                    }
+                    _ => panic!("unexpected retained verification {raw}"),
+                }
+                println!("{}", json!({"Ok":null,"Err":"success with null must win"}));
             }
             Some("read-original") if retained => {
                 assert_eq!(
@@ -6220,6 +6276,59 @@ mod native {
         );
         let expected = b"previous=value\npaths<<LANDED_CHECK_PATHS\nhost/.chrono-harness/state\nhost/.chrono-harness/state/original\nLANDED_CHECK_PATHS\n";
         assert_eq!(fs::read(&target).unwrap(), expected);
+        fs::write(
+            root.join("retained-flow"),
+            concat!(
+                r#"{"schema":"chrono-check-report/v2","retained_report":".chrono-harness/state/original","#,
+                r#""request":{"base":"base","candidate":"candidate","request_id":"request"},"#,
+                r#""publication":{"slot":".chrono-harness/state/check.json","exit_code":0,"originals":[]},"#,
+                r#""judge":{"exit_code":0,"failure":null,"owned_work_joined":true,"#,
+                r#""stdout_complete":true,"stdout_sha256":"out","stdout_original":{"sha256":"out","path":".chrono-harness/state/stdout"},"#,
+                r#""stderr_complete":true,"stderr_sha256":"err","stderr_original":{"sha256":"err","path":".chrono-harness/state/stderr"},"#,
+                r#""launch_original":{"sha256":"start","path":".chrono-harness/state/launch"}}}"#,
+            ),
+        )
+        .unwrap();
+        for name in ["stdout", "stderr", "launch"] {
+            fs::write(root.join(".chrono-harness/state").join(name), b"x").unwrap();
+        }
+        let requests = root.join("retained-requests");
+        let output = root.join("retained-output");
+        let prefix = concat!(
+            "paths<<LANDED_CHECK_PATHS\n",
+            "host/.chrono-harness/state\n",
+            "host/.chrono-harness/state/original\n",
+            "host/.chrono-harness/state/stdout\n",
+            "host/.chrono-harness/state/stderr\n",
+        );
+        let calls = "scoped-check-profile\nread-bounded-text\nread-original\nread-original\nverify-original\n";
+        let complete = run(&output);
+        assert!(complete.status.success(), "{:?}", complete.stderr);
+        assert!(complete.stdout.is_empty());
+        assert_eq!(
+            fs::read_to_string(&requests).unwrap(),
+            format!("{calls}verify-original\n")
+        );
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            format!("{prefix}host/.chrono-harness/state/launch\nLANDED_CHECK_PATHS\n")
+        );
+        fs::write(&requests, b"").unwrap();
+        fs::write(&output, b"").unwrap();
+        fs::write(root.join("reject-retained-stderr"), b"").unwrap();
+        let refused = run(&output);
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(refused.stdout.is_empty());
+        assert!(
+            String::from_utf8(refused.stderr)
+                .unwrap()
+                .contains("ValueError: retained stderr rejected")
+        );
+        assert_eq!(fs::read_to_string(&requests).unwrap(), calls);
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            format!("{prefix}LANDED_CHECK_PATHS\n")
+        );
         fs::write(root.join(".chrono-harness/config.json"), b"{}").unwrap();
         let missing = run(&target);
         assert_eq!(missing.status.code(), Some(1));

@@ -828,6 +828,77 @@ fn a_runner_write_failure_still_joins_the_same_child() {
     assert(result == Err(5u8));
 }
 
+fn a_retained_read_charges_the_path_resolved_from_its_own_reference() {
+    use policy::landed_report::read_charged;
+    let mut paths = Vec::new();
+    let mut remaining = 5u64;
+    let locate = |reference: &u8| -> (out: Result<u8,u8>)
+        ensures out == Ok(if *reference == 11 { 3u8 } else { 7u8 }),
+    { Ok(if *reference == 11 { 3 } else { 7 }) };
+    let stat = |path: &u8| -> (out: Result<u64,u8>)
+        ensures out == Ok(if *path == 3 { 2u64 } else { 4u64 }),
+    { Ok(if *path == 3 { 2 } else { 4 }) };
+    let budget_error = || -> (out: u8) ensures out == 9u8, { 9 };
+    let read = |reference: &u8| -> (out: Result<u8,u8>)
+        ensures out == Ok(*reference), { Ok(*reference) };
+    let first = read_charged(&mut paths,&11u8,&mut remaining,locate,stat,budget_error,read);
+    assert(first == Ok(11u8) && remaining == 3);
+    let second = read_charged(&mut paths,&12u8,&mut remaining,locate,stat,budget_error,read);
+    assert(second == Err(9u8) && remaining == 3);
+    assert(paths@ =~= seq![3u8,7u8]);
+}
+
+fn a_present_scoped_limit_can_be_invalid_without_becoming_the_default() {
+    use policy::landed_report::scoped_limit;
+    let limits = 2u8;
+    let result = scoped_limit(
+        &1u8,
+        |policy: &u8| -> (out: Result<Option<&u8>,u8>)
+            ensures match out { Ok(Some(value)) => *policy == 1 && *value == 2, Err(7u8) => *policy != 1, _ => false },
+        { if *policy == 1 { Ok(Some(&limits)) } else { Err(7) } },
+        |value: &u8| -> (out: Result<Option<Option<u64>>,u8>)
+            ensures out == if *value == 2 { Ok(Some(None)) } else { Err(8u8) },
+        { if *value == 2 { Ok(Some(None)) } else { Err(8) } },
+    );
+    assert(result == Ok(None));
+}
+
+fn a_snapshot_member_preserves_the_resolution_error_before_rejection() {
+    use policy::landed_report::snapshot_member;
+    let resolution = || -> (out: Result<(bool,bool),u8>) ensures out == Err(8u8) { Err(8) };
+    let rejected = || -> (out: u8) ensures out == 9u8 { 9 };
+    let directory = snapshot_member(true,false,false,resolution,rejected);
+    let other = snapshot_member(false,false,false,resolution,rejected);
+    assert(directory == Ok(true) && other == Err(8u8));
+}
+
+fn an_alias_of_the_full_slot_is_rejected_before_verification() {
+    use policy::landed_report::verify_full_original;
+    let mut paths = vec![1u8];
+    let result = verify_full_original(
+        &mut paths,
+        1u8,
+        true,
+        "original slot bytes",
+        |_: &u8, _: &str, _: &'static str| -> (out: Result<(),u8>) ensures out == Err(6u8), { Err(6) },
+        || -> (out: u8) ensures out == 7u8, { 7 },
+    );
+    assert(result == Err(7u8) && paths@ =~= seq![1u8]);
+}
+
+fn only_the_decoded_runner_reply_advances_the_request_observation() {
+    use policy::landed_report::consume_runner_output;
+    let write = |error: u8| -> (out:u8) ensures out == error { error };
+    let exit = |_: &u8| -> (out:u8) ensures out == 8u8 { 8 };
+    let decode = |output: &u8| -> (out: Result<u8,u8>) ensures out == Ok(*output) { Ok(*output) };
+    let observe = |state:u8, operation:&str, value:&u8| -> (out:u8)
+        ensures out == if operation@ == "read-original"@ { *value } else { state },
+    { if operation == "read-original" { *value } else { state } };
+    let failed = consume_runner_output(0u8,"read-original",&3u8,Some(9u8),false,false,write,exit,decode,observe);
+    let replied = consume_runner_output(0u8,"read-original",&3u8,Some(9u8),true,true,write,exit,decode,observe);
+    assert(failed == (0u8,Err(9u8)) && replied == (3u8,Ok(3u8)));
+}
+
 fn printability_queries_only_the_non_ascii_scalar() {
     use policy::landed_report::python_printable;
     let unused = |_: char| -> bool requires false, { false };
@@ -8270,6 +8341,20 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
         assert_eq!(requests, operations[..queries]);
         fs::write(root.join(missing), b"x").unwrap();
     }
+    // Different sizes distinguish using the previous reference's path to stat.
+    fs::write(root.join(&stdout), b"123").unwrap();
+    fs::write(root.join(&stderr), b"12").unwrap();
+    let (result, paths, requests) = execute(true, 5, "head", &retained);
+    assert_eq!(
+        result.unwrap_err(),
+        "landed report exceeds the registered byte limit"
+    );
+    assert_eq!(paths, expected[..7]);
+    let mut expected_requests = operations[..4].to_vec();
+    expected_requests[1]["limit"] = json!(5);
+    assert_eq!(requests, expected_requests);
+    fs::write(root.join(&stdout), b"x").unwrap();
+    fs::write(root.join(&stderr), b"x").unwrap();
     let mut partial = retained.clone();
     let covered = format!("{state}/local/covered");
     fs::create_dir_all(root.join(state).join("local")).unwrap();
@@ -8473,6 +8558,54 @@ fn scoped_settings_preserve_invalid_get_receivers_after_the_slot_is_known() {
             );
         }
     }
+    for (policy, expected) in [
+        (json!({}), Some(67108864u64)),
+        (json!({"collection_limits":{}}), Some(67108864)),
+        (json!({"collection_limits":{"report_bytes":0}}), Some(0)),
+        (json!({"collection_limits":{"report_bytes":null}}), None),
+    ] {
+        fs::write(
+            tmp.path().join("settings.json"),
+            json!({"policy":policy}).to_string(),
+        )
+        .unwrap();
+        let mut paths = Vec::new();
+        let mut calls = Vec::new();
+        let result = collect(
+            tmp.path(),
+            "base",
+            "head",
+            &mut paths,
+            |request| {
+                calls.push(request.clone());
+                if request["operation"] == "scoped-check-profile" {
+                    Ok(json!({"report_path":".chrono-harness/state/local/check.json"}))
+                } else {
+                    Err("slot read marker".into())
+                }
+            },
+            |_| panic!("selected an external config"),
+        );
+        assert_eq!(paths, [PathBuf::from(".chrono-harness/state/local")]);
+        assert_eq!(
+            calls[0],
+            json!({"operation":"scoped-check-profile","path":"settings.json"})
+        );
+        match expected {
+            Some(limit) => {
+                assert_eq!(result.unwrap_err(), "slot read marker");
+                assert_eq!(calls.len(), 2);
+                assert_eq!(
+                    calls[1],
+                    json!({"operation":"read-bounded-text","path":".chrono-harness/state/local/check.json","limit":limit})
+                );
+            }
+            None => {
+                assert_eq!(result.unwrap_err(), "invalid report byte limit");
+                assert_eq!(calls.len(), 1);
+            }
+        }
+    }
 }
 
 #[test]
@@ -8519,6 +8652,7 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
             |input| match input["operation"].as_str().unwrap() {
                 "read-bounded-text" => {
                     assert_eq!(input["path"], slot);
+                    assert_eq!(input["limit"], 64 << 20);
                     Ok(json!(raw))
                 }
                 "verify-original" => {
@@ -8556,9 +8690,24 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
         ]
         .concat()
     );
+    let mut aliased = report.clone();
+    aliased["report_path"] = json!(slot);
+    aliased["request"]["observations"]["report_path"] = json!(slot);
+    let (result, paths) = run(&aliased, true);
+    assert_eq!(
+        result.unwrap_err(),
+        "expected a distinct retained full report"
+    );
+    assert_eq!(paths, receipt_paths[..1]);
+    fs::write(root.join("judges.json"), b"{").unwrap();
     let (result, paths) = run(&report, false);
     assert_eq!(result.unwrap_err(), "original mismatch");
     assert_eq!(paths, receipt_paths);
+    fs::write(
+        root.join("judges.json"),
+        json!({"schema_version":2,"judges":[binding]}).to_string(),
+    )
+    .unwrap();
     let mut duplicate = report.clone();
     duplicate["judges"] = json!([report["judges"][0], report["judges"][0]]);
     assert_eq!(
@@ -8616,9 +8765,18 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
     fs::write(root.join(&snapshot).join("inside"), b"original").unwrap();
     symlink("inside", root.join(&snapshot).join("alias")).unwrap();
     assert!(run(&report, true).0.is_ok());
-    symlink(root.join(host), root.join(&snapshot).join("outside")).unwrap();
+    let nested = root.join(&snapshot).join("nested");
+    fs::create_dir(&nested).unwrap();
+    let outside = nested.join("outside");
+    symlink(root.join(host), &outside).unwrap();
     let (result, paths) = run(&report, true);
-    assert!(result.is_err());
+    assert_eq!(
+        result.unwrap_err(),
+        format!(
+            "unsupported published snapshot member: {}",
+            outside.display()
+        )
+    );
     assert_eq!(paths, receipt_paths);
 }
 

@@ -1748,39 +1748,57 @@ fn trailing_comma_diagnostic(bytes: &[u8], failure: JsonFailure, offset: usize)
 
 // The path is evidence even if metadata cannot be read. A failed runner
 // request still consumes the bytes already observed by stat.
-fn read_charged<P,V,E,S,B,R>(
-    paths: &mut Vec<P>, path: P, remaining: &mut u64, stat: S, limit_error: B, read: R,
+pub(crate) fn read_charged<P,T,V,E,L,S,B,R>(
+    paths: &mut Vec<P>, reference: &T, remaining: &mut u64,
+    locate: L, stat: S, limit_error: B, read: R,
 ) -> (out: Result<V,E>)
-    where S: FnOnce() -> Result<u64,E>, B: FnOnce() -> E, R: FnOnce() -> Result<V,E>,
-    requires stat.requires(()), limit_error.requires(()), read.requires(()),
+    where L: FnOnce(&T) -> Result<P,E>, S: FnOnce(&P) -> Result<u64,E>,
+        B: FnOnce() -> E, R: FnOnce(&T) -> Result<V,E>,
+    requires locate.requires((reference,)), forall|p:&P| stat.requires((p,)),
+        limit_error.requires(()), read.requires((reference,)),
     ensures
-        final(paths)@ == old(paths)@.push(path),
-        (exists|e:E| #[trigger] stat.ensures((), Err(e))
-            && out == Err(e) && *final(remaining) == *old(remaining))
-        || (exists|size:u64| #[trigger] stat.ensures((), Ok(size)) && (
-            if size <= *old(remaining) {
-                *final(remaining) as int + size as int == *old(remaining) as int
-                    && read.ensures((), out)
-            } else {
-                *final(remaining) == *old(remaining) && match out {
-                    Err(error) => limit_error.ensures((), error),
-                    Ok(_) => false,
-                }
-            })),
+        (exists|e:E| #[trigger] locate.ensures((reference,),Err(e))
+            && out == Err(e) && final(paths)@ == old(paths)@
+            && *final(remaining) == *old(remaining))
+        || (exists|p:P, observed:Result<u64,E>| #[trigger] locate.ensures((reference,),Ok(p))
+            && final(paths)@ == old(paths)@.push(p)
+            && #[trigger] stat.ensures((&p,),observed)
+            && match observed {
+                Err(e) => out == Err(e) && *final(remaining) == *old(remaining),
+                Ok(size) => if size <= *old(remaining) {
+                    *final(remaining) as int + size as int == *old(remaining) as int
+                        && read.ensures((reference,),out)
+                } else {
+                    *final(remaining) == *old(remaining) && match out {
+                        Err(error) => limit_error.ensures((),error),
+                        Ok(_) => false,
+                    }
+                },
+            }),
 {
-    paths.push(path);
-    let size = match stat() {
+    let path = match locate(reference) {
         Err(error) => {
-            assert(stat.ensures((), Err(error)));
+            assert(locate.ensures((reference,),Err(error)));
+            return Err(error);
+        }
+        Ok(path) => path,
+    };
+    assert(locate.ensures((reference,),Ok(path)));
+    paths.push(path);
+    let saved = &paths[paths.len() - 1];
+    assert(*saved == path);
+    let size = match stat(saved) {
+        Err(error) => {
+            assert(stat.ensures((saved,),Err(error)));
             return Err(error);
         }
         Ok(size) => size,
     };
-    assert(stat.ensures((), Ok(size)));
+    assert(stat.ensures((saved,),Ok(size)));
     match charge_original(*remaining, size) {
         Some(left) => {
             *remaining = left;
-            read()
+            read(reference)
         }
         None => Err(limit_error()),
     }
@@ -1937,6 +1955,47 @@ fn process_outcome<E>(error: Option<E>, broken_pipe: bool, success: bool)
         if !broken_pipe { return ProcessOutcome::Write(e); }
     }
     if success { ProcessOutcome::Decode } else { ProcessOutcome::Exit }
+}
+
+/// Only a successfully decoded reply updates the observations for the request.
+/// A terminal process failure outranks any text on its stdout.
+pub(crate) fn consume_runner_output<S,O,W,V,E,F,X,D,A>(
+    state: S, operation: &str, output: &O, write_error: Option<W>, broken_pipe: bool, success: bool,
+    write_failure: F, exit_failure: X, decode: D, observe: A,
+) -> (out: (S,Result<V,E>))
+    where F: FnOnce(W) -> E, X: FnOnce(&O) -> E, D: FnOnce(&O) -> Result<V,E>,
+        A: FnOnce(S,&str,&V) -> S,
+    requires forall|error:W| write_failure.requires((error,)),
+        exit_failure.requires((output,)), decode.requires((output,)),
+        forall|value:&V| observe.requires((state,operation,value)),
+    ensures if write_error.is_some() && !broken_pipe {
+        out.0 == state && match out.1 {
+            Err(error) => write_failure.ensures((write_error.unwrap(),),error), _ => false,
+        }
+    } else if !success {
+        out.0 == state && match out.1 {
+            Err(error) => exit_failure.ensures((output,),error), _ => false,
+        }
+    } else {
+        decode.ensures((output,),out.1) && match out.1 {
+            Ok(value) => observe.ensures((state,operation,&value),out.0),
+            Err(_) => out.0 == state,
+        }
+    },
+{
+    match process_outcome(write_error,broken_pipe,success) {
+        ProcessOutcome::Write(error) => (state,Err(write_failure(error))),
+        ProcessOutcome::Exit => (state,Err(exit_failure(output))),
+        ProcessOutcome::Decode => match decode(output) {
+            Err(error) => (state,Err(error)),
+            Ok(value) => {
+                assert(decode.ensures((output,),Ok(value)));
+                let observed = observe(state,operation,&value);
+                assert(observe.ensures((state,operation,&value),observed));
+                (observed,Ok(value))
+            }
+        },
+    }
 }
 
 /// Check both streams in the same order as the original text-mode child.
@@ -2332,6 +2391,12 @@ struct ReferenceOrder<T> {
     pending: std::collections::VecDeque<T>,
 }
 
+struct StreamReferences<T> {
+    stdout: Option<T>,
+    stderr: Option<T>,
+    launch: Option<T>,
+}
+
 spec fn optional_reference<T>(reference: Option<T>) -> Seq<T> {
     match reference { Some(value) => seq![value], None => Seq::empty() }
 }
@@ -2354,7 +2419,7 @@ impl<T> ReferenceOrder<T> {
 
     fn observe<P, S, R>(&mut self, operation: &str, retained: P, slot: S, streams: R)
         where P: FnOnce() -> bool, S: FnOnce() -> Option<Option<T>>,
-            R: FnOnce() -> Option<(Option<T>, Option<T>, Option<T>)>,
+            R: FnOnce() -> Option<StreamReferences<T>>,
         requires retained.requires(()), slot.requires(()), streams.requires(()),
         ensures
             if operation@ == "scoped-check-profile"@ {
@@ -2373,10 +2438,10 @@ impl<T> ReferenceOrder<T> {
             } else if operation@ == "read-original"@ && old(self).expect_report {
                 &&& final(self).expect_reference == old(self).expect_reference
                 &&& !final(self).expect_report
-                &&& exists|observed: Option<(Option<T>, Option<T>, Option<T>)>| #[trigger] streams.ensures((), observed)
+                &&& exists|observed: Option<StreamReferences<T>>| #[trigger] streams.ensures((), observed)
                     && match observed {
                         None => final(self).pending@ == old(self).pending@,
-                        Some((stdout, stderr, launch)) => final(self).pending@ == old(self).pending@
+                        Some(StreamReferences { stdout, stderr, launch }) => final(self).pending@ == old(self).pending@
                             + optional_reference(stdout) + optional_reference(stderr) + optional_reference(launch),
                     }
             } else { *final(self) == *old(self) },
@@ -2391,7 +2456,7 @@ impl<T> ReferenceOrder<T> {
             }
         } else if operation == "read-original" && self.expect_report {
             self.expect_report = false;
-            if let Some((stdout, stderr, launch)) = streams() {
+            if let Some(StreamReferences { stdout, stderr, launch }) = streams() {
                 self.enqueue(stdout);
                 self.enqueue(stderr);
                 self.enqueue(launch);
@@ -2671,6 +2736,43 @@ fn report_limit(setting: Option<Option<u64>>) -> (limit: Option<u64>)
     match setting { None => Some(64u64 << 20), Some(n) => n }
 }
 
+/// Missing limits and missing byte counts use the default. A present invalid
+/// value reaches report_limit as Some(None), and a bad receiver keeps its error.
+pub(crate) fn scoped_limit<'a,T,E,C,B>(policy: &'a T, collection: C, bytes: B)
+    -> (out: Result<Option<u64>,E>)
+    where C: FnOnce(&'a T) -> Result<Option<&'a T>,E>,
+        B: FnOnce(&'a T) -> Result<Option<Option<u64>>,E>,
+    requires collection.requires((policy,)), forall|limits:&'a T| bytes.requires((limits,)),
+    ensures exists|found:Result<Option<&'a T>,E>| #[trigger] collection.ensures((policy,),found)
+        && match found {
+            Err(error) => out == Err(error),
+            Ok(None) => out == Ok(Some(67108864u64)),
+            Ok(Some(limits)) => exists|count:Result<Option<Option<u64>>,E>|
+                #[trigger] bytes.ensures((limits,),count) && match count {
+                    Err(error) => out == Err(error),
+                    Ok(None) => out == Ok(Some(67108864u64)),
+                    Ok(Some(configured)) => out == Ok(configured),
+                },
+        },
+{
+    let found = collection(policy);
+    assert(collection.ensures((policy,),found));
+    match found {
+        Err(error) => Err(error),
+        Ok(None) => Ok(report_limit(None)),
+        Ok(Some(limits)) => match bytes(limits) {
+            Err(error) => {
+                assert(bytes.ensures((limits,),Err(error)));
+                Err(error)
+            }
+            Ok(count) => {
+                assert(bytes.ensures((limits,),Ok(count)));
+                Ok(report_limit(count))
+            }
+        },
+    }
+}
+
 // Consume the bounded slot before inspecting its profile's report kind. The
 // retained consumer receives that same slot and limit, with the same reader.
 pub(crate) fn scoped_report<S,P,V,T,E,R,K,D>(
@@ -2718,6 +2820,71 @@ fn snapshot_directory(published: bool, requested: bool, state_root: bool) -> (ok
     ensures ok == (published && requested && !state_root),
 {
     published && requested && !state_root
+}
+
+/// Directory entries are visited without resolving symlinks. Resolve other
+/// non-regular entries before deciding whether the published tree admits them.
+pub(crate) fn snapshot_member<E,F,R>(
+    directory: bool, regular: bool, link: bool, resolve: F, rejected: R,
+) -> (out: Result<bool,E>)
+    where F: FnOnce() -> Result<(bool,bool),E>, R: FnOnce() -> E,
+    requires resolve.requires(()), rejected.requires(()),
+    ensures if directory || regular {
+        out == Ok(directory)
+    } else {
+        (exists|error:E| #[trigger] resolve.ensures((),Err(error)) && out == Err(error))
+        || (exists|inside:bool,file:bool| #[trigger] resolve.ensures((),Ok((inside,file)))
+            && if link && inside && file { out == Ok(false) } else {
+                match out { Err(e) => rejected.ensures((),e), Ok(_) => false }
+            })
+    },
+{
+    if directory || regular { return Ok(directory); }
+    match resolve() {
+        Err(error) => {
+            assert(resolve.ensures((),Err(error)));
+            Err(error)
+        }
+        Ok((inside,file)) => {
+            assert(resolve.ensures((),Ok((inside,file))));
+            if valid_member(link,inside,file) { Ok(false) } else { Err(rejected()) }
+        }
+    }
+}
+
+fn read_full_slot<P,V,E,F>(paths: &mut Vec<P>, slot: P, read: F) -> (out: Result<V,E>)
+    where F: FnOnce(&P,&'static str,u64) -> Result<V,E>,
+    requires forall|p:&P| read.requires((p,"read-bounded-text",67108864u64)),
+    ensures final(paths)@ == old(paths)@.push(slot),
+        read.ensures((&slot,"read-bounded-text",67108864u64),out),
+{
+    paths.push(slot);
+    let saved = &paths[paths.len() - 1];
+    assert(*saved == slot);
+    read(saved,"read-bounded-text",67108864u64)
+}
+
+/// A publication cannot use its slot as its own immutable original. Once
+/// admitted, keep the original path even if verifying the exact slot text fails.
+pub(crate) fn verify_full_original<P,E,F,R>(
+    paths: &mut Vec<P>, original: P, same_slot: bool, text: &str, verify: F, rejected: R,
+) -> (out: Result<(),E>)
+    where F: FnOnce(&P,&str,&'static str) -> Result<(),E>, R: FnOnce() -> E,
+    requires forall|p:&P| verify.requires((p,text,"verify-original")), rejected.requires(()),
+    ensures if same_slot {
+        final(paths)@ == old(paths)@ && match out {
+            Err(error) => rejected.ensures((),error), Ok(()) => false,
+        }
+    } else {
+        final(paths)@ == old(paths)@.push(original) &&
+            verify.ensures((&original,text,"verify-original"),out)
+    },
+{
+    if same_slot { return Err(rejected()); }
+    paths.push(original);
+    let saved = &paths[paths.len() - 1];
+    assert(*saved == original);
+    verify(saved,text,"verify-original")
 }
 
 fn verdict_position(field: RangeField) -> (i: usize)
@@ -3573,7 +3740,7 @@ mod native {
         Ok(p.into())
     }
 
-    // verus-boundary 6829f4064bdf94ca0b83fb5fcd2756eed6fcdb5399e4fd4521f0bfd51f094a73 Provides native metadata and original reader callbacks to read_charged.
+    // verus-boundary 6f176e015068f67db94eb6a3af14dd53044f693c2ed02d942960d7f2ca082f8c Supplies path resolution, metadata and the original reader for the same reference to read_charged.
     fn original(
         root: &Path,
         reference: &Value,
@@ -3584,16 +3751,16 @@ mod native {
         paths: &mut Vec<PathBuf>,
         read: &mut impl FnMut(Value) -> Result<Value, ReportError>,
     ) -> Result<Value, ReportError> {
-        let p = path(root, text(field(reference, "path")?)?)?;
         read_charged(
             paths,
-            p.clone(),
+            reference,
             remaining,
-            || {
-                fs::metadata(root.join(&p))
+            |reference| Ok(path(root, text(field(reference, "path")?)?)?),
+            |path| {
+                fs::metadata(root.join(path))
                     .map(|metadata| metadata.len())
                     .map_err(|error| {
-                        ReportError::file(&p, error, python_minor)
+                        ReportError::file(path, error, python_minor)
                             .at(ReportSite::Retained(RetainedPhase::Stat, source))
                     })
             },
@@ -3601,7 +3768,7 @@ mod native {
                 ReportError::from("landed report exceeds the registered byte limit")
                     .at(ReportSite::Retained(RetainedPhase::Budget, source))
             },
-            || read(json!({"operation":operation,"original":reference})),
+            |reference| read(json!({"operation":operation,"original":reference})),
         )
     }
 
@@ -3758,30 +3925,37 @@ mod native {
     const LOCAL_SLOT: &str = ".chrono-harness/state/report.json";
     const HOST_CONFIG: &str = ".chrono-harness/config.json";
 
-    // verus-boundary 9d755dabb22f245312d545542861665d3f1437af8117bda13eacb34242851df8 Reads filesystem directory entries and checks non-regular members against valid_member.
+    // verus-boundary 3f53b48ecf521d5b9608d2575201ef737cc43ed2fe440371029928b467a9bfa2 Walks native directory entries and supplies canonical target observations to snapshot_member.
     fn snapshot_contents(dir: &Path) -> Result<(), String> {
         let mut dirs = vec![dir.to_owned()];
         while let Some(current) = dirs.pop() {
             for entry in fs::read_dir(current).map_err(|e| e.to_string())? {
                 let entry = entry.map_err(|e| e.to_string())?;
                 let kind = entry.file_type().map_err(|e| e.to_string())?;
-                if kind.is_dir() {
-                    dirs.push(entry.path());
-                } else if !kind.is_file() {
-                    let target = entry.path().canonicalize().map_err(|e| e.to_string())?;
-                    if !valid_member(kind.is_symlink(), target.starts_with(dir), target.is_file()) {
-                        return Err(format!(
+                let descend = snapshot_member(
+                    kind.is_dir(),
+                    kind.is_file(),
+                    kind.is_symlink(),
+                    || {
+                        let target = entry.path().canonicalize().map_err(|e| e.to_string())?;
+                        Ok((target.starts_with(dir), target.is_file()))
+                    },
+                    || {
+                        format!(
                             "unsupported published snapshot member: {}",
                             entry.path().display()
-                        ));
-                    }
+                        )
+                    },
+                )?;
+                if descend {
+                    dirs.push(entry.path());
                 }
             }
         }
         Ok(())
     }
 
-    // verus-boundary ef22e42ed410cf4716b9d4b263778b7218c97199e535a560b12f46d0df9e9ffb Reads and identifies the original publication and visits all judge JSON records for confirms_range, confirm_judge and full_verdict.
+    // verus-boundary 0ba1eadba9e26a737a4e014127f0dd403bdb0b1791e7a7d86ee093b3687017d4 Supplies local slot and original bytes to read_full_slot and verify_full_original, then checks publication paths and judges.
     fn full_report(
         root: &Path,
         limits: ConfigLimits,
@@ -3792,8 +3966,9 @@ mod native {
         read: &mut impl FnMut(Value) -> Result<Value, ReportError>,
     ) -> Result<(), ReportError> {
         let slot = path(root, LOCAL_SLOT)?;
-        paths.push(slot.clone());
-        let bytes = read(json!({"operation":"read-bounded-text","path":slot,"limit":64 << 20}))?;
+        let bytes = read_full_slot(paths, slot.clone(), |path, operation, limit| {
+            read(json!({"operation":operation,"path":path,"limit":limit}))
+        })?;
         let raw = text(&bytes)?;
         let report: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
         let receipt = &report["publication"];
@@ -3809,12 +3984,19 @@ mod native {
             return Err("unexpected local full report publication".into());
         }
         let original = path(root, text(&report["report_path"])?)?;
-        if original == slot {
-            return Err("expected a distinct retained full report".into());
-        }
-        paths.push(original.clone());
-        read(
-            json!({"operation":"verify-original","original":{"path":original,"sha256":crate::files::sha256(raw.as_bytes())}}),
+        let same_slot = original == slot;
+        verify_full_original(
+            paths,
+            original,
+            same_slot,
+            raw,
+            |path, text, operation| {
+                read(json!({"operation":operation,"original":{
+                    "path":path,"sha256":crate::files::sha256(text.as_bytes())
+                }}))
+                .map(|_| ())
+            },
+            || "expected a distinct retained full report".into(),
         )?;
         let names = receipt["originals"]
             .as_array()
@@ -3929,7 +4111,7 @@ mod native {
         .map_err(|error| error.native)
     }
 
-    // verus-boundary 806eadd73abe34d983382fcf4d6c2e8a4b31eb7ca06a40f8100f27c57b5e34c3 Supplies selected profile and slot observations to scope_with_slot, scoped_report and ordered_range_verdict.
+    // verus-boundary d1d1bb37fc6585a4303cce880938fb6f0d8dac52b0ffd3f8d9936977fe77a24e Supplies selected profile, settings and slot observations to scope_with_slot, scoped_limit, scoped_report and ordered_range_verdict.
     fn collect_report(
         root: &Path,
         limits: ConfigLimits,
@@ -4000,19 +4182,21 @@ mod native {
         let settings = selected.unwrap_or(host);
         let policy = field(&settings, "policy")
             .map_err(|error| error.at(ReportSite::SettingsPolicy("settings[\"policy\"]")))?;
-        let fields = settings_members(policy, "settings[\"policy\"].get")?;
-        let collection_limits = fields
-            .get("collection_limits")
-            .map(|value| {
-                settings_members(
-                    value,
+        let limit = scoped_limit(
+            policy,
+            |policy| {
+                Ok(settings_members(policy, "settings[\"policy\"].get")?.get("collection_limits"))
+            },
+            |limits| {
+                Ok(settings_members(
+                    limits,
                     "settings[\"policy\"].get(\"collection_limits\", {}).get",
-                )
-            })
-            .transpose()?;
-        let configured = collection_limits.and_then(|limits| limits.get("report_bytes"));
-        let limit =
-            report_limit(configured.map(Value::as_u64)).ok_or("invalid report byte limit")?;
+                )?
+                .get("report_bytes")
+                .map(Value::as_u64))
+            },
+        )?
+        .ok_or("invalid report byte limit")?;
         let (report, response) = scoped_report(
             (paths, &mut read),
             &slot,
@@ -4073,7 +4257,7 @@ mod native {
         Ok(())
     }
 
-    // verus-boundary 09142d8079aa126d19249b3d861fd8ac723230be57ebee99aa0aa278325fd08e Projects wire slots and streams into ReferenceOrder::observe.
+    // verus-boundary bfc411758e96d2bcae091fa25e516095c4d8929265f9d855537664bf718ef7ce Decodes wire slots and named stream references for ReferenceOrder::observe.
     fn observe_reference_response(
         order: &mut ReferenceOrder<serde_yaml_ng::Value>,
         operation: &str,
@@ -4107,12 +4291,10 @@ mod native {
                     .as_str()
                     .and_then(|doc| serde_json::from_str::<Report>(doc).ok())
                     .and_then(|doc| doc.judge)
-                    .map(|judge| {
-                        (
-                            judge.stdout_original,
-                            judge.stderr_original,
-                            judge.launch_original,
-                        )
+                    .map(|judge| StreamReferences {
+                        stdout: judge.stdout_original,
+                        stderr: judge.stderr_original,
+                        launch: judge.launch_original,
                     })
             },
         );
@@ -4173,7 +4355,7 @@ mod native {
         )
     }
 
-    // verus-boundary c3d02ebebb94162b94a3ac3340e9a46a88e72f5f5d64ca06644b1e5fec4ea506 Supplies child IO to runner_exchange and reply observations to process_outcome, runner_reply and ReferenceOrder.
+    // verus-boundary a507dcb9d249658fa44aa4829dbe5ebe5da8a54d59f0d043a085df165f283224 Supplies child IO to runner_exchange and the joined output and request operation to consume_runner_output.
     fn retained_query(
         root: &Path,
         limits: ConfigLimits,
@@ -4216,15 +4398,20 @@ mod native {
             |child| child.wait_with_output().map_err(|e| e.to_string()),
         )?;
         let broken_pipe = matches!(&written, Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe);
-        match process_outcome(written.err(), broken_pipe, output.status.success()) {
-            ProcessOutcome::Write(error) => return Err(error.to_string().into()),
-            ProcessOutcome::Decode => {}
-            ProcessOutcome::Exit => {
+        let (_, result) = consume_runner_output(
+            references,
+            input["operation"].as_str().unwrap_or(""),
+            &output,
+            written.err(),
+            broken_pipe,
+            output.status.success(),
+            |error| error.to_string().into(),
+            |output| {
                 let code = output
                     .status
                     .code()
                     .unwrap_or_else(|| -output.status.signal().unwrap_or(1));
-                return Err(ReportError {
+                ReportError {
                     native: format!("{capability} exited {code}"),
                     site: runner_site(RunnerFailure::Exit),
                     python: child_diagnostic(
@@ -4234,34 +4421,40 @@ mod native {
                         &output.stdout,
                         &output.stderr,
                     ),
-                });
-            }
-        }
-        let reply = parse_json(&output.stdout, limits.max_digits).map_err(|e| {
-            if e.python
-                .starts_with("json.decoder.JSONDecodeError: Expecting value:")
-            {
-                e.at(runner_site(RunnerFailure::BadJson))
-            } else {
-                e
-            }
-        })?;
-        let value = runner_reply(reply.get("Ok"), || match field(&reply, "Err") {
-            Err(error) => error,
-            Ok(detail) => ReportError {
-                native: detail.to_string(),
-                site: runner_site(RunnerFailure::Rejected),
-                python: format!(
-                    "ValueError: {}",
-                    detail
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| python_repr(detail, limits.python_minor))
-                ),
+                }
             },
-        })?;
-        observe_reference_response(references, input["operation"].as_str().unwrap_or(""), value);
-        Ok(value.clone())
+            |output| {
+                let reply = parse_json(&output.stdout, limits.max_digits).map_err(|e| {
+                    if e.python
+                        .starts_with("json.decoder.JSONDecodeError: Expecting value:")
+                    {
+                        e.at(runner_site(RunnerFailure::BadJson))
+                    } else {
+                        e
+                    }
+                })?;
+                runner_reply(reply.get("Ok"), || match field(&reply, "Err") {
+                    Err(error) => error,
+                    Ok(detail) => ReportError {
+                        native: detail.to_string(),
+                        site: runner_site(RunnerFailure::Rejected),
+                        python: format!(
+                            "ValueError: {}",
+                            detail
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| python_repr(detail, limits.python_minor))
+                        ),
+                    },
+                })
+                .cloned()
+            },
+            |references, operation, value| {
+                observe_reference_response(references, operation, value);
+                references
+            },
+        );
+        result
     }
 
     // verus-boundary 46566f2e6ece4447ddbc49437a7831cd83fc219520de3bd87613141bf5a53491 Appends PathOutput::encode bytes to the native GitHub output descriptor.
