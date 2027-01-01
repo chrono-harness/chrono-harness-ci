@@ -1093,6 +1093,7 @@ fn checkout_release_preserves_names_and_the_first_deletion_error() {
                 && #[trigger] released_prefix(none@, no_remove, i as int)
                 && no_remove.ensures((none@[i as int],), Err(error));
             assert(failed < none.len());
+            assert(false);
         }
     }
 
