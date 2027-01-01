@@ -1592,7 +1592,7 @@ fn child_signal<F>(code: i32, name: F) -> (out: Option<(u32,Option<&'static str>
     ensures if code >= 0 { out.is_none() } else {
         out.is_some() && out.unwrap().0 as int == -(code as int) &&
         if code == i32::MIN { out.unwrap().1.is_none() }
-        else { name.ensures((-code,),out.unwrap().1) }
+        else { name.ensures(((-code) as i32,),out.unwrap().1) }
     },
 {
     if code >= 0 { return None; }
@@ -1621,15 +1621,24 @@ fn file_error_message(
     let mut out = kind.to_owned();
     out.push_str(": [Errno ");
     let signed = code as i64;
-    let magnitude = if signed < 0 {
-        out.push('-');
+    let magnitude = if code < 0 {
+        out.push_str("-");
         -signed
     } else { signed };
+    assert(magnitude as int == if code < 0 { -(code as int) } else { code as int });
+    assert(magnitude >= 0);
+    assert(out@ =~= kind@ + ": [Errno "@ + if code < 0 { "-"@ } else { Seq::<char>::empty() });
     push_decimal_position(&mut out,magnitude as u128);
+    assert(out@ =~= kind@ + ": [Errno "@
+        + (if code < 0 { "-"@ + decimal_position((-(code as int)) as nat) }
+            else { decimal_position(code as nat) }));
     out.push_str("] ");
     out.push_str(reason);
     out.push_str(": ");
     out.push_str(path);
+    assert(out@ =~= kind@ + ": [Errno "@
+        + (if code < 0 { "-"@ + decimal_position((-(code as int)) as nat) }
+            else { decimal_position(code as nat) }) + "] "@ + reason@ + ": "@ + path@);
     out
 }
 
@@ -2929,21 +2938,34 @@ pub(crate) fn marked_source<R>(
     where R: Fn(&'static str,usize) -> String,
     requires forall|ch:&'static str,n:usize| repeat.requires((ch,n)),
     ensures exists|spaces:String, tildes:String, carets:String|
-        #[trigger] repeat.ensures((" ",before.spec_bytes().len() as usize),spaces) &&
-        #[trigger] repeat.ensures(("~",prefix.spec_bytes().len() as usize),tildes) &&
-        #[trigger] repeat.ensures(("^",body.spec_bytes().len() as usize),carets) &&
+        #[trigger] repeat.ensures((" ",before.spec_bytes().len() as usize),spaces)
+        && #[trigger] repeat.ensures(("~",prefix.spec_bytes().len() as usize),tildes)
+        && #[trigger] repeat.ensures(("^",body.spec_bytes().len() as usize),carets) &&
         final(out)@ == old(out)@ + "    "@ + before@ + trace_style(color,"31",prefix@)
-            + trace_style(color,"1;31",body@) + after@ + "\n    "@ + spaces@
-            + trace_style(color,"31",tildes@) + trace_style(color,"1;31",carets@) + "\n"@,
+            + trace_style(color,"1;31",body@) + after@ + "\n"@
+            + "    "@ + spaces@ + trace_style(color,"31",tildes@)
+            + trace_style(color,"1;31",carets@) + ""@ + "\n"@,
 {
     trace_source(out,before,&trace_text(color,"31",prefix),&trace_text(color,"1;31",body),after);
+    assert(out@ =~= old(out)@ + "    "@ + before@ + trace_style(color,"31",prefix@)
+        + trace_style(color,"1;31",body@) + after@ + "\n"@);
     let spaces = repeat(" ",before.as_bytes().len());
     let tildes = repeat("~",prefix.as_bytes().len());
     let carets = repeat("^",body.as_bytes().len());
     assert(repeat.ensures((" ",before.spec_bytes().len() as usize),spaces));
     assert(repeat.ensures(("~",prefix.spec_bytes().len() as usize),tildes));
     assert(repeat.ensures(("^",body.spec_bytes().len() as usize),carets));
-    trace_source(out,&spaces,&trace_text(color,"31",&tildes),&trace_text(color,"1;31",&carets),"");
+    let tilde_style = trace_text(color,"31",&tildes);
+    let caret_style = trace_text(color,"1;31",&carets);
+    let ghost first_line = out@;
+    trace_source(out,&spaces,&tilde_style,&caret_style,"");
+    assert(out@ == first_line + "    "@ + spaces@ + tilde_style@ + caret_style@ + ""@ + "\n"@);
+    assert(exists|s:String, t:String, c:String| #[trigger] repeat.ensures((" ",before.spec_bytes().len() as usize),s)
+        && #[trigger] repeat.ensures(("~",prefix.spec_bytes().len() as usize),t)
+        && #[trigger] repeat.ensures(("^",body.spec_bytes().len() as usize),c)
+        && out@ == old(out)@ + "    "@ + before@ + trace_style(color,"31",prefix@)
+            + trace_style(color,"1;31",body@) + after@ + "\n"@ + "    "@ + s@
+            + trace_style(color,"31",t@) + trace_style(color,"1;31",c@) + ""@ + "\n"@);
 }
 
 /// A malformed function declaration stops the scan. A different definition
@@ -3816,7 +3838,7 @@ mod native {
         })
     }
 
-    // verus-boundary de379ca98f953d8c656282648c7dac328a4cd45ab2fec04360132f0e8158db41 Maps serde JSON variants to native scalar display and verified repr_member and repr_container formatting.
+    // verus-boundary b6744fa964e9f376068a9e04a2a2d149b6f7ff673cdb377c53d8df3165734a58 Supplies serde types and iteration order to the original Python scalar and container renderers.
     fn python_repr(value: &Value, minor: u32) -> String {
         match value {
             Value::String(s) => python_string(s, minor),
@@ -3842,7 +3864,7 @@ mod native {
         }
     }
 
-    // verus-boundary 119f78c820fdd9c64561f62bbf0fd8c73bceabf24abb20563e296a529943c984 Renders platform filesystem errors for the command diagnostic wire format.
+    // verus-boundary 069c8622154c387a9fec4cde19ccda091b798f4c814d90d4415657fc55316c42 Supplies platform errno, display reason and the original quoted path to file_error_message.
     fn file_diagnostic(path: &Path, error: &std::io::Error, minor: u32) -> String {
         use rustix::io::Errno;
         let Some(code) = error.raw_os_error() else {
@@ -3918,7 +3940,7 @@ mod native {
         })
     }
 
-    // verus-boundary 95409eb058733c05e785b43904bc8a21a1e214d7118322839c408db3e7d75815 Supplies UTF-8 errors to child_stream_error and formats native exit or signal observations.
+    // verus-boundary 3c7964c4bda76e654cde87d9c25d32785be3e8a09f2ad1cc7895a9311fbecf43 Supplies both UTF-8 observations and platform signal names to child_stream_error and child_signal.
     pub fn child_diagnostic(
         runner: &str,
         capability: &str,
@@ -4973,7 +4995,7 @@ mod native {
             self.mark_line(out, source, start, expression, prefix);
         }
 
-        // verus-boundary b960a195d5301f0a03817564aab050f46ca32a5002eb10f68050cd66767224b0 Appends styled source and caret bytes through trace_source at the supplied offsets.
+        // verus-boundary a93a4af3df8f488bde3a633dd89f992afd98dca1b3534cdc3a63f89cee8e006b Projects matched source slices into marked_source and supplies native glyph repetition.
         fn mark_line(
             &self,
             out: &mut String,
@@ -5006,7 +5028,7 @@ mod native {
             );
         }
 
-        // verus-boundary 3c8108b0dfe3f65e676b57e9f9e94b0813b0f4a917e3c60ed2396a79530fbd98 Reads installed standard library source locations for the traceback renderer.
+        // verus-boundary 09236099115c66bab54029d8982bbf7accb8a837d6dbdf5a1532b89e0cad3bb8 Reads installed source and passes each declaration and statement to source_line in order.
         fn std_frame(
             &self,
             out: &mut String,
@@ -5065,7 +5087,7 @@ mod native {
             None
         }
 
-        // verus-boundary e526bc4251df4218e2b46125b7b818956d3f08a24f79ae40d15d5058f2736df2 Renders range lookup errors using RangeField keys and the source-specific statement.
+        // verus-boundary c3c61b63a61188040741ef3e267d1ba3513fa7b4532d67fc790057e181abd63e Supplies observed source locations and binds the failing field to the historical traceback positions.
         fn range_lookup_frames(
             &self,
             out: &mut String,
@@ -5147,7 +5169,7 @@ mod native {
             Some(())
         }
 
-        // verus-boundary fa19f7d54b6570f2d7405d2af395335c3a798ec9d030927f48c22e1fbea37495 Formats runner IO errors with runner_location and runner_marker.
+        // verus-boundary 2fe8731de85d632ece5c0ef7bff8580e4513dade1de7275efcf90bed5b65b710 Supplies subprocess source to the selected runner frames and historical line positions.
         fn runner_frames(
             &self,
             out: &mut String,
@@ -5201,7 +5223,7 @@ mod native {
             }
         }
 
-        // verus-boundary 1f9d66454c2d98b0944c35676f9911b9a45fb8fdb73d1fa8b544fd405942e69e Formats retained original errors using artifact_lines and installed pathlib source.
+        // verus-boundary 1397058078eaa296b85317609cf73a6a13921870544c04b443dc3e7d22c7c6c6 Binds the retained phase and original use to the historical source location.
         fn retained_frames(
             &self,
             out: &mut String,
@@ -5348,7 +5370,7 @@ mod native {
             None
         }
 
-        // verus-boundary 32f52e09032fb2960406306cf5638e147900540820338725e92f373327c4d01e Maps JSON and Unicode diagnostics to locations in the installed interpreter sources.
+        // verus-boundary 45dc4043f14a038ae5ea28ed130eb9225768c5035f3dc035b058085f0b251d7c Uses the classified JSON diagnostic to locate the ordered installed source frames.
         fn json_frames(&self, out: &mut String, diagnostic: &str) -> Option<()> {
             let kind = json_trace(diagnostic)?;
             if matches!(kind, JsonTrace::Unicode) {
@@ -5403,7 +5425,7 @@ mod native {
             self.std_frame(out, "json/decoder.py", "raw_decode", line, mark, false)
         }
 
-        // verus-boundary bcf6645941db4e7aad36711b6eb1c72f9d87b4c69e263071524dd58c5262cd06 Renders the reported error site with modern_diagnostic, trace markers and chained_diagnostic.
+        // verus-boundary 34b3e01f728319a9fe00c86e75c37cc1fa9e6549599e04b57c15e1e8bb062b2c Selects the version-bound diagnostic and supplies the observed error site to the traceback formatter.
         fn failure(&self, error: &ReportError, arity: bool) -> String {
             use ReportSite::*;
             if let During(cause, publication) = &error.site {
@@ -5573,7 +5595,7 @@ mod native {
             out
         }
 
-        // verus-boundary eacf611ffc9491e9666a2c8a76e27d096cac35e7696cdf835c824b597b53f6f4 Reads installed pathlib source for the profile conversion error frame.
+        // verus-boundary 64af269de3e70c73c53146c73b8f772dc7008ad5fe6425e7294bb1f6c488a006 Observes installed pathlib text and applies the selected profile conversion frames.
         fn invalid_profile_frames(&self, out: &mut String) -> Option<()> {
             let registration = self.main_line == 95;
             let line = configuration_line(registration, false);
@@ -5633,7 +5655,7 @@ mod native {
             Some(())
         }
 
-        // verus-boundary 947ab1fef6c17326c930d71a713991fe1c1a0cae98cdcefa10772e6fa50d837a Locates native configuration-reader source lines and applies config_marker.
+        // verus-boundary 457915ba61321c18671aedde5227cd22ded08ff8fcb6b6c3ce01511f63ac8761 Finds the source statements for the selected configuration failure and frame mode.
         fn config_frames(
             &self,
             out: &mut String,
@@ -5708,7 +5730,7 @@ mod native {
         }
     }
 
-    // verus-boundary 95eb7fa7d4f6adf35e6e437165dce8552a609a081da0e1b799c29090d591097d Parses native interpreter provenance for diagnostic_source, scanner_depth, trace_markers and python_report.
+    // verus-boundary c6ae7d1133a61e5ac760d1a6e39f4e75bb29f4173b04c6584160bfbe75a72f73 Projects launcher metadata into trace_limits, scanner_depth, trace_markers and python_report.
     pub fn traced_python_command(root: &Path, input: &[String]) -> Result<(), String> {
         let [
             origin,
@@ -5760,7 +5782,7 @@ mod native {
         python_report(root, args, limits).map_err(|error| trace.failure(&error, args.len() != 2))
     }
 
-    // verus-boundary db043b1e7194ea9a7e525c3ff221dabb6e74aeacfd96cd65a5ad90a32f35a1ce Decodes runner and upload CLI fields through report_flags and artifact_name and renders native report errors.
+    // verus-boundary 9323224f45795d9268e4cf406f4f89e7331cfbb2d3e86a0ee48ba8671d69d5d3 Renders report_command and report_prefix errors or passes the admitted original arguments to run.
     pub fn command(args: &[String]) -> Result<String, String> {
         let (base, candidate, runner, prefix) = report_command(args).map_err(str::to_owned)?;
         match report_prefix(prefix) {

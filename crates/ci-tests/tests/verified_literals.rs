@@ -840,6 +840,13 @@ fn invalid_trace_settings_preserve_the_first_numeric_diagnostic() {
     assert(extra_last matches Err(error) && error@ == "invalid Python diagnostic settings"@);
 }
 
+fn relative_path_errors_precede_report_artifact_name_errors() {
+    use policy::landed_report::{ReportPrefixError, report_prefix};
+    assert(report_prefix("../*") == Err(ReportPrefixError::Path));
+    assert(report_prefix("relative/*") == Err(ReportPrefixError::Artifact));
+    assert(report_prefix("relative/report") == Ok(()));
+}
+
 fn a_runner_write_failure_still_joins_the_same_child() {
     use policy::landed_report::runner_exchange;
     let request = [61u8];
@@ -8862,6 +8869,17 @@ fn python_landing_command_reports_original_argument_file_and_document_errors() {
         child_error,
         "subprocess.CalledProcessError: Command '[\'runner\', \'retained-artifacts-v1\']' died with <Signals.SIGABRT: 6>."
     );
+    let unknown = chrono_ci::landed_report::child_diagnostic(
+        "runner",
+        "retained-artifacts-v1",
+        i32::MIN,
+        b"",
+        b"",
+    );
+    assert_eq!(
+        unknown,
+        "subprocess.CalledProcessError: Command '[\'runner\', \'retained-artifacts-v1\']' died with unknown signal 2147483648."
+    );
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -9166,7 +9184,7 @@ fn traced_report_attributes_arity_to_each_historical_launcher() {
             )
         );
         assert!(error.contains(
-            "\n    \x1b[31m~~~~~~~~~~~~~\x1b[0m\x1b[1;31m^^^^^^^^^^^^^^^^^^^^^^^^^^^\x1b[0m\n"
+            "\n    \x1b[31m~~~~~~~~~~~~~\x1b[0m\x1b[1;31m^^^^^^^^^^^^^^^^^^^^^^^^^^^^\x1b[0m\n"
         ));
         assert!(error.contains("\x1b[1;35mTypeError\x1b[0m: \x1b[35m"));
     }
@@ -9227,6 +9245,67 @@ fn landed_report_rejects_cli_metadata_in_observed_order() {
         command(&args),
         Err("invalid landed report upload prefix".into())
     );
+}
+
+#[test]
+fn traced_json_selects_the_first_statement_in_the_named_function() {
+    use chrono_ci::landed_report::traced_python_command;
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::create_dir(root.join("json")).unwrap();
+    fs::write(root.join(".chrono-harness/config.json"), b"{} {}").unwrap();
+    let init = root.join("json/__init__.py");
+    let decoder = root.join("json/decoder.py");
+    fs::write(
+        &init,
+        concat!(
+            "def decoy(s):\n",
+            "    return _default_decoder.decode(s)\n",
+            "def loads(s):\n",
+            "    return _default_decoder.decode(s)\n",
+            "    return _default_decoder.decode(s)\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &decoder,
+        concat!(
+            "def decode(s):\n",
+            "    raise JSONDecodeError(\"Extra data\", s, end)\n",
+            "def raw_decode(s):\n",
+            "    obj, end = self.scan_once(s, idx)\n",
+        ),
+    )
+    .unwrap();
+    let pathlib = root.join("pathlib.py");
+    let args = [
+        "registration",
+        "/fixed/reader.py",
+        pathlib.to_str().unwrap(),
+        "3.9.6",
+        "0",
+        "/unused/os.py",
+        "plain",
+        "base",
+        "candidate",
+    ]
+    .map(str::to_owned);
+    let diagnostic = "json.decoder.JSONDecodeError: Extra data: line 1 column 4 (char 3)";
+    let trace = traced_python_command(root, &args).unwrap_err();
+    assert!(trace.contains(&format!(
+        "  File \"{}\", line 4, in loads\n    return _default_decoder.decode(s)\n  File \"{}\", line 2, in decode\n",
+        init.display(), decoder.display()
+    )), "{trace}");
+    assert!(!trace.contains("in raw_decode"));
+    assert!(trace.ends_with(diagnostic), "{trace}");
+    fs::write(
+        &init,
+        b"def malformed\ndef loads(s):\n    return _default_decoder.decode(s)\n",
+    )
+    .unwrap();
+    assert_eq!(traced_python_command(root, &args), Err(diagnostic.into()));
 }
 
 #[test]
