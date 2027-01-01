@@ -235,9 +235,29 @@ fn checkout(args: &[&str]) -> ExitCode {
             if record_checkout {
                 assert!(!Path::new("changed").exists());
             }
-            println!("{head}");
+            if Path::new(".git/checkout-head-fault").exists() {
+                eprintln!("fixture HEAD refused");
+                return ExitCode::from(31);
+            }
+            if Path::new(".git/checkout-head-trailing").exists() {
+                print!("{head} \t\r\n");
+            } else {
+                println!("{head}");
+            }
         }
-        ["show", "-s", "--format=%P", oid] if *oid == head => println!("{base} {tip}"),
+        ["show", "-s", "--format=%P", _] if Path::new(".git/checkout-parents-fault").exists() => {
+            eprintln!("fixture parents refused");
+            return ExitCode::from(32);
+        }
+        ["show", "-s", "--format=%P", oid] if *oid == head => {
+            if Path::new(".git/checkout-parents-reversed").exists() {
+                println!("{tip} {base}");
+            } else if Path::new(".git/checkout-parents-whitespace").exists() {
+                print!(" \t{base}\t  {tip}\r\n");
+            } else {
+                println!("{base} {tip}");
+            }
+        }
         ["cat-file", "commit", oid] if *oid == head => {
             fs::write(".git/read-commit", oid).unwrap();
             if Path::new(".git/head-object").exists() {

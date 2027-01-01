@@ -1750,6 +1750,59 @@ fn a_different_checkout_cannot_enter_the_selected_job(expected: &str, actual: &s
 }
 
 #[cfg(verus_keep_ghost)]
+fn checkout_plan_preserves_head_errors_before_event_routing(
+    candidate: &str, actual: &str,
+)
+    requires candidate@ != actual@, candidate.spec_bytes().len() == 40,
+        policy::object_id(candidate.spec_bytes()),
+{
+    use policy::selected_checkout::{CheckoutPlan, checkout_plan};
+    let unread = |_: &str| -> Result<Vec<String>, String> requires false, { Ok(Vec::new()) };
+    let missing_head = checkout_plan(Err(String::from_str("head refused")),
+        "pull_request", candidate, "tip", unread);
+    assert(missing_head matches Err(error) && error@ == "head refused"@);
+    let different_head = checkout_plan(Ok(actual), "pull_request", candidate, "tip", unread);
+    assert(different_head matches Err(error)
+        && error@ == "checkout differs from the GitHub event commit"@);
+    let push = checkout_plan(Ok(candidate), "push", candidate, "before", unread);
+    assert(push == Ok(CheckoutPlan::Push));
+    let other = checkout_plan(Ok(candidate), "workflow_dispatch", candidate, "", unread);
+    assert(other == Ok(CheckoutPlan::Unbased));
+}
+
+#[cfg(verus_keep_ghost)]
+fn checkout_plan_reads_original_pr_candidate_and_uses_ordered_parents(
+    candidate: &str, tip: &str, base: &str,
+)
+    requires candidate.spec_bytes().len() == 40, policy::object_id(candidate.spec_bytes()),
+        policy::object_id(tip.spec_bytes()), policy::object_id(base.spec_bytes()),
+        candidate@ != tip@, base@ != tip@,
+{
+    use policy::selected_checkout::{CheckoutPlan, checkout_plan};
+    let refused = checkout_plan(Ok(candidate), "pull_request", candidate, tip,
+        |source: &str| -> (out: Result<Vec<String>, String>)
+            requires source@ == candidate@,
+            ensures out matches Err(error) && error@ == "show refused"@,
+            { Err(String::from_str("show refused")) });
+    assert(refused matches Err(error) && error@ == "show refused"@);
+    let wrong_order = checkout_plan(Ok(candidate), "pull_request", candidate, tip,
+        |source: &str| -> (out: Result<Vec<String>, String>)
+            requires source@ == candidate@,
+            ensures out matches Ok(parents) && parents@.len() == 2
+                && parents@[0]@ == tip@ && parents@[1]@ == base@,
+            { Ok(vec![tip.to_owned(), base.to_owned()]) });
+    assert(wrong_order matches Err(error)
+        && error@ == "candidate must have the triggering head as its second parent"@);
+    let selected = checkout_plan(Ok(candidate), "pull_request", candidate, tip,
+        |source: &str| -> (out: Result<Vec<String>, String>)
+            requires source@ == candidate@,
+            ensures out matches Ok(parents) && parents@.len() == 2
+                && parents@[0]@ == base@ && parents@[1]@ == tip@,
+            { Ok(vec![base.to_owned(), tip.to_owned()]) });
+    assert(selected matches Ok(CheckoutPlan::PullRequest(chosen)) && chosen@ == base@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn source_replay_cannot_replace_a_pin_or_a_required_current_profile(historical: bool) {
     let pinned = policy::selected_checkout::source_tool_pinned(true, historical);
     let required = policy::selected_checkout::source_tool_pinned(false, false);
@@ -4926,6 +4979,122 @@ fn required_checkout_stops_before_diff_write_or_release_on_the_first_error() {
         &format!("E_CI: write {}: {write_error}\n", manifest.display()),
     );
     assert!(fs::read_dir(&manifest).unwrap().next().is_none());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn required_pr_checkout_orders_head_and_parent_reads_before_admitting_the_base() {
+    use std::{fs, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let bin = git_fixture();
+    let meta = root.path().join(".git");
+    let manifest = root.path().join("changed");
+    let calls = meta.join("checkout-calls");
+    let head_path = meta.join("HEAD");
+    let remote = meta.join("remote");
+    let orphan = meta.join("orphan");
+    let base = "a".repeat(40);
+    let tip = "b".repeat(40);
+    let candidate = "c".repeat(40);
+    let other_checkout = "d".repeat(40);
+    fs::create_dir(&meta).unwrap();
+    fs::write(meta.join("record-optional-checkout"), "").unwrap();
+    fs::write(&head_path, &candidate).unwrap();
+    fs::write(&remote, "origin").unwrap();
+    fs::write(&orphan, &base).unwrap();
+
+    let run = |expected: Option<&str>| {
+        fs::write(&manifest, b"stale").unwrap();
+        let mut cmd = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap());
+        cmd.current_dir(root.path())
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("CI_GIT_CASE", "checkout");
+        if let Some(expected) = expected {
+            cmd.args([
+                "isolate-detected-job",
+                "pull_request",
+                &candidate,
+                &tip,
+                expected,
+            ]);
+        } else {
+            cmd.args(["isolate-required-job", "pull_request", &candidate, &tip]);
+        }
+        cmd.arg(&manifest).output().unwrap()
+    };
+    let check_failure = |output: std::process::Output, prefix: &str, diagnostic: &str| {
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(output.stderr, diagnostic.as_bytes());
+        assert_eq!(fs::read_to_string(&calls).unwrap(), prefix);
+        fs::remove_file(&calls).unwrap();
+        assert!(!manifest.exists());
+        assert_eq!(fs::read(&remote).unwrap(), b"origin");
+        assert_eq!(fs::read(&orphan).unwrap(), base.as_bytes());
+    };
+    let head_only = "rev-parse --verify HEAD\n";
+    let read_parents = format!("{head_only}show -s --format=%P {candidate}\n");
+
+    let head_fault = meta.join("checkout-head-fault");
+    let parents_fault = meta.join("checkout-parents-fault");
+    fs::write(&head_fault, "").unwrap();
+    fs::write(&parents_fault, "").unwrap();
+    check_failure(
+        run(None),
+        head_only,
+        "E_CI: git rev-parse: fixture HEAD refused\n",
+    );
+    fs::remove_file(&head_fault).unwrap();
+    fs::write(&head_path, &other_checkout).unwrap();
+    check_failure(
+        run(Some(&base)),
+        head_only,
+        "E_CI: checkout differs from the GitHub event commit\n",
+    );
+    assert_eq!(fs::read_to_string(&head_path).unwrap(), other_checkout);
+    fs::write(&head_path, &candidate).unwrap();
+    check_failure(
+        run(None),
+        &read_parents,
+        "E_CI: git show: fixture parents refused\n",
+    );
+    fs::remove_file(&parents_fault).unwrap();
+
+    let reversed = meta.join("checkout-parents-reversed");
+    fs::write(&reversed, "").unwrap();
+    check_failure(
+        run(Some(&base)),
+        &read_parents,
+        "E_CI: candidate must have the triggering head as its second parent\n",
+    );
+    fs::remove_file(&reversed).unwrap();
+    fs::write(meta.join("checkout-head-trailing"), "").unwrap();
+    fs::write(meta.join("checkout-parents-whitespace"), "").unwrap();
+
+    let accepted_calls = format!(
+        concat!(
+            "{}diff --no-ext-diff --no-textconv --name-status -z --find-renames {} {} --\n",
+            "worktree list --porcelain -z\nremote\nremote remove -- origin\n",
+            "for-each-ref --format=%(refname) refs/remotes\n",
+            "update-ref --no-deref -d refs/remotes/orphan/old\n",
+        ),
+        read_parents, base, candidate
+    );
+    for expected in [None, Some(base.as_str())] {
+        fs::write(&remote, "origin").unwrap();
+        fs::write(&orphan, &base).unwrap();
+        let output = run(expected);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(output.stdout, format!("hit=true\nbase={base}\n").as_bytes());
+        assert_eq!(fs::read(&manifest).unwrap(), b"a\nb\0");
+        assert_eq!(fs::read_to_string(&calls).unwrap(), accepted_calls);
+        fs::remove_file(&calls).unwrap();
+        assert_eq!(fs::read_to_string(&head_path).unwrap(), candidate);
+        assert!(!remote.exists() && !orphan.exists());
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
