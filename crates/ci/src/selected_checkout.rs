@@ -806,7 +806,7 @@ done
         Ok(format!("hit={hit}\nbase={base}\n"))
     }
 
-    // verus-boundary 320a66372b27d479a746f851a055dd82db88a43f19e01cb55c30feedc3da9aeb Supplies trimmed HEAD and ordered Git parents to checkout_plan, then prepares the selected base and Required manifest.
+    // verus-boundary b8fd8a643277cc3074887e7fe2eca3afb5f3f731d76b1bab6f2f35d049caa8d0 Supplies observed HEAD and parents, Git base and diff reads, and the original checkout scope and Required manifest to the checkout contracts.
     fn prepare_checkout(
         root: &Path,
         event: &str,
