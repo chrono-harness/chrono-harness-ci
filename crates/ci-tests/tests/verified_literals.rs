@@ -2692,7 +2692,7 @@ fn nonrequired_comparison_reads_only_the_admitted_range_and_preserves_first_erro
     let empty = |from: &str, to: &str| -> (out: Result<String, String>)
         requires from@ == base@, to@ == candidate@,
         ensures out matches Ok(paths) && paths@ == ""@,
-        { Ok(String::new()) };
+        { Ok(String::from_str("")) };
     let paths = |from: &str, to: &str| -> (out: Result<String, String>)
         requires from@ == base@, to@ == candidate@,
         ensures out matches Ok(paths) && paths@ == "a\0"@,
