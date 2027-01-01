@@ -64,6 +64,47 @@ pub fn report_flags(runner:&str,upload:&str) -> (ok:bool)
     runner == "--runner" && upload == "--upload-prefix"
 }
 
+pub(crate) fn report_command(args: &[String]) -> (out: Result<(&String,&String,&String,&String),&'static str>)
+    ensures if args.len() != 7 {
+        out matches Err(error) && error@ ==
+            "usage: landed-report BASE CANDIDATE --runner PATH --upload-prefix DIR"@
+        }
+        else if args@[3]@ != "--runner"@ || args@[5]@ != "--upload-prefix"@ {
+            out matches Err(error) && error@ == "expected --runner PATH --upload-prefix DIR"@
+        } else {
+            out == Ok((&args@[1],&args@[2],&args@[4],&args@[6]))
+        },
+{
+    if args.len() != 7 {
+        return Err("usage: landed-report BASE CANDIDATE --runner PATH --upload-prefix DIR");
+    }
+    if !report_flags(args[3].as_str(),args[5].as_str()) {
+        return Err("expected --runner PATH --upload-prefix DIR");
+    }
+    Ok((&args[1],&args[2],&args[4],&args[6]))
+}
+
+pub(crate) enum ReportPrefixError { Path, Artifact }
+
+pub(crate) fn report_prefix(prefix: &str) -> (out: Result<(),ReportPrefixError>)
+    ensures {
+        let p = prefix.spec_bytes();
+        let relative = p.len() > 0 && p[0] != 47 &&
+            !(p[0] == 46 && (p.len() == 1 || p[1] == 47)) &&
+            (forall|i:int| 0 <= i < p.len() ==> !#[trigger] super::files::unsafe_position(p,i));
+        if !relative { out == Err(ReportPrefixError::Path) }
+        else if forall|i:int| 0 <= i < p.len() ==>
+            !(#[trigger] p[i] == 13 || p[i] == 10 || p[i] == 42 || p[i] == 63 || p[i] == 91
+                || p[i] == 93 || p[i] == 33 || p[i] == 123 || p[i] == 125) {
+            out == Ok(())
+        } else { out == Err(ReportPrefixError::Artifact) }
+    },
+{
+    if !super::files::lexical_path(prefix.as_bytes()) { return Err(ReportPrefixError::Path); }
+    if !artifact_name(prefix.as_bytes()) { return Err(ReportPrefixError::Artifact); }
+    Ok(())
+}
+
 pub fn project_object(first:Option<u8>,leaf:bool) -> (project:bool)
     ensures project == (first == Some(123u8) && !leaf),
 {
@@ -1485,6 +1526,12 @@ fn repr_member(mut key: String, value: &str) -> (member: String)
     key
 }
 
+fn repr_primitive(value: Option<bool>) -> (text: String)
+    ensures text@ == match value { None => "None"@, Some(true) => "True"@, Some(false) => "False"@ },
+{
+    match value { None => "None", Some(true) => "True", Some(false) => "False" }.to_owned()
+}
+
 fn unicode_version(minor: u32) -> (version: (usize, &'static str))
     ensures version.0 < 5,
         (version.0, version.1@) == match minor {
@@ -1536,6 +1583,54 @@ fn push_decimal_position(out: &mut String, position: u128)
     }
     out.push(digit);
     assert(out@ =~= old(out)@ + decimal_position(position as nat));
+}
+
+/// Choose the already observed name for a signal only on a negative status.
+fn child_signal<F>(code: i32, name: F) -> (out: Option<(u32,Option<&'static str>)>)
+    where F: FnOnce(i32) -> Option<&'static str>,
+    requires forall|number:i32| name.requires((number,)),
+    ensures if code >= 0 { out.is_none() } else {
+        out.is_some() && out.unwrap().0 as int == -(code as int) &&
+        if code == i32::MIN { out.unwrap().1.is_none() }
+        else { name.ensures((-code,),out.unwrap().1) }
+    },
+{
+    if code >= 0 { return None; }
+    if code == i32::MIN { return Some((2147483648u32,None)); }
+    let number = -code;
+    let observed = name(number);
+    assert(name.ensures((number,),observed));
+    Some((number as u32,observed))
+}
+
+fn file_error_message(
+    os: Option<(i32,&str,&str,&str)>, display: &str,
+) -> (out: String)
+    ensures out@ == match os {
+        None => "OSError: "@ + display@,
+        Some((code,kind,reason,path)) => kind@ + ": [Errno "@
+            + (if code < 0 { "-"@ + decimal_position((-(code as int)) as nat) }
+                else { decimal_position(code as nat) }) + "] "@ + reason@ + ": "@ + path@,
+    },
+{
+    let Some((code,kind,reason,path)) = os else {
+        let mut out = "OSError: ".to_owned();
+        out.push_str(display);
+        return out;
+    };
+    let mut out = kind.to_owned();
+    out.push_str(": [Errno ");
+    let signed = code as i64;
+    let magnitude = if signed < 0 {
+        out.push('-');
+        -signed
+    } else { signed };
+    push_decimal_position(&mut out,magnitude as u128);
+    out.push_str("] ");
+    out.push_str(reason);
+    out.push_str(": ");
+    out.push_str(path);
+    out
 }
 
 spec fn integer_error(limit: usize, width: usize) -> Seq<char> {
@@ -2601,6 +2696,98 @@ impl RangeField {
 #[derive(Clone, Copy)]
 enum Markers { Hidden, Carets, Calls }
 
+#[derive(Clone, Copy)]
+enum RunnerFailure { Exit, BadJson, Rejected }
+
+#[derive(Clone, Copy)]
+enum RetainedPhase {
+    ReferenceSchema, Publication, MissingOriginal, StreamCopy, Incomplete,
+    InvalidSource, InvalidSlot, ReportJson, ResponseJson, Stat, Budget,
+}
+
+#[derive(Clone, Copy)]
+enum OriginalUse { Report, Stdout, Stderr, Launch }
+
+fn runner_reader_frame(standalone: bool, calls: bool, issue: RunnerFailure)
+    -> (out: (usize,&'static str,&'static str))
+    ensures out.0 == (match issue {
+        RunnerFailure::Exit => 13int,
+        RunnerFailure::BadJson => 17int,
+        RunnerFailure::Rejected => 19int,
+    }) - if standalone { 2int } else { 0int },
+    out.2@ == if calls { ""@ } else { match issue {
+        RunnerFailure::Exit => "subprocess.run("@,
+        RunnerFailure::BadJson => "json.loads(result.stdout)"@,
+        RunnerFailure::Rejected => ""@,
+    } },
+{
+    let (_,shift) = runner_location(standalone,false);
+    match issue {
+        RunnerFailure::Exit => (13-shift,"result = subprocess.run(",if calls { "" } else { "subprocess.run(" }),
+        RunnerFailure::BadJson => (17-shift,"reply = json.loads(result.stdout)",if calls { "" } else { "json.loads(result.stdout)" }),
+        RunnerFailure::Rejected => (19-shift,"raise ValueError(reply[\"Err\"])",""),
+    }
+}
+
+fn retained_statement(phase: RetainedPhase, registration: bool, usage: OriginalUse)
+    -> (out: (usize,&'static str,&'static str))
+    ensures out.0 == if phase == RetainedPhase::ResponseJson || usage == OriginalUse::Stdout {
+        if registration { 73usize } else { 86usize }
+    } else { match usage {
+        OriginalUse::Report => if registration { 54usize } else { 60usize },
+        OriginalUse::Stdout => if registration { 73usize } else { 86usize },
+        OriginalUse::Stderr => if registration { 75usize } else { 88usize },
+        OriginalUse::Launch => if registration { 77usize } else { 90usize },
+    } },
+{
+    let observed = if matches!(phase,RetainedPhase::ResponseJson) { OriginalUse::Stdout } else { usage };
+    match observed {
+        OriginalUse::Report => (if registration { 54 } else { 60 },
+            "report = json.loads(read_reference(original, \"read-original\"))", "read_reference(original, \"read-original\")"),
+        OriginalUse::Stdout => (if registration { 73 } else { 86 },
+            "response = json.loads(read_reference(ref, \"read-original\"))", "read_reference(ref, \"read-original\")"),
+        OriginalUse::Stderr => (if registration { 75 } else { 88 },
+            "read_reference(ref, \"verify-original\")", "read_reference(ref, \"verify-original\")"),
+        OriginalUse::Launch => (if registration { 77 } else { 90 },
+            "read_reference(judge[\"launch_original\"], \"verify-original\")",
+            "read_reference(judge[\"launch_original\"], \"verify-original\")"),
+    }
+}
+
+fn registration_range_statement(field: RangeField) -> (out: (usize,&'static str))
+    ensures out.0 == match field {
+        RangeField::Base | RangeField::Candidate => 84usize,
+        RangeField::RequestId => 85usize,
+        RangeField::JudgeExit | RangeField::PublicationExit => 86usize,
+        RangeField::Failure | RangeField::Joined => 87usize,
+        RangeField::Status => 88usize,
+    },
+{
+    use RangeField::*;
+    match field {
+        Base | Candidate => (84,r#"if (report["request"]["base"] != base or report["request"]["candidate"] != candidate"#),
+        RequestId => (85,r#"or report["request"]["request_id"] != response["request_id"]"#),
+        JudgeExit | PublicationExit => (86,r#"or report["judge"]["exit_code"] != 0 or report["publication"]["exit_code"] != 0"#),
+        Failure | Joined => (87,r#"or report["judge"]["failure"] is not None or not report["judge"]["owned_work_joined"]"#),
+        Status => (88,r#"or response["status"] != "passed"):"#),
+    }
+}
+
+fn copier_range_position(field: RangeField) -> (out: (usize,usize,usize))
+    ensures out.0 < 8, range_fields()[out.0 as int] == field,
+        out.1 == 126 + out.0 * 2, out.2 == 98 + out.0,
+{
+    let i = verdict_position(field);
+    (i,126+i*2,98+i)
+}
+
+fn configuration_line(registration: bool, host: bool) -> (line: usize)
+    ensures line == (if registration { 31usize } else { 37usize }) + if host { 0usize } else { 5usize },
+{
+    let (_,base) = legacy_line_numbers(registration);
+    base + if host { 0 } else { 5 }
+}
+
 fn artifact_lines(registration: bool, slot: bool) -> (lines: (usize,usize))
     ensures lines.0 == (if slot {
         if registration { 34int } else { 40int }
@@ -2643,10 +2830,14 @@ fn scanner_depth(minor: u32, recursion: Option<usize>) -> (depth: Option<usize>)
     }
 }
 
+pub(crate) open spec fn trace_style(color: bool, code: &str, text: Seq<char>) -> Seq<char> {
+    if color && text.len() > 0 {
+        "\x1b["@ + code@ + "m"@ + text + "\x1b[0m"@
+    } else { text }
+}
+
 fn trace_text(color: bool, code: &str, text: &str) -> (out: String)
-    ensures out@ == if color && text@.len() > 0 {
-        "\x1b["@ + code@ + "m"@ + text@ + "\x1b[0m"@
-    } else { text@ },
+    ensures out@ == trace_style(color,code,text@),
 {
     if !color || text.is_empty() { return text.to_owned(); }
     let mut out = "\x1b[".to_owned();
@@ -2689,6 +2880,195 @@ fn trace_source(out: &mut String, before: &str, prefix: &str, body: &str, after:
     out.push_str(body);
     out.push_str(after);
     out.push_str("\n");
+}
+
+fn frozen_os_frame(file: &str, source: &str) -> (header_only: bool)
+    ensures header_only == (file@ == "os.py"@ && path_part(source.spec_bytes(),0,"<".spec_bytes())),
+{
+    file == "os.py" && has_part(source.as_bytes(),0,"<".as_bytes())
+}
+
+fn continuation_line(multiline: bool, markers: Markers) -> (show: bool)
+    ensures show == (multiline && markers == Markers::Calls),
+{
+    multiline && matches!(markers, Markers::Calls)
+}
+
+fn omitted_trace_lines(out: &mut String, count: usize)
+    ensures final(out)@ == old(out)@ + if count > 0 {
+        "    ...<"@ + decimal_position(count as nat) + " lines>...\n"@
+    } else { Seq::<char>::empty() },
+{
+    if count > 0 {
+        out.push_str("    ...<");
+        push_decimal_position(out,count as u128);
+        out.push_str(" lines>...\n");
+    }
+}
+
+fn trace_diagnostic_tail(out: &mut String, color: bool, original: &str, split: Option<(&str,&str)>)
+    ensures final(out)@ == old(out)@ + match split {
+        None => original@,
+        Some((kind,message)) => trace_style(color,"1;35",kind@) + ": "@ + trace_style(color,"35",message@),
+    },
+{
+    if let Some((kind,message)) = split {
+        out.push_str(&trace_text(color,"1;35",kind));
+        out.push_str(": ");
+        out.push_str(&trace_text(color,"35",message));
+    } else {
+        out.push_str(original);
+    }
+}
+
+/// The underline widths come from the same UTF-8 slices rendered above them.
+pub(crate) fn marked_source<R>(
+    out: &mut String, color: bool, before: &str, prefix: &str, body: &str, after: &str,
+    repeat: R,
+)
+    where R: Fn(&'static str,usize) -> String,
+    requires forall|ch:&'static str,n:usize| repeat.requires((ch,n)),
+    ensures exists|spaces:String, tildes:String, carets:String|
+        #[trigger] repeat.ensures((" ",before.spec_bytes().len() as usize),spaces) &&
+        #[trigger] repeat.ensures(("~",prefix.spec_bytes().len() as usize),tildes) &&
+        #[trigger] repeat.ensures(("^",body.spec_bytes().len() as usize),carets) &&
+        final(out)@ == old(out)@ + "    "@ + before@ + trace_style(color,"31",prefix@)
+            + trace_style(color,"1;31",body@) + after@ + "\n    "@ + spaces@
+            + trace_style(color,"31",tildes@) + trace_style(color,"1;31",carets@) + "\n"@,
+{
+    trace_source(out,before,&trace_text(color,"31",prefix),&trace_text(color,"1;31",body),after);
+    let spaces = repeat(" ",before.as_bytes().len());
+    let tildes = repeat("~",prefix.as_bytes().len());
+    let carets = repeat("^",body.as_bytes().len());
+    assert(repeat.ensures((" ",before.spec_bytes().len() as usize),spaces));
+    assert(repeat.ensures(("~",prefix.spec_bytes().len() as usize),tildes));
+    assert(repeat.ensures(("^",body.spec_bytes().len() as usize),carets));
+    trace_source(out,&spaces,&trace_text(color,"31",&tildes),&trace_text(color,"1;31",&carets),"");
+}
+
+/// A malformed function declaration stops the scan. A different definition
+/// closes the preceding function even if the following statement would match.
+pub(crate) fn source_line(
+    inside: bool, definition: Option<Option<&str>>, function: &str,
+    line: &str, statement: &str,
+) -> (out: Option<(bool,bool)>)
+    ensures match definition {
+        Some(None) => out.is_none(),
+        _ => {
+            let selected = match definition {
+                Some(Some(name)) => name@ == function@,
+                _ => inside,
+            };
+            out == Some((selected,selected && path_part(line.spec_bytes(),0,statement.spec_bytes())))
+        },
+    },
+{
+    let selected = match definition {
+        Some(Some(name)) => name == function,
+        Some(None) => return None,
+        None => inside,
+    };
+    Some((selected,selected && has_part(line.as_bytes(),0,statement.as_bytes())))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum JsonTrace {
+    Unicode, Extra, Value, Scanner,
+}
+
+pub(crate) fn json_trace(diagnostic: &str) -> (out: Option<JsonTrace>)
+    ensures out == if path_part(diagnostic.spec_bytes(),0,"UnicodeDecodeError: ".spec_bytes()) {
+        Some(JsonTrace::Unicode)
+    } else if path_part(diagnostic.spec_bytes(),0,"ValueError: Exceeds the limit (".spec_bytes())
+        || path_part(diagnostic.spec_bytes(),0,"RecursionError: ".spec_bytes()) {
+        Some(JsonTrace::Scanner)
+    } else if path_part(diagnostic.spec_bytes(),0,"json.decoder.JSONDecodeError: ".spec_bytes()) {
+        let start = "json.decoder.JSONDecodeError: ".spec_bytes().len() as int;
+        if path_part(diagnostic.spec_bytes(),start,"Extra data:".spec_bytes()) { Some(JsonTrace::Extra) }
+        else if path_part(diagnostic.spec_bytes(),start,"Expecting value:".spec_bytes()) { Some(JsonTrace::Value) }
+        else { Some(JsonTrace::Scanner) }
+    } else { None },
+{
+    let bytes = diagnostic.as_bytes();
+    let json = "json.decoder.JSONDecodeError: ".as_bytes();
+    if has_part(bytes,0,"UnicodeDecodeError: ".as_bytes()) {
+        Some(JsonTrace::Unicode)
+    } else if has_part(bytes,0,"ValueError: Exceeds the limit (".as_bytes())
+        || has_part(bytes,0,"RecursionError: ".as_bytes()) {
+        Some(JsonTrace::Scanner)
+    } else if has_part(bytes,0,json) {
+        assert(json.len() <= bytes.len()) by { reveal(path_part); }
+        if has_part(bytes,json.len(),"Extra data:".as_bytes()) { Some(JsonTrace::Extra) }
+        else if has_part(bytes,json.len(),"Expecting value:".as_bytes()) { Some(JsonTrace::Value) }
+        else { Some(JsonTrace::Scanner) }
+    } else { None }
+}
+
+pub(crate) enum DiagnosticText<'a> { Text(&'a str), PathType(&'a str) }
+
+pub(crate) fn select_diagnostic<'a>(
+    minor: u32, original: &'a str, modern: Option<&'a str>, path_type: Option<&'a str>,
+) -> (out: DiagnosticText<'a>)
+    ensures out == if minor >= 12 && path_type.is_some() { DiagnosticText::PathType(path_type.unwrap()) }
+        else if minor >= 13 && modern.is_some() { DiagnosticText::Text(modern.unwrap()) }
+        else if minor >= 11 && original@ == "TypeError: string indices must be integers"@ {
+            DiagnosticText::Text("TypeError: string indices must be integers, not 'str'")
+        } else { DiagnosticText::Text(original) },
+{
+    let (names,paths,commas) = modern_diagnostic(minor);
+    if paths {
+        if let Some(name) = path_type { return DiagnosticText::PathType(name); }
+    }
+    if commas {
+        if let Some(message) = modern { return DiagnosticText::Text(message); }
+    }
+    if names && original == "TypeError: string indices must be integers" {
+        DiagnosticText::Text("TypeError: string indices must be integers, not 'str'")
+    } else { DiagnosticText::Text(original) }
+}
+
+fn path_type_diagnostic(name: &str) -> (out: String)
+    ensures out@ == "TypeError: argument should be a str or an os.PathLike object where __fspath__ returns a str, not '"@
+        + name@ + "'"@,
+{
+    let mut out = "TypeError: argument should be a str or an os.PathLike object where __fspath__ returns a str, not '".to_owned();
+    out.push_str(name);
+    out.push_str("'");
+    out
+}
+
+/// Keep the metadata errors in the same order as the original launcher.
+pub(crate) fn trace_limits<'a,F>(
+    digits: &'a str, recursion: Option<&'a str>, extra: bool, parse: F,
+) -> (out: Result<(usize,Option<usize>), &'static str>)
+    where F: Fn(&'a str) -> Option<usize>,
+    requires forall|value:&'a str| parse.requires((value,)),
+    ensures exists|max_digits:Option<usize>| #[trigger] parse.ensures((digits,),max_digits)
+        && match max_digits {
+            None => out == Err("invalid Python integer limit"),
+            Some(n) => match recursion {
+                None => out == if extra { Err("invalid Python diagnostic settings") } else { Ok((n,None)) },
+                Some(raw) => exists|depth:Option<usize>| #[trigger] parse.ensures((raw,),depth)
+                    && out == match depth {
+                        None => Err("invalid Python recursion limit"),
+                        Some(depth) => if extra { Err("invalid Python diagnostic settings") } else { Ok((n,Some(depth))) },
+                    },
+            },
+        },
+{
+    let digits_value = parse(digits);
+    assert(parse.ensures((digits,),digits_value));
+    let Some(max_digits) = digits_value else { return Err("invalid Python integer limit"); };
+    let depth = match recursion {
+        None => None,
+        Some(raw) => {
+            let depth = parse(raw);
+            assert(parse.ensures((raw,),depth));
+            if depth.is_none() { return Err("invalid Python recursion limit"); }
+            depth
+        },
+    };
+    if extra { Err("invalid Python diagnostic settings") } else { Ok((max_digits,depth)) }
 }
 
 // A scoped profile can fail before its settings are usable. Its runner slot
@@ -3116,36 +3496,6 @@ mod native {
     };
 
     #[derive(Clone, Copy)]
-    enum RunnerFailure {
-        Exit,
-        BadJson,
-        Rejected,
-    }
-
-    #[derive(Clone, Copy)]
-    enum RetainedPhase {
-        ReferenceSchema,
-        Publication,
-        MissingOriginal,
-        StreamCopy,
-        Incomplete,
-        InvalidSource,
-        InvalidSlot,
-        ReportJson,
-        ResponseJson,
-        Stat,
-        Budget,
-    }
-
-    #[derive(Clone, Copy)]
-    enum OriginalUse {
-        Report,
-        Stdout,
-        Stderr,
-        Launch,
-    }
-
-    #[derive(Clone, Copy)]
     enum RangeLookup {
         Container,
         Value,
@@ -3470,9 +3820,8 @@ mod native {
     fn python_repr(value: &Value, minor: u32) -> String {
         match value {
             Value::String(s) => python_string(s, minor),
-            Value::Null => "None".into(),
-            Value::Bool(true) => "True".into(),
-            Value::Bool(false) => "False".into(),
+            Value::Null => repr_primitive(None),
+            Value::Bool(value) => repr_primitive(Some(*value)),
             Value::Number(n) => n.to_string(),
             Value::Array(values) => repr_container(
                 false,
@@ -3497,7 +3846,7 @@ mod native {
     fn file_diagnostic(path: &Path, error: &std::io::Error, minor: u32) -> String {
         use rustix::io::Errno;
         let Some(code) = error.raw_os_error() else {
-            return format!("OSError: {error}");
+            return file_error_message(None, &error.to_string());
         };
         let kind = match Errno::from_raw_os_error(code) {
             Errno::NOENT => "FileNotFoundError",
@@ -3515,10 +3864,8 @@ mod native {
         let reason = text
             .strip_suffix(&format!(" (os error {code})"))
             .unwrap_or(&text);
-        format!(
-            "{kind}: [Errno {code}] {reason}: {}",
-            python_string(&path.to_string_lossy(), minor)
-        )
+        let path = python_string(&path.to_string_lossy(), minor);
+        file_error_message(Some((code, kind, reason, &path)), &text)
     }
 
     // verus-boundary d4a4dd5e918619d3ee8f683c7f4f3bd06023473cb68b0d3fda58596e80a54092 Reads the first invalid offset and optional nonzero width from the standard decoder of these same bytes.
@@ -3586,14 +3933,10 @@ mod native {
         }) {
             return error;
         }
-        let status = if code >= 0 {
-            format!("returned non-zero exit status {code}.")
-        } else {
-            let signal = code.unsigned_abs();
-            match i32::try_from(signal).ok().and_then(signal_name) {
-                Some(name) => format!("died with <Signals.{name}: {signal}>."),
-                None => format!("died with unknown signal {signal}."),
-            }
+        let status = match child_signal(code, signal_name) {
+            None => format!("returned non-zero exit status {code}."),
+            Some((signal, Some(name))) => format!("died with <Signals.{name}: {signal}>."),
+            Some((signal, None)) => format!("died with unknown signal {signal}."),
         };
         format!(
             "subprocess.CalledProcessError: Command '[{}, {}]' {status}",
@@ -4639,19 +4982,14 @@ mod native {
             expression: &str,
             prefix: usize,
         ) {
-            trace_source(
+            marked_source(
                 out,
+                self.color,
                 &source[..start],
-                &self.styled("31", &expression[..prefix]),
-                &self.styled("1;31", &expression[prefix..]),
+                &expression[..prefix],
+                &expression[prefix..],
                 &source[start + expression.len()..],
-            );
-            trace_source(
-                out,
-                &" ".repeat(start),
-                &self.styled("31", &"~".repeat(prefix)),
-                &self.styled("1;31", &"^".repeat(expression.len() - prefix)),
-                "",
+                |glyph, width| glyph.repeat(width),
             );
         }
 
@@ -4692,11 +5030,17 @@ mod native {
             let mut lines = src.lines().enumerate();
             while let Some((i, raw)) = lines.next() {
                 let line = raw.trim();
-                if let Some(rest) = line.strip_prefix("def ") {
-                    inside = rest.split_once('(')?.0 == function;
-                }
-                if inside && line.starts_with(statement) {
-                    if file == "os.py" && self.os_source.starts_with('<') {
+                let (selected, matched) = source_line(
+                    inside,
+                    line.strip_prefix("def ")
+                        .map(|rest| rest.split_once('(').map(|(name, _)| name)),
+                    function,
+                    line,
+                    statement,
+                )?;
+                inside = selected;
+                if matched {
+                    if frozen_os_frame(file, self.os_source) {
                         self.header(out, self.os_source, i + 1, function);
                     } else {
                         let filename = if file == "os.py" {
@@ -4705,7 +5049,7 @@ mod native {
                             path.to_str()?
                         };
                         self.frame(out, filename, i + 1, function, line, marked);
-                        if multiline && matches!(self.markers, Markers::Calls) {
+                        if continuation_line(multiline, self.markers) {
                             let following = lines.next()?.1;
                             writeln!(
                                 out,
@@ -4728,8 +5072,6 @@ mod native {
             field: RangeField,
             part: RangeLookup,
         ) -> Option<()> {
-            use RangeField::*;
-            use std::fmt::Write;
             let (group, key) = field.keys();
             let parent = if group.is_empty() {
                 "response".to_owned()
@@ -4742,25 +5084,7 @@ mod native {
                 RangeLookup::ResponseId => "response[\"request_id\"]".to_owned(),
             };
             if self.main_line == 95 {
-                let (line, source) = match field {
-                    Base | Candidate => (
-                        84,
-                        r#"if (report["request"]["base"] != base or report["request"]["candidate"] != candidate"#,
-                    ),
-                    RequestId => (
-                        85,
-                        r#"or report["request"]["request_id"] != response["request_id"]"#,
-                    ),
-                    JudgeExit | PublicationExit => (
-                        86,
-                        r#"or report["judge"]["exit_code"] != 0 or report["publication"]["exit_code"] != 0"#,
-                    ),
-                    Failure | Joined => (
-                        87,
-                        r#"or report["judge"]["failure"] is not None or not report["judge"]["owned_work_joined"]"#,
-                    ),
-                    Status => (88, r#"or response["status"] != "passed"):"#),
-                };
+                let (line, source) = registration_range_statement(field);
                 self.frame(out, self.script, line, "landed_report", source, &marked);
                 return Some(());
             }
@@ -4797,13 +5121,13 @@ mod native {
                     self.mark_line(out, &format!("    {predicate}"), 4, predicate, 0)
                 };
                 continuation(out, predicates[0].1);
-                writeln!(out, "    ...<6 lines>...").ok()?;
+                omitted_trace_lines(out, 6);
                 continuation(out, predicates[7].1);
                 self.mark_line(out, "):", 0, ")", 0);
             } else {
                 self.frame(out, self.script, 97, "landed_report", statement, call);
             }
-            let i = verdict_position(field);
+            let (i, decision_line, lambda_line) = copier_range_position(field);
             let (name, lambda) = predicates[i];
             let decisions = Path::new(self.script)
                 .parent()?
@@ -4814,12 +5138,12 @@ mod native {
             self.frame(
                 out,
                 decisions.to_str()?,
-                126 + i * 2,
+                decision_line,
                 "report_passed",
                 &format!("if not {check}:"),
                 &check,
             );
-            self.frame(out, self.script, 98 + i, "<lambda>", lambda, &marked);
+            self.frame(out, self.script, lambda_line, "<lambda>", lambda, &marked);
             Some(())
         }
 
@@ -4832,7 +5156,7 @@ mod native {
         ) -> Option<()> {
             use std::fmt::Write;
             let standalone = self.main_line == 95;
-            let (line, shift) = runner_location(standalone, profile);
+            let (line, _) = runner_location(standalone, profile);
             let (source, call) = if profile {
                 (
                     "profile = read({\"operation\": \"scoped-check-profile\", \"path\": profile_path})",
@@ -4851,17 +5175,11 @@ mod native {
                 call,
             );
             self.frame(out, self.script, line, "landed_report", source, marked);
+            let long = matches!(self.markers, Markers::Calls);
+            let (line, source, marked) = runner_reader_frame(standalone, long, issue);
+            self.frame(out, self.script, line, "runner_read", source, marked);
             match issue {
                 RunnerFailure::Exit => {
-                    let long = matches!(self.markers, Markers::Calls);
-                    self.frame(
-                        out,
-                        self.script,
-                        13 - shift,
-                        "runner_read",
-                        "result = subprocess.run(",
-                        if long { "" } else { "subprocess.run(" },
-                    );
                     if long {
                         writeln!(out, "        [\".chrono-harness/bin/chrono-harness\", \"retained-artifacts-v1\"],").ok()?;
                         writeln!(out, "        input=json.dumps(request) + \"\\n\", capture_output=True, text=True, check=True,").ok()?;
@@ -4876,30 +5194,8 @@ mod native {
                         true,
                     )
                 }
-                RunnerFailure::Rejected => {
-                    self.frame(
-                        out,
-                        self.script,
-                        19 - shift,
-                        "runner_read",
-                        "raise ValueError(reply[\"Err\"])",
-                        "",
-                    );
-                    Some(())
-                }
+                RunnerFailure::Rejected => Some(()),
                 RunnerFailure::BadJson => {
-                    self.frame(
-                        out,
-                        self.script,
-                        17 - shift,
-                        "runner_read",
-                        "reply = json.loads(result.stdout)",
-                        if matches!(self.markers, Markers::Calls) {
-                            ""
-                        } else {
-                            "json.loads(result.stdout)"
-                        },
-                    );
                     self.json_frames(out, "json.decoder.JSONDecodeError: Expecting value:")
                 }
             }
@@ -4993,37 +5289,7 @@ mod native {
                 );
                 return Some(());
             }
-            let use_site = if matches!(phase, ResponseJson) {
-                OriginalUse::Stdout
-            } else {
-                usage
-            };
-            let (copier, standalone, statement, read_call) = match use_site {
-                OriginalUse::Report => (
-                    60,
-                    54,
-                    "report = json.loads(read_reference(original, \"read-original\"))",
-                    "read_reference(original, \"read-original\")",
-                ),
-                OriginalUse::Stdout => (
-                    86,
-                    73,
-                    "response = json.loads(read_reference(ref, \"read-original\"))",
-                    "read_reference(ref, \"read-original\")",
-                ),
-                OriginalUse::Stderr => (
-                    88,
-                    75,
-                    "read_reference(ref, \"verify-original\")",
-                    "read_reference(ref, \"verify-original\")",
-                ),
-                OriginalUse::Launch => (
-                    90,
-                    77,
-                    "read_reference(judge[\"launch_original\"], \"verify-original\")",
-                    "read_reference(judge[\"launch_original\"], \"verify-original\")",
-                ),
-            };
+            let (line, statement, read_call) = retained_statement(phase, registration, usage);
             let json = matches!(phase, ReportJson | ResponseJson);
             let marked = if json {
                 if matches!(self.markers, Markers::Calls) {
@@ -5034,7 +5300,7 @@ mod native {
             } else {
                 read_call
             };
-            report(out, copier, standalone, statement, marked);
+            self.frame(out, self.script, line, "landed_report", statement, marked);
             if json {
                 return self.json_frames(out, diagnostic);
             }
@@ -5084,7 +5350,8 @@ mod native {
 
         // verus-boundary 32f52e09032fb2960406306cf5638e147900540820338725e92f373327c4d01e Maps JSON and Unicode diagnostics to locations in the installed interpreter sources.
         fn json_frames(&self, out: &mut String, diagnostic: &str) -> Option<()> {
-            if diagnostic.starts_with("UnicodeDecodeError: ") {
+            let kind = json_trace(diagnostic)?;
+            if matches!(kind, JsonTrace::Unicode) {
                 let decode = "s.decode(detect_encoding(s), 'surrogatepass')";
                 let marker = if self.minor >= 13 { "" } else { decode };
                 return self.std_frame(
@@ -5096,13 +5363,6 @@ mod native {
                     false,
                 );
             }
-            let reason = if diagnostic.starts_with("ValueError: Exceeds the limit (")
-                || diagnostic.starts_with("RecursionError: ")
-            {
-                diagnostic
-            } else {
-                diagnostic.strip_prefix("json.decoder.JSONDecodeError: ")?
-            };
             self.std_frame(
                 out,
                 "json/__init__.py",
@@ -5111,7 +5371,7 @@ mod native {
                 "_default_decoder.decode(s)",
                 false,
             )?;
-            if reason.starts_with("Extra data:") {
+            if matches!(kind, JsonTrace::Extra) {
                 return self.std_frame(
                     out,
                     "json/decoder.py",
@@ -5129,7 +5389,7 @@ mod native {
                 "self.raw_decode(s, idx=_w(s, 0).end())",
                 false,
             )?;
-            let (line, mark) = if reason.starts_with("Expecting value:") {
+            let (line, mark) = if matches!(kind, JsonTrace::Value) {
                 (
                     "raise JSONDecodeError(\"Expecting value\", s, err.value) from None",
                     "",
@@ -5152,20 +5412,18 @@ mod native {
                     &self.failure(publication, false),
                 );
             }
-            let (names, paths, commas) = modern_diagnostic(self.minor);
+            let (modern, path_type) = match &error.site {
+                ConfigJson(_, modern) => (modern.as_deref(), None),
+                ProfilePath(name) => (None, Some(*name)),
+                _ => (None, None),
+            };
             let path_diagnostic;
-            let diagnostic = match &error.site {
-                ProfilePath(name) if paths => {
-                    path_diagnostic = format!(
-                        "TypeError: argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{name}'"
-                    );
+            let diagnostic = match select_diagnostic(self.minor, &error.python, modern, path_type) {
+                DiagnosticText::Text(text) => text,
+                DiagnosticText::PathType(name) => {
+                    path_diagnostic = path_type_diagnostic(name);
                     &path_diagnostic
                 }
-                ConfigJson(_, Some(modern)) if commas => modern,
-                _ if names && error.python == "TypeError: string indices must be integers" => {
-                    "TypeError: string indices must be integers, not 'str'"
-                }
-                _ => &error.python,
             };
             let mut out = String::from("Traceback (most recent call last):\n");
             let registration = self.main_line == 95;
@@ -5301,13 +5559,12 @@ mod native {
                     );
                 }
             }
-            if let Some((kind, message)) = diagnostic.split_once(": ") {
-                out.push_str(&self.styled("1;35", kind));
-                out.push_str(": ");
-                out.push_str(&self.styled("35", message));
-            } else {
-                out.push_str(diagnostic);
-            }
+            trace_diagnostic_tail(
+                &mut out,
+                self.color,
+                diagnostic,
+                diagnostic.split_once(": "),
+            );
             if let ConfigDecode(_, Some(codec)) = error.site {
                 if self.minor >= 11 {
                     out.push_str(&format!("\ndecoding with '{codec}' codec failed"));
@@ -5318,8 +5575,8 @@ mod native {
 
         // verus-boundary eacf611ffc9491e9666a2c8a76e27d096cac35e7696cdf835c824b597b53f6f4 Reads installed pathlib source for the profile conversion error frame.
         fn invalid_profile_frames(&self, out: &mut String) -> Option<()> {
-            use std::fmt::Write;
-            let line = self.config_line + 5;
+            let registration = self.main_line == 95;
+            let line = configuration_line(registration, false);
             self.frame(
                 out,
                 self.script,
@@ -5331,7 +5588,7 @@ mod native {
             let source = fs::read_to_string(self.pathlib).ok()?;
             let lines: Vec<_> = source.lines().collect();
             let locate = |statement: &str| lines.iter().position(|s| s.trim() == statement);
-            if self.minor < 12 {
+            if !modern_diagnostic(self.minor).1 {
                 for (function, prefix) in [
                     ("__new__", "self = cls._from_parts(args"),
                     ("_from_parts", "drv, root, parts = self._parse_args(args)"),
@@ -5362,18 +5619,15 @@ mod native {
                     lines[start].trim(),
                     "",
                 );
-                if matches!(self.markers, Markers::Calls) {
+                if continuation_line(true, self.markers) {
                     let end = lines[start + 1..]
                         .iter()
                         .position(|s| s.trim_end().ends_with(')'))?
                         + start
                         + 1;
-                    let count = end - start - 1;
-                    if count > 0 {
-                        writeln!(out, "    ...<{count} lines>...").unwrap();
-                    }
+                    omitted_trace_lines(out, end - start - 1);
                     let indent = lines[start].len() - lines[start].trim_start().len();
-                    writeln!(out, "    {}", &lines[end][indent..]).unwrap();
+                    trace_source(out, &lines[end][indent..], "", "", "");
                 }
             }
             Some(())
@@ -5387,16 +5641,15 @@ mod native {
             json: bool,
             diagnostic: &str,
         ) -> Option<()> {
-            let (line, statement, reader, loads) = if host {
+            let line = configuration_line(self.main_line == 95, host);
+            let (statement, reader, loads) = if host {
                 (
-                    self.config_line,
                     "host = json.loads(Path(\".chrono-harness/config.json\").read_bytes())",
                     "Path(\".chrono-harness/config.json\").read_bytes()",
                     "json.loads(Path(\".chrono-harness/config.json\").read_bytes())",
                 )
             } else {
                 (
-                    self.config_line + 5,
                     "settings = json.loads(Path(profile_path).read_bytes())",
                     "Path(profile_path).read_bytes()",
                     "json.loads(Path(profile_path).read_bytes())",
@@ -5418,10 +5671,16 @@ mod native {
                 let mut inside = false;
                 for (index, raw) in source.lines().enumerate() {
                     let line = raw.trim();
-                    if line.starts_with("def ") {
-                        inside = line.strip_prefix("def ")?.split_once('(')?.0 == function;
-                    }
-                    if inside && line.starts_with(starts) {
+                    let (selected, matched) = source_line(
+                        inside,
+                        line.strip_prefix("def ")
+                            .map(|rest| rest.split_once('(').map(|(name, _)| name)),
+                        function,
+                        line,
+                        starts,
+                    )?;
+                    inside = selected;
+                    if matched {
                         let expr = match call {
                             Some(value) => value,
                             None if function == "read_bytes" => {
@@ -5473,19 +5732,12 @@ mod native {
             .unwrap_or(0);
         let mut settings = ranges.split('/');
         let ranges = settings.next().unwrap_or_default();
-        let max_digits = settings
-            .next()
-            .unwrap_or("0")
-            .parse::<usize>()
-            .map_err(|_| "invalid Python integer limit")?;
-        let recursion = settings
-            .next()
-            .map(str::parse::<usize>)
-            .transpose()
-            .map_err(|_| "invalid Python recursion limit")?;
-        if settings.next().is_some() {
-            return Err("invalid Python diagnostic settings".into());
-        }
+        let digits = settings.next().unwrap_or("0");
+        let recursion = settings.next();
+        let (max_digits, recursion) =
+            trace_limits(digits, recursion, settings.next().is_some(), |value| {
+                value.parse::<usize>().ok()
+            })?;
         let max_depth = scanner_depth(minor, recursion);
         let limits = ConfigLimits {
             python_minor: minor,
@@ -5510,17 +5762,15 @@ mod native {
 
     // verus-boundary db043b1e7194ea9a7e525c3ff221dabb6e74aeacfd96cd65a5ad90a32f35a1ce Decodes runner and upload CLI fields through report_flags and artifact_name and renders native report errors.
     pub fn command(args: &[String]) -> Result<String, String> {
-        let [_, base, candidate, runner_flag, runner, prefix_flag, prefix] = args else {
-            return Err(
-                "usage: landed-report BASE CANDIDATE --runner PATH --upload-prefix DIR".into(),
-            );
-        };
-        if !report_flags(runner_flag, prefix_flag) {
-            return Err("expected --runner PATH --upload-prefix DIR".into());
-        }
-        crate::files::relative_path(prefix)?;
-        if !artifact_name(prefix.as_bytes()) {
-            return Err("invalid landed report upload prefix".into());
+        let (base, candidate, runner, prefix) = report_command(args).map_err(str::to_owned)?;
+        match report_prefix(prefix) {
+            Ok(()) => {}
+            Err(ReportPrefixError::Path) => {
+                return Err(format!("invalid relative path: {prefix:?}"));
+            }
+            Err(ReportPrefixError::Artifact) => {
+                return Err("invalid landed report upload prefix".into());
+            }
         }
         let root = std::env::current_dir().map_err(|e| e.to_string())?;
         run(&root, base, candidate, runner, prefix, None)

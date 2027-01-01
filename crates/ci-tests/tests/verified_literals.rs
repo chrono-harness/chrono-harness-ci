@@ -808,6 +808,38 @@ fn invalid_child_stdout_has_priority_over_invalid_stderr() {
     assert(diagnostic == Some(255u8));
 }
 
+fn diagnostic_source_selection_stays_inside_the_current_function() {
+    use policy::landed_report::source_line;
+    assert(source_line(true,Some(None),"loads","def broken","return") == None);
+    let other = source_line(true,Some(Some("unrelated")),"loads","def unrelated(s):","return");
+    assert(other == Some((false,false)));
+    let first = source_line(true,None,"loads","return _default_decoder.decode(s)","return _default");
+    assert(first == Some((true,true)));
+}
+
+fn json_trace_selects_the_terminal_decoder_frame_from_the_original_error() {
+    use policy::landed_report::{JsonTrace,json_trace};
+    let extra = json_trace("json.decoder.JSONDecodeError: Extra data:");
+    let missing = json_trace("json.decoder.JSONDecodeError: Expecting value:");
+    let recursion = json_trace("RecursionError: maximum recursion depth");
+    let unrelated = json_trace("ValueError: Extra data:");
+    assert(extra == Some(JsonTrace::Extra) && missing == Some(JsonTrace::Value));
+    assert(recursion == Some(JsonTrace::Scanner) && unrelated.is_none());
+}
+
+fn invalid_trace_settings_preserve_the_first_numeric_diagnostic() {
+    use policy::landed_report::trace_limits;
+    let parse = |raw: &str| -> (out: Option<usize>)
+        ensures out == if raw@ == "640"@ { Some(640usize) } else { None },
+    { if raw == "640" { Some(640) } else { None } };
+    let digits_first = trace_limits("bad", Some("broken"), true, parse);
+    let recursion_first = trace_limits("640", Some("broken"), true, parse);
+    let extra_last = trace_limits("640", Some("640"), true, parse);
+    assert(digits_first matches Err(error) && error@ == "invalid Python integer limit"@);
+    assert(recursion_first matches Err(error) && error@ == "invalid Python recursion limit"@);
+    assert(extra_last matches Err(error) && error@ == "invalid Python diagnostic settings"@);
+}
+
 fn a_runner_write_failure_still_joins_the_same_child() {
     use policy::landed_report::runner_exchange;
     let request = [61u8];
@@ -9133,8 +9165,68 @@ fn traced_report_attributes_arity_to_each_historical_launcher() {
                 "\x1b[31mlanded_report\x1b[0m\x1b[1;31m(*sys.argv[1:], paths=paths)\x1b[0m"
             )
         );
+        assert!(error.contains(
+            "\n    \x1b[31m~~~~~~~~~~~~~\x1b[0m\x1b[1;31m^^^^^^^^^^^^^^^^^^^^^^^^^^^\x1b[0m\n"
+        ));
         assert!(error.contains("\x1b[1;35mTypeError\x1b[0m: \x1b[35m"));
     }
+}
+
+#[test]
+fn landed_report_rejects_cli_metadata_in_observed_order() {
+    use chrono_ci::landed_report::{command, traced_python_command};
+    let root = tempfile::tempdir().unwrap();
+    for (settings, expected) in [
+        ("1/bad/no/extra", "invalid Python integer limit"),
+        ("1/640/no/extra", "invalid Python recursion limit"),
+        ("1/640/128/extra", "invalid Python diagnostic settings"),
+    ] {
+        let args = [
+            "registration",
+            "reader.py",
+            "pathlib.py",
+            "3.9.6",
+            settings,
+            "os.py",
+            "plain",
+            "base",
+            "candidate",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            traced_python_command(root.path(), &args),
+            Err(expected.into())
+        );
+    }
+    let args = [
+        "landed-report",
+        "base",
+        "candidate",
+        "--runnerr",
+        "runner",
+        "--upload-prefix",
+        "../*",
+    ]
+    .map(str::to_owned);
+    assert_eq!(
+        command(&args[..6]),
+        Err("usage: landed-report BASE CANDIDATE --runner PATH --upload-prefix DIR".into())
+    );
+    assert_eq!(
+        command(&args),
+        Err("expected --runner PATH --upload-prefix DIR".into())
+    );
+    let mut args = args;
+    args[3] = "--runner".into();
+    assert_eq!(
+        command(&args),
+        Err("invalid relative path: \"../*\"".into())
+    );
+    args[6] = "relative/*".into();
+    assert_eq!(
+        command(&args),
+        Err("invalid landed report upload prefix".into())
+    );
 }
 
 #[test]
