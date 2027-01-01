@@ -8822,6 +8822,15 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
         ]
         .concat()
     );
+    let mut aliased = report.clone();
+    aliased["report_path"] = json!(slot);
+    aliased["request"]["observations"]["report_path"] = json!(slot);
+    let (result, paths) = run(&aliased, true);
+    assert_eq!(
+        result.unwrap_err(),
+        "expected a distinct retained full report"
+    );
+    assert_eq!(paths, receipt_paths[..1]);
     // The same legacy object is admissible as a host config but must preserve
     // the shared parser's original error when read as the judges registry.
     let legacy = r#"{"schema":"chrono-git-configs/v2","unused":NaN}"#;
@@ -8840,15 +8849,6 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
         [receipt_paths.as_slice(), &[PathBuf::from(&snapshot)]].concat()
     );
     fs::write(root.join(host), r#"{"schema":"chrono-git-configs/v2"}"#).unwrap();
-    let mut aliased = report.clone();
-    aliased["report_path"] = json!(slot);
-    aliased["request"]["observations"]["report_path"] = json!(slot);
-    let (result, paths) = run(&aliased, true);
-    assert_eq!(
-        result.unwrap_err(),
-        "expected a distinct retained full report"
-    );
-    assert_eq!(paths, receipt_paths[..1]);
     fs::write(root.join("judges.json"), b"{").unwrap();
     let (result, paths) = run(&report, false);
     assert_eq!(result.unwrap_err(), "original mismatch");

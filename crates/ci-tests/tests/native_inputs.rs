@@ -5877,7 +5877,8 @@ mod native {
                         "large" => print!("[{}]", "9".repeat(641)),
                         "encoding-first" => std::io::stdout().write_all(b"[1234,\xff]").unwrap(),
                         "missing" => println!("{{}}"),
-                        "nested" => println!(
+                        "nested" => println!("{}", json!({"Err":{"key":[null,true,"x",{},[]]}})),
+                        "nested-mixed" => println!(
                             "{}",
                             json!({"Err":{"key":[null,true,false,42,-1.25,"x",{},[]]}})
                         ),
@@ -6071,8 +6072,9 @@ mod native {
         for (mode, error) in [
             ("exit", "non-zero exit status 7"),
             ("missing", "KeyError: 'Err'"),
+            ("nested", "ValueError: {'key': [None, True, 'x', {}, []]}"),
             (
-                "nested",
+                "nested-mixed",
                 "ValueError: {'key': [None, True, False, 42, -1.25, 'x', {}, []]}",
             ),
             ("printable", r"ValueError: ['\x1f !~\x7f\x80é\U0001fae8']"),
