@@ -723,6 +723,25 @@ pub(crate) fn config_payload(bytes: &[u8]) -> (out: (JsonEncoding, usize, &[u8])
     (encoding, start, member_slice(bytes, start, bytes.len()))
 }
 
+/// The decoder and its diagnostic use the same width and byte order.
+fn wide_config_codec(encoding: JsonEncoding) -> (codec: Option<(bool, bool, &'static str)>)
+    ensures codec == match encoding {
+        JsonEncoding::Utf8 => None,
+        JsonEncoding::Utf16Le => Some((false, true, "utf-16-le")),
+        JsonEncoding::Utf16Be => Some((false, false, "utf-16-be")),
+        JsonEncoding::Utf32Le => Some((true, true, "utf-32-le")),
+        JsonEncoding::Utf32Be => Some((true, false, "utf-32-be")),
+    },
+{
+    match encoding {
+        JsonEncoding::Utf8 => None,
+        JsonEncoding::Utf16Le => Some((false, true, "utf-16-le")),
+        JsonEncoding::Utf16Be => Some((false, false, "utf-16-be")),
+        JsonEncoding::Utf32Le => Some((true, true, "utf-32-le")),
+        JsonEncoding::Utf32Be => Some((true, false, "utf-32-be")),
+    }
+}
+
 spec fn wide_failure(bytes: Seq<u8>, start: int, utf32: bool, little: bool) -> Option<(int, int, bool)>
     recommends 0 <= start <= bytes.len()
     decreases bytes.len() - start,
@@ -1036,27 +1055,69 @@ fn legacy_config_document(bytes: &[u8], utf8: bool, max_digits: usize)
     if doc[0] == b'{' { LegacyConfig::Object(doc) } else { LegacyConfig::Operand(doc) }
 }
 
+fn recover_legacy_config<'a,T,E,P,O,H>(
+    input: LegacyConfig<'a>, error: E, host: bool, project: P, operand: O, host_error: H,
+) -> (out: Result<T,E>)
+    where P: FnOnce(&'a [u8]) -> Option<T>, O: FnOnce(&'a [u8]) -> T,
+        H: FnOnce(T,E) -> E,
+    requires
+        input is Object ==> project.requires((input->Object_0,)),
+        input is Operand ==> operand.requires((input->Operand_0,)),
+        forall|value:T| input is Operand && host && #[trigger] operand.ensures((input->Operand_0,), value)
+            ==> host_error.requires((value,error)),
+    ensures match input {
+        LegacyConfig::Rejected => out == Err(error),
+        LegacyConfig::Object(doc) => match out {
+            Ok(value) => project.ensures((doc,),Some(value)),
+            Err(reported) => reported == error && project.ensures((doc,),None),
+        },
+        LegacyConfig::Operand(doc) => if host {
+            exists|value:T| #[trigger] operand.ensures((doc,),value)
+                && out is Err && host_error.ensures((value,error),out->Err_0)
+        } else {
+            out is Ok && operand.ensures((doc,),out->Ok_0)
+        },
+    },
+{
+    match input {
+        LegacyConfig::Rejected => Err(error),
+        LegacyConfig::Object(doc) => match project(doc) {
+            Some(value) => Ok(value),
+            None => Err(error),
+        },
+        LegacyConfig::Operand(doc) => {
+            let value = operand(doc);
+            assert(operand.ensures((doc,),value));
+            if host { Err(host_error(value,error)) } else { Ok(value) }
+        }
+    }
+}
+
 /// Legacy config recovery is enabled only for the host and project settings.
 /// Registries keep the shared parser's original error and never recover it.
-fn config_parse<T,E,A,B>(parsed: Result<T,E>, host: bool, project_settings: bool,
-    project: A, recover: B) -> (out: Result<T,E>)
-    where A: FnOnce(T) -> T, B: FnOnce(E) -> Result<T,E>,
-    requires forall|value: T| project.requires((value,)),
-        forall|error: E| recover.requires((error,)),
+pub(crate) fn config_parse<'a,T,E,A,B>(
+    parsed: Result<T,E>, source: &'a [u8], max_digits: usize, host: bool, project_settings: bool,
+    project: A, recover: B,
+) -> (out: Result<T,E>)
+    where A: FnOnce(T,&'a [u8],bool) -> T, B: FnOnce(E,&'a [u8],usize,bool) -> Result<T,E>,
+    requires host || project_settings ==> match parsed {
+        Ok(value) => project.requires((value,source,host)),
+        Err(error) => recover.requires((error,source,max_digits,host)),
+    },
     ensures if !host && !project_settings { out == parsed } else {
         match parsed {
             Ok(value) => match out {
-                Ok(projected) => project.ensures((value,), projected),
+                Ok(projected) => project.ensures((value,source,host), projected),
                 Err(_) => false,
             },
-            Err(error) => recover.ensures((error,), out),
+            Err(error) => recover.ensures((error,source,max_digits,host), out),
         }
     },
 {
     if host || project_settings {
         match parsed {
-            Ok(value) => Ok(project(value)),
-            Err(error) => recover(error),
+            Ok(value) => Ok(project(value,source,host)),
+            Err(error) => recover(error,source,max_digits,host),
         }
     } else {
         parsed
@@ -1601,6 +1662,31 @@ fn child_signal<F>(code: i32, name: F) -> (out: Option<(u32,Option<&'static str>
     let observed = name(number);
     assert(name.ensures((number,),observed));
     Some((number as u32,observed))
+}
+
+/// The native consumer supplies platform codes and their registered names.
+pub(crate) fn diagnostic_code_name(code: i32, names: &[(i32, &'static str)])
+    -> (name: Option<&'static str>)
+    ensures match name {
+        Some(text) => exists|i:int| 0 <= i < names.len() && names@[i] == (code,text)
+            && forall|j:int| 0 <= j < i ==> (#[trigger] names@[j]).0 != code,
+        None => forall|i:int| 0 <= i < names.len() ==> (#[trigger] names@[i]).0 != code,
+    },
+{
+    let mut index = 0;
+    while index < names.len()
+        invariant index <= names.len(),
+            forall|i:int| 0 <= i < index ==> (#[trigger] names@[i]).0 != code,
+        decreases names.len() - index,
+    {
+        let (number, text) = names[index];
+        if number == code {
+            assert(names@[index as int] == (code,text));
+            return Some(text);
+        }
+        index += 1;
+    }
+    None
 }
 
 fn file_error_message(
@@ -3633,47 +3719,46 @@ mod native {
         )
     }
 
-    // verus-boundary c86d1c7b87b244c6839d779e1b4bc50429d18aee09a781ce9bccb30ac96e57ec Supplies UTF-8 validity and builds values or preserves parser errors selected by legacy_config_document.
+    // verus-boundary e8a3c4b8c4916dc2c762dced7791b92e6b835a74ee62ab7171518cac8fb7c978 Supplies UTF-8 validity, serde projections and the native host subscript diagnostic to the strict legacy recovery path.
     fn legacy_config_json(
         bytes: &[u8],
-        mut error: ReportError,
+        error: ReportError,
         max_digits: usize,
         host: bool,
     ) -> Result<Value, ReportError> {
-        let doc =
-            match legacy_config_document(bytes, std::str::from_utf8(bytes).is_ok(), max_digits) {
-                LegacyConfig::Rejected => return Err(error),
-                LegacyConfig::Object(doc) => {
-                    return projected_config(doc, ConfigShape::Host).ok_or(error);
-                }
-                LegacyConfig::Operand(doc) => doc,
-            };
         // The first operation on the decoded root is subscripting with
         // "canonical_check". Its diagnostic needs the scalar kind, never its magnitude.
-        let operand = subscript_operand(doc);
-        if !host {
-            return Ok(operand);
-        }
-        error.python = field(&operand, "canonical_check").unwrap_err().python;
-        error.site = ReportSite::ProfileKey(false);
-        Err(error)
+        recover_legacy_config(
+            legacy_config_document(bytes, std::str::from_utf8(bytes).is_ok(), max_digits),
+            error,
+            host,
+            |doc| projected_config(doc, ConfigShape::Host),
+            subscript_operand,
+            |operand, mut error| {
+                error.python = field(&operand, "canonical_check").unwrap_err().python;
+                error.site = ReportSite::ProfileKey(false);
+                error
+            },
+        )
     }
 
-    // verus-boundary 1648344abf50bda2512035ce8c6004fb8ac88728c79a6a4854e9f9cbbba05172 Uses the standard codecs or borrows UTF-8 on the source suffix selected by config_payload.
+    // verus-boundary e9c4183818c60b590849eacf8eafecbd86787cd5b893bce5fdfc2788747533e5 Uses the selected original suffix, width and byte order in the standard codecs.
     fn config_text(bytes: &[u8]) -> ((JsonEncoding, usize), Option<std::borrow::Cow<'_, [u8]>>) {
         use std::borrow::Cow;
         let (encoding, start, source) = config_payload(bytes);
         let decoded = (|| {
-            let text: String = match encoding {
-                JsonEncoding::Utf8 => return Some(Cow::Borrowed(source)),
-                JsonEncoding::Utf16Le | JsonEncoding::Utf16Be => {
+            let Some((utf32, little, _)) = wide_config_codec(encoding) else {
+                return Some(Cow::Borrowed(source));
+            };
+            let text: String = match utf32 {
+                false => {
                     let units = source.chunks_exact(2);
                     if !units.remainder().is_empty() {
                         return None;
                     }
                     let decoded = units.map(|unit| {
                         let word = [unit[0], unit[1]];
-                        if matches!(encoding, JsonEncoding::Utf16Le) {
+                        if little {
                             u16::from_le_bytes(word)
                         } else {
                             u16::from_be_bytes(word)
@@ -3681,7 +3766,7 @@ mod native {
                     });
                     char::decode_utf16(decoded).collect::<Result<_, _>>().ok()?
                 }
-                JsonEncoding::Utf32Le | JsonEncoding::Utf32Be => {
+                true => {
                     let units = source.chunks_exact(4);
                     if !units.remainder().is_empty() {
                         return None;
@@ -3689,7 +3774,7 @@ mod native {
                     units
                         .map(|unit| {
                             let word = [unit[0], unit[1], unit[2], unit[3]];
-                            let value = if matches!(encoding, JsonEncoding::Utf32Le) {
+                            let value = if little {
                                 u32::from_le_bytes(word)
                             } else {
                                 u32::from_be_bytes(word)
@@ -3712,7 +3797,7 @@ mod native {
         max_depth: Option<usize>,
     }
 
-    // verus-boundary a49f75d9969e6cb2787c4ea29be8cf9bd145404c2440353abdf66611c5d07866 Supplies filesystem bytes, parser observations and configuration diagnostics to config_parse.
+    // verus-boundary 0ff634e4e84dd851357133265a68bdfbc033b2538d2f7b7b693e78743fb5e141 Supplies filesystem bytes, path identity, parser observations and serde projections to config_parse.
     fn read_json(
         root: &Path,
         path: &Path,
@@ -3736,13 +3821,8 @@ mod native {
         let ((encoding, prefix), decoded) = config_text(&bytes);
         let utf8_signature = matches!(encoding, JsonEncoding::Utf8) && prefix != 0;
         if decoded.is_none() {
-            let (name, utf32, little) = match encoding {
-                JsonEncoding::Utf16Le => ("utf-16-le", false, true),
-                JsonEncoding::Utf16Be => ("utf-16-be", false, false),
-                JsonEncoding::Utf32Le => ("utf-32-le", true, true),
-                JsonEncoding::Utf32Be => ("utf-32-be", true, false),
-                JsonEncoding::Utf8 => unreachable!("UTF-8 bytes are borrowed before parsing"),
-            };
+            let (utf32, little, name) =
+                wide_config_codec(encoding).expect("UTF-8 bytes are borrowed before parsing");
             if let Some((first, end, range)) = wide_decode_error(&bytes, prefix, utf32, little) {
                 let reason = if range {
                     "code point not in range(0x110000)"
@@ -3795,9 +3875,11 @@ mod native {
         });
         config_parse(
             parsed,
+            bytes,
+            max_digits,
             host,
             project_settings,
-            |mut value| {
+            |mut value, bytes, host| {
                 // A successfully decoded serde number can still represent a Python integer
                 // (a rounded large integer or negative zero). Only its token fixes its type.
                 if value.is_f64() {
@@ -3815,7 +3897,7 @@ mod native {
                 }
                 value
             },
-            |error| legacy_config_json(bytes, error, max_digits, host),
+            |error, bytes, max_digits, host| legacy_config_json(bytes, error, max_digits, host),
         )
     }
 
@@ -3864,24 +3946,25 @@ mod native {
         }
     }
 
-    // verus-boundary 069c8622154c387a9fec4cde19ccda091b798f4c814d90d4415657fc55316c42 Supplies platform errno, display reason and the original quoted path to file_error_message.
+    // verus-boundary 60316e3396aa91e324bb8b7de5234f8d1968484890356134034c124468a00bbf Supplies platform errno constants, display reason and the original quoted path to diagnostic_code_name and file_error_message.
     fn file_diagnostic(path: &Path, error: &std::io::Error, minor: u32) -> String {
         use rustix::io::Errno;
         let Some(code) = error.raw_os_error() else {
             return file_error_message(None, &error.to_string());
         };
-        let kind = match Errno::from_raw_os_error(code) {
-            Errno::NOENT => "FileNotFoundError",
-            Errno::ISDIR => "IsADirectoryError",
-            Errno::NOTDIR => "NotADirectoryError",
-            Errno::ACCESS | Errno::PERM => "PermissionError",
-            Errno::EXIST => "FileExistsError",
-            Errno::PIPE => "BrokenPipeError",
-            Errno::INTR => "InterruptedError",
-            Errno::AGAIN => "BlockingIOError",
-            Errno::TIMEDOUT => "TimeoutError",
-            _ => "OSError",
-        };
+        const NAMES: &[(i32, &str)] = &[
+            (Errno::NOENT.raw_os_error(), "FileNotFoundError"),
+            (Errno::ISDIR.raw_os_error(), "IsADirectoryError"),
+            (Errno::NOTDIR.raw_os_error(), "NotADirectoryError"),
+            (Errno::ACCESS.raw_os_error(), "PermissionError"),
+            (Errno::PERM.raw_os_error(), "PermissionError"),
+            (Errno::EXIST.raw_os_error(), "FileExistsError"),
+            (Errno::PIPE.raw_os_error(), "BrokenPipeError"),
+            (Errno::INTR.raw_os_error(), "InterruptedError"),
+            (Errno::AGAIN.raw_os_error(), "BlockingIOError"),
+            (Errno::TIMEDOUT.raw_os_error(), "TimeoutError"),
+        ];
+        let kind = diagnostic_code_name(code, NAMES).unwrap_or("OSError");
         let text = error.to_string();
         let reason = text
             .strip_suffix(&format!(" (os error {code})"))
@@ -3895,49 +3978,49 @@ mod native {
         utf8_decode_error(bytes, error.valid_up_to(), error.error_len())
     }
 
-    // verus-boundary 1fb447ba2eab2ef8f40bce147a0af9ba8061904546bdf79631abfe0ee016079c Maps platform-specific rustix signal constants to their operating system names.
+    // verus-boundary 20b21da3c1478c76aae6f9dcda1c18b1a03e06142a9a6d6b4c8191023afc2886 Supplies the platform-specific rustix signal constants and compatibility names to diagnostic_code_name.
     fn signal_name(number: i32) -> Option<&'static str> {
         use rustix::process::Signal;
-        Some(match Signal::from_named_raw(number)? {
-            Signal::HUP => "SIGHUP",
-            Signal::INT => "SIGINT",
-            Signal::QUIT => "SIGQUIT",
-            Signal::ILL => "SIGILL",
-            Signal::TRAP => "SIGTRAP",
-            Signal::ABORT => "SIGABRT",
-            Signal::BUS => "SIGBUS",
-            Signal::FPE => "SIGFPE",
-            Signal::KILL => "SIGKILL",
-            Signal::USR1 => "SIGUSR1",
-            Signal::SEGV => "SIGSEGV",
-            Signal::USR2 => "SIGUSR2",
-            Signal::PIPE => "SIGPIPE",
-            Signal::ALARM => "SIGALRM",
-            Signal::TERM => "SIGTERM",
-            Signal::CHILD => "SIGCHLD",
-            Signal::CONT => "SIGCONT",
-            Signal::STOP => "SIGSTOP",
-            Signal::TSTP => "SIGTSTP",
-            Signal::TTIN => "SIGTTIN",
-            Signal::TTOU => "SIGTTOU",
-            Signal::URG => "SIGURG",
-            Signal::XCPU => "SIGXCPU",
-            Signal::XFSZ => "SIGXFSZ",
-            Signal::VTALARM => "SIGVTALRM",
-            Signal::PROF => "SIGPROF",
-            Signal::WINCH => "SIGWINCH",
-            Signal::IO => "SIGIO",
-            Signal::SYS => "SIGSYS",
+        const NAMES: &[(i32, &str)] = &[
+            (Signal::HUP.as_raw(), "SIGHUP"),
+            (Signal::INT.as_raw(), "SIGINT"),
+            (Signal::QUIT.as_raw(), "SIGQUIT"),
+            (Signal::ILL.as_raw(), "SIGILL"),
+            (Signal::TRAP.as_raw(), "SIGTRAP"),
+            (Signal::ABORT.as_raw(), "SIGABRT"),
+            (Signal::BUS.as_raw(), "SIGBUS"),
+            (Signal::FPE.as_raw(), "SIGFPE"),
+            (Signal::KILL.as_raw(), "SIGKILL"),
+            (Signal::USR1.as_raw(), "SIGUSR1"),
+            (Signal::SEGV.as_raw(), "SIGSEGV"),
+            (Signal::USR2.as_raw(), "SIGUSR2"),
+            (Signal::PIPE.as_raw(), "SIGPIPE"),
+            (Signal::ALARM.as_raw(), "SIGALRM"),
+            (Signal::TERM.as_raw(), "SIGTERM"),
+            (Signal::CHILD.as_raw(), "SIGCHLD"),
+            (Signal::CONT.as_raw(), "SIGCONT"),
+            (Signal::STOP.as_raw(), "SIGSTOP"),
+            (Signal::TSTP.as_raw(), "SIGTSTP"),
+            (Signal::TTIN.as_raw(), "SIGTTIN"),
+            (Signal::TTOU.as_raw(), "SIGTTOU"),
+            (Signal::URG.as_raw(), "SIGURG"),
+            (Signal::XCPU.as_raw(), "SIGXCPU"),
+            (Signal::XFSZ.as_raw(), "SIGXFSZ"),
+            (Signal::VTALARM.as_raw(), "SIGVTALRM"),
+            (Signal::PROF.as_raw(), "SIGPROF"),
+            (Signal::WINCH.as_raw(), "SIGWINCH"),
+            (Signal::IO.as_raw(), "SIGIO"),
+            (Signal::SYS.as_raw(), "SIGSYS"),
             #[cfg(target_os = "linux")]
-            Signal::STKFLT => "SIGSTKFLT",
+            (Signal::STKFLT.as_raw(), "SIGSTKFLT"),
             #[cfg(target_os = "linux")]
-            Signal::POWER => "SIGPWR",
+            (Signal::POWER.as_raw(), "SIGPWR"),
             #[cfg(target_os = "macos")]
-            Signal::INFO => "SIGINFO",
+            (Signal::INFO.as_raw(), "SIGINFO"),
             #[cfg(target_os = "macos")]
-            Signal::EMT => "SIGEMT",
-            _ => return None,
-        })
+            (Signal::EMT.as_raw(), "SIGEMT"),
+        ];
+        diagnostic_code_name(number, NAMES)
     }
 
     // verus-boundary 3c7964c4bda76e654cde87d9c25d32785be3e8a09f2ad1cc7895a9311fbecf43 Supplies both UTF-8 observations and platform signal names to child_stream_error and child_signal.

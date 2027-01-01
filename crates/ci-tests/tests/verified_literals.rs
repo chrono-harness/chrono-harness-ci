@@ -755,6 +755,32 @@ fn wide_config_codec_passes_only_the_body_in_its_detected_order() {
     assert(source@ =~= seq![0u8,0,0,123]);
 }
 
+fn config_admission_preserves_registry_error_and_original_recovery_input(source: &[u8]) {
+    use policy::landed_report::config_parse;
+    let registry = config_parse(Err::<u8,u8>(3), source, 640, false, false,
+        |_:u8,_:&[u8],_:bool| -> u8 requires false, { 0 },
+        |_:u8,_:&[u8],_:usize,_:bool| -> Result<u8,u8> requires false, { Ok(0) });
+    assert(registry == Err(3u8));
+    let settings = config_parse(Err::<u8,u8>(3), source, 640, false, true,
+        |_:u8,_:&[u8],_:bool| -> u8 requires false, { 0 },
+        |error:u8,bytes:&[u8],digits:usize,host:bool| -> (out:Result<u8,u8>)
+            requires error == 3, bytes == source, digits == 640, !host,
+            ensures out == Err(error),
+        { Err(error) });
+    assert(settings == Err(3u8));
+}
+
+fn diagnostic_code_lookup_preserves_the_first_name_and_unknown_code() {
+    use policy::landed_report::diagnostic_code_name;
+    let names = [(6, "abort"), (2, "missing"), (6, "later")];
+    let first = diagnostic_code_name(6, &names);
+    let missing = diagnostic_code_name(2, &names);
+    let unknown = diagnostic_code_name(127, &names);
+    assert(first == Some("abort"));
+    assert(missing == Some("missing"));
+    assert(unknown.is_none());
+}
+
 fn scoped_slot_failure_precedes_a_bad_profile_kind() {
     use policy::landed_report::scoped_report;
     let result = scoped_report(
@@ -8796,6 +8822,24 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
         ]
         .concat()
     );
+    // The same legacy object is admissible as a host config but must preserve
+    // the shared parser's original error when read as the judges registry.
+    let legacy = r#"{"schema":"chrono-git-configs/v2","unused":NaN}"#;
+    fs::write(root.join(host), legacy).unwrap();
+    assert!(run(&report, true).0.is_ok());
+    fs::write(root.join("judges.json"), legacy).unwrap();
+    let (result, paths) = run(&report, true);
+    assert_eq!(
+        result.unwrap_err(),
+        serde_json::from_str::<Value>(legacy)
+            .unwrap_err()
+            .to_string()
+    );
+    assert_eq!(
+        paths,
+        [receipt_paths.as_slice(), &[PathBuf::from(&snapshot)]].concat()
+    );
+    fs::write(root.join(host), r#"{"schema":"chrono-git-configs/v2"}"#).unwrap();
     let mut aliased = report.clone();
     aliased["report_path"] = json!(slot);
     aliased["request"]["observations"]["report_path"] = json!(slot);
@@ -8946,6 +8990,16 @@ fn python_landing_command_reports_original_argument_file_and_document_errors() {
     assert_eq!(
         unknown,
         "subprocess.CalledProcessError: Command '[\'runner\', \'retained-artifacts-v1\']' died with unknown signal 2147483648."
+    );
+    assert_eq!(
+        chrono_ci::landed_report::child_diagnostic(
+            "runner",
+            "retained-artifacts-v1",
+            -i32::MAX,
+            b"",
+            b"",
+        ),
+        "subprocess.CalledProcessError: Command '[\'runner\', \'retained-artifacts-v1\']' died with unknown signal 2147483647."
     );
 
     let temp = tempfile::tempdir().unwrap();
