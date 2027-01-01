@@ -162,6 +162,54 @@ pub fn replay(mode:&str,value:&str,head:&str) -> (historical:Option<bool>)
     else if mode == "--exact" && value == "false" { Some(false) } else { None }
 }
 
+pub(crate) open spec fn worktree_frames_from(bytes: Seq<u8>, cursor: int, segment_nonempty: bool) -> int
+    decreases bytes.len() as int - cursor,
+{
+    if cursor < 0 || cursor >= bytes.len() {
+        if segment_nonempty { 1int } else { 0int }
+    } else if cursor + 1 < bytes.len() && bytes[cursor] == 0 && bytes[cursor + 1] == 0 {
+        (if segment_nonempty { 1int } else { 0int }) + worktree_frames_from(bytes, cursor + 2, false)
+    } else {
+        worktree_frames_from(bytes, cursor + 1, true)
+    }
+}
+
+/// Count the nonempty segments between nonoverlapping double-NUL separators.
+pub(crate) fn worktree_frame_count(bytes: &[u8]) -> (frames: usize)
+    ensures frames as int == worktree_frames_from(bytes@, 0, false),
+{
+    let mut cursor = 0;
+    let mut count = 0;
+    let mut segment_nonempty = false;
+    while cursor < bytes.len()
+        invariant
+            cursor <= bytes.len(),
+            count as int + (if segment_nonempty { 1int } else { 0int }) <= cursor as int,
+            count as int + worktree_frames_from(bytes@, cursor as int, segment_nonempty)
+                == worktree_frames_from(bytes@, 0, false),
+        decreases bytes.len() - cursor,
+    {
+        let ghost remaining = worktree_frames_from(bytes@, cursor as int, segment_nonempty);
+        let next = cursor + 1;
+        if next < bytes.len() && bytes[cursor] == 0 && bytes[next] == 0 {
+            assert(remaining == (if segment_nonempty { 1int } else { 0int })
+                + worktree_frames_from(bytes@, next as int + 1, false));
+            if segment_nonempty {
+                count += 1;
+            }
+            segment_nonempty = false;
+            cursor = next + 1;
+        } else {
+            assert(remaining == worktree_frames_from(bytes@, next as int, true));
+            segment_nonempty = true;
+            cursor = next;
+        }
+    }
+    assert(worktree_frames_from(bytes@, cursor as int, segment_nonempty)
+        == (if segment_nonempty { 1int } else { 0int }));
+    if segment_nonempty { count + 1 } else { count }
+}
+
 pub fn disposable(count:usize) -> (ok:bool)
     ensures ok == (count == 1),
 {
@@ -762,7 +810,7 @@ done
         })
     }
 
-    // verus-boundary 6c2239fa2974ba08f65868973d6bf5cb331828ac6fdc95e868c192a0f3144a46 Supplies the original Required manifest removal and NotFound observation, then prepares the returned mode before Git release.
+    // verus-boundary a2756fe3061a813f64fc229137c57e2037dd12e50a51729ca0dac1934e7a38ee Supplies the original Required removal and NotFound observation, passes the successful Git worktree frames to the strict counter, and performs ordered release.
     fn isolate(
         root: &Path,
         event: &str,
@@ -780,10 +828,7 @@ done
             || {
                 // Remote configuration belongs to the common repository, including linked worktrees.
                 let worktrees = git(root, &["worktree", "list", "--porcelain", "-z"])?;
-                Ok(worktrees
-                    .split("\0\0")
-                    .filter(|entry| !entry.is_empty())
-                    .count())
+                Ok(super::worktree_frame_count(worktrees.as_bytes()))
             },
             || {
                 for remote in git(root, &["remote"])?.lines() {

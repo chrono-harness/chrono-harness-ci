@@ -1063,6 +1063,22 @@ fn clear_keeps_the_required_error_and_skips_other_modes() {
     assert(optional matches Ok(Checkout::Optional(Scope::Registered(5u8))));
 }
 
+fn worktree_frames_count_records_and_keep_path_newlines() {
+    use policy::selected_checkout::{disposable, worktree_frame_count, worktree_frames_from};
+    let empty = worktree_frame_count(&[]);
+    let single = worktree_frame_count(&[b'w', b'\n', 0, b'H', 0, 0]);
+    let linked = worktree_frame_count(&[b'a', 0, 0, b'b', 0, 0]);
+    let lone_nul = worktree_frame_count(&[0, 0, 0]);
+    let separators = worktree_frame_count(&[0, 0, 0, 0]);
+    assert(empty == 0 && single == 1 && linked == 2 && lone_nul == 1 && separators == 0) by {
+        reveal_with_fuel(worktree_frames_from, 8);
+    }
+    let empty_admitted = disposable(empty);
+    let single_admitted = disposable(single);
+    let linked_admitted = disposable(linked);
+    assert(!empty_admitted && single_admitted && !linked_admitted);
+}
+
 fn isolation_preserves_the_first_failure_and_then_the_prepared_selection() {
     use policy::selected_checkout::isolate_after_clear;
     let skip_prepare = |_: ()| -> Result<u8, String> requires false, { Ok(0) };
@@ -4861,6 +4877,81 @@ fn checkout_fetch_keeps_the_required_error_and_optional_fallback() {
     assert!(!optional_calls.contains("diff "));
     assert!(!remote.exists() && !orphan.exists());
     assert_eq!(fs::read_to_string(meta.join("HEAD")).unwrap(), head);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn checkout_release_uses_the_original_worktree_frames_and_keeps_git_errors() {
+    use std::{fs, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let bin = git_fixture();
+    let meta = root.path().join(".git");
+    let head = "c".repeat(40);
+    let base = "a".repeat(40);
+    let calls = meta.join("checkout-calls");
+    let remote = meta.join("remote");
+    let orphan = meta.join("orphan");
+    let frame = meta.join("worktree-list-frame");
+    let fault = meta.join("worktree-list-fault");
+    fs::create_dir(&meta).unwrap();
+    fs::write(meta.join("HEAD"), &head).unwrap();
+    fs::write(meta.join("record-optional-checkout"), "").unwrap();
+    let single = format!("worktree /checkout\nwith newline\0HEAD {head}\0detached\0\0");
+    let prefix = concat!(
+        "rev-parse --verify HEAD\n",
+        "worktree list --porcelain -z\n"
+    );
+    for (stdout, list_failed, diagnostic) in [
+        (single.as_str(), false, None),
+        (
+            "",
+            false,
+            Some("E_CI: remote removal requires a disposable checkout without linked worktrees\n"),
+        ),
+        (
+            single.as_str(),
+            true,
+            Some("E_CI: git worktree: fixture worktree list refused\n"),
+        ),
+    ] {
+        fs::write(&remote, b"origin").unwrap();
+        fs::write(&orphan, &base).unwrap();
+        fs::write(&frame, stdout).unwrap();
+        if list_failed {
+            fs::write(&fault, "").unwrap();
+        }
+        let output = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.path())
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("CI_GIT_CASE", "checkout")
+            .args(["isolate-selected-job", "workflow_dispatch", &head, ""])
+            .output()
+            .unwrap();
+        let observed = fs::read_to_string(&calls).unwrap();
+        fs::remove_file(&calls).unwrap();
+        assert_eq!(fs::read_to_string(meta.join("HEAD")).unwrap(), head);
+        if let Some(error) = diagnostic {
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert_eq!(output.stderr, error.as_bytes());
+            assert_eq!(observed, prefix);
+            assert_eq!(fs::read(&remote).unwrap(), b"origin");
+            assert_eq!(fs::read(&orphan).unwrap(), base.as_bytes());
+        } else {
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+            assert_eq!(output.stdout, b"hit=true\nbase=\n");
+            assert_eq!(
+                observed,
+                format!(
+                    "{prefix}remote\nremote remove -- origin\nfor-each-ref --format=%(refname) refs/remotes\nupdate-ref --no-deref -d refs/remotes/orphan/old\n"
+                )
+            );
+            assert!(!remote.exists() && !orphan.exists());
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
