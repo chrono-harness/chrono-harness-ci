@@ -1151,7 +1151,7 @@ fn string(value: &Value) -> Result<&str, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary cf09063f052a280ba463bdb07bcc82c3d6a8eafd5f41faec45256a29afaa8f1f Parses Cargo stderr and libtest stdout into verified name sequence, suite count and complete listing checks.
+// verus-boundary 48ab0f013cfe4e9e8d932bbc68b91ce78a93a1dcc4e3c37190aee12bdfd953a0 Supplies Cargo stderr names, libtest lines and native usize parsing to the checked listing state and positional qualification.
 fn parse_listing(
     stdout: &str,
     stderr: &str,
