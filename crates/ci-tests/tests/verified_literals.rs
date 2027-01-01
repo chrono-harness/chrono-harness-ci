@@ -810,7 +810,17 @@ fn invalid_child_stdout_has_priority_over_invalid_stderr() {
 
 fn diagnostic_source_selection_stays_inside_the_current_function() {
     use policy::landed_report::source_line;
-    assert(source_line(true,Some(None),"loads","def broken","return") == None);
+    proof {
+        reveal_strlit("return _default_decoder.decode(s)");
+        reveal_strlit("return _default");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("return _default_decoder.decode(s)"));
+        assert("return _default_decoder.decode(s)".spec_bytes() =~= seq![114u8,101,116,117,114,110,32,95,100,101,102,97,117,108,116,95,100,101,99,111,100,101,114,46,100,101,99,111,100,101,40,115,41]);
+        assert(vstd::string::is_ascii("return _default"));
+        assert("return _default".spec_bytes() =~= seq![114u8,101,116,117,114,110,32,95,100,101,102,97,117,108,116]);
+    }
+    let malformed = source_line(true,Some(None),"loads","def broken","return");
+    assert(malformed.is_none());
     let other = source_line(true,Some(Some("unrelated")),"loads","def unrelated(s):","return");
     assert(other == Some((false,false)));
     let first = source_line(true,None,"loads","return _default_decoder.decode(s)","return _default");
@@ -819,6 +829,39 @@ fn diagnostic_source_selection_stays_inside_the_current_function() {
 
 fn json_trace_selects_the_terminal_decoder_frame_from_the_original_error() {
     use policy::landed_report::{JsonTrace,json_trace};
+    proof {
+        reveal_strlit("UnicodeDecodeError: ");
+        reveal_strlit("ValueError: Exceeds the limit (");
+        reveal_strlit("RecursionError: ");
+        reveal_strlit("json.decoder.JSONDecodeError: ");
+        reveal_strlit("Extra data:");
+        reveal_strlit("Expecting value:");
+        reveal_strlit("json.decoder.JSONDecodeError: Extra data:");
+        reveal_strlit("json.decoder.JSONDecodeError: Expecting value:");
+        reveal_strlit("RecursionError: maximum recursion depth");
+        reveal_strlit("ValueError: Extra data:");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("UnicodeDecodeError: "));
+        assert("UnicodeDecodeError: ".spec_bytes() =~= seq![85u8,110,105,99,111,100,101,68,101,99,111,100,101,69,114,114,111,114,58,32]);
+        assert(vstd::string::is_ascii("ValueError: Exceeds the limit ("));
+        assert("ValueError: Exceeds the limit (".spec_bytes() =~= seq![86u8,97,108,117,101,69,114,114,111,114,58,32,69,120,99,101,101,100,115,32,116,104,101,32,108,105,109,105,116,32,40]);
+        assert(vstd::string::is_ascii("RecursionError: "));
+        assert("RecursionError: ".spec_bytes() =~= seq![82u8,101,99,117,114,115,105,111,110,69,114,114,111,114,58,32]);
+        assert(vstd::string::is_ascii("json.decoder.JSONDecodeError: "));
+        assert("json.decoder.JSONDecodeError: ".spec_bytes() =~= seq![106u8,115,111,110,46,100,101,99,111,100,101,114,46,74,83,79,78,68,101,99,111,100,101,69,114,114,111,114,58,32]);
+        assert(vstd::string::is_ascii("Extra data:"));
+        assert("Extra data:".spec_bytes() =~= seq![69u8,120,116,114,97,32,100,97,116,97,58]);
+        assert(vstd::string::is_ascii("Expecting value:"));
+        assert("Expecting value:".spec_bytes() =~= seq![69u8,120,112,101,99,116,105,110,103,32,118,97,108,117,101,58]);
+        assert(vstd::string::is_ascii("json.decoder.JSONDecodeError: Extra data:"));
+        assert("json.decoder.JSONDecodeError: Extra data:".spec_bytes() =~= seq![106u8,115,111,110,46,100,101,99,111,100,101,114,46,74,83,79,78,68,101,99,111,100,101,69,114,114,111,114,58,32,69,120,116,114,97,32,100,97,116,97,58]);
+        assert(vstd::string::is_ascii("json.decoder.JSONDecodeError: Expecting value:"));
+        assert("json.decoder.JSONDecodeError: Expecting value:".spec_bytes() =~= seq![106u8,115,111,110,46,100,101,99,111,100,101,114,46,74,83,79,78,68,101,99,111,100,101,69,114,114,111,114,58,32,69,120,112,101,99,116,105,110,103,32,118,97,108,117,101,58]);
+        assert(vstd::string::is_ascii("RecursionError: maximum recursion depth"));
+        assert("RecursionError: maximum recursion depth".spec_bytes() =~= seq![82u8,101,99,117,114,115,105,111,110,69,114,114,111,114,58,32,109,97,120,105,109,117,109,32,114,101,99,117,114,115,105,111,110,32,100,101,112,116,104]);
+        assert(vstd::string::is_ascii("ValueError: Extra data:"));
+        assert("ValueError: Extra data:".spec_bytes() =~= seq![86u8,97,108,117,101,69,114,114,111,114,58,32,69,120,116,114,97,32,100,97,116,97,58]);
+    }
     let extra = json_trace("json.decoder.JSONDecodeError: Extra data:");
     let missing = json_trace("json.decoder.JSONDecodeError: Expecting value:");
     let recursion = json_trace("RecursionError: maximum recursion depth");
@@ -842,9 +885,33 @@ fn invalid_trace_settings_preserve_the_first_numeric_diagnostic() {
 
 fn relative_path_errors_precede_report_artifact_name_errors() {
     use policy::landed_report::{ReportPrefixError, report_prefix};
-    assert(report_prefix("../*") == Err(ReportPrefixError::Path));
-    assert(report_prefix("relative/*") == Err(ReportPrefixError::Artifact));
-    assert(report_prefix("relative/report") == Ok(()));
+    proof {
+        reveal_strlit("../*");
+        reveal_strlit("relative/*");
+        reveal_strlit("relative/report");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("../*"));
+        assert("../*".spec_bytes() =~= seq![46u8,46,47,42]);
+        assert(vstd::string::is_ascii("relative/*"));
+        assert("relative/*".spec_bytes() =~= seq![114u8,101,108,97,116,105,118,101,47,42]);
+        assert(vstd::string::is_ascii("relative/report"));
+        assert("relative/report".spec_bytes() =~= seq![114u8,101,108,97,116,105,118,101,47,114,101,112,111,114,116]);
+        assert(policy::files::unsafe_position("../*".spec_bytes(),0));
+        assert forall|i:int| 0 <= i < "relative/*".spec_bytes().len() implies
+            !policy::files::unsafe_position("relative/*".spec_bytes(),i) by {
+            assert(0 <= i < 10);
+        }
+        assert forall|i:int| 0 <= i < "relative/report".spec_bytes().len() implies
+            !policy::files::unsafe_position("relative/report".spec_bytes(),i) by {
+            assert(0 <= i < 15);
+        }
+    }
+    let outside = report_prefix("../*");
+    let wildcard = report_prefix("relative/*");
+    let path = report_prefix("relative/report");
+    assert(outside == Err(ReportPrefixError::Path));
+    assert(wildcard == Err(ReportPrefixError::Artifact));
+    assert(path == Ok(()));
 }
 
 fn a_runner_write_failure_still_joins_the_same_child() {
