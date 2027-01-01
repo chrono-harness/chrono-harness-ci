@@ -1,13 +1,22 @@
 //! Verify explicit Cargo/libtest groups; never discover dependencies or select tests.
 #![allow(unexpected_cfgs)]
 #[cfg(verus_keep_ghost)]
-use super::{binary_hash_suffix, valid_binary_hash_suffix};
+use super::{binary_hash_suffix, string_comparison_uses_text, valid_binary_hash_suffix};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_inventory::valid_binary_hash_suffix;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::btree::{btree_map_inv, btree_map_wf};
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::cmp::OrdSpec;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
+#[cfg(not(verus_keep_ghost))]
+use vstd::string::StringExecFns;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
@@ -37,6 +46,167 @@ pub fn inventory_summary<S, E, P>(listing: Result<S, E>, publication: Result<(),
     match publication {
         Ok(()) => Ok(listing),
         Err(error) => Err((listing, error)),
+    }
+}
+
+/// The group declaration is meaningful only for one matching project.
+pub(crate) fn bind_inventory_project<'a, T, Matches>(
+    projects: &'a [T], selection: Result<Option<usize>, ()>, groups_match: Matches,
+) -> (out: Result<&'a T, &'static str>)
+    where Matches: FnOnce(&'a T) -> bool,
+    requires
+        forall|index: usize| selection == Ok(Some(index)) && index < projects@.len()
+            ==> #[trigger] groups_match.requires((&projects[index as int],)),
+    ensures
+        match selection {
+            Ok(Some(index)) if index < projects@.len() =>
+                exists|matched: bool|
+                    #[trigger] groups_match.ensures((&projects[index as int],), matched)
+                    && out == if matched { Ok(&projects[index as int]) }
+                        else { Err("inventory group binding drift") },
+            _ => out == Err("inventory group binding drift"),
+        },
+{
+    let index = match selection {
+        Ok(Some(index)) if index < projects.len() => index,
+        _ => return Err("inventory group binding drift"),
+    };
+    let project = &projects[index];
+    let matched = groups_match(project);
+    assert(groups_match.ensures((project,), matched));
+    if matched { Ok(project) } else { Err("inventory group binding drift") }
+}
+
+/// A managed write requires the path that storage actually adopted.
+pub(crate) fn inventory_report_directory<Create>(managed: bool, create: Create)
+    -> (out: Result<Option<String>, String>)
+    where Create: FnOnce() -> Result<(String, bool), String>,
+    requires managed ==> create.requires(()),
+    ensures
+        if !managed { out == Ok(None) }
+        else {
+            exists|created: Result<(String, bool), String>| #[trigger] create.ensures((), created)
+                && match created {
+                    Err(error) => out == Err(error),
+                    Ok((path, true)) => out == Ok(Some(path)),
+                    Ok((_, false)) => out matches Err(error)
+                        && error@ == "inventory retention policy disappeared"@,
+                }
+        },
+{
+    if !managed {
+        return Ok(None);
+    }
+    let created = create();
+    assert(create.ensures((), created));
+    let (path, adopted) = created?;
+    if adopted {
+        Ok(Some(path))
+    } else {
+        Err(String::from_str("inventory retention policy disappeared"))
+    }
+}
+
+pub(crate) open spec fn inventory_failure_text(
+    listing: Option<String>, publication: Option<String>, directory: &str,
+) -> Seq<char> {
+    let head = if let Some(error) = listing { error@ } else { seq![] };
+    let storage = if let Some(error) = publication {
+        (if listing is Some { "; "@ } else { seq![] }) + "inventory publication: "@ + error@
+    } else { seq![] };
+    head + storage + "; report_directory="@ + directory@
+}
+
+fn inventory_failure(listing: Option<String>, publication: Option<String>, directory: &str)
+    -> (message: String)
+    ensures message@ == inventory_failure_text(listing, publication, directory),
+{
+    let mut message = String::new();
+    let has_listing = listing.is_some();
+    if let Some(error) = listing {
+        message.push_str(error.as_str());
+    }
+    if let Some(error) = publication {
+        if has_listing {
+            message.push_str("; ");
+        }
+        message.push_str("inventory publication: ");
+        message.push_str(error.as_str());
+    }
+    message.push_str("; report_directory=");
+    message.push_str(directory);
+    message
+}
+
+pub(crate) open spec fn inventory_publication_failure<S>(
+    listing: Result<S, String>, error: String, directory: &str, out: Result<S, String>,
+) -> bool {
+    let first = match listing { Ok(_) => None, Err(first) => Some(first) };
+    out matches Err(message) && message@ == inventory_failure_text(first, Some(error), directory)
+}
+
+/// Finalize a managed report in order and keep the original listing error first.
+pub(crate) fn finish_inventory<S, Complete, Retain, Attach>(
+    managed: bool, directory: &str, listing: Result<S, String>,
+    complete: Complete, retain: Retain, attach: Attach,
+) -> (out: Result<S, String>)
+    where Complete: FnOnce(&str, &'static str) -> Result<(), String>,
+        Retain: FnOnce(&str) -> Result<(), String>,
+        Attach: FnOnce(S, &str) -> S,
+    requires
+        forall|status: &'static str| managed && status@ == (if listing is Ok { "passed"@ } else { "failed"@ })
+            ==> #[trigger] complete.requires((directory, status)),
+        forall|status: &'static str, completed: Result<(), String>|
+            managed && status@ == (if listing is Ok { "passed"@ } else { "failed"@ })
+            && completed is Ok && #[trigger] complete.ensures((directory, status), completed)
+            ==> retain.requires((directory,)),
+        forall|status: &'static str, summary: S, completed: Result<(), String>, retained: Result<(), String>|
+            managed && listing == Ok(summary) && status@ == "passed"@ && completed is Ok && retained is Ok
+            && #[trigger] complete.ensures((directory, status), completed)
+            && #[trigger] retain.ensures((directory,), retained) ==> #[trigger] attach.requires((summary, directory)),
+    ensures
+        if !managed { out == listing }
+        else {
+            exists|status: &'static str, completed: Result<(), String>|
+                status@ == (if listing is Ok { "passed"@ } else { "failed"@ })
+                && #[trigger] complete.ensures((directory, status), completed)
+                && match completed {
+                    Err(error) => inventory_publication_failure(listing, error, directory, out),
+                    Ok(()) => exists|retained: Result<(), String>|
+                        #[trigger] retain.ensures((directory,), retained)
+                        && match retained {
+                            Err(error) => inventory_publication_failure(listing, error, directory, out),
+                            Ok(()) => match listing {
+                                Err(error) => out matches Err(message)
+                                    && message@ == inventory_failure_text(Some(error), None, directory),
+                                Ok(summary) => out matches Ok(value) && attach.ensures((summary, directory), value),
+                            },
+                        },
+                }
+        },
+{
+    if !managed {
+        return listing;
+    }
+    let status = listing_status(&listing);
+    let completed = complete(directory, status);
+    assert(complete.ensures((directory, status), completed));
+    let publication = match completed {
+        Err(error) => Err(error),
+        Ok(()) => {
+            let retained = retain(directory);
+            assert(retain.ensures((directory,), retained));
+            retained
+        },
+    };
+    assert(publication is Ok ==> completed is Ok && retain.ensures((directory,), publication));
+    match inventory_summary(listing, publication) {
+        Err((listing, error)) => {
+            let first = match listing { Ok(_) => None, Err(first) => Some(first) };
+            Err(inventory_failure(first, Some(error), directory))
+        },
+        Ok(Err(error)) => Err(inventory_failure(Some(error), None, directory)),
+        Ok(Ok(summary)) => Ok(attach(summary, directory)),
     }
 }
 
@@ -232,6 +402,373 @@ pub(crate) fn decode_listing<'a, 'b, T, E, Decode, Lookup, Parse>(
     parse(output, diagnostic, binaries)
 }
 
+#[verifier::prophetic]
+pub(crate) open spec fn group_listing_prefix<'a, S, List>(
+    rows: Seq<(&'a String, &'a String)>, states: Seq<S>,
+    observed: Map<String, BTreeSet<String>>, list: List,
+) -> bool
+    where List: Fn(S, &'a String, bool) -> (S, Result<BTreeSet<String>, String>),
+{
+    &&& 0 < states.len() <= rows.len() + 1
+    &&& observed.dom() == rows.take(states.len() - 1).map_values(|row: (&String, &String)| *row.0).to_set()
+    &&& forall|i: int| 0 <= i < states.len() - 1 ==>
+        #[trigger] list.ensures(
+            (states[i], rows[i].1, false),
+            (states[i + 1], Ok(observed[*rows[i].0])),
+        )
+}
+
+#[cfg(verus_keep_ghost)]
+pub(crate) proof fn group_listing_at<'a, S, List>(
+    rows: Seq<(&'a String, &'a String)>, states: Seq<S>, observed: Map<String, TestNames>,
+    list: List, i: int,
+)
+    where List: Fn(S, &'a String, bool) -> (S, Result<TestNames, String>),
+    requires group_listing_prefix(rows, states, observed, list), 0 <= i < states.len() - 1,
+    ensures
+        observed.contains_key(*rows[i].0),
+        list.ensures((states[i], rows[i].1, false), (states[i + 1], Ok(observed[*rows[i].0]))),
+{
+    let keys = rows.take(states.len() - 1).map_values(|row: (&String, &String)| *row.0);
+    assert(keys[i] == *rows[i].0);
+    assert(keys.to_set().contains(keys[i]));
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn group_listing_steps<'a, S, List>(
+    groups: &'a BTreeMap<String, String>, start: S, list: List,
+) -> bool
+    where List: Fn(S, &'a String, bool) -> (S, Result<BTreeSet<String>, String>),
+{
+    forall|rows: Seq<(&'a String, &'a String)>, states: Seq<S>, observed: Map<String, BTreeSet<String>>|
+        #[trigger] group_listing_prefix(rows, states, observed, list)
+        && rows.unref().to_set() == groups@.kv_pairs()
+        && vstd::std_specs::btree::increasing_seq(rows.map_values(|row: (&String, &String)| *row.0))
+        && states[0] == start && states.len() <= rows.len()
+        ==> list.requires((states.last(), rows[states.len() - 1].1, false))
+}
+
+/// Walk declared groups in map order with the state returned by each listing.
+fn collect_group_listings<'a, S, List>(
+    state: S, groups: &'a BTreeMap<String, String>, list: &List,
+) -> (out: Result<(S, BTreeMap<String, BTreeSet<String>>), String>)
+    where List: Fn(S, &'a String, bool) -> (S, Result<BTreeSet<String>, String>),
+    requires
+        vstd::laws_cmp::obeys_cmp::<String>(), btree_map_wf(groups),
+        group_listing_steps(groups, state, *list),
+    ensures collected_group_listings(groups, state, *list, out),
+{
+    broadcast use vstd::std_specs::btree::lemma_btree_map_insert_ensures_if_obeys_cmp_deep_eq;
+    broadcast use vstd::std_specs::btree::axiom_increasing_seq_meaning;
+    let mut remaining = groups.iter();
+    let ghost rows = remaining.remaining();
+    let ghost keys = rows.map_values(|row: (&String, &String)| *row.0);
+    let mut observed = BTreeMap::new();
+    let mut current = state;
+    let ghost mut states = seq![state];
+    let ghost mut position = 0int;
+    proof { string_comparison_uses_text(); }
+    assert(rows.take(0) =~= Seq::<(&String, &String)>::empty());
+    assert(rows.take(0).map_values(|row: (&String, &String)| *row.0) =~= Seq::<String>::empty());
+    assert(observed@.dom() =~= Set::<String>::empty());
+    assert(states.len() == 1);
+    assert(observed@.dom() == rows.take(states.len() - 1).map_values(|row: (&String, &String)| *row.0).to_set());
+    assert(group_listing_prefix(rows, states, observed@, *list));
+    loop
+        invariant
+            vstd::laws_cmp::obeys_cmp::<String>(),
+            vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            btree_map_inv(&observed), btree_map_wf(groups),
+            rows.unref().to_set() == groups@.kv_pairs(),
+            vstd::std_specs::btree::increasing_seq(rows.map_values(|row: (&String, &String)| *row.0)),
+            keys == rows.map_values(|row: (&String, &String)| *row.0),
+            remaining.remaining() == rows.skip(position),
+            rows.no_duplicates(),
+            0 <= position <= rows.len(), states.len() == position + 1,
+            states[0] == state, states.last() == current,
+            group_listing_prefix(rows, states, observed@, *list),
+            group_listing_steps(groups, state, *list),
+        decreases rows.len() - position + 1,
+    {
+        let (id, action) = match remaining.next() {
+            Some(row) => row,
+            None => {
+                assert(position == rows.len());
+                assert(listing_group_result(rows, states, observed@, *list, current, Ok((current, observed))));
+                assert(collected_group_listings(groups, state, *list, Ok((current, observed))));
+                return Ok((current, observed));
+            },
+        };
+        assert(rows[position] == (id, action));
+        assert(list.requires((current, action, false)));
+        let step = list(current, action, false);
+        assert(list.ensures((current, action, false), step));
+        let (next, tests) = match step {
+            (next, Err(error)) => {
+                let failed: Result<(S, GroupListings), String> = Err(error);
+                assert(position < rows.len());
+                assert(states.len() <= rows.len());
+                assert(list.ensures((states.last(), rows[states.len() - 1].1, false),
+                    (next, Err(failed->Err_0))));
+                assert(group_listing_failed(rows, states, *list, failed->Err_0, next));
+                assert(listing_group_result(rows, states, observed@, *list, next, failed));
+                assert(group_listing_prefix(rows, states, observed@, *list));
+                assert(collected_group_listings(groups, state, *list, failed)) by {
+                    assert(rows.unref().to_set() == groups@.kv_pairs());
+                    assert(states[0] == state);
+                }
+                return failed;
+            },
+            (next, Ok(tests)) => (next, tests),
+        };
+        let ghost before = observed@;
+        let ghost prefix = states;
+        let group_id = (*id).clone();
+        assert(group_id == *id);
+        proof {
+            assert(keys[position] == *id);
+            assert(rows.unref()[position] == (*id, *action));
+            assert(rows.unref().to_set().contains(rows.unref()[position]));
+            assert(groups@.contains_pair(*id, *action));
+            assert forall|i: int| 0 <= i < position implies *rows[i].0 != *id by {
+                assert(rows[i] != rows[position]);
+                assert(rows.unref()[i] == (*rows[i].0, *rows[i].1));
+                assert(rows.unref()[position] == (*id, *action));
+                assert(rows.unref().to_set().contains(rows.unref()[i]));
+                assert(rows.unref().to_set().contains(rows.unref()[position]));
+                assert(groups@.contains_pair(*rows[i].0, *rows[i].1));
+                assert(groups@.contains_pair(*id, *action));
+                if *rows[i].0 == *id {
+                    assert(*rows[i].1 == *action);
+                    assert(rows[i] == rows[position]);
+                }
+            }
+            assert(!before.contains_key(*id)) by {
+                if before.contains_key(*id) {
+                    let previous = rows.take(position).map_values(|row: (&String, &String)| *row.0);
+                    assert(previous.to_set().contains(*id));
+                    let i = choose|i: int| 0 <= i < previous.len() && previous[i] == *id;
+                    assert(previous[i] == *rows[i].0);
+                }
+            }
+            assert forall|stored: String| #[trigger] before.contains_key(stored)
+                implies !(id.cmp_spec(&stored) is Equal) by {
+                let previous = rows.take(position).map_values(|row: (&String, &String)| *row.0);
+                assert(previous.to_set().contains(stored));
+                let i = choose|i: int| 0 <= i < previous.len() && previous[i] == stored;
+                assert(previous[i] == *rows[i].0);
+                assert(keys[i] == stored);
+                assert(keys[i].cmp_spec(&keys[position]) is Less);
+                assert(stored.cmp_spec(id) is Less);
+                if id.cmp_spec(&stored) is Equal {
+                    assert(stored@ == id@);
+                    assert(stored.cmp_spec(id) is Equal);
+                }
+            }
+        }
+        let ghost selected_tests = tests;
+        observed.insert(group_id, tests);
+        proof {
+            rows.lemma_seq_skip_skip(position);
+            states = states.push(next);
+            assert(observed@ =~= before.insert(*id, selected_tests));
+            let previous = rows.take(position).map_values(|row: (&String, &String)| *row.0);
+            previous.lemma_push_to_set_commute(*id);
+            assert(rows.take(position + 1).map_values(|row: (&String, &String)| *row.0)
+                =~= previous.push(*id));
+            assert(observed@.dom() =~= previous.to_set().insert(*id));
+            assert forall|i: int| 0 <= i < states.len() - 1 implies
+                #[trigger] list.ensures(
+                    (states[i], rows[i].1, false),
+                    (states[i + 1], Ok(observed@[*rows[i].0])),
+                ) by {
+                if i < position {
+                    assert(prefix[i] == states[i]);
+                    assert(prefix[i + 1] == states[i + 1]);
+                    assert(previous[i] == *rows[i].0);
+                    assert(before.contains_key(*rows[i].0));
+                    assert(before[*rows[i].0] == observed@[*rows[i].0]);
+                } else {
+                    assert(observed@[*id] == selected_tests);
+                }
+            }
+            position = position + 1;
+        }
+        current = next;
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn group_listing_failed<'a, S, List>(
+    rows: Seq<(&'a String, &'a String)>, states: Seq<S>, list: List, error: String, after: S,
+) -> bool
+    where List: Fn(S, &'a String, bool) -> (S, Result<BTreeSet<String>, String>),
+{
+    states.len() <= rows.len()
+    && list.ensures((states.last(), rows[states.len() - 1].1, false), (after, Err(error)))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn collected_group_listings<'a, S, List>(
+    groups: &'a BTreeMap<String, String>, state: S, list: List,
+    out: Result<(S, BTreeMap<String, BTreeSet<String>>), String>,
+) -> bool
+    where List: Fn(S, &'a String, bool) -> (S, Result<BTreeSet<String>, String>),
+{
+    exists|rows: Seq<(&'a String, &'a String)>, states: Seq<S>,
+            observed: Map<String, BTreeSet<String>>, after: S| {
+        &&& rows.unref().to_set() == groups@.kv_pairs()
+        &&& vstd::std_specs::btree::increasing_seq(rows.map_values(|row: (&String, &String)| *row.0))
+        &&& #[trigger] group_listing_prefix(rows, states, observed, list)
+        &&& #[trigger] listing_group_result(rows, states, observed, list, after, out)
+        &&& states[0] == state
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn listing_group_result<'a, S, List>(
+    rows: Seq<(&'a String, &'a String)>, states: Seq<S>,
+    observed: Map<String, TestNames>, list: List, after: S,
+    out: Result<(S, GroupListings), String>,
+) -> bool
+    where List: Fn(S, &'a String, bool) -> (S, Result<TestNames, String>),
+{
+    match out {
+        Ok((next, listings)) => states.len() == rows.len() + 1
+            && next == states.last() && next == after && listings@ == observed,
+        Err(error) => group_listing_failed(rows, states, list, error, after),
+    }
+}
+
+pub(crate) type TestNames = BTreeSet<String>;
+pub(crate) type GroupListings = BTreeMap<String, TestNames>;
+pub(crate) type Listings<S> = Result<(S, TestNames, TestNames, GroupListings), String>;
+
+#[verifier::prophetic]
+pub(crate) open spec fn inventory_listings_result<'a, S, List>(
+    start: S, all: &'a String, groups: &'a BTreeMap<String, String>, list: List, out: Listings<S>,
+) -> bool
+    where List: Fn(S, &'a String, bool) -> (S, Result<TestNames, String>),
+{
+    exists|complete_step: (S, Result<TestNames, String>)|
+        #[trigger] list.ensures((start, all, false), complete_step)
+        && match complete_step.1 {
+            Err(error) => out == Err(error),
+            Ok(complete) => exists|ignored_step: (S, Result<TestNames, String>)|
+                #[trigger] list.ensures((complete_step.0, all, true), ignored_step)
+                && match ignored_step.1 {
+                    Err(error) => out == Err(error),
+                    Ok(ignored) => exists|grouped: Result<(S, GroupListings), String>|
+                        #[trigger] collected_group_listings(groups, ignored_step.0, list, grouped)
+                        && out == match grouped {
+                            Err(error) => Err(error),
+                            Ok((state, groups)) => Ok((state, complete, ignored, groups)),
+                        },
+                },
+        }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn inventory_listing_steps<'a, S, List>(
+    start: S, all: &'a String, groups: &'a BTreeMap<String, String>, list: List,
+) -> bool
+    where List: Fn(S, &'a String, bool) -> (S, Result<BTreeSet<String>, String>),
+{
+    &&& list.requires((start, all, false))
+    &&& forall|s: S, complete: TestNames| #[trigger] list.ensures((start, all, false), (s, Ok(complete)))
+        ==> list.requires((s, all, true))
+    &&& forall|s: S, next: S, complete: TestNames, ignored: TestNames|
+        #[trigger] list.ensures((start, all, false), (s, Ok(complete)))
+        && #[trigger] list.ensures((s, all, true), (next, Ok(ignored)))
+        ==> group_listing_steps(groups, next, list)
+}
+
+/// A failed listing prevents the next listing and leaves publication to the caller.
+pub(crate) fn collect_inventory_listings<'a, S, List>(
+    start: S, all: &'a String, groups: &'a BTreeMap<String, String>, list: &List,
+) -> (out: Listings<S>)
+    where List: Fn(S, &'a String, bool) -> (S, Result<TestNames, String>),
+    requires vstd::laws_cmp::obeys_cmp::<String>(), btree_map_wf(groups),
+        inventory_listing_steps(start, all, groups, *list),
+    ensures inventory_listings_result(start, all, groups, *list, out),
+{
+    let complete_step = list(start, all, false);
+    assert(list.ensures((start, all, false), complete_step));
+    let (state, complete) = complete_step;
+    let complete = complete?;
+    let ignored_step = list(state, all, true);
+    assert(list.ensures((state, all, true), ignored_step));
+    let (state, ignored) = ignored_step;
+    let ignored = ignored?;
+    let grouped = collect_group_listings(state, groups, list);
+    assert(collected_group_listings(groups, state, *list, grouped));
+    let (state, groups) = grouped?;
+    Ok((state, complete, ignored, groups))
+}
+
+/// Return a successful summary only after admitting and writing the same report inputs.
+pub(crate) fn complete_inventory_report<S, T, Check, Write, Summary>(
+    state: &S, config: &[u8], projects: &[u8], complete: &BTreeSet<String>,
+    ignored: &BTreeSet<String>, groups: &BTreeMap<String, BTreeSet<String>>,
+    check: Check, write: Write, summary: Summary,
+) -> (out: Result<T, String>)
+    where Check: FnOnce(&BTreeSet<String>, &BTreeSet<String>, &BTreeMap<String, BTreeSet<String>>) -> Result<(), String>,
+        Write: FnOnce(&S, &[u8], &[u8], &BTreeSet<String>, &BTreeMap<String, BTreeSet<String>>) -> Result<(), String>,
+        Summary: FnOnce(&BTreeSet<String>, &BTreeMap<String, BTreeSet<String>>) -> T,
+    requires
+        check.requires((complete, ignored, groups)),
+        check.ensures((complete, ignored, groups), Ok(()))
+            ==> write.requires((state, config, projects, complete, groups)),
+        check.ensures((complete, ignored, groups), Ok(()))
+            && write.ensures((state, config, projects, complete, groups), Ok(()))
+            ==> summary.requires((complete, groups)),
+    ensures
+        exists|checked: Result<(), String>| #[trigger] check.ensures((complete, ignored, groups), checked)
+            && match checked {
+                Err(error) => out == Err(error),
+                Ok(()) => exists|written: Result<(), String>|
+                    #[trigger] write.ensures((state, config, projects, complete, groups), written)
+                    && match written {
+                        Err(error) => out == Err(error),
+                        Ok(()) => out matches Ok(value) && summary.ensures((complete, groups), value),
+                    },
+            },
+{
+    let checked = check(complete, ignored, groups);
+    assert(check.ensures((complete, ignored, groups), checked));
+    checked?;
+    let written = write(state, config, projects, complete, groups);
+    assert(write.ensures((state, config, projects, complete, groups), written));
+    written?;
+    Ok(summary(complete, groups))
+}
+
+/// Only a complete collection may reach the partition and report stage.
+pub(crate) fn collect_inventory<'a, S, T, List, Finish>(
+    start: S, all: &'a String, groups: &'a BTreeMap<String, String>, list: &List, finish: Finish,
+) -> (out: Result<T, String>)
+    where List: Fn(S, &'a String, bool) -> (S, Result<TestNames, String>),
+        Finish: FnOnce(S, TestNames, TestNames, GroupListings) -> Result<T, String>,
+    requires
+        vstd::laws_cmp::obeys_cmp::<String>(), btree_map_wf(groups),
+        inventory_listing_steps(start, all, groups, *list),
+        forall|state: S, complete: TestNames, ignored: TestNames, observed: GroupListings|
+            #[trigger] inventory_listings_result(start, all, groups, *list, Ok((state, complete, ignored, observed)))
+            ==> finish.requires((state, complete, ignored, observed)),
+    ensures
+        exists|listed: Listings<S>| #[trigger] inventory_listings_result(start, all, groups, *list, listed)
+            && match listed {
+                Err(error) => out == Err(error),
+                Ok((state, complete, ignored, observed)) =>
+                    finish.ensures((state, complete, ignored, observed), out),
+            },
+{
+    let listed = collect_inventory_listings(start, all, groups, list);
+    assert(inventory_listings_result(start, all, groups, *list, listed));
+    let (state, complete, ignored, observed) = listed?;
+    finish(state, complete, ignored, observed)
+}
+
 pub(crate) fn required_inventory_string(text: Option<&str>) -> (out: Result<&str, &'static str>)
     ensures out == match text {
         Some(value) => Ok(value),
@@ -304,7 +841,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
 use std::{
-    collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
     time::{Duration, Instant},
@@ -558,38 +1094,59 @@ impl Inventory<'_> {
             },
         )
     }
-    // verus-boundary 11495a196e051c8383ea78c3b811f0c17394e9da34ef6638146e1d206286633d Acquires full, ignored and grouped listings for check_inventory_partition and writes its report.
+    // verus-boundary 2747d6cbdbe44aadc38f462413519c57d36a134d871f9374d9aa30624261d9b8 Binds the configured listing actions, partition decision, original inputs and accumulated receipts to the ordered collection and report callbacks.
     fn collect(&mut self, config_bytes: &[u8], projects_bytes: &[u8]) -> Result<Value, String> {
         let all = self.config.unfiltered_action.clone();
         let groups = self.config.groups.clone();
-        let complete = self.listing(&all, false)?;
-        let ignored = self.listing(&all, true)?;
-        let observed = groups
-            .iter()
-            .map(|(id, action)| Ok((id.clone(), self.listing(action, false)?)))
-            .collect::<Result<BTreeMap<_, _>, String>>()?;
-        crate::verified_inventory::check_inventory_partition(
-            &complete,
-            &ignored,
-            &observed,
-            |union| format!("{:?}", union.symmetric_difference(&complete)),
-            &|parts: [&str; 2]| parts.concat(),
-        )?;
-        let report = json!({"schema":self.config.schema,"project":self.config.project,
-        "config_sha256":sha256(config_bytes),"projects_sha256":sha256(projects_bytes),
-        "complete":complete,"groups":observed,"receipts":self.receipts});
-        self.write(
-            "inventory.json",
-            &serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
-        )?;
-        Ok(json!({"complete":complete.len(),"groups":observed.iter()
-        .map(|(id,tests)|(id,tests.len())).collect::<BTreeMap<_,_>>() }))
+        collect_inventory(
+            self,
+            &all,
+            &groups,
+            &|inventory, action, ignored| {
+                let listing = inventory.listing(action, ignored);
+                (inventory, listing)
+            },
+            |inventory, complete, ignored, observed| {
+                complete_inventory_report(
+                    inventory,
+                    config_bytes,
+                    projects_bytes,
+                    &complete,
+                    &ignored,
+                    &observed,
+                    |complete, ignored, observed| {
+                        crate::verified_inventory::check_inventory_partition(
+                            complete,
+                            ignored,
+                            observed,
+                            |union| format!("{:?}", union.symmetric_difference(complete)),
+                            &|parts: [&str; 2]| parts.concat(),
+                        )
+                    },
+                    |inventory, config, projects, complete, observed| {
+                        let report = json!({"schema":inventory.config.schema,"project":inventory.config.project,
+                        "config_sha256":sha256(config),"projects_sha256":sha256(projects),
+                        "complete":complete,"groups":observed,"receipts":inventory.receipts});
+                        inventory
+                            .write(
+                                "inventory.json",
+                                &serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
+                            )
+                            .map(|_| ())
+                    },
+                    |complete, observed| {
+                        json!({"complete":complete.len(),"groups":observed.iter()
+                        .map(|(id,tests)|(id,tests.len())).collect::<BTreeMap<_,_>>() })
+                    },
+                )
+            },
+        )
     }
 }
 
 /// Consume only the declared project, actions, groups, tool bindings and bounds.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 502c57527b2aea8a9dbd6f3cba994235a31928f72072655081ec88bf796c2a0b Reads bound inventory configuration and storage receipts, using inventory_config and inventory_summary for validation and publication failures.
+// verus-boundary d5f3a5d73f8c7fcc44a0f9d55f4cb4ee7d3ef0f7c4632cac8fd10020ea804c98 Projects JSON IDs for unique_index and supplies the selected index, group comparison and native publication callbacks to the inventory decisions.
 pub fn execute(root: &Path, path: &str) -> Result<String, String> {
     let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
     let config_bytes = fs::read(no_symlink_parents(&root, path)?).map_err(|e| e.to_string())?;
@@ -604,18 +1161,16 @@ pub fn execute(root: &Path, path: &str) -> Result<String, String> {
     let projects_bytes =
         fs::read(no_symlink_parents(&root, &config.projects)?).map_err(|e| e.to_string())?;
     let projects: Value = decode(&projects_bytes)?;
-    let rows: Vec<_> = projects["projects"]
+    let rows = projects["projects"]
         .as_array()
-        .ok_or("inventory projects missing")?
-        .iter()
-        .filter(|row| row["id"].as_str() == Some(&config.project))
-        .collect();
-    if rows.len() != 1 || rows[0]["test_groups"] != json!(config.groups) {
-        return Err("inventory group binding drift".into());
-    }
+        .ok_or("inventory projects missing")?;
+    let selection = crate::run_trace::unique_index(rows, &config.project, |row| row["id"].as_str());
+    let project = bind_inventory_project(rows, selection, |row| {
+        row["test_groups"] == json!(config.groups)
+    })?;
     let storage = Storage::open(&root, &crate::observed::installed(&root)?)?;
     let published:bool=storage.call(json!({"operation":"accepts","producer":"check-original","path":format!("{}-",config.report_directory)}))?;
-    if published {
+    if let Some(path) = inventory_report_directory(published, || {
         let base = no_symlink_parents(&root, &config.report_directory)?;
         let parent = base.parent().ok_or("inventory report parent")?;
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -628,48 +1183,44 @@ pub fn execute(root: &Path, path: &str) -> Result<String, String> {
             .map_err(|e| e.to_string())?
             .to_str()
             .ok_or("inventory parent UTF-8")?;
-        let (path, adopted) = storage.start(
+        storage.start(
             relative,
             &format!("{prefix}-"),
             None,
             json!({"kind":"test-inventory","project":config.project,"status":"running"}),
-        )?;
-        if !adopted {
-            return Err("inventory retention policy disappeared".into());
-        }
+        )
+    })? {
         config.report_directory = path;
     }
     let mut inventory = Inventory {
         root: &root,
         config,
-        project: rows[0],
+        project,
         receipts: Vec::new(),
         storage,
         published,
     };
-    let mut result = inventory.collect(&config_bytes, &projects_bytes);
-    if inventory.published {
-        let directory = &inventory.config.report_directory;
-        let outcome = json!({"kind":"test-inventory","project":inventory.config.project,
-            "status":listing_status(&result)});
-        let seal = inventory
-            .storage
-            .publication::<()>(
+    let listing = inventory.collect(&config_bytes, &projects_bytes);
+    let summary = finish_inventory(
+        inventory.published,
+        &inventory.config.report_directory,
+        listing,
+        |directory, status| {
+            let outcome = json!({"kind":"test-inventory","project":inventory.config.project,
+                "status":status});
+            inventory.storage.publication(
                 json!({"kind":"complete","path":directory,"outcome":outcome,"seal":true}),
             )
-            .and_then(|()| {
-                inventory
-                    .storage
-                    .publication::<()>(json!({"kind":"retain-diagnostic","path":directory}))
-            });
-        result = inventory_summary(result, seal).map_err(|(listing, error)| {
-            let listing = listing.err().map(|e| format!("{e}; ")).unwrap_or_default();
-            format!("{listing}inventory publication: {error}; report_directory={directory}")
-        })?;
-        let summary = result
-            .as_mut()
-            .map_err(|error| format!("{error}; report_directory={directory}"))?;
-        summary["report_directory"] = json!(directory);
-    }
-    Ok(format!("{}\n", result?))
+        },
+        |directory| {
+            inventory
+                .storage
+                .publication(json!({"kind":"retain-diagnostic","path":directory}))
+        },
+        |mut summary, directory| {
+            summary["report_directory"] = json!(directory);
+            summary
+        },
+    )?;
+    Ok(format!("{summary}\n"))
 }
