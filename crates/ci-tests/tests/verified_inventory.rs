@@ -167,6 +167,136 @@ fn listing_parses_the_decoded_streams_and_configured_names<'a, 'b>(
     assert(result == match names { Err(error) => Err(error), Ok(_) => parsed });
 }
 
+fn collect_stops_after_the_first_failed_listing(
+    all: &String, complete_fails: bool, error: String,
+)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),
+{
+    use policy::inventory_output::{collect_inventory, GroupListings, TestNames};
+    let groups: BTreeMap<String, String> = BTreeMap::new();
+    let ghost original = error;
+    let result = collect_inventory(0u8, all, &groups,
+        &|state: u8, action: &String, ignored: bool| -> (step: (u8, Result<TestNames, String>))
+            requires action == all,
+                if ignored { !complete_fails && state == 1 } else { state == 0 },
+            ensures if ignored || complete_fails {
+                step.0 == 2 && (step.1 matches Err(message) && message@ == original@)
+            }
+                else { step.0 == 1 && step.1 is Ok },
+            {
+                if ignored || complete_fails {
+                    (2, Err(String::from_str(error.as_str())))
+                } else {
+                    (1, Ok(BTreeSet::new()))
+                }
+            },
+        |_: u8, _: TestNames, _: TestNames, _: GroupListings| -> Result<u8, String>
+            requires false, { Ok(0) });
+    assert(result matches Err(actual) && actual@ == original@);
+}
+
+fn collect_does_not_finish_after_a_failed_group()
+    requires vstd::laws_cmp::obeys_cmp::<String>(),
+{
+    use policy::inventory_output::{
+        collect_inventory, collected_group_listings, group_listing_at, group_listing_prefix, group_listing_steps,
+        inventory_listing_steps, inventory_listings_result, listing_group_result, GroupListings,
+        Listings, TestNames,
+    };
+    proof { policy::string_comparison_uses_text(); }
+    let all = "all".to_owned();
+    let mut groups = BTreeMap::new();
+    let id = "group-id".to_owned();
+    let action = "group-action".to_owned();
+    let ghost entry = (id, action);
+    groups.insert(id, action);
+    let list = |state: u8, _action: &String, ignored: bool| -> (step: (u8, Result<TestNames, String>))
+            requires if ignored { state == 1 } else { state == 0 || state == 2 },
+            ensures
+                if state == 2 { step.0 == 3 && (step.1 matches Err(message) && message@ == "group failed"@) }
+                else if ignored { step.0 == 2 && step.1 is Ok }
+                else { step.0 == 1 && step.1 is Ok },
+            {
+                if state == 2 { (3, Err(String::from_str("group failed"))) }
+                else if ignored { (2, Ok(BTreeSet::new())) }
+                else { (1, Ok(BTreeSet::new())) }
+            };
+    proof {
+        assert forall|rows: Seq<(&String, &String)>, states: Seq<u8>, observed: Map<String, TestNames>|
+            #[trigger] group_listing_prefix(rows, states, observed, list)
+            && rows.unref().to_set() == groups@.kv_pairs()
+            && vstd::std_specs::btree::increasing_seq(rows.map_values(|row: (&String, &String)| *row.0))
+            && states[0] == 2u8 && states.len() <= rows.len()
+            implies list.requires((states.last(), rows[states.len() - 1].1, false)) by {
+            if states.len() > 1 {
+                group_listing_at(rows, states, observed, list, 0);
+                assert(false);
+            }
+        }
+        assert(group_listing_steps(&groups, 2u8, list));
+        assert(inventory_listing_steps(0u8, &all, &groups, list));
+        assert forall|grouped: Result<(u8, GroupListings), String>|
+            #[trigger] collected_group_listings(&groups, 2u8, list, grouped)
+            implies (grouped matches Err(error) && error@ == "group failed"@) by {
+            let (rows, states, observed, after) = choose|rows: Seq<(&String, &String)>,
+                states: Seq<u8>, observed: Map<String, TestNames>, after: u8|
+                    rows.unref().to_set() == groups@.kv_pairs()
+                    && vstd::std_specs::btree::increasing_seq(rows.map_values(|row: (&String, &String)| *row.0))
+                    && #[trigger] group_listing_prefix(rows, states, observed, list)
+                    && #[trigger] listing_group_result(rows, states, observed, list, after, grouped)
+                    && states[0] == 2;
+            assert(groups@.contains_pair(entry.0, entry.1));
+            assert(rows.unref().to_set().contains(entry));
+            assert(rows.len() > 0);
+            if states.len() > 1 {
+                assert(group_listing_prefix(rows, states, observed, list));
+                assert(0int < states.len() - 1);
+                group_listing_at(rows, states, observed, list, 0);
+                assert(false);
+            }
+            assert(states.len() == 1);
+            assert(grouped is Err);
+            assert(list.ensures((2u8, rows[0].1, false), (after, Err(grouped->Err_0))));
+        }
+        assert forall|listed: Listings<u8>|
+            #[trigger] inventory_listings_result(0u8, &all, &groups, list, listed)
+            implies (listed matches Err(error) && error@ == "group failed"@) by { }
+    }
+    let result = collect_inventory(0u8, &all, &groups, &list,
+        |_: u8, _: TestNames, _: TestNames, _: GroupListings| -> Result<u8, String>
+            requires false, { Ok(0) });
+    assert(result matches Err(actual) && actual@ == "group failed"@);
+}
+
+fn collect_reports_partition_or_write_failure_before_any_summary(
+    config: &[u8], projects: &[u8], complete: &BTreeSet<String>, ignored: &BTreeSet<String>,
+    groups: &BTreeMap<String, BTreeSet<String>>, state: &u8, reject_partition: bool,
+) {
+    use policy::inventory_output::complete_inventory_report;
+    let result = complete_inventory_report(
+        state, config, projects, complete, ignored, groups,
+        |all: &BTreeSet<String>, skipped: &BTreeSet<String>, grouped: &BTreeMap<String, BTreeSet<String>>|
+            -> (checked: Result<(), String>)
+            requires all == complete, skipped == ignored, grouped == groups,
+            ensures if reject_partition {
+                checked matches Err(error) && error@ == "partition error"@
+            } else { checked is Ok },
+            {
+                if reject_partition { Err(String::from_str("partition error")) } else { Ok(()) }
+            },
+        |received: &u8, settings: &[u8], declarations: &[u8],
+            all: &BTreeSet<String>, grouped: &BTreeMap<String, BTreeSet<String>>|
+            -> (written: Result<(), String>)
+            requires !reject_partition, received == state, settings == config, declarations == projects,
+                all == complete, grouped == groups,
+            ensures written matches Err(error) && error@ == "report write error"@,
+            { Err(String::from_str("report write error")) },
+        |_: &BTreeSet<String>, _: &BTreeMap<String, BTreeSet<String>>| -> u8
+            requires false, { 0 });
+    assert(result matches Err(error) && error@ ==
+        if reject_partition { "partition error"@ } else { "report write error"@ });
+}
+
 fn listing_fields_preserve_original_strings_and_normalize_only_hex_suffixes<'a>(
     value: &'a str, clean: &'a str, name: &'a str,
 ) {

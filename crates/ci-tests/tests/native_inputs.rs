@@ -2040,6 +2040,30 @@ mod native {
             ("nonzero", Some("failed listing: all exit 23")),
             ("bad-path", Some("symlink path is not allowed:")),
             ("managed", None),
+            ("project-among-neighbors", None),
+            ("missing-project", Some("inventory group binding drift")),
+            ("duplicate-project", Some("inventory group binding drift")),
+            ("project-group-drift", Some("inventory group binding drift")),
+            (
+                "not-adopted",
+                Some("inventory retention policy disappeared"),
+            ),
+            (
+                "complete-refused",
+                Some(
+                    "failed listing: all exit 23; inventory publication: complete refused; report_directory=reports-owned",
+                ),
+            ),
+            (
+                "retain-refused",
+                Some("inventory publication: retain refused; report_directory=reports-owned"),
+            ),
+            (
+                "ignored-nonzero",
+                Some("failed listing: all-ignored exit 23"),
+            ),
+            ("group-omission", Some("inventory omission/addition:")),
+            ("report-refused", Some("inventory report refused")),
             ("refused", Some("write refused")),
             ("receipt-refused", Some("receipt refused")),
             ("separator", None),
@@ -2069,6 +2093,32 @@ mod native {
                 projects["projects"][0]["actions"]["group"]["argv"] =
                     json!(["inventory-group", "--quiet"]);
             }
+            let rejects_project = matches!(
+                case,
+                "missing-project" | "duplicate-project" | "project-group-drift"
+            );
+            if rejects_project || case == "project-among-neighbors" {
+                let rows = projects["projects"].as_array_mut().unwrap();
+                let mut project = rows.pop().unwrap();
+                rows.push(json!({"id":"other","test_groups":{"main":"group"}}));
+                if case != "missing-project" {
+                    if case == "project-group-drift" {
+                        project["test_groups"] = Value::Null;
+                    }
+                    rows.push(project.clone());
+                }
+                rows.extend([
+                    json!({}),
+                    json!({"id":null}),
+                    Value::Null,
+                    json!({"id":7}),
+                    json!({"id":""}),
+                ]);
+                if case == "duplicate-project" {
+                    project["test_groups"] = Value::Null;
+                    rows.push(project);
+                }
+            }
             let mut config = json!({
                 "schema":"chrono-workflow-inventory/v1","projects":"projects.json","project":"ci",
                 "unfiltered_action":"all","groups":{"main":"group"},
@@ -2081,7 +2131,18 @@ mod native {
             }
             publish(&root.join("projects.json"), projects.to_string().as_bytes());
             publish(&root.join("inventory.json"), config.to_string().as_bytes());
-            let managed = matches!(case, "managed" | "refused" | "receipt-refused" | "bad-path");
+            let managed = matches!(
+                case,
+                "managed"
+                    | "refused"
+                    | "receipt-refused"
+                    | "bad-path"
+                    | "group-omission"
+                    | "report-refused"
+                    | "not-adopted"
+                    | "complete-refused"
+                    | "retain-refused"
+            );
             let directory = if managed { "reports-owned" } else { "reports" };
             let reports = root.join(directory);
             if case == "bad-path" {
@@ -2097,14 +2158,21 @@ mod native {
                 .args(["--config", "inventory.json"])
                 .output()
                 .unwrap();
-            if managed {
+            if managed && case != "not-adopted" {
                 let actions = fs::read_to_string(root.join("writes")).unwrap_or_default();
                 assert_eq!(
                     actions,
                     match case {
                         "bad-path" => "",
                         "refused" => "all.stdout\nall.stderr\n",
-                        "receipt-refused" => "all.stdout\nall.stderr\nreceipts.json\n",
+                        "receipt-refused" | "complete-refused" => {
+                            "all.stdout\nall.stderr\nreceipts.json\n"
+                        }
+                        "group-omission" => concat!(
+                            "all.stdout\nall.stderr\nreceipts.json\n",
+                            "all-ignored.stdout\nall-ignored.stderr\nreceipts.json\n",
+                            "group.stdout\ngroup.stderr\nreceipts.json\n",
+                        ),
                         _ => concat!(
                             "all.stdout\nall.stderr\nreceipts.json\n",
                             "all-ignored.stdout\nall-ignored.stderr\nreceipts.json\n",
@@ -2115,10 +2183,83 @@ mod native {
                 );
                 assert!(!root.join("never-written").exists());
                 assert!(!root.join("reports").exists());
-                assert_eq!(
-                    fs::read_to_string(root.join("sealed")).unwrap(),
-                    if error.is_none() { "passed" } else { "failed" }
-                );
+                let sealed = root.join("sealed");
+                if case == "complete-refused" {
+                    assert!(!sealed.exists());
+                } else {
+                    assert_eq!(
+                        fs::read_to_string(sealed).unwrap(),
+                        if error.is_none() || case == "retain-refused" {
+                            "passed"
+                        } else {
+                            "failed"
+                        }
+                    );
+                }
+                if matches!(case, "managed" | "retain-refused") {
+                    assert_eq!(
+                        fs::read_to_string(root.join("inventory-storage")).unwrap(),
+                        concat!(
+                            "accepts\ncreate\n",
+                            "reserve-write\nreserve-write\nreserve-write\n",
+                            "reserve-write\nreserve-write\nreserve-write\n",
+                            "reserve-write\nreserve-write\nreserve-write\n",
+                            "reserve-write\ncomplete\nretain-diagnostic\n",
+                        )
+                    );
+                }
+            }
+            if rejects_project {
+                assert!(!root.join("inventory-storage").exists());
+                assert!(!root.join("listing-calls").exists());
+                assert!(!reports.exists());
+            }
+            match case {
+                "not-adopted" => {
+                    assert_eq!(
+                        fs::read(root.join("inventory-storage")).unwrap(),
+                        b"accepts\ncreate\n"
+                    );
+                    assert!(!root.join("listing-calls").exists());
+                    assert!(!root.join("writes").exists());
+                    assert!(!reports.exists());
+                }
+                "complete-refused" | "retain-refused" => {
+                    let listing_calls = fs::read(root.join("listing-calls")).unwrap();
+                    let receipts: Vec<Value> =
+                        serde_json::from_slice(&fs::read(reports.join("receipts.json")).unwrap())
+                            .unwrap();
+                    if case == "complete-refused" {
+                        assert_eq!(
+                            fs::read_to_string(root.join("inventory-storage")).unwrap(),
+                            "accepts\ncreate\nreserve-write\nreserve-write\nreserve-write\ncomplete\n"
+                        );
+                        assert_eq!(listing_calls, b"inventory-all\n");
+                        assert_eq!(receipts.len(), 1);
+                        assert_eq!(receipts[0]["exit_code"], 23);
+                        assert_eq!(receipts[0]["stdout"], "reports-owned/all.stdout");
+                        assert_eq!(receipts[0]["stderr"], "reports-owned/all.stderr");
+                        assert_eq!(fs::read(reports.join("all.stdout")).unwrap(), b"\xff");
+                        assert_eq!(fs::read(reports.join("all.stderr")).unwrap(), b"\xfe");
+                    } else {
+                        assert_eq!(
+                            listing_calls,
+                            b"inventory-all\ninventory-all\ninventory-group\n"
+                        );
+                        let report: Value = serde_json::from_slice(
+                            &fs::read(reports.join("inventory.json")).unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(report["receipts"], json!(receipts));
+                        assert_eq!(receipts.len(), 3);
+                        assert_eq!(
+                            report["complete"],
+                            json!(["alpha::one", "beta::two, 0 benchmarks"])
+                        );
+                        assert_eq!(report["groups"]["main"], report["complete"]);
+                    }
+                }
+                _ => {}
             }
             if case == "operation" {
                 assert_eq!(
@@ -2188,18 +2329,79 @@ mod native {
                     b"inventory-all\n"
                 );
             }
+            if matches!(
+                case,
+                "ignored-nonzero" | "group-omission" | "report-refused"
+            ) {
+                let count = if case == "ignored-nonzero" { 2 } else { 3 };
+                let calls = if count == 2 {
+                    b"inventory-all\ninventory-all\n".as_slice()
+                } else {
+                    b"inventory-all\ninventory-all\ninventory-group\n".as_slice()
+                };
+                assert_eq!(fs::read(root.join("listing-calls")).unwrap(), calls);
+                let rows: Vec<Value> =
+                    serde_json::from_slice(&fs::read(reports.join("receipts.json")).unwrap())
+                        .unwrap();
+                assert_eq!(rows.len(), count);
+                for (index, (action, label)) in
+                    [("all", "all"), ("all", "all-ignored"), ("group", "group")]
+                        .into_iter()
+                        .take(count)
+                        .enumerate()
+                {
+                    let row = &rows[index];
+                    assert_eq!(row["action"], action);
+                    assert_eq!(row["operation"], format!("list.{action}"));
+                    for stream in ["stdout", "stderr"] {
+                        let path = format!("{directory}/{label}.{stream}");
+                        let digest_key = format!("{stream}_sha256");
+                        assert_eq!(row[stream], path);
+                        assert_eq!(
+                            row[digest_key.as_str()],
+                            digest(&fs::read(root.join(path)).unwrap())
+                        );
+                    }
+                }
+                if case == "ignored-nonzero" {
+                    assert_eq!(rows[1]["exit_code"], 23);
+                    assert_eq!(
+                        fs::read(reports.join("all-ignored.stdout")).unwrap(),
+                        b"\xff"
+                    );
+                    assert_eq!(
+                        fs::read(reports.join("all-ignored.stderr")).unwrap(),
+                        b"\xfe"
+                    );
+                    assert!(!reports.join("group.stdout").exists());
+                }
+            }
             if let Some(expected) = error {
                 let error = String::from_utf8(output.stderr).unwrap();
                 assert_eq!(output.status.code(), Some(1), "{case}: {error}");
                 assert!(output.stdout.is_empty(), "{case}");
-                assert!(
-                    error.starts_with(&format!("E_CI: {expected}")),
-                    "{case}: {error}"
+                if rejects_project
+                    || matches!(case, "not-adopted" | "complete-refused" | "retain-refused")
+                {
+                    assert_eq!(error, format!("E_CI: {expected}\n"), "{case}");
+                } else {
+                    assert!(
+                        error.starts_with(&format!("E_CI: {expected}")),
+                        "{case}: {error}"
+                    );
+                }
+                assert_eq!(
+                    reports.join("inventory.json").exists(),
+                    case == "retain-refused",
+                    "{case}"
                 );
-                assert!(!reports.join("inventory.json").exists(), "{case}");
                 assert_eq!(
                     reports.join("all.stderr").exists(),
-                    !matches!(case, "tool" | "argv" | "refused" | "bad-path"),
+                    !rejects_project
+                        && !matches!(
+                            case,
+                            "tool" | "argv" | "refused" | "bad-path" | "not-adopted"
+                        ),
                     "{case}"
                 );
                 if case == "refused" {
@@ -2209,9 +2411,35 @@ mod native {
             } else {
                 assert!(output.status.success(), "{:?}", output);
                 assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+                if case == "project-among-neighbors" {
+                    assert_eq!(
+                        fs::read(root.join("listing-calls")).unwrap(),
+                        b"inventory-all\ninventory-all\ninventory-group\n"
+                    );
+                }
                 let report: Value =
                     serde_json::from_slice(&fs::read(reports.join("inventory.json")).unwrap())
                         .unwrap();
+                let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(summary["complete"], 2);
+                assert_eq!(summary["groups"], json!({"main":2}));
+                if managed {
+                    assert_eq!(summary["report_directory"], directory);
+                } else {
+                    assert!(summary.get("report_directory").is_none());
+                    assert_eq!(
+                        fs::read(root.join("inventory-storage")).unwrap(),
+                        b"accepts\n"
+                    );
+                }
+                assert_eq!(
+                    report["config_sha256"],
+                    digest(config.to_string().as_bytes())
+                );
+                assert_eq!(
+                    report["projects_sha256"],
+                    digest(projects.to_string().as_bytes())
+                );
                 assert_eq!(
                     report["receipts"][0]["stdout"],
                     format!("{directory}/all.stdout")
@@ -3248,12 +3476,19 @@ mod native {
                 assert_eq!(args, expected);
                 stderr = INVENTORY_BINARIES;
                 stdout = if ignored {
-                    b"0 tests, 0 benchmarks\n\n0 tests, 0 benchmarks\n"
+                    if env["INVENTORY_CASE"] == "ignored-nonzero" {
+                        exit = 23;
+                        stderr = b"\xfe";
+                        b"\xff"
+                    } else {
+                        b"0 tests, 0 benchmarks\n\n0 tests, 0 benchmarks\n"
+                    }
                 } else {
                     match env["INVENTORY_CASE"].as_str().unwrap() {
-                        kind @ ("capture" | "partial" | "nonzero" | "receipt-refused") => {
+                        kind @ ("capture" | "partial" | "nonzero" | "receipt-refused"
+                        | "complete-refused") => {
                             exit = 23;
-                            out_done = kind == "nonzero";
+                            out_done = matches!(kind, "nonzero" | "complete-refused");
                             failure = (kind == "capture").then_some("read error");
                             stderr = b"\xfe";
                             b"\xff"
@@ -3276,6 +3511,9 @@ mod native {
                         }
                         "duplicate" => b"one: test\none: test\n2 tests, 0 benchmarks\n",
                         "short-suite" => b"one: test\n1 test, 0 benchmarks\ntwo: test\n",
+                        "group-omission" if action == "inventory-group" => {
+                            b"one: test\n1 test, 0 benchmarks\n\n0 tests, 0 benchmarks\n"
+                        }
                         _ => INVENTORY_LISTING,
                     }
                 };
@@ -9411,6 +9649,8 @@ mod native {
                     }
                     let fault = fs::read_to_string("storage-fault").unwrap_or_default();
                     let case = env::var("MOCK_CASE").unwrap_or_default();
+                    let mut inventory_log = (case == "inventory")
+                        .then(|| fs::File::create("inventory-storage").unwrap());
                     let mut log = case.starts_with("collection").then(|| {
                         fs::OpenOptions::new()
                             .create(true)
@@ -9422,6 +9662,16 @@ mod native {
                     for line in std::io::stdin().lock().lines() {
                         let q: Value = serde_json::from_str(&line.unwrap()).unwrap();
                         let op = q["operation"].as_str().unwrap();
+                        if op != "scoped-descriptors" {
+                            if let Some(log) = &mut inventory_log {
+                                let action = if op == "publication" {
+                                    q["action"]["kind"].as_str().unwrap()
+                                } else {
+                                    op
+                                };
+                                writeln!(log, "{action}").unwrap();
+                            }
+                        }
                         if op == "validate-preparation-request" {
                             let expected: Value =
                                 serde_json::from_slice(&fs::read("expected-request").unwrap())
@@ -9529,7 +9779,15 @@ mod native {
                                 );
                                 json!(matches!(
                                     env::var("INVENTORY_CASE").unwrap().as_str(),
-                                    "managed" | "refused" | "receipt-refused" | "bad-path"
+                                    "managed"
+                                        | "refused"
+                                        | "receipt-refused"
+                                        | "bad-path"
+                                        | "group-omission"
+                                        | "report-refused"
+                                        | "not-adopted"
+                                        | "complete-refused"
+                                        | "retain-refused"
                                 ))
                             }
                             Some("inventory") => {
@@ -9587,12 +9845,23 @@ mod native {
                             Some("publication") if case == "inventory" => {
                                 let a = &q["action"];
                                 let dir = "reports-owned";
+                                let inventory_case = env::var("INVENTORY_CASE").unwrap();
                                 match a["kind"].as_str() {
                                     Some("create") => {
                                         assert_eq!(a["parent"], "");
                                         assert_eq!(a["prefix"], "reports-");
                                         assert_eq!(a["producer"], "check-original");
-                                        assert_eq!(a["outcome"]["status"], "running");
+                                        assert_eq!(
+                                            a["outcome"],
+                                            json!({"kind":"test-inventory","project":"ci","status":"running"})
+                                        );
+                                        if inventory_case == "not-adopted" {
+                                            println!(
+                                                "{}",
+                                                json!({"Ok":{"path":dir,"adopted":false}})
+                                            );
+                                            continue;
+                                        }
                                         fs::create_dir_all(dir).unwrap();
                                         json!({"path":dir,"adopted":true})
                                     }
@@ -9611,6 +9880,17 @@ mod native {
                                             println!("{}", json!({"Err":"receipt refused"}));
                                             continue;
                                         }
+                                        if matches!(
+                                            env::var("INVENTORY_CASE").unwrap().as_str(),
+                                            "group-omission" | "report-refused"
+                                        ) && name == "inventory.json"
+                                        {
+                                            println!(
+                                                "{}",
+                                                json!({"Err":"inventory report refused"})
+                                            );
+                                            continue;
+                                        }
                                         if env::var("INVENTORY_CASE").unwrap() == "refused"
                                             && name == "all.stderr"
                                         {
@@ -9622,6 +9902,13 @@ mod native {
                                     Some("complete") => {
                                         assert_eq!(a["path"], dir);
                                         assert_eq!(a["seal"], true);
+                                        assert_eq!(a["outcome"]["kind"], "test-inventory");
+                                        assert_eq!(a["outcome"]["project"], "ci");
+                                        if inventory_case == "complete-refused" {
+                                            assert_eq!(a["outcome"]["status"], "failed");
+                                            println!("{}", json!({"Err":"complete refused"}));
+                                            continue;
+                                        }
                                         fs::write(
                                             "sealed",
                                             a["outcome"]["status"].as_str().unwrap(),
@@ -9632,6 +9919,10 @@ mod native {
                                     Some("retain-diagnostic") => {
                                         assert_eq!(a["path"], dir);
                                         assert!(Path::new("sealed").exists());
+                                        if inventory_case == "retain-refused" {
+                                            println!("{}", json!({"Err":"retain refused"}));
+                                            continue;
+                                        }
                                         Value::Null
                                     }
                                     _ => panic!("unexpected inventory publication {a}"),
