@@ -2636,6 +2636,86 @@ fn optional_probe_can_skip_only_a_compared_miss(matched: bool) {
 }
 
 #[cfg(verus_keep_ghost)]
+fn nonrequired_push_only_fetches_a_comparable_optional_before(
+    before: &str, created: &str, malformed: &str,
+)
+    requires policy::selected_checkout::valid_push_before(before),
+        before@ != "0000000000000000000000000000000000000000"@,
+        policy::selected_checkout::valid_push_before(created),
+        created@ == "0000000000000000000000000000000000000000"@,
+        !policy::selected_checkout::valid_push_before(malformed),
+{
+    use policy::selected_checkout::nonrequired_push_base;
+    let no_fetch = |_: &str| -> Result<(), String> requires false, { Ok(()) };
+    let selected = nonrequired_push_base(before, false, no_fetch);
+    assert(selected == Ok(None));
+    let new_branch = nonrequired_push_base(created, true, no_fetch);
+    assert(new_branch == Ok(None));
+    let invalid = nonrequired_push_base(malformed, true, no_fetch);
+    assert(invalid matches Err(error) && error@ == "invalid push before commit"@);
+    let ghost original = before@;
+    let unavailable = nonrequired_push_base(before, true,
+        |id: &str| -> (out: Result<(), String>)
+            requires id@ == original,
+            ensures out matches Err(error) && error@ == "fetch refused"@,
+            { Err(String::from_str("fetch refused")) });
+    assert(unavailable == Ok(None));
+    let fetched = nonrequired_push_base(before, true,
+        |id: &str| -> (out: Result<(), String>)
+            requires id@ == original, ensures out == Ok(()),
+            { Ok(()) });
+    assert(fetched == Ok(Some(before)));
+}
+
+#[cfg(verus_keep_ghost)]
+fn nonrequired_comparison_reads_only_the_admitted_range_and_preserves_first_errors(
+    base: &str, candidate: &str,
+)
+    requires base@ != candidate@,
+{
+    use policy::selected_checkout::compare_nonrequired_checkout;
+    let no_read = |_: &str, _: &str| -> Result<String, String>
+        requires false, { Ok(String::new()) };
+    let no_scope = |_: u8, _: String| -> Result<bool, String>
+        requires false, { Ok(false) };
+    let skipped = compare_nonrequired_checkout(None, candidate, Some(17u8), no_read, no_scope);
+    assert(skipped == Ok(true));
+
+    let refused = compare_nonrequired_checkout(Some(base), candidate, Some(17u8),
+        |from: &str, to: &str| -> (out: Result<String, String>)
+            requires from@ == base@, to@ == candidate@,
+            ensures out matches Err(error) && error@ == "diff refused"@,
+            { Err(String::from_str("diff refused")) },
+        no_scope);
+    assert(refused matches Err(error) && error@ == "diff refused"@);
+
+    let empty = |from: &str, to: &str| -> (out: Result<String, String>)
+        requires from@ == base@, to@ == candidate@,
+        ensures out matches Ok(paths) && paths@ == ""@,
+        { Ok(String::new()) };
+    let paths = |from: &str, to: &str| -> (out: Result<String, String>)
+        requires from@ == base@, to@ == candidate@,
+        ensures out matches Ok(paths) && paths@ == "a\0"@,
+        { Ok(String::from_str("a\0")) };
+    let selected_empty = compare_nonrequired_checkout(Some(base), candidate, None, empty, no_scope);
+    assert(selected_empty == Ok(false));
+    let selected_hit = compare_nonrequired_checkout(Some(base), candidate, None, paths, no_scope);
+    assert(selected_hit == Ok(true));
+
+    let optional_miss = compare_nonrequired_checkout(Some(base), candidate, Some(17u8), paths,
+        |scope: u8, bytes: String| -> (out: Result<bool, String>)
+            requires scope == 17, bytes@ == "a\0"@, ensures out == Ok(false),
+            { Ok(false) });
+    assert(optional_miss == Ok(false));
+    let scope_error = compare_nonrequired_checkout(Some(base), candidate, Some(17u8), paths,
+        |scope: u8, bytes: String| -> (out: Result<bool, String>)
+            requires scope == 17, bytes@ == "a\0"@,
+            ensures out matches Err(error) && error@ == "scope refused"@,
+            { Err(String::from_str("scope refused")) });
+    assert(scope_error matches Err(error) && error@ == "scope refused"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn wrong_ancestry_cannot_supply_a_delta_baseline(parents: &[String], head: &str)
     requires parents.len() != 2 || parents@[1]@ != head@,
 {
@@ -5095,6 +5175,137 @@ fn required_pr_checkout_orders_head_and_parent_reads_before_admitting_the_base()
         assert_eq!(fs::read_to_string(&head_path).unwrap(), candidate);
         assert!(!remote.exists() && !orphan.exists());
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn nonrequired_checkout_preserves_range_selection_and_first_errors() {
+    use std::{fs, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let bin = git_fixture();
+    let meta = root.path().join(".git");
+    let head_path = meta.join("HEAD");
+    let remote = meta.join("remote");
+    let orphan = meta.join("orphan");
+    let calls = meta.join("checkout-calls");
+    let bash_called = meta.join("optional-bash-called");
+    let base = "a".repeat(40);
+    let tip = "b".repeat(40);
+    let candidate = "c".repeat(40);
+    fs::create_dir(&meta).unwrap();
+    fs::write(&head_path, &candidate).unwrap();
+    fs::write(meta.join("record-optional-checkout"), "").unwrap();
+
+    let run = |event: &str, revision: &str, scope: Option<&str>| {
+        fs::write(&remote, "origin").unwrap();
+        fs::write(&orphan, &base).unwrap();
+        let name = if scope.is_some() {
+            "isolate-optional-job"
+        } else {
+            "isolate-selected-job"
+        };
+        Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root.path())
+            .env_clear()
+            .env("PATH", bin.path())
+            .env("CI_GIT_CASE", "checkout")
+            .args([name, event, &candidate, revision])
+            .args(scope)
+            .output()
+            .unwrap()
+    };
+    let release = concat!(
+        "worktree list --porcelain -z\nremote\nremote remove -- origin\n",
+        "for-each-ref --format=%(refname) refs/remotes\n",
+        "update-ref --no-deref -d refs/remotes/orphan/old\n",
+    );
+    let check_calls = |expected: &str| {
+        assert_eq!(fs::read_to_string(&calls).unwrap(), expected);
+        fs::remove_file(&calls).unwrap();
+        assert_eq!(fs::read_to_string(&head_path).unwrap(), candidate);
+    };
+    let check_success = |output: std::process::Output, prefix: &str, hit: bool, selected: &str| {
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(
+            output.stdout,
+            format!("hit={hit}\nbase={selected}\n").as_bytes()
+        );
+        check_calls(&format!("{prefix}{release}"));
+        assert!(!remote.exists() && !orphan.exists());
+    };
+    let check_error = |output: std::process::Output, prefix: &str, diagnostic: &str| {
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(output.stderr, diagnostic.as_bytes());
+        check_calls(prefix);
+        assert_eq!(fs::read(&remote).unwrap(), b"origin");
+        assert_eq!(fs::read(&orphan).unwrap(), base.as_bytes());
+    };
+
+    let head_only = "rev-parse --verify HEAD\n";
+    let name_diff = format!(
+        "diff --no-ext-diff --no-textconv --no-renames --name-only -z {base} {candidate} --\n"
+    );
+    let pr_diff = format!("{head_only}show -s --format=%P {candidate}\n{name_diff}");
+    let shell_scope = "[ab]*\n!*skip";
+    let zero = "0".repeat(40);
+    for (event, revision, scope) in [
+        ("push", zero.as_str(), Some(shell_scope)),
+        ("push", base.as_str(), None),
+        ("workflow_dispatch", "", Some(shell_scope)),
+    ] {
+        check_success(run(event, revision, scope), head_only, true, "");
+        assert!(!bash_called.exists());
+    }
+    check_error(
+        run("push", &"g".repeat(40), Some(shell_scope)),
+        head_only,
+        "E_CI: invalid push before commit\n",
+    );
+    assert!(!bash_called.exists());
+
+    let probe_fault = meta.join("base-probe-fault");
+    fs::write(&probe_fault, "").unwrap();
+    let fetched_diff = format!(
+        "{head_only}cat-file -e {base}^{{commit}}\nfetch --quiet --no-tags --depth=1 origin {base}\n{name_diff}"
+    );
+    check_success(run("push", &base, Some("x*")), &fetched_diff, false, &base);
+    fs::remove_file(&probe_fault).unwrap();
+    assert!(!bash_called.exists());
+
+    check_success(
+        run("pull_request", &tip, Some(shell_scope)),
+        &pr_diff,
+        true,
+        &base,
+    );
+    assert!(bash_called.is_file());
+    fs::remove_file(&bash_called).unwrap();
+    let empty = meta.join("name-only-diff-empty");
+    fs::write(&empty, "").unwrap();
+    check_success(run("pull_request", &tip, None), &pr_diff, false, &base);
+    fs::remove_file(&empty).unwrap();
+
+    let diff_fault = meta.join("name-only-diff-fault");
+    fs::write(&diff_fault, "").unwrap();
+    for scope in [None, Some(shell_scope)] {
+        check_error(
+            run("pull_request", &tip, scope),
+            &pr_diff,
+            "E_CI: git diff: fixture name-only diff refused\n",
+        );
+        assert!(!bash_called.exists());
+    }
+    fs::remove_file(&diff_fault).unwrap();
+    fs::write(meta.join("name-only-diff-unterminated"), "").unwrap();
+    check_error(
+        run("pull_request", &tip, Some("a*")),
+        &pr_diff,
+        "E_CI: unterminated changed path list\n",
+    );
+    assert!(!bash_called.exists());
 }
 
 #[cfg(not(verus_keep_ghost))]
