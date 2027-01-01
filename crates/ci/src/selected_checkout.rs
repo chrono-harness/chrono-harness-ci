@@ -23,6 +23,15 @@ pub(crate) enum Scope<T> {
     ShellPatterns(Vec<String>),
 }
 
+pub(crate) enum Checkout<'a, S, M> {
+    Selected,
+    Optional(Scope<S>),
+    Required {
+        expected: Option<&'a str>,
+        manifest: M,
+    },
+}
+
 /// Blank lines and comments do not contribute scope patterns after trimming.
 pub(crate) fn scope_rule(line: &str) -> (keep: bool)
     ensures keep == (line@.len() > 0 && line@[0] != '#'),
@@ -409,32 +418,60 @@ pub(crate) fn fetch_after_failed_probe<'a, Fetch>(
     }
 }
 
-/// Prepare the checkout before releasing any shared Git state.
-pub(crate) fn isolate_after_clear<T, Prepare, Worktrees, Remotes, Refs>(
-    cleared: Result<(), String>, prepare: Prepare, worktrees: Worktrees,
+/// Clear only the Required manifest. An absent file lets the original mode proceed.
+pub(crate) fn clear_checkout_manifest<'a, S, M: Copy, E, Remove>(
+    mode: Checkout<'a, S, M>, remove: Remove,
+) -> (out: Result<Checkout<'a, S, M>, (M, E)>)
+    where Remove: FnOnce(M) -> Result<(), (bool, E)>,
+    requires match mode {
+        Checkout::Required { manifest, .. } => remove.requires((manifest,)),
+        _ => true,
+    },
+    ensures match mode {
+        Checkout::Required { manifest, .. } => exists|removed: Result<(), (bool, E)>|
+            #[trigger] remove.ensures((manifest,), removed)
+            && out == match removed {
+                Ok(()) | Err((true, _)) => Ok(mode),
+                Err((false, error)) => Err((manifest, error)),
+            },
+        _ => out == Ok(mode),
+    },
+{
+    let Checkout::Required { manifest, .. } = mode else { return Ok(mode); };
+    let removed = remove(manifest);
+    assert(remove.ensures((manifest,), removed));
+    match removed {
+        Ok(()) | Err((true, _)) => Ok(mode),
+        Err((false, error)) => Err((manifest, error)),
+    }
+}
+
+/// Prepare the mode returned by clearing before releasing any shared Git state.
+pub(crate) fn isolate_after_clear<I, T, Prepare, Worktrees, Remotes, Refs>(
+    cleared: Result<I, String>, prepare: Prepare, worktrees: Worktrees,
     remove_remotes: Remotes, remove_refs: Refs,
 ) -> (out: Result<T, String>)
-    where Prepare: FnOnce() -> Result<T, String>,
+    where Prepare: FnOnce(I) -> Result<T, String>,
         Worktrees: FnOnce() -> Result<usize, String>,
         Remotes: FnOnce() -> Result<(), String>,
         Refs: FnOnce() -> Result<(), String>,
     requires
-        cleared is Ok ==> prepare.requires(()),
-        forall|prepared: Result<T, String>|
-            cleared is Ok && prepared is Ok && #[trigger] prepare.ensures((), prepared)
+        forall|input: I| cleared == Ok(input) ==> #[trigger] prepare.requires((input,)),
+        forall|input: I, prepared: Result<T, String>|
+            cleared == Ok(input) && prepared is Ok && #[trigger] prepare.ensures((input,), prepared)
             ==> worktrees.requires(()),
-        forall|prepared: Result<T, String>, count: Result<usize, String>|
-            cleared is Ok && prepared is Ok && #[trigger] prepare.ensures((), prepared)
+        forall|input: I, prepared: Result<T, String>, count: Result<usize, String>|
+            cleared == Ok(input) && prepared is Ok && #[trigger] prepare.ensures((input,), prepared)
             && (count matches Ok(n) && n == 1) && #[trigger] worktrees.ensures((), count)
             ==> remove_remotes.requires(()),
-        forall|prepared: Result<T, String>, count: Result<usize, String>, remotes: Result<(), String>|
-            cleared is Ok && prepared is Ok && #[trigger] prepare.ensures((), prepared)
+        forall|input: I, prepared: Result<T, String>, count: Result<usize, String>, remotes: Result<(), String>|
+            cleared == Ok(input) && prepared is Ok && #[trigger] prepare.ensures((input,), prepared)
             && (count matches Ok(n) && n == 1) && #[trigger] worktrees.ensures((), count)
             && remotes is Ok && #[trigger] remove_remotes.ensures((), remotes)
             ==> remove_refs.requires(()),
     ensures match cleared {
         Err(error) => out == Err(error),
-        Ok(()) => exists|prepared: Result<T, String>| #[trigger] prepare.ensures((), prepared)
+        Ok(input) => exists|prepared: Result<T, String>| #[trigger] prepare.ensures((input,), prepared)
             && match prepared {
                 Err(error) => out == Err(error),
                 Ok(value) => exists|count: Result<usize, String>| #[trigger] worktrees.ensures((), count)
@@ -452,9 +489,9 @@ pub(crate) fn isolate_after_clear<T, Prepare, Worktrees, Remotes, Refs>(
             },
     },
 {
-    cleared?;
-    let prepared = prepare();
-    assert(prepare.ensures((), prepared));
+    let input = cleared?;
+    let prepared = prepare(input);
+    assert(prepare.ensures((input,), prepared));
     let value = prepared?;
     let count = worktrees();
     assert(worktrees.ensures((), count));
@@ -587,14 +624,7 @@ done
         }
     }
 
-    enum Checkout<'a> {
-        Selected,
-        Optional(Scope<PathScope>),
-        Required {
-            expected: Option<&'a str>,
-            manifest: &'a Path,
-        },
-    }
+    type Checkout<'a> = super::Checkout<'a, PathScope, &'a Path>;
 
     // verus-boundary 81415adfec0b6ce70488120b272d21b2dbc93270a1c94495767aed7173cd5c2b Supplies the commit probe and exact shallow fetch of the same base to fetch_after_failed_probe.
     pub(crate) fn fetch_base(root: &Path, base: &str) -> Result<(), String> {
@@ -608,7 +638,7 @@ done
         })
     }
 
-    // verus-boundary c7226e85432b997719d7b64baf8c2f8f83fb46424fe15aa98d9c5bf9d8d82782 Supplies the stale manifest clear result, prepared selection, Git worktree count and ordered release callbacks.
+    // verus-boundary 6c2239fa2974ba08f65868973d6bf5cb331828ac6fdc95e868c192a0f3144a46 Supplies the original Required manifest removal and NotFound observation, then prepares the returned mode before Git release.
     fn isolate(
         root: &Path,
         event: &str,
@@ -616,18 +646,13 @@ done
         revision: &str,
         mode: Checkout,
     ) -> Result<String, String> {
-        let cleared = if let Checkout::Required { manifest, .. } = &mode {
-            match fs::remove_file(manifest) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(format!("clear {}: {e}", manifest.display())),
-            }
-        } else {
-            Ok(())
-        };
+        let cleared = super::clear_checkout_manifest(mode, |manifest| {
+            fs::remove_file(manifest).map_err(|error| (error.kind() == ErrorKind::NotFound, error))
+        })
+        .map_err(|(manifest, error)| format!("clear {}: {error}", manifest.display()));
         let (hit, base) = super::isolate_after_clear(
             cleared,
-            || prepare_checkout(root, event, candidate, revision, mode),
+            |mode| prepare_checkout(root, event, candidate, revision, mode),
             || {
                 // Remote configuration belongs to the common repository, including linked worktrees.
                 let worktrees = git(root, &["worktree", "list", "--porcelain", "-z"])?;
