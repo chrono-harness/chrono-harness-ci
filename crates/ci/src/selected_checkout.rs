@@ -278,6 +278,67 @@ pub(crate) fn detected_push_base<'a, Fetch>(before: &str, expected: &'a str, fet
     Ok(expected)
 }
 
+#[verifier::prophetic]
+pub(crate) open spec fn required_push_choice<'a, Resolve>(
+    before: &str, candidate: &'a str, resolve_created: Resolve, chosen: Result<String, String>,
+) -> bool
+    where Resolve: FnOnce(&'a str) -> Result<String, String>,
+{
+    if before@ == "0000000000000000000000000000000000000000"@ {
+        resolve_created.ensures((candidate,), chosen)
+    } else {
+        chosen matches Ok(base) && base@ == before@
+    }
+}
+
+/// Resolve a new branch from the candidate, then make the selected base available.
+pub(crate) fn required_push_base<'a, Resolve, Fetch>(
+    before: &str, candidate: &'a str, resolve_created: Resolve, fetch: Fetch,
+) -> (out: Result<String, String>)
+    where Resolve: FnOnce(&'a str) -> Result<String, String>,
+        Fetch: FnOnce(&str) -> Result<(), String>,
+    requires
+        valid_push_before(before) && before@ == "0000000000000000000000000000000000000000"@
+            ==> resolve_created.requires((candidate,)),
+        forall|chosen: Result<String, String>, id: &str| valid_push_before(before)
+            && #[trigger] required_push_choice(before, candidate, resolve_created, chosen)
+            && (chosen matches Ok(base) && id@ == base@)
+            ==> #[trigger] fetch.requires((id,)),
+    ensures if !valid_push_before(before) {
+        out matches Err(error) && error@ == "invalid push before commit"@
+    } else {
+        exists|chosen: Result<String, String>|
+            #[trigger] required_push_choice(before, candidate, resolve_created, chosen)
+            && match chosen {
+                Err(error) => out == Err(error),
+                Ok(base) => exists|id: &str, fetched: Result<(), String>|
+                    id@ == base@ && #[trigger] fetch.ensures((id,), fetched)
+                    && out == match fetched {
+                        Ok(()) => Ok(base),
+                        Err(error) => Err(error),
+                    },
+            }
+    },
+{
+    if !github_push_before(before) {
+        return Err(String::from_str("invalid push before commit"));
+    }
+    let chosen = if str::eq(before, "0000000000000000000000000000000000000000") {
+        let resolved = resolve_created(candidate);
+        assert(resolve_created.ensures((candidate,), resolved));
+        resolved
+    } else {
+        Ok(before.to_owned())
+    };
+    assert(required_push_choice(before, candidate, resolve_created, chosen));
+    let base = chosen?;
+    let id = base.as_str();
+    let fetched = fetch(id);
+    assert(fetch.ensures((id,), fetched));
+    fetched?;
+    Ok(base)
+}
+
 /// A missing pin can delegate to the source command only on an eligible replay.
 pub fn source_tool_pinned(present: bool, historical: bool) -> (route: Option<bool>)
     ensures
@@ -596,7 +657,7 @@ done
         Ok(format!("hit={hit}\nbase={base}\n"))
     }
 
-    // verus-boundary 44639da995c1c52094a7920f502e69d8ba7f1f074412350a0cd5fb716b4d9d48 Supplies checkout facts, the detected push before and expected base, and binds the Required diff and manifest write to their original arguments.
+    // verus-boundary 8c8c0050bab26c7f88ad3f2a93b7f9ae7c350051fce68a0daae30c0cda13e080 Supplies checkout facts, the original push endpoints and Required base and manifest operations.
     fn prepare_checkout(
         root: &Path,
         event: &str,
@@ -626,17 +687,14 @@ done
                     detected_push_base(revision, expected, |base| fetch_base(root, base))?
                         .to_owned(),
                 ),
+                Checkout::Required { expected: None, .. } => Some(super::required_push_base(
+                    revision,
+                    candidate,
+                    |head| crate::branch_creation::new_branch_base(root, head),
+                    |base| fetch_base(root, base),
+                )?),
                 _ if !github_push_before(revision) => {
                     return Err("invalid push before commit".into());
-                }
-                Checkout::Required { expected: None, .. } => {
-                    let base = if revision.bytes().all(|b| b == b'0') {
-                        crate::branch_creation::new_branch_base(root, candidate)?
-                    } else {
-                        revision.to_owned()
-                    };
-                    fetch_base(root, &base)?;
-                    Some(base)
                 }
                 Checkout::Optional(_)
                     if revision.bytes().any(|b| b != b'0')

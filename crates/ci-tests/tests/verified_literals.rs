@@ -2451,6 +2451,82 @@ fn detected_push_fetches_and_returns_the_exact_expected_base(before: &str, expec
 }
 
 #[cfg(verus_keep_ghost)]
+fn required_push_rejects_an_invalid_before_without_resolving_or_fetching(before: &str, candidate: &str)
+    requires !policy::selected_checkout::valid_push_before(before),
+{
+    use policy::selected_checkout::required_push_base;
+    let result = required_push_base(
+        before, candidate,
+        |_: &str| -> Result<String, String> requires false, { Ok(String::new()) },
+        |_: &str| -> Result<(), String> requires false, { Ok(()) },
+    );
+    assert(result matches Err(error) && error@ == "invalid push before commit"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn required_push_uses_nonzero_before_without_resolving(before: &str, candidate: &str)
+    requires
+        policy::selected_checkout::valid_push_before(before),
+        before@ != "0000000000000000000000000000000000000000"@,
+{
+    use policy::selected_checkout::required_push_base;
+    let ghost original = before@;
+    let result = required_push_base(
+        before, candidate,
+        |_: &str| -> Result<String, String> requires false, { Ok(String::new()) },
+        |id: &str| -> (out: Result<(), String>)
+            requires id@ == original, ensures out == Ok(()), { Ok(()) },
+    );
+    assert(result matches Ok(base) && base@ == original);
+}
+
+#[cfg(verus_keep_ghost)]
+fn required_new_branch_fetches_only_the_resolved_base_and_preserves_first_errors(
+    before: &str, candidate: &str, parent: &str,
+)
+    requires
+        policy::selected_checkout::valid_push_before(before),
+        before@ == "0000000000000000000000000000000000000000"@,
+        parent@ != candidate@,
+{
+    use policy::selected_checkout::required_push_base;
+    let ghost original_candidate = candidate@;
+    let ghost original_parent = parent@;
+    let resolve_error = required_push_base(
+        before, candidate,
+        |id: &str| -> (out: Result<String, String>)
+            requires id@ == original_candidate,
+            ensures out matches Err(error) && error@ == "resolve refused"@,
+            { Err(String::from_str("resolve refused")) },
+        |_: &str| -> Result<(), String> requires false, { Ok(()) },
+    );
+    assert(resolve_error matches Err(error) && error@ == "resolve refused"@);
+
+    let failed = required_push_base(
+        before, candidate,
+        |id: &str| -> (out: Result<String, String>)
+            requires id@ == original_candidate,
+            ensures out matches Ok(base) && base@ == original_parent,
+            { Ok(String::from_str(parent)) },
+        |id: &str| -> (out: Result<(), String>)
+            requires id@ == original_parent,
+            ensures out matches Err(error) && error@ == "fetch refused"@,
+            { Err(String::from_str("fetch refused")) },
+    );
+    assert(failed matches Err(error) && error@ == "fetch refused"@);
+    let recovered = required_push_base(
+        before, candidate,
+        |id: &str| -> (out: Result<String, String>)
+            requires id@ == original_candidate,
+            ensures out matches Ok(base) && base@ == original_parent,
+            { Ok(String::from_str(parent)) },
+        |id: &str| -> (out: Result<(), String>)
+            requires id@ == original_parent, ensures out == Ok(()), { Ok(()) },
+    );
+    assert(recovered matches Ok(base) && base@ == original_parent);
+}
+
+#[cfg(verus_keep_ghost)]
 fn optional_probe_can_skip_only_a_compared_miss(matched: bool) {
     let scoped = policy::selected_checkout::optional_hit(Some(matched));
     let unavailable = policy::selected_checkout::optional_hit(None);
@@ -5129,6 +5205,39 @@ fn selected_job_preserves_the_event_checkout_and_only_then_drops_its_remotes() {
     let mut full = json!({"created":true,"deleted":false,"ref":reference,"before":zero,
         "after":head,"compare":format!("{url}/commit/{head}"),"commits":[{"id":head}]});
     accept(&full, &zero, &base, b"a\nb\0");
+    let head_object = meta.join("head-object");
+    fs::write(
+        &head_object,
+        format!("tree {head}\nparent {base}\n\nsingle\n"),
+    )
+    .unwrap();
+    for marker in [
+        "record-optional-checkout",
+        "base-probe-fault",
+        "base-fetch-fault",
+    ] {
+        fs::write(meta.join(marker), b"").unwrap();
+    }
+    assert_eq!(reject(&full), b"E_CI: git fetch: fixture fetch refused\n");
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        format!(
+            "rev-parse --verify HEAD\ncat-file commit {head}\ncat-file -e {base}^{{commit}}\nfetch --quiet --no-tags --depth=1 origin {base}\n"
+        )
+    );
+    assert_eq!(fs::read(meta.join("read-commit")).unwrap(), head.as_bytes());
+    assert_eq!(fs::read(meta.join("HEAD")).unwrap(), head.as_bytes());
+    for marker in [
+        "record-optional-checkout",
+        "base-probe-fault",
+        "base-fetch-fault",
+        "checkout-calls",
+    ] {
+        fs::remove_file(meta.join(marker)).unwrap();
+    }
+    accept(&full, &zero, &base, b"a\nb\0");
+    fs::remove_file(&head_object).unwrap();
+
     full["commits"] = json!([]);
     accept(&full, &zero, &head, b"");
     full["size"] = json!(1);
