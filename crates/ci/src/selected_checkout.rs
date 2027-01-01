@@ -810,7 +810,7 @@ done
         })
     }
 
-    // verus-boundary 6c2239fa2974ba08f65868973d6bf5cb331828ac6fdc95e868c192a0f3144a46 Supplies the original Required manifest removal and NotFound observation, then prepares the returned mode before Git release.
+    // verus-boundary a2756fe3061a813f64fc229137c57e2037dd12e50a51729ca0dac1934e7a38ee Supplies the original Required removal and NotFound observation, passes the successful Git worktree frames to the strict counter, and performs ordered release.
     fn isolate(
         root: &Path,
         event: &str,
