@@ -2461,7 +2461,12 @@ mod native {
                     !rejects_project
                         && !matches!(
                             case,
-                            "tool" | "argv" | "refused" | "bad-path" | "not-adopted"
+                            "tool"
+                                | "argv"
+                                | "refused"
+                                | "operation-write-refused"
+                                | "bad-path"
+                                | "not-adopted"
                         ),
                     "{case}"
                 );
