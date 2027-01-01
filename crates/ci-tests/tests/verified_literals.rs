@@ -1085,7 +1085,7 @@ fn checkout_release_preserves_names_and_the_first_deletion_error() {
     let none: &[&str] = &[];
     let no_remove = |_: &str| -> Result<(), String> requires false, { Ok(()) };
     let empty = release_items(none, no_remove);
-    assert(empty == Ok(())) by {
+    assert(empty is Ok) by {
         assert(none.len() == 0);
         if empty is Err {
             let error = empty->Err_0;
@@ -1096,6 +1096,7 @@ fn checkout_release_preserves_names_and_the_first_deletion_error() {
             assert(false);
         }
     }
+    assert(empty->Ok_0 == ());
 
     let entries: &[&str] = &["zulu", "beta", "alpha"];
     let remove = |name: &str| -> (out: Result<(), String>)
