@@ -2502,12 +2502,12 @@ fn required_new_branch_fetches_only_the_resolved_base_and_preserves_first_errors
     );
     assert(resolve_error matches Err(error) && error@ == "resolve refused"@);
 
-    let resolve = |id: &str| -> (out: Result<String, String>)
-        requires id@ == original_candidate,
-        ensures out matches Ok(base) && base@ == original_parent,
-        { Ok(String::from_str(parent)) };
     let failed = required_push_base(
-        before, candidate, resolve,
+        before, candidate,
+        |id: &str| -> (out: Result<String, String>)
+            requires id@ == original_candidate,
+            ensures out matches Ok(base) && base@ == original_parent,
+            { Ok(String::from_str(parent)) },
         |id: &str| -> (out: Result<(), String>)
             requires id@ == original_parent,
             ensures out matches Err(error) && error@ == "fetch refused"@,
@@ -2515,7 +2515,11 @@ fn required_new_branch_fetches_only_the_resolved_base_and_preserves_first_errors
     );
     assert(failed matches Err(error) && error@ == "fetch refused"@);
     let recovered = required_push_base(
-        before, candidate, resolve,
+        before, candidate,
+        |id: &str| -> (out: Result<String, String>)
+            requires id@ == original_candidate,
+            ensures out matches Ok(base) && base@ == original_parent,
+            { Ok(String::from_str(parent)) },
         |id: &str| -> (out: Result<(), String>)
             requires id@ == original_parent, ensures out == Ok(()), { Ok(()) },
     );
