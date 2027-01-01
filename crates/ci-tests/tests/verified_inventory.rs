@@ -67,14 +67,12 @@ fn listing_executes_the_original_tail_with_both_time_limits() {
     assert(result == Err(5u8));
 }
 
-fn listing_keeps_stream_failure_ahead_of_a_missing_operation() {
+fn listing_keeps_stream_failure_ahead_of_a_missing_operation(out: &[u8], err: &[u8]) {
     use policy::inventory_output::listing_receipt;
-    let out = [1u8];
-    let err = [2u8];
     let refused = listing_receipt(
-        "all",&out,&err,
+        "all",out,err,
         |label:&str,stdout:&[u8],stderr:&[u8]| -> (out:Result<(String,String),u8>)
-            requires label@ == "all"@, stdout@ == seq![1u8], stderr@ == seq![2u8],
+            requires label@ == "all"@, stdout == out, stderr == err,
             ensures out == Err(3u8),
         { Err(3) },
         || -> (out:Result<&'static str,u8>) ensures out == Err(4u8), { Err(4) },

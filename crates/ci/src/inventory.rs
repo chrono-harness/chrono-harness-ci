@@ -1907,7 +1907,7 @@ impl Inventory<'_> {
             },
         )
     }
-    // verus-boundary a9a13a0c3b465163818ef9549b65d7737abaf9926a64e13c0eceeb7fa1f0b44e Supplies declarations, command observations and retained receipt bytes to the ordered inventory decisions.
+    // verus-boundary 7dc41780c016b8cd86a7a3a9c7c3f7ff292189fbc738ac6c98f37d793556f85c Supplies declarations, command observations and retained receipt bytes to the ordered inventory decisions.
     fn listing(&mut self, action: &str, ignored: bool) -> Result<BTreeSet<String>, String> {
         let row = &self.project["actions"][action];
         let tool = string(&row["tool"])?;
@@ -1930,8 +1930,7 @@ impl Inventory<'_> {
             environment.get("PATH").map(String::as_str),
         )?;
         let resolved = executable.to_str().ok_or("inventory executable UTF8")?;
-        let start = Instant::now();
-        let process = observe_listing(
+        let (start, process) = observe_listing(
             resolved,
             &argv,
             Duration::from_secs_f64(self.config.timeout_seconds),
@@ -1945,6 +1944,7 @@ impl Inventory<'_> {
                     timeout_seconds,
                     output_limit_bytes,
                 };
+                let start = Instant::now();
                 crate::observed::run(
                     self.root,
                     &crate::observed::installed(self.root)?,
@@ -1953,6 +1953,7 @@ impl Inventory<'_> {
                     &file_identity(&executable)?.0,
                     timeout,
                 )
+                .map(|process| (start, process))
             },
         )?;
         let stdout_bytes = process.stdout_bytes.as_slice();
