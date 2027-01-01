@@ -365,6 +365,9 @@ fn listing_rejects_repeated_names_and_preserves_the_original_unexpected_line()
     assert(repeated is Ok);
     let repeated = repeated.unwrap();
     assert(repeated.pending_names() =~= seq!["same", "same"]);
+    let ghost pair = seq!["same"@, "same"@];
+    assert(repeated.pending_names().map_values(|name: &str| name@) =~= pair);
+    assert(pair.to_set() =~= set!["same"@]);
     assert(libtest_test_names(repeated.pending_names()) =~= set!["same"@]);
     let invalid = repeated.accept("2 tests, 0 benchmarks", ListingRow::Suite(2, 0));
     assert(invalid matches Err(error) && error@ == "malformed/duplicate libtest listing"@);

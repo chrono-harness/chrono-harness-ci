@@ -886,8 +886,8 @@ fn libtest_distinct_count<'a>(names: &[&'a str]) -> (count: usize)
 /// The two indices describe a prefix of the flattened, qualified listing.
 pub(crate) open spec fn libtest_members_prefix(
     suites: Seq<Vec<&str>>, binaries: Seq<String>, suite: int, name: int,
-) -> Set<Seq<char>> {
-    Set::new(|member: Seq<char>| exists|i: int, j: int|
+) -> vstd::iset::ISet<Seq<char>> {
+    vstd::iset::ISet::new(|member: Seq<char>| exists|i: int, j: int|
         #![trigger suites[i]@[j]]
         0 <= i < suites.len() && i < binaries.len()
             && 0 <= j < suites[i]@.len() && (i < suite || (i == suite && j < name))
@@ -940,9 +940,9 @@ proof fn libtest_prefix_close(suites: Seq<Vec<&str>>, binaries: Seq<String>, sui
     requires 0 <= suite < suites.len(),
     ensures
         libtest_members_prefix(suites, binaries, suite + 1, 0)
-            =~= libtest_members_prefix(suites, binaries, suite, suites[suite]@.len()),
+            =~= libtest_members_prefix(suites, binaries, suite, suites[suite]@.len() as int),
 {
-    let end = suites[suite]@.len();
+    let end = suites[suite]@.len() as int;
     let before = libtest_members_prefix(suites, binaries, suite, end);
     let after = libtest_members_prefix(suites, binaries, suite + 1, 0);
     assert forall|member: Seq<char>| before.contains(member) implies after.contains(member) by {
@@ -1032,7 +1032,7 @@ impl<'a> LibtestListing<'a> {
         ensures
             if complete_listing(self.pending_names().len() == 0, self.closed_suites().len(),
                 binaries@.len()) {
-                out matches Ok(names) && btree_set_inv(&names) && names.deep_view() ==
+                out matches Ok(names) && btree_set_inv(&names) && names.deep_view().to_iset() ==
                     libtest_members_prefix(self.closed_suites(), binaries@,
                         self.closed_suites().len() as int, 0)
             } else {
@@ -1047,14 +1047,15 @@ impl<'a> LibtestListing<'a> {
         }
         let mut members = BTreeSet::new();
         let mut suite = 0usize;
-        assert(libtest_members_prefix(suites@, binaries@, 0, 0) =~= Set::<Seq<char>>::empty());
+        assert(libtest_members_prefix(suites@, binaries@, 0, 0)
+            =~= Set::<Seq<char>>::empty().to_iset());
         while suite < suites.len()
             invariant
                 suite <= suites.len(), suites.len() == binaries.len(),
                 btree_set_inv(&members),
                 vstd::laws_cmp::obeys_cmp::<String>(),
                 vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
-                members.deep_view() == libtest_members_prefix(suites@, binaries@, suite as int, 0),
+                members.deep_view().to_iset() == libtest_members_prefix(suites@, binaries@, suite as int, 0),
             decreases suites.len() - suite,
         {
             let binary = binaries[suite].as_str();
@@ -1067,7 +1068,7 @@ impl<'a> LibtestListing<'a> {
                     btree_set_inv(&members),
                     vstd::laws_cmp::obeys_cmp::<String>(),
                     vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
-                    members.deep_view() == libtest_members_prefix(suites@, binaries@,
+                    members.deep_view().to_iset() == libtest_members_prefix(suites@, binaries@,
                         suite as int, name as int),
                 decreases names.len() - name,
             {
