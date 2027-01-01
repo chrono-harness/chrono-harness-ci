@@ -2,11 +2,11 @@
 #[cfg(verus_keep_ghost)]
 use super::path_units::{has_include, includes, selects_path};
 #[cfg(verus_keep_ghost)]
-use super::{full_oid, hex_content, hex_digit, object_id};
+use super::{full_oid, hex_content, hex_digit, object_id, pull_request_base};
 #[cfg(not(verus_keep_ghost))]
 use crate::path_units::{has_include, selects_path};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_literals::{full_oid, hex_content};
+use crate::verified_literals::{full_oid, hex_content, pull_request_base};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -244,6 +244,67 @@ pub fn github_checkout_matches(candidate: &str, head: &str) -> (ok: bool)
     ensures ok == (candidate.spec_bytes().len() == 40 && object_id(candidate.spec_bytes()) && candidate@ == head@),
 {
     candidate.len() == 40 && full_oid(candidate) && str::eq(candidate, head)
+}
+
+pub(crate) enum CheckoutPlan {
+    PullRequest(String),
+    Push,
+    Unbased,
+}
+
+/// Admit the observed HEAD before routing the event. A PR reads exactly the candidate's parents.
+pub(crate) fn checkout_plan<'a, ReadParents>(
+    head: Result<&str, String>, event: &str, candidate: &'a str, revision: &str,
+    read_parents: ReadParents,
+) -> (out: Result<CheckoutPlan, String>)
+    where ReadParents: FnOnce(&'a str) -> Result<Vec<String>, String>,
+    requires
+        (head matches Ok(actual) && candidate.spec_bytes().len() == 40
+            && object_id(candidate.spec_bytes()) && candidate@ == actual@
+            && event@ == "pull_request"@) ==> read_parents.requires((candidate,)),
+    ensures match head {
+        Err(error) => out == Err(error),
+        Ok(actual) => if candidate.spec_bytes().len() != 40
+            || !object_id(candidate.spec_bytes()) || candidate@ != actual@ {
+            out matches Err(error) && error@ == "checkout differs from the GitHub event commit"@
+        } else if event@ == "pull_request"@ {
+            exists|parents: Result<Vec<String>, String>|
+                #[trigger] read_parents.ensures((candidate,), parents)
+                && match parents {
+                    Err(error) => out == Err(error),
+                    Ok(parents) => if parents@.len() == 2
+                        && object_id(vstd::utf8::encode_utf8(parents@[0]@))
+                        && object_id(revision.spec_bytes()) && parents@[1]@ == revision@ {
+                        out matches Ok(CheckoutPlan::PullRequest(base)) && base@ == parents@[0]@
+                    } else {
+                        out matches Err(error)
+                            && error@ == "candidate must have the triggering head as its second parent"@
+                    },
+                }
+        } else if event@ == "push"@ {
+            out == Ok(CheckoutPlan::Push)
+        } else {
+            out == Ok(CheckoutPlan::Unbased)
+        },
+    },
+{
+    let actual = head?;
+    if !github_checkout_matches(candidate, actual) {
+        return Err(String::from_str("checkout differs from the GitHub event commit"));
+    }
+    if str::eq(event, "pull_request") {
+        let observed = read_parents(candidate);
+        assert(read_parents.ensures((candidate,), observed));
+        let parents = observed?;
+        match pull_request_base(parents.as_slice(), revision) {
+            Some(base) => Ok(CheckoutPlan::PullRequest(base.to_owned())),
+            None => Err(String::from_str("candidate must have the triggering head as its second parent")),
+        }
+    } else if str::eq(event, "push") {
+        Ok(CheckoutPlan::Push)
+    } else {
+        Ok(CheckoutPlan::Unbased)
+    }
 }
 
 /// A normal push agrees with the detected base; a branch creation uses the detected base.
@@ -563,10 +624,10 @@ mod native {
     use std::process::Command;
 
     use super::{
-        Scope, detected_push_base, github_checkout_matches, github_push_before, optional_hit,
+        CheckoutPlan, Scope, detected_push_base, github_push_before, optional_hit,
         source_tool_pinned,
     };
-    use crate::event_git::{git_text as git, pull_request_base};
+    use crate::event_git::git_text as git;
     use crate::path_units::PathScope;
 
     impl Scope<PathScope> {
@@ -682,7 +743,7 @@ done
         Ok(format!("hit={hit}\nbase={base}\n"))
     }
 
-    // verus-boundary 8c8c0050bab26c7f88ad3f2a93b7f9ae7c350051fce68a0daae30c0cda13e080 Supplies checkout facts, the original push endpoints and Required base and manifest operations.
+    // verus-boundary 320a66372b27d479a746f851a055dd82db88a43f19e01cb55c30feedc3da9aeb Supplies trimmed HEAD and ordered Git parents to checkout_plan, then prepares the selected base and Required manifest.
     fn prepare_checkout(
         root: &Path,
         event: &str,
@@ -690,21 +751,23 @@ done
         revision: &str,
         mode: Checkout,
     ) -> Result<(bool, String), String> {
-        let head = git(root, &["rev-parse", "--verify", "HEAD"])?;
-        if !github_checkout_matches(candidate, head.trim_end()) {
-            return Err("checkout differs from the GitHub event commit".into());
-        }
-        let base = match event {
-            "pull_request" => {
-                let parents = git(root, &["show", "-s", "--format=%P", candidate])?
-                    .split_ascii_whitespace()
-                    .map(String::from)
-                    .collect::<Vec<_>>();
-                let base = pull_request_base(&parents, revision)
-                    .ok_or("candidate must have the triggering head as its second parent")?;
-                Some(base.to_owned())
+        let head;
+        let observed = match git(root, &["rev-parse", "--verify", "HEAD"]) {
+            Ok(raw) => {
+                head = raw;
+                Ok(head.trim_end())
             }
-            "push" => match &mode {
+            Err(error) => Err(error),
+        };
+        let plan = super::checkout_plan(observed, event, candidate, revision, |candidate| {
+            Ok(git(root, &["show", "-s", "--format=%P", candidate])?
+                .split_ascii_whitespace()
+                .map(String::from)
+                .collect())
+        })?;
+        let base = match plan {
+            CheckoutPlan::PullRequest(base) => Some(base),
+            CheckoutPlan::Push => match &mode {
                 Checkout::Required {
                     expected: Some(expected),
                     ..
@@ -729,7 +792,7 @@ done
                 }
                 _ => None,
             },
-            _ => None,
+            CheckoutPlan::Unbased => None,
         };
         if let Checkout::Required { expected, manifest } = &mode {
             let hit = super::prepare_required_manifest(
