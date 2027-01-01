@@ -631,7 +631,7 @@ pub(crate) open spec fn released_prefix<'a, F: Fn(&'a str) -> Result<(), String>
 }
 
 /// Release the listed names in order, returning the original first deletion error.
-pub(crate) fn release_items<'a, F: Fn(&'a str) -> Result<(), String>>(
+pub(crate) fn release_items<'a, F: Fn(&'a str) -> Result<(), String> + Copy>(
     items: &[&'a str], remove: F,
 ) -> (out: Result<(), String>)
     requires forall|i: usize| i < items.len() ==> #[trigger] remove.requires((items@[i as int],)),
