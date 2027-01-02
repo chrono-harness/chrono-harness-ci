@@ -2,6 +2,8 @@
   "schema_version": 2,
   "status": "active",
   "owners": [
+    "native-launcher",
+    "native-launcher-tests",
     "host",
     "ci",
     "ci-tests",
@@ -213,6 +215,32 @@
     }
   ],
   "scripts": [
+    {
+      "id": "native-launcher",
+      "language": "sh",
+      "path": "check.sh",
+      "test_script": "native-launcher-tests",
+      "actions": {
+        "syntax": {
+          "operation": "validate.native-launcher",
+          "tool": "bash",
+          "argv": ["-n", "check.sh"]
+        }
+      }
+    },
+    {
+      "id": "native-launcher-tests",
+      "language": "sh",
+      "path": ".chrono-harness/ci/tests/native-launcher.sh",
+      "tests_for": "native-launcher",
+      "actions": {
+        "execute": {
+          "operation": "test.native-launcher",
+          "tool": "bash",
+          "argv": [".chrono-harness/ci/tests/native-launcher.sh"]
+        }
+      }
+    },
     {
       "id": "linked-scratch",
       "language": "sh",
