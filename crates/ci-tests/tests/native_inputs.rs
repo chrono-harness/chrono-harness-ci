@@ -3146,7 +3146,16 @@ mod native {
 
     const UPLOAD: &str = "chrono-unit-ci-41-1";
     const DOWNLOADED: &str = ".chrono-harness/state/collection/downloads/gather-fixture/ci/41/1/";
+    const SECOND_UPLOAD: &str = "chrono-unit-zz-41-2";
+    const FIRST_MULTI: &str =
+        ".chrono-harness/state/collection/downloads/gather-fixture-ci/ci/41/1/";
+    const SECOND_DOWNLOADED: &str =
+        ".chrono-harness/state/collection/downloads/gather-fixture-zz/zz/41/2/";
     const GATHER_REPORT: &str = ".chrono-harness/state/collection/gather.json";
+
+    fn multi_transfer(case: &str) -> bool {
+        matches!(case, "multi-report" | "multi-context" | "multi-producer")
+    }
 
     fn retry_case(case: &str) -> bool {
         matches!(case, "retry-success" | "retry-denied" | "retry-exhausted")
@@ -3157,6 +3166,8 @@ mod native {
         let run = format!("repos/{REPOSITORY}/actions/runs/41");
         let job = json!({"id":93,"run_id":41,"run_attempt":2,"head_sha":CANDIDATE,
             "name":"CI / proofs and consumers","status":"completed","conclusion":"success"});
+        let second = json!({"id":94,"run_id":41,"run_attempt":3,"head_sha":CANDIDATE,
+            "name":"Second native unit","status":"completed","conclusion":"success"});
         let response = if args == ["api", &run] {
             json!({"id":41,"run_attempt":3,"head_sha":CANDIDATE,"event":"push",
                 "status":"in_progress","path":WORKFLOW,"repository":{"full_name":REPOSITORY}})
@@ -3179,13 +3190,19 @@ mod native {
             if case == "missing" {
                 listed.as_object_mut().unwrap().remove("conclusion");
             }
-            json!([{"jobs":[listed,detector]},{"jobs":[prior]}])
+            if multi_transfer(case) {
+                json!([{"jobs":[second, listed, detector]},{"jobs":[prior]}])
+            } else {
+                json!([{"jobs":[listed,detector]},{"jobs":[prior]}])
+            }
         } else if args == ["api", "repos/example/project/actions/jobs/93"] {
             let mut detail = job;
             if matches!(case, "stale" | "first") {
                 detail["run_attempt"] = json!(1);
             }
             detail
+        } else if args == ["api", "repos/example/project/actions/jobs/94"] && multi_transfer(case) {
+            second
         } else if args
             == [
                 "api",
@@ -3194,15 +3211,31 @@ mod native {
                 "--slurp",
             ]
         {
-            json!([{"artifacts":[{"id":92,"name":UPLOAD,"expired":false,
+            let first = json!({"id":92,"name":UPLOAD,"expired":false,
                 "workflow_run":{"id":41,"head_sha":CANDIDATE},
-                "archive_download_url":"https://api.github.com/repos/example/project/actions/artifacts/92/zip"}]}])
+                "archive_download_url":"https://api.github.com/repos/example/project/actions/artifacts/92/zip"});
+            if multi_transfer(case) {
+                json!([{"artifacts":[{"id":95,"name":SECOND_UPLOAD,"expired":false,
+                    "workflow_run":{"id":41,"head_sha":CANDIDATE},
+                    "archive_download_url":"https://api.github.com/repos/example/project/actions/artifacts/95/zip"}]},
+                    {"artifacts":[first]}])
+            } else {
+                json!([{"artifacts":[first]}])
+            }
         } else if args[0] == "run" {
             assert_eq!(args.len(), 9);
+            let second = multi_transfer(case) && args[6] == SECOND_UPLOAD;
             assert_eq!(
                 &args[..8],
                 [
-                    "run", "download", "41", "--repo", REPOSITORY, "--name", UPLOAD, "--dir"
+                    "run",
+                    "download",
+                    "41",
+                    "--repo",
+                    REPOSITORY,
+                    "--name",
+                    if second { SECOND_UPLOAD } else { UPLOAD },
+                    "--dir"
                 ]
             );
             let path = Path::new(&args[8]);
@@ -3215,21 +3248,37 @@ mod native {
                         .join("attempt-2")
                 );
             } else {
-                assert!(path.ends_with(DOWNLOADED), "{path:?}");
+                let expected = if second {
+                    SECOND_DOWNLOADED
+                } else if multi_transfer(case) {
+                    FIRST_MULTI
+                } else {
+                    DOWNLOADED
+                };
+                assert!(path.ends_with(expected), "{path:?}");
             }
             for member in ["event.json", "check.json"] {
-                let mut bytes =
-                    fs::read(Path::new(".chrono-harness/state/ci").join(member)).unwrap();
+                let source = if second {
+                    ".chrono-harness/state/zz"
+                } else {
+                    ".chrono-harness/state/ci"
+                };
+                let mut bytes = fs::read(Path::new(source).join(member)).unwrap();
                 if (matches!(
                     case,
                     "context" | "adoption-false" | "reference-refused" | "settle-refused"
                 ) && member == "event.json")
                     || (case == "report" && member == "check.json")
+                    || (second
+                        && matches!(
+                            (case, member),
+                            ("multi-context", "event.json") | ("multi-report", "check.json")
+                        ))
                 {
                     bytes.push(b'\n');
                 }
                 publish(&path.join(member), &bytes);
-                if case == "context" {
+                if case == "context" || second && case == "multi-context" {
                     break;
                 } // A missing report must not mask the context error.
             }
@@ -3302,13 +3351,61 @@ mod native {
                 .to_string(),
         };
         let detected = fs::read_to_string(root.join("detector-output")).unwrap();
+        let (detected, last) = if multi_transfer(case) {
+            (detected.strip_suffix("unit_zz=true\n").unwrap(), true)
+        } else {
+            (detected.as_str(), false)
+        };
         let detection = detected
             .strip_prefix("detection=")
             .unwrap()
             .strip_suffix("\nunit_ci=true\n")
             .unwrap();
-        let needs = json!({"detect":{"result":"success","outputs":{"detection":detection,"unit_ci":"true"}},
+        let mut needs = json!({"detect":{"result":"success","outputs":{"detection":detection,"unit_ci":"true"}},
             "unit_ci":{"result":"success","outputs":{"production":production}}});
+        if multi_transfer(case) {
+            assert!(last);
+            let mut second: Value = serde_json::from_slice(&raw_event).unwrap();
+            second["native_run"]["job"] = json!("unit_zz");
+            second["native_run"]["run_attempt"] = json!(2);
+            second["canonical_argv"][3] = json!("zz");
+            second["scope"]["unit"] = json!("zz");
+            publish(
+                &root.join(".chrono-harness/state/zz/event.json"),
+                second.to_string().as_bytes(),
+            );
+            publish(
+                &root.join(".chrono-harness/state/zz/check.json"),
+                b"{\"artifacts\":{}}",
+            );
+            let output = command("unit_zz")
+                .env("GITHUB_RUN_ATTEMPT", "2")
+                .args([
+                    "production",
+                    "--host-root",
+                    ".",
+                    "--config",
+                    PROVIDER,
+                    "--unit",
+                    "zz",
+                    "--github-output",
+                    "second-job-output",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+            let mut receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(receipt["artifact"], SECOND_UPLOAD);
+            if case == "multi-producer" {
+                receipt["native_run"]["job"] = json!("unit_ci");
+            }
+            needs["detect"]["outputs"]["unit_zz"] = json!("true");
+            needs["unit_zz"] =
+                json!({"result":"success","outputs":{"production":receipt.to_string()}});
+        }
         request["selection"] = json!({"kind":"collect"});
         request["native_artifacts"]["directory"] = json!(".chrono-harness/state/collection/");
         let raw = serde_json::to_vec(&request).unwrap();
@@ -3351,6 +3448,14 @@ mod native {
             .output()
             .unwrap();
         let diagnostic = String::from_utf8(result.stderr).unwrap();
+        if case == "transport-missing" {
+            assert_eq!(result.status.code(), Some(1));
+            assert_eq!(diagnostic, "E_CI: executable not found: gh\n");
+            assert!(result.stdout.is_empty());
+            assert!(!root.join(GATHER_REPORT).exists());
+            assert!(!root.join("transport-binding-called").exists());
+            return;
+        }
         if matches!(
             case,
             "descriptor-short"
@@ -3462,6 +3567,80 @@ mod native {
         let original = read(path);
         let processes = original["processes"].as_array().unwrap();
         let manifest = ".chrono-harness/state/collection/manifest.json";
+        if multi_transfer(case) {
+            let error = if case == "multi-producer" {
+                "unit zz original producer binding invalid"
+            } else {
+                "unit zz artifact differs from original production output"
+            };
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            assert_eq!(
+                diagnostic,
+                format!("E_CI: {error}; original gather: {path}\n")
+            );
+            assert_eq!(original["error"], error);
+            assert!(original["result"].is_null());
+            assert!(!root.join(manifest).exists());
+            assert_eq!(
+                processes[2]["argv"][1],
+                "repos/example/project/actions/jobs/93"
+            );
+            assert_eq!(
+                processes[3]["argv"][1],
+                "repos/example/project/actions/jobs/94"
+            );
+            if case == "multi-producer" {
+                assert_eq!(processes.len(), 4);
+                assert!(!root.join(FIRST_MULTI).exists());
+            } else {
+                assert_eq!(
+                    processes.len(),
+                    8,
+                    "only one artifact listing, first workflow read, then second download"
+                );
+                assert_eq!(
+                    processes[4]["argv"][1],
+                    "repos/example/project/actions/runs/41/artifacts?per_page=100"
+                );
+                assert_eq!(processes[5]["argv"][6], UPLOAD);
+                assert_eq!(
+                    processes[6]["argv"][1],
+                    format!("repos/{REPOSITORY}/contents/{WORKFLOW}?ref={CANDIDATE}")
+                );
+                assert_eq!(processes[7]["argv"][6], SECOND_UPLOAD);
+                assert_eq!(
+                    fs::read(root.join(FIRST_MULTI).join("event.json")).unwrap(),
+                    context
+                );
+                assert_eq!(
+                    fs::read(root.join(FIRST_MULTI).join("check.json")).unwrap(),
+                    report
+                );
+                assert_eq!(
+                    root.join(SECOND_DOWNLOADED).join("check.json").exists(),
+                    case == "multi-report"
+                );
+                let calls: Vec<Value> = fs::read_to_string(root.join("multi-retention"))
+                    .unwrap()
+                    .lines()
+                    .map(|row| serde_json::from_str(row).unwrap())
+                    .collect();
+                assert_eq!(calls.len(), 2);
+                assert_eq!(calls[0]["kind"], "reference");
+                assert_eq!(calls[0]["path"], path);
+                assert_eq!(
+                    calls[0]["inputs"],
+                    json!([
+                        ".chrono-harness/state/collection/downloads/gather-fixture-ci",
+                        ".chrono-harness/state/collection/downloads/gather-fixture-zz"
+                    ])
+                );
+                assert_eq!(calls[1]["kind"], "settle");
+                assert_eq!(calls[1]["path"], path);
+            }
+            return;
+        }
         let rejected = "unit ci latest native execution did not uniquely succeed";
         let (count, error) = match case {
             "missing" => (2, rejected),
@@ -3471,9 +3650,11 @@ mod native {
                 5,
                 "unit ci artifact differs from original production output",
             ),
-            "carried" | "descriptor-complete" | "descriptor-empty-prefix" | "managed-gather" => {
-                (7, "")
-            }
+            "carried"
+            | "descriptor-complete"
+            | "descriptor-empty-prefix"
+            | "managed-gather"
+            | "transport-path" => (7, ""),
             "retry-success" => (8, ""),
             "retry-denied" => (
                 5,
@@ -3982,7 +4163,9 @@ mod native {
                 let query: Value = serde_json::from_slice(&raw).unwrap();
                 assert_eq!(query, expected);
                 assert_eq!(raw, serde_json::to_vec(&expected).unwrap());
-                let selected = if script.starts_with("prepare-") && script != "prepare-skip" {
+                let selected = if Path::new("multi-units").is_file() {
+                    vec!["ci", "zz"]
+                } else if script.starts_with("prepare-") && script != "prepare-skip" {
                     vec!["test:ci"]
                 } else if script == "ordinary" {
                     vec!["ci"]
@@ -4025,6 +4208,16 @@ mod native {
                 assert!(command["program"].as_str().unwrap().ends_with("/gh"));
                 assert_eq!(input.read(&mut [0]).unwrap(), 0);
                 let case = fs::read_to_string("transfer-case").unwrap();
+                if matches!(case.as_str(), "transport-path" | "transport-missing") {
+                    publish(Path::new("transport-binding-called"), b"launched");
+                    assert_eq!(env["PATH"], "preferred");
+                    assert_eq!(
+                        command["program"],
+                        json!(env::current_dir().unwrap().join("preferred/gh")),
+                        "transport search path"
+                    );
+                    assert_eq!(request["expected_sha256"], digest(b"preferred transport"));
+                }
                 if case == "retry-success" {
                     let mut history = fs::OpenOptions::new()
                         .append(true)
@@ -4779,6 +4972,10 @@ mod native {
             cfg["execution_units"] = json!({"report_path":".chrono-harness/state/collection/check.json",
                 "units":{"ci":{"tests":["ci"],"report_path":".chrono-harness/state/ci/check.json"}},
                 "collection_limits":{"report_bytes":report_limit}});
+            if Path::new("multi-units").is_file() {
+                cfg["execution_units"]["units"]["zz"] =
+                    json!({"tests":["zz"],"report_path":".chrono-harness/state/zz/check.json"});
+            }
         }
         if case.starts_with("release-data-") {
             let version = if base { "1.95.0" } else { "1.99.1" };
@@ -8946,6 +9143,22 @@ mod native {
         }
         config["gather"]["environment"]["MOCK_CASE"] = json!(case);
         if let PushCase::Transfer(case) = scenario {
+            if matches!(case, "transport-path" | "transport-missing") {
+                config["gather"]["environment"]["PATH"] = json!("preferred");
+                if case == "transport-path" {
+                    publish(&root.join("preferred/gh"), b"preferred transport");
+                }
+            }
+            if multi_transfer(case) {
+                publish(&root.join("multi-units"), b"two selected units");
+                let mut second = config["units"]["ci"].clone();
+                second["name"] = json!("Second native unit");
+                second["context_path"] = json!(".chrono-harness/state/zz/event.json");
+                second["artifact_directory"] = json!(".chrono-harness/state/zz/");
+                config["units"]["zz"] = second;
+                config["job_gating"]["component_actions"]["unit_zz"] =
+                    config["job_gating"]["component_actions"]["unit_ci"].clone();
+            }
             if retry_case(case) {
                 config["gather"]["download_retry"] =
                     json!({"max_attempts":2,"delay_seconds":1,"http_statuses":[503]});
@@ -9002,6 +9215,10 @@ mod native {
                 "collection":".chrono-harness/state/collection/full.json",
                 "units":{"ci":".chrono-harness/state/ci/full.json"}
             });
+            if Path::new("multi-units").is_file() {
+                config["full_contexts"]["units"]["zz"] =
+                    json!(".chrono-harness/state/zz/full.json");
+            }
             b"{}".to_vec()
         };
         let promotion = matches!(scenario, PushCase::Promotion(_));
@@ -11206,10 +11423,21 @@ mod native {
                             }
                             Some("publication") => match q["action"]["kind"].as_str() {
                                 Some("create") => {
-                                    let dir = format!(
+                                    let mut dir = format!(
                                         "{}/gather-fixture",
                                         q["action"]["parent"].as_str().unwrap()
                                     );
+                                    if fs::read_to_string("transfer-case")
+                                        .is_ok_and(|c| multi_transfer(&c))
+                                    {
+                                        let artifact =
+                                            q["action"]["outcome"]["artifact"].as_str().unwrap();
+                                        dir.push_str(match artifact {
+                                            UPLOAD => "-ci",
+                                            SECOND_UPLOAD => "-zz",
+                                            _ => panic!("unexpected artifact {artifact}"),
+                                        });
+                                    }
                                     fs::create_dir_all(&dir).unwrap();
                                     let adopted = fs::read_to_string("transfer-case")
                                         .is_ok_and(|c| c == "managed-gather");
@@ -11236,7 +11464,19 @@ mod native {
                                     }
                                     Value::Null
                                 }
-                                Some("retain-diagnostic" | "reference" | "settle") => Value::Null,
+                                Some("retain-diagnostic" | "reference" | "settle") => {
+                                    if fs::read_to_string("transfer-case")
+                                        .is_ok_and(|c| multi_transfer(&c))
+                                    {
+                                        let mut log = fs::OpenOptions::new()
+                                            .append(true)
+                                            .create(true)
+                                            .open("multi-retention")
+                                            .unwrap();
+                                        writeln!(log, "{}", q["action"]).unwrap();
+                                    }
+                                    Value::Null
+                                }
                                 other => panic!("unexpected publication operation {other:?}"),
                             },
                             other => panic!("unexpected retained artifact operation {other:?}"),
@@ -11391,6 +11631,11 @@ mod native {
                     "descriptor-empty-prefix",
                     "descriptor-nonutf-prefix",
                     "managed-gather",
+                    "multi-producer",
+                    "multi-context",
+                    "multi-report",
+                    "transport-path",
+                    "transport-missing",
                 ] {
                     check_native_inputs(PushCase::Transfer(case)).unwrap();
                 }

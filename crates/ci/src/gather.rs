@@ -981,6 +981,36 @@ pub fn cached<T,E,F:FnOnce()->Result<T,E>>(previous:Option<T>,request:F) -> (out
     match previous { Some(value) => Ok(value), None => request() }
 }
 
+/// Resolve the transport and bind its identity before opening retained storage.
+pub(crate) fn attached_transport<P,H,S,E,R,I,O>(
+    program:&str, search:Option<&str>, resolve:R, identify:I, open:O,
+) -> (out:Result<(H,S),E>)
+    where R:FnOnce(&str,&str)->Result<P,E>, I:FnOnce(P)->Result<H,E>, O:FnOnce()->Result<S,E>,
+    requires resolve.requires((program,match search { Some(path) => path, None => "" })),
+        forall|p:P| identify.requires((p,)), open.requires(()),
+    ensures exists|path:&str, resolved:Result<P,E>| path == (match search { Some(path) => path, None => "" })
+        && #[trigger] resolve.ensures((program,path),resolved) && match resolved {
+            Err(e) => out == Err::<_,E>(e),
+            Ok(p) => exists|identity:Result<H,E>| #[trigger] identify.ensures((p,),identity)
+                && match identity {
+                    Err(e) => out == Err::<_,E>(e),
+                    Ok(h) => exists|storage:Result<S,E>| #[trigger] open.ensures((),storage)
+                        && out == match storage { Err(e) => Err(e), Ok(s) => Ok((h,s)) },
+                },
+        },
+{
+    let path = match search { Some(path) => path, None => "" };
+    let resolved = resolve(program,path);
+    assert(resolve.ensures((program,path),resolved));
+    let executable = resolved?;
+    let identity = identify(executable);
+    assert(identify.ensures((executable,),identity));
+    let identity = identity?;
+    let storage = open();
+    assert(open.ensures((),storage));
+    Ok((identity,storage?))
+}
+
 pub fn automatic(event:&str) -> (ok:bool)
     ensures ok == (event@ == "push"@ || event@ == "pull_request"@),
 {
@@ -1233,16 +1263,23 @@ pub fn original_field(observed: Option<&str>, expected: &str) -> (matches: bool)
 
 /// The caller gets the exact payload and digest from one observation, or
 /// the original read failure. A missing or conflicting receipt binds nothing.
-pub fn downloaded_original<T,F:FnOnce()->Result<(T,String),String>>(expected:Option<&str>, read:F)
-    -> (out:Result<Option<(T,String)>,String>)
-    requires read.requires(()),
-    ensures match out {
+#[verifier::prophetic]
+pub open spec fn download_binding<T,F:FnOnce()->Result<(T,String),String>>(
+    expected:Option<&str>, read:F, out:Result<Option<(T,String)>,String>,
+) -> bool {
+    match out {
         Err(e) => read.ensures((),Err(e)),
         Ok(Some((value,digest))) => read.ensures((),Ok((value,digest))) &&
             expected is Some && expected.unwrap()@ == digest@,
         Ok(None) => exists|value:T,digest:String| #[trigger] read.ensures((),Ok((value,digest))) &&
             (expected is None || expected.unwrap()@ != digest@),
-    },
+    }
+}
+
+pub fn downloaded_original<T,F:FnOnce()->Result<(T,String),String>>(expected:Option<&str>, read:F)
+    -> (out:Result<Option<(T,String)>,String>)
+    requires read.requires(()),
+    ensures download_binding(expected,read,out),
 {
     let observed = read();
     assert(read.ensures((),observed));
@@ -1252,6 +1289,33 @@ pub fn downloaded_original<T,F:FnOnce()->Result<(T,String),String>>(expected:Opt
         return Ok(None);
     }
     Ok(Some((value,digest)))
+}
+
+/// A unit supplies its bound context before any read of its report.
+pub(crate) fn downloaded_unit<C,R,X,Y>(
+    context:Option<&str>, report:Option<&str>, read_context:X, read_report:Y,
+) -> (out:Result<Option<(C,R,String)>,String>)
+    where X:FnOnce()->Result<(C,String),String>, Y:FnOnce()->Result<(R,String),String>,
+    requires read_context.requires(()),
+        forall|data:C,digest:String| #[trigger] download_binding(
+            context,read_context,Ok(Some((data,digest)))) ==> read_report.requires(()),
+    ensures exists|first:Result<Option<(C,String)>,String>|
+        #[trigger] download_binding(context,read_context,first) && match first {
+            Err(e) => out == Err::<_,String>(e),
+            Ok(None) => out == Ok::<_,String>(None),
+            Ok(Some((data,_))) => exists|second:Result<Option<(R,String)>,String>|
+                #[trigger] download_binding(report,read_report,second) && out == match second {
+                    Err(e) => Err(e),
+                    Ok(None) => Ok(None),
+                    Ok(Some((value,digest))) => Ok(Some((data,value,digest))),
+                },
+        },
+{
+    let first = downloaded_original(context,read_context);
+    let Some((data,_)) = first? else { return Ok(None); };
+    let second = downloaded_original(report,read_report);
+    let Some((value,digest)) = second? else { return Ok(None); };
+    Ok(Some((data,value,digest)))
 }
 
 pub struct AcquisitionBudget<D> {
@@ -1536,7 +1600,7 @@ struct Transport<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Transport<'a> {
-    // verus-boundary 987aea89bdf242f018dc41445b334cce71ed22c990f64f2b27cc4bd360fba473 Builds the registered process environment and opens the retained storage channel.
+    // verus-boundary 1f9db39b424a3e16e3aed7105aa5f09ec972087b1e887df01b4b6331af938e5f Builds the registered process environment and opens the retained storage channel.
     fn new(root: &'a Path, runner: &str, c: &'a units::Gather) -> Result<Self, String> {
         let mut environment = BTreeMap::new();
         for key in &c.inherit_environment {
@@ -1545,23 +1609,25 @@ impl<'a> Transport<'a> {
             }
         }
         environment.extend(c.environment.clone());
-        let exe = crate::files::resolve_program(
-            root,
+        let ((executable, digest), storage) = attached_transport(
             &c.program,
-            Some(environment.get("PATH").map(String::as_str).unwrap_or("")),
+            environment.get("PATH").map(String::as_str),
+            |program, search| crate::files::resolve_program(root, program, Some(search)),
+            |exe| {
+                let name = exe.to_str().ok_or("non UTF-8 transport")?.to_owned();
+                Ok::<_, String>((name, file_identity(&exe)?.0))
+            },
+            || crate::storage::Storage::open(root, &units::installed_runner_path(root, runner)?),
         )?;
         Ok(Self {
             root,
             config: c,
             environment,
-            executable: exe.to_str().ok_or("non UTF-8 transport")?.into(),
-            digest: file_identity(&exe)?.0,
+            executable,
+            digest,
             observations: vec![],
             runner: root.join(runner),
-            storage: crate::storage::Storage::open(
-                root,
-                &units::installed_runner_path(root, runner)?,
-            )?,
+            storage,
             acquisition: None,
         })
     }
@@ -3111,7 +3177,7 @@ pub fn gathered_unit(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 542178d943a9f10fa318d4e0c4e10f8549e3a6c5437a629b7da21baafd707d80 Supply the context bytes and report path with their streamed digests to downloaded_original. Forward only bound observations through check_context, job_matches and composition.
+// verus-boundary 3b5bf5cbda9affb4d1cb1132fa793c020824cf4e5f505410dfd0e67272c94dc3 Supply the context bytes and report path with their streamed digests to downloaded_original. Forward only bound observations through check_context, job_matches and composition.
 fn inner(
     root: &Path,
     path: &str,
@@ -3256,21 +3322,22 @@ fn inner(
             };
             let mismatch =
                 || format!("unit {unit} artifact differs from original production output");
-            let (context_bytes, _) =
-                downloaded_original(run["production"]["context_sha256"].as_str(), || {
+            let (context_bytes, report_path, report_sha256) = downloaded_unit(
+                run["production"]["context_sha256"].as_str(),
+                run["production"]["report_sha256"].as_str(),
+                || {
                     let path = no_symlink_parents(root, &downloaded(&w.context_path)?)?;
                     let mut bytes = Vec::new();
                     let (digest, _) = crate::files::read_hashed_file(&path, &mut bytes)?;
                     Ok((bytes, digest))
-                })?
-                .ok_or_else(mismatch)?;
-            let (report_path, report_sha256) =
-                downloaded_original(run["production"]["report_sha256"].as_str(), || {
+                },
+                || {
                     let path = downloaded(&registered[&unit].report_path)?;
                     let (digest, _) = file_identity(&no_symlink_parents(root, &path)?)?;
                     Ok((path, digest))
-                })?
-                .ok_or_else(mismatch)?;
+                },
+            )?
+            .ok_or_else(mismatch)?;
             if retained_streams {
                 let budget = transport
                     .acquisition

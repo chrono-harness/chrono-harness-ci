@@ -4062,6 +4062,41 @@ fn gather_validates_the_program_and_bounds_before_the_environment() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn download_retry_distinguishes_absence_null_and_invalid_policy() {
+    use chrono_ci::units::{Config, validate};
+    use serde_json::{Value, json};
+    let source: Value =
+        serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
+    let absent: Config = serde_json::from_value(source.clone()).unwrap();
+    assert!(absent.gather.download_retry.is_none());
+    let mut explicit = source;
+    for value in [
+        Value::Null,
+        json!({"max_attempts":2,"delay_seconds":"1","http_statuses":[503]}),
+        json!({"max_attempts":2,"delay_seconds":1}),
+        json!({"max_attempts":2,"delay_seconds":1,"http_statuses":[503],"extra":true}),
+    ] {
+        explicit["gather"]["download_retry"] = value;
+        assert!(serde_json::from_value::<Config>(explicit.clone()).is_err());
+    }
+    explicit["gather"]["download_retry"] =
+        json!({"max_attempts":2,"delay_seconds":1,"http_statuses":[503]});
+    let enabled: Config = serde_json::from_value(explicit.clone()).unwrap();
+    assert!(enabled.gather.download_retry.is_some());
+    validate(&enabled).unwrap();
+    for value in [
+        json!({"max_attempts":0,"delay_seconds":1,"http_statuses":[503]}),
+        json!({"max_attempts":2,"delay_seconds":60,"http_statuses":[503]}),
+        json!({"max_attempts":2,"delay_seconds":1,"http_statuses":[503,503]}),
+        json!({"max_attempts":2,"delay_seconds":1,"http_statuses":[200]}),
+    ] {
+        explicit["gather"]["download_retry"] = value;
+        assert!(validate(&serde_json::from_value::<Config>(explicit.clone()).unwrap()).is_err());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn aggregate_reads_detector_output_and_unit_results_in_order() {
     use chrono_ci::gating::{Detection, validate_statuses};
     use chrono_ci::units::Config;

@@ -22,6 +22,28 @@ mod run_trace;
 verus! {
 
 #[cfg(verus_keep_ghost)]
+fn transport_preserves_setup_errors_before_using_storage() {
+    let result = policy::attached_transport("gh", Some("resolved-path"),
+        |program:&str,path:&str| -> (r:Result<u8,u8>)
+            ensures program@ == "gh"@ && path@ == "resolved-path"@ ==> r == Ok::<u8,u8>(3),
+            { Ok(3) },
+        |p:u8| -> (r:Result<u8,u8>) ensures p==3 ==> r==Err::<u8,u8>(17), { Err(17) },
+        || -> (r:Result<u8,u8>) ensures r==Err::<u8,u8>(29), { Err(29) },
+    );
+    assert(result == Err::<(u8,u8),u8>(17));
+}
+
+#[cfg(verus_keep_ghost)]
+fn unit_context_rejection_precedes_every_report_error() {
+    let context = || -> (r:Result<(u8,String),String>) ensures r matches Err(e) && e@ == "context denied"@,
+        { Err("context denied".to_owned()) };
+    let report = || -> (r:Result<(u8,String),String>) ensures r matches Err(e) && e@ == "report denied"@,
+        { Err("report denied".to_owned()) };
+    let result = policy::downloaded_unit(Some("first"),Some("second"),context,report);
+    assert(result matches Err(e) && e@ == "context denied"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn adoption_depends_on_presence_only(failed:bool) {
     use policy::retained_diagnostic;
     let absent = retained_diagnostic(failed,
