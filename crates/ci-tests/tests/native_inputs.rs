@@ -7335,8 +7335,8 @@ mod native {
         let adopted = root.join(".chrono-harness/ci/full.json");
         let source = root.join("full-source.json");
         let output = root.join(WORKFLOW);
-        let linked = root.join(".chrono-harness/manifest-link");
-        let manifest = ".chrono-harness/manifest-link/wire.json";
+        let linked = root.join(".chrono-harness/state/manifest-link");
+        let manifest = ".chrono-harness/state/manifest-link/wire.json";
         let mut full = full_config(COLLECTION);
         let write_source = |value: &Value| publish(&source, &serde_json::to_vec(value).unwrap());
         fs::create_dir_all(linked.parent().unwrap()).unwrap();
