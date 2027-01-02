@@ -109,6 +109,29 @@ pub fn bound_report(format_or_digest:bool, request_or_digest:bool, identity:bool
     format_or_digest && request_or_digest && identity && subject && head && base
 }
 
+/// A collection report belongs to the downloaded manifest and gather subject.
+pub(crate) fn collected_check(
+    kind: Option<&str>, manifest: Option<&str>, expected_manifest: &str,
+    candidate: Option<&str>, same_candidate: bool, same_base: bool,
+) -> (out: Result<(), (&'static str, String)>)
+    ensures out.is_ok() == (
+        kind is Some && kind.unwrap()@ == "collect"@ &&
+        manifest is Some && manifest.unwrap()@ == expected_manifest@ &&
+        candidate is Some && candidate.unwrap()@ != ""@ && same_candidate && same_base
+    ),
+    out is Err ==> out->Err_0.0@ == "conflict"@ && out->Err_0.1@ == "check identity"@,
+{
+    let named = match candidate { Some(s) => !str::eq(s, ""), None => false };
+    if original_field(kind, "collect") && original_field(manifest, expected_manifest)
+        && named
+        && same_candidate && same_base
+    {
+        Ok(())
+    } else {
+        Err(("conflict", "check identity".to_string()))
+    }
+}
+
 /// A scoped response can supply execution evidence only for its own request.
 pub(crate) fn scoped_binding<V>(
     schema:&str, request:&str, response:&str, id:&str, echoed:&str,
@@ -1119,7 +1142,7 @@ mod native {
         )
     }
 
-    // verus-boundary ba302f8288a6303666618f302bdafbc2ab2027f59928162935c94c7f4999bd7a Projects ordered JSON rows, completion and failure fields, operation results and producer gaps for trace selection.
+    // verus-boundary d323456ea138b4c96418ca26b06094584782142c46c758280206babe4ff3ae51 Projects ordered JSON rows, completion and failure fields, operation results and producer gaps for trace selection.
     fn locate(
         request: &Request,
         read: &mut ReadGh<'_>,
@@ -1219,14 +1242,14 @@ mod native {
         } else {
             &check_doc
         };
-        if check["execution_scope"]["kind"] != "collect"
-            || check["execution_scope"]["manifest"] != manifest_path
-            || check["candidate"].as_str().is_none_or(str::is_empty)
-            || check["candidate"] != result["candidate"]
-            || check["base"] != result["base"]
-        {
-            return Err(conflict("check identity"));
-        }
+        super::collected_check(
+            check["execution_scope"]["kind"].as_str(),
+            check["execution_scope"]["manifest"].as_str(),
+            manifest_path,
+            check["candidate"].as_str(),
+            check["candidate"] == result["candidate"],
+            check["base"] == result["base"],
+        )?;
         let verdict = if scoped {
             &check_doc["response"]
         } else {

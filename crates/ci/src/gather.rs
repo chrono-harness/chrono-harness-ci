@@ -1,5 +1,9 @@
 //! GitHub transports fixed unit artifacts. The scoped judge decides their acceptance.
 use super::requirements::Reply;
+#[cfg(verus_keep_ghost)]
+use super::{http_status, parsed, retry};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_download::{http_status, retry};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -1002,6 +1006,44 @@ pub fn retained_diagnostic<E,F:FnOnce()->Result<bool,E>>(failed:bool,adopted:F) 
     if failed { adopted() } else { Ok(false) }
 }
 
+/// Publish the same original through reference, local write, and settle.
+pub(crate) fn publish_gather<'a, E, R, W, S>(
+    slot: &'a str, original: &'a str, paths: &'a [String], reference: R, write: W, settle: S,
+) -> (out: Result<(),E>)
+    where R: FnOnce(&'a str,&'a str,&'a [String])->Result<(),E>,
+        W: FnOnce(&'a str)->Result<(),E>, S: FnOnce(&'a str,&'a str)->Result<(),E>,
+    requires reference.requires((slot,original,paths)), write.requires((slot,)),
+        settle.requires((slot,original)),
+    ensures exists|r:Result<(),E>| #[trigger] reference.ensures((slot,original,paths),r)
+        && if r is Err { out == r } else {
+            exists|w:Result<(),E>| #[trigger] write.ensures((slot,),w)
+                && if w is Err { out == w } else { settle.ensures((slot,original),out) }
+        },
+{
+    let referenced = reference(slot,original,paths);
+    assert(reference.ensures((slot,original,paths),referenced));
+    referenced?;
+    let written = write(slot);
+    assert(write.ensures((slot,),written));
+    written?;
+    settle(slot,original)
+}
+
+/// The retained directory and detector member determine the bounded read together.
+pub(crate) fn read_detector_member<T, E, R>(
+    directory: &str, member: &str, limit: u64, read: R,
+) -> (out: Result<T,E>)
+    where R: FnOnce(String,u64)->Result<T,E>,
+    requires forall|path:String| path@ == directory@ + "/"@ + member@ ==> read.requires((path,limit)),
+    ensures exists|path:String| path@ == directory@ + "/"@ + member@
+        && #[trigger] read.ensures((path,limit),out),
+{
+    let mut path = directory.to_string();
+    path.push_str("/");
+    path.push_str(member);
+    read(path,limit)
+}
+
 pub enum Composition { Capture, Compose, None }
 
 pub fn composition(required:usize,reports:usize,identities:usize,failed:bool,cross:bool,retained:bool)
@@ -1245,6 +1287,48 @@ pub fn available_time<T>(value: T, nanos: u128) -> (result: Result<T, &'static s
     } else { result == Ok::<T, &'static str>(value) },
 {
     if nanos == 0 { Err("artifact acquisition cumulative deadline exhausted") } else { Ok(value) }
+}
+
+/// Continue from the same capture whose streams were charged to this download.
+pub(crate) fn download_attempt<P,D,F:FnOnce()->bool>(
+    budget: &mut AcquisitionBudget<D>,
+    process: &super::observed::CommandObservation<P>,
+    time_left: bool,
+    more_attempts: bool,
+    allowed_statuses: &[u16],
+    delay_fits: F,
+) -> (out: (Option<u16>, bool, bool))
+    requires delay_fits.requires(()),
+    ensures
+        final(budget).deadline == old(budget).deadline,
+        final(budget).stdout_remaining as int == if process.stdout_bytes@.len() <= old(budget).stdout_remaining {
+            old(budget).stdout_remaining - process.stdout_bytes@.len() } else { 0 },
+        final(budget).stderr_remaining as int == if process.stderr_bytes@.len() <= old(budget).stderr_remaining {
+            old(budget).stderr_remaining - process.stderr_bytes@.len() } else { 0 },
+        parsed(process.stderr_bytes@, out.0),
+        out.1 == (time_left && process.failure is None && process.stdout_complete
+            && process.stderr_complete && process.exit_code == 0),
+        exists|fits:bool| #[trigger] delay_fits.ensures((),fits) &&
+        out.2 == (process.exit_code != 0 && process.failure is None && process.stdout_complete
+            && process.stderr_complete && more_attempts
+            && (out.0 is Some && allowed_statuses@.contains(out.0.unwrap()))
+            && final(budget).stdout_remaining > 0 && final(budget).stderr_remaining > 0 && fits),
+{
+    budget.charge(process.stdout_bytes.len(), process.stderr_bytes.len());
+    let capture_failed = process.failure.is_some() || !process.stdout_complete || !process.stderr_complete;
+    let status = http_status(process.stderr_bytes.as_slice());
+    let allowed = match status {
+        Some(code) => allowed_statuses.contains(&code),
+        None => false,
+    };
+    let success = download_accepted(time_left, capture_failed, process.exit_code);
+    let fits = delay_fits();
+    assert(delay_fits.ensures((),fits));
+    let retry = retry(
+        process.exit_code == 0, capture_failed, more_attempts, allowed,
+        budget.stdout_remaining, budget.stderr_remaining, fits,
+    );
+    (status, success, retry)
 }
 
 pub fn transport_limits<T>(requested: T, requested_nanos: u128, output_limit: usize,
@@ -1625,7 +1709,7 @@ impl<'a> Transport<'a> {
         )
     }
 
-    // verus-boundary c2bf4a26bd4c575c4c104d011cec6351f02adcfe0276b569076150310451f193 Observes timed download processes using download_accepted, http_status and retry for the bounded policy.
+    // verus-boundary 98d67e540886da7e54b01809a01fed649388d0296949939cc6eea6c7f99b0869 Observes timed download processes using download_accepted, http_status and retry for the bounded policy.
     fn download(
         &mut self,
         run: u64,
@@ -1648,8 +1732,8 @@ impl<'a> Transport<'a> {
         self.storage.directory(self.root, publication, directory)?;
         let policy = self.config.download_retry.clone();
         let attempts = policy.as_ref().map_or(1, |p| p.max_attempts);
-        let mut stdout_remaining = self.config.output_limit_bytes;
-        let mut stderr_remaining = self.config.output_limit_bytes;
+        let mut download_budget =
+            AcquisitionBudget::start(Some(deadline), self.config.output_limit_bytes)?;
         for attempt in 1..=attempts {
             let destination = if policy.is_some() {
                 let path = format!("{directory}/attempt-{attempt}");
@@ -1658,7 +1742,9 @@ impl<'a> Transport<'a> {
             } else {
                 directory.into()
             };
-            let output_limit = stdout_remaining.min(stderr_remaining);
+            let output_limit = download_budget
+                .stdout_remaining
+                .min(download_budget.stderr_remaining);
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || output_limit == 0 {
                 return Err(
@@ -1683,24 +1769,16 @@ impl<'a> Transport<'a> {
             let p = self.process(&args, remaining, output_limit)?;
             let elapsed = started.elapsed();
             let budget = self.acquisition.as_ref().map(|b| b.remaining()).transpose();
-            stdout_remaining = stdout_remaining.saturating_sub(p.stdout_bytes.len());
-            stderr_remaining = stderr_remaining.saturating_sub(p.stderr_bytes.len());
-            let success =
-                download_accepted(budget.is_ok(), p.capture_error().is_some(), p.exit_code);
-            let status = super::verified_download::http_status(&p.stderr_bytes);
             let delay = policy
                 .as_ref()
                 .map(|p| Duration::from_secs(p.delay_seconds));
-            let retry = super::verified_download::retry(
-                p.exit_code == 0,
-                p.capture_error().is_some(),
+            let (status, success, retry) = download_attempt(
+                &mut download_budget,
+                &p,
+                budget.is_ok(),
                 attempt < attempts,
-                policy.as_ref().is_some_and(|policy| {
-                    status.is_some_and(|s| policy.http_statuses.contains(&s))
-                }),
-                stdout_remaining,
-                stderr_remaining,
-                delay.is_some_and(|d| d < deadline.saturating_duration_since(Instant::now())),
+                policy.as_ref().map_or(&[], |p| p.http_statuses.as_slice()),
+                || delay.is_some_and(|d| d < deadline.saturating_duration_since(Instant::now())),
             );
             if policy.is_some() {
                 record_download(
@@ -2926,7 +3004,7 @@ fn parent_units(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d9e9d80d1ab6a6485151720d733e61dd63af3e3f65fdd46251f496eb5b853c7f Reads and retains the detector upload using checked artifact metadata and the bounded manifest reader.
+// verus-boundary 806ffe22c69886d8e231c20a4fa87f55ee5402e7462e01df0747fdc15fa22331 Reads and retains the detector upload using checked artifact metadata and the bounded manifest reader.
 fn detector_inputs(
     c: &units::Config,
     d: &super::gating::Detection,
@@ -2962,9 +3040,11 @@ fn detector_inputs(
         &format!("detect/{id}/{attempt}"),
         |_, _| Ok(()),
     )?;
-    let manifest: String = transport.storage.call(json!({
-        "operation":"read-bounded-text", "path":format!("{destination}/{member}"), "limit":limit
-    }))?;
+    let manifest: String = read_detector_member(&destination, member, limit, |path, limit| {
+        transport
+            .storage
+            .call(json!({"operation":"read-bounded-text","path":path,"limit":limit}))
+    })?;
     let source = super::native_inputs::detector_composition_source(
         original,
         &manifest,
@@ -3429,7 +3509,7 @@ fn inner(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1da2016b7778fac5caf1f053b3dcf1826533f3f60f638f173cd57cb53389e8ec Publishes the retained gather report and propagates acquisition failures after retained_diagnostic.
+// verus-boundary 554a37bb0bc7e6fb3018498bd4d822df5d0fb3a3e084d1dccf69e5a465a91a1a Publishes the retained gather report and propagates acquisition failures after retained_diagnostic.
 pub(super) fn gather(
     root: &Path,
     path: &str,
@@ -3462,14 +3542,27 @@ pub(super) fn gather(
             .storage
             .publication::<()>(json!({"kind":"retain-diagnostic","path":gather_original}))?;
     }
-    transport.storage.publication::<()>(json!({"kind":"reference","slot":c.gather.report_path,"path":gather_original,"inputs":originals.paths}))?;
-    write_file(
-        root,
+    publish_gather(
         &c.gather.report_path,
-        &serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
-    )?;
-    transport.storage.publication::<()>(
-        json!({"kind":"settle","slot":c.gather.report_path,"path":gather_original}),
+        &gather_original,
+        &originals.paths,
+        |slot, path, inputs| {
+            transport.storage.publication::<()>(
+                json!({"kind":"reference","slot":slot,"path":path,"inputs":inputs}),
+            )
+        },
+        |slot| {
+            write_file(
+                root,
+                slot,
+                &serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
+            )
+        },
+        |slot, path| {
+            transport
+                .storage
+                .publication::<()>(json!({"kind":"settle","slot":slot,"path":path}))
+        },
     )?;
     if let Err(error) = result {
         return Err(format!("{error}; original gather: {gather_original}"));
