@@ -2476,6 +2476,7 @@ mod native {
                                 | "refused"
                                 | "operation-write-refused"
                                 | "bad-path"
+                                | "reserved-link"
                                 | "not-adopted"
                         ),
                     "{case}"
