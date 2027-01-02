@@ -3311,13 +3311,17 @@ mod native {
         let raw = serde_json::to_vec(&request).unwrap();
         publish(&root.join("expected-request"), &raw);
         fs::write(root.join("transfer-case"), case).unwrap();
-        if case == "descriptors" {
-            publish(&root.join("transfer-descriptors"), b"enable");
+        if case.starts_with("descriptor-") {
+            publish(&root.join("transfer-descriptors"), case.as_bytes());
         }
         let mut stdin = tempfile::tempfile().unwrap();
         stdin.write_all(&raw).unwrap();
         stdin.rewind().unwrap();
-        let result = command("aggregate")
+        let mut aggregate = command("aggregate");
+        if case.starts_with("descriptor-") {
+            aggregate.env("CHRONO_PROCESS_FDS", "2");
+        }
+        let result = aggregate
             .env("GITHUB_RUN_ATTEMPT", "3")
             .env("CHRONO_CI_NEEDS", needs.to_string())
             .env("CHRONO_CI_DETECTION", detection)
@@ -3338,6 +3342,24 @@ mod native {
             .output()
             .unwrap();
         let diagnostic = String::from_utf8(result.stderr).unwrap();
+        if matches!(case, "descriptor-short" | "descriptor-truncated") {
+            let expected = if case == "descriptor-short" {
+                "incomplete retained descriptor transfer"
+            } else {
+                "invalid retained descriptor transfer"
+            };
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            assert!(diagnostic.contains(expected), "{case}: {diagnostic}");
+            assert_eq!(fs::read(root.join("descriptor-offsets")).unwrap(), b"0\n");
+            assert!(!root.join("received-descriptors").exists());
+            assert!(
+                !root
+                    .join(".chrono-harness/state/collection/manifest.json")
+                    .exists()
+            );
+            return;
+        }
         let read = |path: &str| -> Value {
             let bytes = fs::read(root.join(path))
                 .unwrap_or_else(|e| panic!("{case} {path}: {e} {diagnostic}"));
@@ -3423,7 +3445,7 @@ mod native {
                 5,
                 "unit ci artifact differs from original production output",
             ),
-            "carried" | "descriptors" | "managed-gather" => (7, ""),
+            "carried" | "descriptor-complete" | "managed-gather" => (7, ""),
             "retry-success" => (8, ""),
             "retry-denied" => (
                 5,
@@ -3490,7 +3512,7 @@ mod native {
             result.status.success() && diagnostic.is_empty(),
             "{diagnostic}"
         );
-        if case == "descriptors" {
+        if case == "descriptor-complete" {
             let offsets = fs::read_to_string(root.join("descriptor-offsets")).unwrap();
             let offsets: Vec<_> = offsets.lines().collect();
             assert!(!offsets.is_empty());
@@ -3534,7 +3556,12 @@ mod native {
         );
         let reports = read(manifest)["reports"].clone();
         assert_eq!(reports.as_array().unwrap().len(), 1);
-        assert_eq!(reports[0]["path"], format!("{DOWNLOADED}check.json"));
+        let directory = if retry_case(case) {
+            format!("{DOWNLOADED}attempt-2/")
+        } else {
+            DOWNLOADED.to_owned()
+        };
+        assert_eq!(reports[0]["path"], format!("{directory}check.json"));
         assert_eq!(reports[0]["sha256"], digest(&report));
         assert_eq!(
             fs::read(root.join(DOWNLOADED).join(if retry_case(case) {
@@ -3574,7 +3601,7 @@ mod native {
         let script = env["MOCK_CASE"].as_str().unwrap();
         if Path::new("transfer-descriptors").is_file() && args.first().is_some_and(|a| a == "api") {
             let descriptors = std::env::var("CHRONO_PROCESS_FDS").unwrap();
-            let descriptors: Vec<_> = descriptors.split(',').collect();
+            let descriptors: Vec<_> = descriptors.strip_prefix("2,").unwrap().split(',').collect();
             assert_eq!(descriptors.len(), 33);
             let unique: std::collections::BTreeSet<_> = descriptors.iter().collect();
             assert_eq!(unique.len(), 33);
@@ -4744,7 +4771,7 @@ mod native {
         cfg
     }
 
-    fn send_descriptor_batch(offset: usize) {
+    fn send_descriptor_batch(offset: usize, scenario: &str) {
         use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
         use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
         let file = tempfile::tempfile().unwrap();
@@ -4759,10 +4786,16 @@ mod native {
             .open("descriptor-offsets")
             .unwrap();
         writeln!(history, "{offset}").unwrap();
-        let fds = [file.as_fd(); 32];
-        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(32))];
+        let sent = match scenario {
+            "descriptor-short" => count - 1,
+            "descriptor-truncated" => 40,
+            "descriptor-complete" => count,
+            _ => panic!("unexpected descriptor case {scenario}"),
+        };
+        let fds = [file.as_fd(); 40];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(40))];
         let mut control = SendAncillaryBuffer::new(&mut space);
-        assert!(control.push(SendAncillaryMessage::ScmRights(&fds[..count])));
+        assert!(control.push(SendAncillaryMessage::ScmRights(&fds[..sent])));
         let mut stdout = std::io::stdout().lock();
         writeln!(stdout, "{}", json!({"Ok":count})).unwrap();
         stdout.flush().unwrap();
@@ -10817,6 +10850,7 @@ mod native {
                             {
                                 send_descriptor_batch(
                                     q["offset"].as_u64().unwrap().try_into().unwrap(),
+                                    &fs::read_to_string("transfer-descriptors").unwrap(),
                                 );
                                 continue;
                             }
@@ -11183,7 +11217,9 @@ mod native {
                     "adoption-false",
                     "reference-refused",
                     "settle-refused",
-                    "descriptors",
+                    "descriptor-complete",
+                    "descriptor-short",
+                    "descriptor-truncated",
                     "managed-gather",
                 ] {
                     check_native_inputs(PushCase::Transfer(case)).unwrap();

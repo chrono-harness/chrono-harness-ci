@@ -260,6 +260,22 @@ pub(crate) fn create_directory<'a, P, V, M, L>(
 }
 
 /// The storage response supplies the actual destination. Preserve each first error.
+#[verifier::prophetic]
+pub(crate) open spec fn reserved_result<'a,P,F,O,W>(
+    reservation: Result<P,String>, bytes: &'a [u8], open: O, write: W, out: Result<(),String>,
+) -> bool
+    where O: FnOnce(P)->Result<F,String>, W: FnOnce(F,&'a [u8])->Result<(),String>,
+{
+    match reservation {
+        Err(e) => out == Err::<(),String>(e),
+        Ok(p) => exists|opened:Result<F,String>| #[trigger] open.ensures((p,),opened) &&
+            match opened {
+                Err(e) => out == Err::<(),String>(e),
+                Ok(f) => write.ensures((f,bytes),out),
+            },
+    }
+}
+
 pub(crate) fn reserved_write<'a,P,F,R,O,W>(
     path: &'a str, member: &'a str, bytes: &'a [u8], reserve: R, open: O, write: W,
 ) -> (out: Result<(),String>)
@@ -273,14 +289,7 @@ pub(crate) fn reserved_write<'a,P,F,R,O,W>(
         forall|f:F| write.requires((f,bytes)),
     ensures exists|reservation:Result<P,String>|
         #[trigger] reserve.ensures((path,member,bytes@.len() as usize),reservation) &&
-        match reservation {
-            Err(e) => out == Err::<(),String>(e),
-            Ok(p) => exists|opened:Result<F,String>| #[trigger] open.ensures((p,),opened) &&
-                match opened {
-                    Err(e) => out == Err::<(),String>(e),
-                    Ok(f) => write.ensures((f,bytes),out),
-                },
-        },
+        reserved_result(reservation,bytes,open,write,out),
 {
     let reservation = reserve(path,member,bytes.len());
     assert(reserve.ensures((path,member,bytes@.len() as usize),reservation));
