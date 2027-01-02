@@ -9215,7 +9215,7 @@ mod native {
                 "collection":".chrono-harness/state/collection/full.json",
                 "units":{"ci":".chrono-harness/state/ci/full.json"}
             });
-            if Path::new("multi-units").is_file() {
+            if root.join("multi-units").is_file() {
                 config["full_contexts"]["units"]["zz"] =
                     json!(".chrono-harness/state/zz/full.json");
             }
