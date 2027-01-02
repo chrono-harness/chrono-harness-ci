@@ -38,14 +38,15 @@ impl EventGit {
     pub(crate) fn new(root: &Path, c: &Config, candidate: &str) -> Result<Self, String> {
         let config = event_configuration(candidate, c.facts_config.as_deref())?;
         let facts = Self::open(root, &c.runner, config, candidate, false)?;
-        verify_bound_config(candidate, facts.bound, |id| facts.verify_config(id))?;
-        if !pinned_checkout(
+        match bound_checkout(
             candidate,
-            facts.head().map_err(|e| facts.error("E_CI_GIT", e))?.trim(),
+            verify_bound_config(candidate, facts.bound, |id| facts.verify_config(id)),
+            |id| facts.head().map(|head| pinned_checkout(id, head.trim())),
         ) {
-            return Err(facts.error("E_CI_GIT", "checkout is not exact event candidate".into()));
+            Checkout::Ready => Ok(facts),
+            Checkout::Config(error) => Err(error),
+            Checkout::Head(error) => Err(facts.error("E_CI_GIT", error)),
         }
-        Ok(facts)
     }
     // verus-boundary 84e3dbbd1fc4f8f9e49dd5978816a1e032559f1a3280f2ff761615647278ad2d Borrows the native runner session for one serde request and reply.
     fn request<T: serde::de::DeserializeOwned>(&self, request: Value) -> Result<T, String> {
@@ -190,6 +191,34 @@ pub(crate) fn verify_bound_config<'a, Check>(
         return Err("CI requires a full v3 facts_config".to_owned());
     }
     check(candidate)
+}
+
+pub(crate) enum Checkout {
+    Ready,
+    Config(String),
+    Head(String),
+}
+
+pub(crate) fn bound_checkout<'a, Head: FnOnce(&'a str) -> Result<bool, String>>(
+    candidate: &'a str, config: Result<(), String>, head: Head,
+) -> (out: Checkout)
+    requires config.is_ok() ==> head.requires((candidate,)),
+    ensures match config {
+        Err(error) => out matches Checkout::Config(e) && e == error,
+        Ok(()) => (out matches Checkout::Head(e) && head.ensures((candidate,), Err(e))) ||
+            (head.ensures((candidate,), Ok(true)) && out is Ready) ||
+            (head.ensures((candidate,), Ok(false)) && (out matches Checkout::Head(e)
+                && e@ == "checkout is not exact event candidate"@)),
+    },
+{
+    if let Err(error) = config { return Checkout::Config(error); }
+    let seen = head(candidate);
+    assert(head.ensures((candidate,), seen));
+    match seen {
+        Err(error) => Checkout::Head(error),
+        Ok(true) => Checkout::Ready,
+        Ok(false) => Checkout::Head("checkout is not exact event candidate".to_owned()),
+    }
 }
 
 pub fn pinned_checkout(expected:&str,actual:&str) -> (ok:bool)

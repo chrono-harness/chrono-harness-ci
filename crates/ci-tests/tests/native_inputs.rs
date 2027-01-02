@@ -1887,6 +1887,17 @@ fn capture_baseline_keeps_the_requested_unit_and_base() {
     assert(exact matches Some((id, value)) && id@ == "unit"@ && value == 8);
 }
 
+fn restore_refusal_precedes_all_fresh_capture(failure: String) {
+    use super::policy::native_inputs::use_baseline;
+    let result = use_baseline(Some(("ci", 5u8)),
+        |unit: &str, record: u8| -> (out: Result<(), String>)
+            requires unit@ == "ci"@, record == 5,
+            ensures out == Err::<(), _>(failure),
+        { Err(failure) },
+        || -> (out: Result<(), String>) requires false, { Ok(()) });
+    assert(result == Err::<(), _>(failure));
+}
+
 fn unit_originals(config:&str,base:&str,head:&str,file:&str,unit:&str,root:&str) {
     use super::policy::native_inputs::{Producer,capture_args};
     let candidate = capture_args(config,base,head,file,Producer::Unit(unit),None);
@@ -7703,6 +7714,7 @@ mod native {
         MissingUnit,
         DetectorDrift,
         DetectorAdmission(&'static str),
+        DetectorWrite(&'static str),
         NativeEnvironment(&'static str),
         UnitDrift,
         BadCollectionUpload,
@@ -8139,11 +8151,40 @@ mod native {
             config.to_vec()
         };
         let profile = if full { PROFILE } else { FACTS };
+        let unbound = case == "push-unbound-config";
         issue(
             json!({"mode":"config","config":profile,"base":CANDIDATE,"candidate":CANDIDATE,
             "observe_failure":full}),
-            json!({"Ok":{"bound":true}}),
+            json!({"Ok":{"bound":!unbound}}),
         );
+        if unbound {
+            publish(
+                &root.join("git-replies"),
+                &serde_json::to_vec(&answers).unwrap(),
+            );
+            let output = command("detect")
+                .args([
+                    "detect",
+                    "--host-root",
+                    ".",
+                    "--config",
+                    PROVIDER,
+                    "--github-output",
+                    "detector-output",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(output.stderr, b"E_CI: CI requires a full v3 facts_config\n");
+            assert!(output.stdout.is_empty() && !root.join("detector-output").exists());
+            let calls = fs::read_to_string(root.join("git-calls")).unwrap();
+            let actual: Vec<Value> = calls
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(actual, requests);
+            return;
+        }
         issue(
             json!({"op":"verify-config","candidate":CANDIDATE}),
             unit.clone(),
@@ -9307,6 +9348,18 @@ mod native {
         )
         .unwrap()
         {
+            if promotion && path == WORKFLOW {
+                let (detector_and_unit, aggregate) =
+                    content.split_once("\n  aggregate:\n").unwrap();
+                let (_, unit) = detector_and_unit.split_once("\n  unit_ci:\n").unwrap();
+                assert!(
+                    unit.contains("CHRONO_CI_DETECTION: ${{ needs.detect.outputs.detection }}")
+                );
+                assert!(aggregate.contains(
+                    "CHRONO_CI_DETECTION: ${{ needs.detect.outputs.promotion || needs.detect.outputs.detection }}"
+                ));
+                assert!(aggregate.contains("\n  standalone:\n"));
+            }
             publish(&root.join(path), content.as_bytes());
         }
         publish(&root.join(PROFILE), &profile_bytes);
@@ -9421,6 +9474,15 @@ mod native {
         if let PushCase::DetectorAdmission(case @ ("paths" | "unit")) = scenario {
             publish(&root.join("detector-selection"), case.as_bytes());
         }
+        let detector_original = root.join(DETECTOR).join("detection.json");
+        if let PushCase::DetectorWrite(mode) = scenario {
+            if mode == "retain" {
+                fs::create_dir_all(root.join(DETECTOR)).unwrap();
+                symlink("absent-original", &detector_original).unwrap();
+            } else {
+                fs::create_dir(root.join("detector-output")).unwrap();
+            }
+        }
         if let PushCase::Fixed(
             case @ ("detector" | "revision" | "revision-lock" | "revision-source"),
         ) = scenario
@@ -9461,6 +9523,23 @@ mod native {
             ])
             .output()
             .unwrap();
+        if let PushCase::DetectorWrite(mode) = scenario {
+            assert_eq!(detect.status.code(), Some(1));
+            assert!(detect.stdout.is_empty());
+            let stderr = String::from_utf8(detect.stderr).unwrap();
+            if mode == "retain" {
+                assert!(stderr.contains("symlink path is not allowed"), "{stderr}");
+                assert!(detector_original.is_symlink());
+                assert!(!root.join("detector-output").exists());
+            } else {
+                assert!(stderr.contains("Is a directory"), "{stderr}");
+                let raw = fs::read(&detector_original).unwrap();
+                let saved: Value = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(saved["candidate"], CANDIDATE);
+                assert_eq!(saved["required_units"], json!(["ci"]));
+            }
+            return Err(stderr);
+        }
         if let PushCase::DetectorAdmission(case) = scenario {
             let message = match case {
                 "identity" => "detector job identity mismatch",
@@ -9818,6 +9897,12 @@ mod native {
             PushCase::NativeEnvironment("invalid") => "INVALID=EVENT",
             _ => "GITHUB_EVENT_NAME",
         };
+        if matches!(scenario, PushCase::NativeEnvironment("payload-first")) {
+            publish(&root.join("invalid-payload"), b"!");
+            check
+                .env("GITHUB_EVENT_PATH", "invalid-payload")
+                .env_remove("CHRONO_WORKFLOW_REVISION");
+        }
         let output = check
             .args([
                 "check-inputs",
@@ -9835,11 +9920,13 @@ mod native {
             .stdin(Stdio::from(stdin))
             .output()
             .unwrap();
-        if let PushCase::NativeEnvironment(mode @ ("absent" | "invalid")) = scenario {
-            let message = if mode == "absent" {
-                "missing/non-UTF8 native input UNSET_REGISTERED_EVENT"
-            } else {
-                "invalid native input environment binding"
+        if let PushCase::NativeEnvironment(mode @ ("absent" | "invalid" | "payload-first")) =
+            scenario
+        {
+            let message = match mode {
+                "absent" => "missing/non-UTF8 native input UNSET_REGISTERED_EVENT",
+                "invalid" => "invalid native input environment binding",
+                _ => "expected value at line 1 column 1",
             };
             assert_eq!(output.status.code(), Some(1));
             assert_eq!(output.stderr, format!("E_CI: {message}\n").as_bytes());
@@ -11605,6 +11692,7 @@ mod native {
                     "push-missing-ref",
                     "push-deleted",
                     "push-invalid-candidate",
+                    "push-unbound-config",
                     "remote-default-empty",
                     "remote-64",
                     "remote-prefix",
@@ -11663,7 +11751,10 @@ mod native {
                 for case in ["identity", "paths", "unit"] {
                     check_native_inputs(PushCase::DetectorAdmission(case)).unwrap_err();
                 }
-                for mode in ["absent", "invalid"] {
+                for mode in ["retain", "append"] {
+                    check_native_inputs(PushCase::DetectorWrite(mode)).unwrap_err();
+                }
+                for mode in ["absent", "invalid", "payload-first"] {
                     check_native_inputs(PushCase::NativeEnvironment(mode)).unwrap_err();
                 }
                 check_native_inputs(PushCase::NativeEnvironment("alias")).unwrap();

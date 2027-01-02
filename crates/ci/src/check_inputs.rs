@@ -373,6 +373,44 @@ pub(crate) fn read_named_environment<'a, R>(
     }
 }
 
+/// The native producer reads the event first, then the declared payload and
+/// its decoded contents, and only then the registered revision.
+pub(crate) fn native_event_inputs<T, Read, Payload>(
+    read: Read, payload: Payload,
+) -> (out: Result<(String, T, String), String>)
+    where Read: Fn(&'static str) -> Result<String, String>,
+        Payload: FnOnce(String) -> Result<T, String>,
+    requires read.requires(("--event-env",)),
+        forall|event: String| #[trigger] read.ensures(("--event-env",), Ok(event))
+            ==> read.requires(("--payload-env",)),
+        forall|path: String| #[trigger] read.ensures(("--payload-env",), Ok(path))
+            ==> payload.requires((path,)),
+        forall|path: String, value: T| #[trigger] payload.ensures((path,), Ok(value))
+            ==> read.requires(("--revision-env",)),
+    ensures (out matches Err(e) && read.ensures(("--event-env",), Err(e))) ||
+        (exists|event: String| #[trigger] read.ensures(("--event-env",), Ok(event)) &&
+            ((out matches Err(e) && read.ensures(("--payload-env",), Err(e))) ||
+            (exists|path: String| #[trigger] read.ensures(("--payload-env",), Ok(path)) &&
+                ((out matches Err(e) && payload.ensures((path,), Err(e))) ||
+                (exists|value: T| #[trigger] payload.ensures((path,), Ok(value)) &&
+                    ((out matches Err(e) && read.ensures(("--revision-env",), Err(e))) ||
+                    (exists|revision: String| #[trigger] read.ensures(("--revision-env",),Ok(revision))
+                        && out == Ok::<_, String>((event, value, revision))))))))),
+{
+    let event = read("--event-env");
+    assert(read.ensures(("--event-env",), event));
+    let event = event?;
+    let path = read("--payload-env");
+    assert(read.ensures(("--payload-env",), path));
+    let path = path?;
+    let decoded = payload(path);
+    assert(payload.ensures((path,), decoded));
+    let decoded = decoded?;
+    let revision = read("--revision-env");
+    assert(read.ensures(("--revision-env",), revision));
+    Ok((event, decoded, revision?))
+}
+
 // Only an absolute supplied path may be observed against the current directory.
 pub fn source_root<F>(absolute: bool, compare: F) -> (out: Result<bool, String>)
     where F: FnOnce() -> Result<bool, String>,
@@ -784,12 +822,15 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         if req.prepared.is_some() {
             return Err("native preparation cannot consume local prepared endpoints".into());
         }
-        let event = named_env(&opts, "--event-env")?;
-        let payload_path = named_env(&opts, "--payload-env")?;
-        let payload_raw = fs::read(&payload_path)
-            .map_err(|e| format!("native event payload {payload_path}: {e}"))?;
-        let payload: Value = decode(&payload_raw)?;
-        let revision = named_env(&opts, "--revision-env")?;
+        let (event, (payload_path, payload_raw, payload), revision) = native_event_inputs(
+            |flag| named_env(&opts, flag),
+            |path| {
+                let raw =
+                    fs::read(&path).map_err(|e| format!("native event payload {path}: {e}"))?;
+                let decoded: Value = decode(&raw)?;
+                Ok((path, raw, decoded))
+            },
+        )?;
         let route = provider(
             schema == full::SCHEMA,
             schema == units::SCHEMA,

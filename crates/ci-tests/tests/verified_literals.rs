@@ -2346,6 +2346,132 @@ fn component_checkout_requires_a_path_separator(path: &[u8], child_path: &[u8], 
 }
 
 #[cfg(verus_keep_ghost)]
+fn workflow_tail_forwards_the_unit_and_aggregate_results(original: String, aggregate_error: String) {
+    use policy::gating::finish_workflow;
+    let stop = finish_workflow(Err::<u8, _>(original), Some("profile"),
+        |_: u8| -> (out: Result<u8, String>) requires false, { Ok(0) },
+        |_: u8, _: &str| -> (out: Result<u8, String>) requires false, { Ok(0) });
+    assert(stop == Err::<u8, _>(original));
+    let stop = finish_workflow(Ok(1u8), Some("profile"),
+        |prefix: u8| -> (out: Result<u8, String>)
+            requires prefix == 1, ensures out == Err::<u8, _>(aggregate_error),
+        { Err(aggregate_error) },
+        |_: u8, _: &str| -> (out: Result<u8, String>) requires false, { Ok(0) });
+    assert(stop == Err::<u8, _>(aggregate_error));
+    let body = finish_workflow(Ok(1u8), Some("profile"),
+        |prefix: u8| -> (out: Result<u8, String>)
+            requires prefix == 1, ensures out == Ok::<_, String>(2),
+        { Ok(2) },
+        |prefix: u8, profile: &str| -> (out: Result<u8, String>)
+            requires prefix == 2, profile@ == "profile"@,
+            ensures out == Ok::<_, String>(3),
+        { Ok(3) });
+    assert(body == Ok::<_, String>(3));
+}
+
+#[cfg(verus_keep_ghost)]
+fn detector_output_retention_and_append_preserve_first_error(raw: &str, failure: String) {
+    use policy::gating::deliver_detection;
+    let result = deliver_detection(true, raw,
+        |input: &str| -> (out: Result<(), String>)
+            requires input@ == raw@, ensures out == Err::<(), _>(failure),
+        { Err(failure) },
+        |_: &str| -> (out: Result<u8, String>) requires false, { Ok(0) },
+        |_: u8| -> (out: Result<(), String>) requires false, { Ok(()) });
+    assert(result == Err::<(), _>(failure));
+    let result = deliver_detection(false, raw,
+        |_: &str| -> (out: Result<(), String>) requires false, { Ok(()) },
+        |input: &str| -> (out: Result<u8, String>) requires input@ == raw@,
+            ensures out == Err::<u8, _>(failure),
+        { Err(failure) },
+        |_: u8| -> (out: Result<(), String>) requires false, { Ok(()) });
+    assert(result == Err::<(), _>(failure));
+}
+
+#[cfg(verus_keep_ghost)]
+fn event_payload_failure_precedes_revision(event: String, path: String, failure: String) {
+    let result = policy::check_inputs::native_event_inputs(
+        |flag: &'static str| -> (out: Result<String, String>)
+            requires flag@ == "--event-env"@ || flag@ == "--payload-env"@,
+            ensures out == if flag@ == "--event-env"@ { Ok(event) } else { Ok(path) },
+        { if flag == "--event-env" { Ok(event.clone()) } else { Ok(path.clone()) } },
+        |name: String| -> (out: Result<u8, String>)
+            requires name == path,
+            ensures out == Err::<u8, _>(failure),
+        { Err(failure) });
+    assert(result == Err::<_, String>(failure));
+}
+
+#[cfg(verus_keep_ghost)]
+fn preserved_scope_receives_canonical_suffix(scope: Option<policy::units::Scope>)
+    requires scope matches Some(policy::units::Scope::Collect { .. }),
+{
+    let result = policy::units::append_job_arguments(Some(1u8), &scope,
+        |raw: u8, argv: Vec<String>|
+            requires raw == 1, argv.len() == 1, argv@[0]@ == "--collect"@,
+        {});
+    assert(result.is_ok());
+    let missing = policy::units::append_job_arguments(None::<u8>, &scope,
+        |_: u8, _: Vec<String>| requires false, {});
+    assert(missing matches Err(e) && e@ == "missing canonical command"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn fixed_event_window_uses_the_detector_fields() {
+    use policy::single_projection::{detector_range, manual_initial};
+    let missing = detector_range(None, None, None, None);
+    let candidate = detector_range(Some(false), Some("base"), None, None);
+    let source = detector_range(Some(false), Some("base"), Some("candidate"), None);
+    let range = detector_range(Some(false), Some("base"), Some("candidate"), Some("source"));
+    assert(missing == Err::<_, &str>("detector initial missing"));
+    assert(candidate == Err::<_, &str>("event missing string input"));
+    assert(source == Err::<_, &str>("detector source missing"));
+    assert(range == Ok::<_, &str>((false, Some("base"), "candidate", "source")));
+    assert(manual_initial(Some(false), None) == Ok::<_, &str>(false));
+    assert(manual_initial(None, Some("true")) == Ok::<_, &str>(true));
+    assert(manual_initial(None, Some(" TRUE ")) is Err);
+}
+
+#[cfg(verus_keep_ghost)]
+fn component_and_job_projection_preserve_roles(lexical: String) {
+    use policy::gating::{detection_for_job, validate_component};
+    let invalid = validate_component("missing", "path", Err(lexical), false, false, false, true);
+    assert(invalid == Err::<(), _>(lexical));
+    let unknown = validate_component("missing", "path", Ok(()), false, false, false, true);
+    assert(unknown matches Err(e) && e@ == "component action names unregistered job "@ + "missing"@);
+    let unit = detection_for_job(Some("unit"), Some("gate"));
+    let no_gate = detection_for_job(None, None);
+    let aggregate = detection_for_job(None, Some("gate"));
+    assert(unit@ == "needs.detect.outputs.detection"@ && unit@ == no_gate@);
+    assert(aggregate@ == "needs.detect.outputs."@ + "gate"@ + " || needs.detect.outputs.detection"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn declared_search_path_precedes_native_path() {
+    use policy::files::program_search_path;
+    let explicit = program_search_path(Some(1u8),
+        || -> (out: Option<u8>) requires false, { None });
+    assert(explicit == Ok::<_, &str>(1u8));
+    let absent = program_search_path(None,
+        || -> (out: Option<u8>) ensures out.is_none(), { None });
+    assert(absent == Err::<u8, _>("PATH is missing"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn failed_configuration_stops_before_original_head(candidate: &str, original: String) {
+    use policy::event_inputs::{Checkout, bound_checkout};
+    let failed = bound_checkout(candidate, Err(original),
+        |_: &str| -> (out: Result<bool, String>) requires false, { Ok(true) });
+    assert(failed matches Checkout::Config(error) && error == original);
+    let wrong = bound_checkout(candidate, Ok(()),
+        |id: &str| -> (out: Result<bool, String>)
+            requires id@ == candidate@,
+            ensures out == Ok::<_, String>(false),
+        { Ok(false) });
+    assert(wrong matches Checkout::Head(error) && error@ == "checkout is not exact event candidate"@);
+}
+
+#[cfg(verus_keep_ghost)]
 fn candidate_inputs_keep_event_roles_distinct() {
     use policy::single_projection::preparation_candidate;
     let pull = preparation_candidate("pull_request", Some("after"), Some("manual"), "revision");

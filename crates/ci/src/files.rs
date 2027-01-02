@@ -59,6 +59,27 @@ pub(crate) fn explicit_program_path(program: &[u8]) -> (explicit: bool)
     false
 }
 
+pub(crate) fn program_search_path<T, Inherit: FnOnce() -> Option<T>>(
+    configured: Option<T>, inherited: Inherit,
+) -> (out: Result<T, &'static str>)
+    requires configured.is_none() ==> inherited.requires(()),
+    ensures match configured {
+        Some(path) => out == Ok::<_, &str>(path),
+        None => (out matches Ok(path) && inherited.ensures((), Some(path))) ||
+            (out == Err::<T, &str>("PATH is missing") && inherited.ensures((), None)),
+    },
+{
+    if let Some(path) = configured {
+        return Ok(path);
+    }
+    let result = inherited();
+    assert(inherited.ensures((), result));
+    match result {
+        Some(path) => Ok(path),
+        None => Err("PATH is missing"),
+    }
+}
+
 pub fn stream_total(previous:u64, read:u64) -> (total:Option<u64>)
     ensures total is Some <==> previous + read <= u64::MAX,
         total is Some ==> total.unwrap() == previous + read,
@@ -328,10 +349,9 @@ pub fn resolve_program(
             candidate.is_file().then_some(candidate).ok_or_else(error)
         },
         || {
-            let path = search
-                .map(std::ffi::OsString::from)
-                .or_else(|| std::env::var_os("PATH"))
-                .ok_or("PATH is missing")?;
+            let path = program_search_path(search.map(std::ffi::OsString::from), || {
+                std::env::var_os("PATH")
+            })?;
             std::env::split_paths(&path)
                 .map(|dir| root.join(dir).join(program))
                 .find(|candidate| candidate.is_file())

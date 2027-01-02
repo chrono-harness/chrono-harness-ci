@@ -1576,6 +1576,40 @@ pub(crate) fn preparation_candidate<'a>(
         match id { Some(candidate) => candidate, None => "" }
     }
 }
+
+pub(crate) fn detector_range<'a>(
+    initial: Option<bool>, base: Option<&'a str>, candidate: Option<&'a str>, source: Option<&'a str>,
+) -> (out: Result<(bool, Option<&'a str>, &'a str, &'a str), &'static str>)
+    ensures match (initial, candidate, source) {
+        (None, _, _) => out == Err::<_, &str>("detector initial missing"),
+        (Some(_), None, _) => out == Err::<_, &str>("event missing string input"),
+        (Some(_), Some(_), None) => out == Err::<_, &str>("detector source missing"),
+        (Some(i), Some(c), Some(s)) => out == Ok::<_, &str>((i, base, c, s)),
+    },
+{
+    let Some(initial) = initial else { return Err("detector initial missing"); };
+    let Some(candidate) = candidate else { return Err("event missing string input"); };
+    let Some(source) = source else { return Err("detector source missing"); };
+    Ok((initial, base, candidate, source))
+}
+
+pub(crate) fn manual_initial(boolean: Option<bool>, text: Option<&str>) -> (out: Result<bool, &'static str>)
+    ensures match boolean {
+        Some(value) => out == Ok::<_, &str>(value),
+        None => if text matches Some(value) && value@ == "true"@ { out == Ok::<_, &str>(true) }
+            else if text matches Some(value) && value@ == "false"@ { out == Ok::<_, &str>(false) }
+            else { out == Err::<_, &str>("manual initial must be explicit boolean") },
+    },
+{
+    match boolean {
+        Some(value) => Ok(value),
+        None => match text {
+            Some(value) if value == "true" => Ok(true),
+            Some(value) if value == "false" => Ok(false),
+            _ => Err("manual initial must be explicit boolean"),
+        },
+    }
+}
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1609,11 +1643,17 @@ fn prepare_policy_fixed(
                 .ok_or_else(|| "event missing string input".to_string())
         };
         let (initial, base, candidate, source) = if let Some(d) = detection {
+            let (initial, base, candidate, source) = detector_range(
+                d["initial"].as_bool(),
+                d["base"].as_str(),
+                d["candidate"].as_str(),
+                d["source"].as_str(),
+            )?;
             (
-                d["initial"].as_bool().ok_or("detector initial missing")?,
-                d["base"].as_str().map(str::to_owned),
-                string(&d["candidate"])?,
-                d["source"].as_str().ok_or("detector source missing")?,
+                initial,
+                base.map(str::to_owned),
+                candidate.to_owned(),
+                source,
             )
         } else {
             match event {
@@ -1669,12 +1709,8 @@ fn prepare_policy_fixed(
                     )
                 }
                 "workflow_dispatch" => {
-                    let initial = match &payload["inputs"]["initial"] {
-                        Value::Bool(v) => *v,
-                        Value::String(v) if v == "true" => true,
-                        Value::String(v) if v == "false" => false,
-                        _ => return Err("manual initial must be explicit boolean".into()),
-                    };
+                    let value = &payload["inputs"]["initial"];
+                    let initial = manual_initial(value.as_bool(), value.as_str())?;
                     let base = payload["inputs"]["base"].as_str().unwrap_or("");
                     let use_base = manual_base(initial, base.is_empty())?;
                     (

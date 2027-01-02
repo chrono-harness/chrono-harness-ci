@@ -1661,6 +1661,33 @@ pub(crate) fn context_path<'a,'b,F:FnOnce(&'a str)->&'b String>(
     match unit { Some(id) => lookup(id), None => collection }
 }
 
+pub(crate) fn append_job_arguments<A, Append>(
+    arguments: Option<A>, scope: &Option<Scope>, append: Append,
+) -> (out: Result<(), String>)
+    where Append: FnOnce(A, Vec<String>),
+    requires forall|values: Vec<String>| arguments is Some
+        && job_suffix(scope, values@) ==> #[trigger] append.requires((arguments.unwrap(), values)),
+    ensures match arguments {
+        None => out matches Err(e) && e@ == "missing canonical command"@,
+        Some(args) => out.is_ok() && exists|values: Vec<String>|
+            #[trigger] append.ensures((args, values), ()) && job_suffix(scope, values@),
+    },
+{
+    let Some(args) = arguments else { return Err("missing canonical command".to_owned()); };
+    let suffix = Scope::short_argv(scope);
+    append(args, suffix);
+    assert(append.ensures((args, suffix), ()));
+    Ok(())
+}
+
+pub(crate) open spec fn job_suffix(scope: &Option<Scope>, argv: Seq<String>) -> bool {
+    match scope {
+        None => argv.len() == 0,
+        Some(Scope::Unit { unit }) => argv.len() == 2 && argv[0]@ == "--unit"@ && argv[1]@ == unit@,
+        Some(Scope::Collect { .. }) => argv.len() == 1 && argv[0]@ == "--collect"@,
+    }
+}
+
 /// A push projects its native endpoints. Only a pull consumes the
 /// publication observation, and neither route can run without a base.
 pub(crate) fn automatic_round<'a,T,P:FnOnce(&'a str,&'a str)->T,R:FnOnce(&'a str,&'a str)->Result<T,String>>(
@@ -1793,10 +1820,13 @@ fn prepare_scope(
     context["detection"] = detection;
     context["native_run"] =
         serde_json::to_value(super::gating::native_run(unit)?).map_err(|e| e.to_string())?;
-    let argv = context["canonical_argv"]
-        .as_array_mut()
-        .ok_or("missing canonical command")?;
-    argv.extend(Scope::short_argv(&scope).into_iter().map(Value::String));
+    append_job_arguments(
+        context["canonical_argv"].as_array_mut(),
+        &scope,
+        |argv, suffix| {
+            argv.extend(suffix.into_iter().map(Value::String));
+        },
+    )?;
     context["scope"] = serde_json::to_value(scope).map_err(|e| e.to_string())?;
     context["provider_sha256"] = json!(file_identity(&root.join(path))?.0);
     context["check_config_sha256"] = json!(file_identity(&root.join(&w.check_config))?.0);

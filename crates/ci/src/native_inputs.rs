@@ -1217,6 +1217,26 @@ pub(crate) fn capture_baseline<'a, 'b, T, Read>(
     }
 }
 
+pub(crate) fn use_baseline<'a, T, Restore, Fresh>(
+    original: Option<(&'a str, T)>, restore: Restore, capture: Fresh,
+) -> (out: Result<(), String>)
+    where Restore: FnOnce(&'a str, T) -> Result<(), String>,
+        Fresh: FnOnce() -> Result<(), String>,
+    requires match original {
+        Some((id, source)) => restore.requires((id, source)),
+        None => capture.requires(()),
+    },
+    ensures match original {
+        Some((id, source)) => restore.ensures((id, source), out),
+        None => capture.ensures((), out),
+    },
+{
+    match original {
+        Some((id, source)) => restore(id, source),
+        None => capture(),
+    }
+}
+
 /// A fresh baseline supplies the candidate checkout and whether it declared the unit.
 pub(crate) fn capture_args<'a>(
     config:&'a str, base:&'a str, candidate:&'a str, output:&'a str,
@@ -2012,28 +2032,34 @@ mod native {
         let archived = super::capture_baseline(unit, base, |id, base| {
             c.baseline_unit_original(id, Some(base))
         });
-        if let Some((unit, source)) = archived {
-            let current = decode(
-                &fs::read(no_symlink_parents(root, &candidate_snapshot)?)
-                    .map_err(|e| e.to_string())?,
-            )?;
-            restore_baseline_unit(
-                &base_root, baseline, c, context, unit, source, profile, &current,
-            )?;
-        } else {
-            let registered =
-                unit.is_some_and(|id| baseline["execution_units"]["units"].get(id).is_some());
-            let candidate_root = root.to_str().ok_or("UTF-8 candidate root required")?;
-            let args = capture_args(
-                profile,
-                base,
-                candidate,
-                SNAPSHOT,
-                producer,
-                Some((candidate_root, registered)),
-            );
-            commands.run(&base_root, &inputs, &args, "capture-base-inputs")?;
-        }
+        super::use_baseline(
+            archived,
+            |unit, source| {
+                let current = decode(
+                    &fs::read(no_symlink_parents(root, &candidate_snapshot)?)
+                        .map_err(|e| e.to_string())?,
+                )?;
+                restore_baseline_unit(
+                    &base_root, baseline, c, context, unit, source, profile, &current,
+                )
+            },
+            || {
+                let registered =
+                    unit.is_some_and(|id| baseline["execution_units"]["units"].get(id).is_some());
+                let candidate_root = root.to_str().ok_or("UTF-8 candidate root required")?;
+                let args = capture_args(
+                    profile,
+                    base,
+                    candidate,
+                    SNAPSHOT,
+                    producer,
+                    Some((candidate_root, registered)),
+                );
+                commands
+                    .run(&base_root, &inputs, &args, "capture-base-inputs")
+                    .map(|_| ())
+            },
+        )?;
         let base_snapshot =
             fs::read(no_symlink_parents(&base_root, SNAPSHOT)?).map_err(|e| e.to_string())?;
         write_file(
