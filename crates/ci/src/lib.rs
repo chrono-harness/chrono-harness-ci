@@ -1345,7 +1345,7 @@ const EVENT_DEFAULT: &str = ":default";
 
 #[cfg(not(verus_keep_ghost))]
 impl Config {
-    // verus-boundary 7f993f7c279b3658f070e0d9afbc57244d1fae826c235308a2374c650db5640b Projects the configured branch list into names_batch with the event-default sentinel.
+    // verus-boundary ff913a60932fe3041b07c9f1cf6204b87c7b1d58313a61f15b691997b1f2c443 Projects the configured branch list into names_batch with the event-default sentinel.
     fn selects_event_default(branches: &[String]) -> bool {
         uses_event_default(branches)
     }
@@ -1358,13 +1358,13 @@ impl Config {
         )
     }
 
-    // verus-boundary 623f9f51914c86aeedf36121feae5d7a581340eac8051eb2cf8468c185314177 Renders branch expressions for events selecting the live repository default.
+    // verus-boundary dafb6f7488890c10d320ae38bae43282441cf8a64292b0e72bbe8e03e037ceb6 Renders branch expressions for events selecting the live repository default.
     fn event_condition(&self) -> String {
         workflow_event_condition(&self.push_branches, &self.pull_request_branches)
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ea2d87e583418eaea83aff28b7aa235876f3b5fd79eab9ec59769380a13dd622 Projects host paths and branch declarations into policy_owned, overlap, integration_target and target_filter. Normalizes baseline prefixes to match Actions startsWith.
+// verus-boundary cfb7328be4e17d6ecdd3caceaf288ac3ee9e474db0da5fd3ce9a5d7202a38748 Projects host paths and branch declarations into policy_owned, overlap, integration_target and target_filter. Normalizes baseline prefixes to match Actions startsWith.
 fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
     let steps = workflow_policy_order();
     crate::verified_literals::visit(false, steps.len(), |target, i| {
@@ -1527,7 +1527,7 @@ fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4404bcce67abc7eb83465a246e6177719ff37823bf1aa582bb836c5b77b3c3e2 Projects validated single-check cache and workflow registration into the existing job anchors.
+// verus-boundary a5695313dee1a627efebfbc8f4ef16414d9d69300a48aa95b518d9af4791638b Projects validated single-check cache and workflow registration into the existing job anchors.
 pub fn render(c: &Config, config_path: &str) -> Result<String, String> {
     let job = selected_cache_job(
         with_action_pins(c, || {
@@ -1564,7 +1564,7 @@ pub fn render(c: &Config, config_path: &str) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6d93b41ff24ad2272d75a839da3d29b4ada9bfa0f28b06e137fbf8bcbb529e1f Serializes permissions and the selected workflow triggers including collection dispatch.
+// verus-boundary 7e0d2b483a66e554c12cdcb369e73465461e6afed3b73687524bce9d24150e64 Serializes permissions and the selected workflow triggers including collection dispatch.
 fn render_header(
     c: &Config,
     scope: Option<&crate::units::Scope>,
@@ -1584,7 +1584,7 @@ fn render_header(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 75f382d4f378e2e996a643e013eb14b3ee00f10b776d8f8c85b4ecf73fb6046a Formats the selected scope, pinned checkout and artifact_hidden_files decisions for the GitHub job.
+// verus-boundary 34de1f4c56493265c3659031ae76f44106c2120481f7ea1edb6c2c0ec230e19b Formats the selected scope, pinned checkout and artifact_hidden_files decisions for the GitHub job.
 fn render_job(
     c: &Config,
     config_path: &str,

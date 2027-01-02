@@ -397,7 +397,7 @@ pub(crate) fn id(s: &str) -> Result<(), String> {
         .ok_or_else(|| format!("invalid CI unit ID: {s:?}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 36fafca083e2c815bfdab17a7ff3403a3b72eabc714ee788d946b157eebcdf46 Applies the lexical and host state prefix checks to the artifact path.
+// verus-boundary 77b894bf4e1c98521bf88a95a25849f63090ccfa08f2dc50cf1601365da87d5a Applies the lexical and host state prefix checks to the artifact path.
 pub(crate) fn artifact_path(path: &str) -> Result<(), String> {
     artifact_path_policy(path, relative_path)
 }
@@ -905,7 +905,7 @@ impl Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d7de25717f5b7bb91868eafdffcfde773e5fd6ba86e4fa73618a095214b74408 Maps host paths, credentials, protected unit originals and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
+// verus-boundary 9865f1bf8b8510a9ce526adcbcd29ca9cb5f807d548e068e297a7374e7995df2 Maps host paths, credentials, protected unit originals and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
 pub fn validate(c: &Config) -> Result<(), String> {
     let steps = unit_policy_order();
     crate::verified_literals::visit(None, steps.len(), |mut contexts, i| {
@@ -1282,13 +1282,13 @@ pub(super) struct ScopedProfile {
     pub retained_reference: bool,
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 745775462d5220b1b18278891908591eec642bb8e8c8ffa23be41c1a2b47f7d6 Requests the scoped profile through the retained-artifacts-v1 capability.
+// verus-boundary 3ab1e2602b472a0d6006d784096e7aa4632af1e9bddecf5baecc678a33c5d34c Requests the scoped profile through the retained-artifacts-v1 capability.
 pub(super) fn scoped_profile(root: &Path, c: &Config) -> Result<ScopedProfile, String> {
     read_scoped_profile(root, &c.collection.runner, &c.collection.check_config)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 745775462d5220b1b18278891908591eec642bb8e8c8ce57547bdc0a2138b080 Requests only the selected scoped profile from the original runner.
+// verus-boundary 478a2290f1bc64279c4a6ff3feb3f69e64380f0d4deb24c87a957e9048e7dca4 Requests only the selected scoped profile from the original runner.
 fn read_scoped_profile(root: &Path, runner: &str, path: &str) -> Result<ScopedProfile, String> {
     crate::runtime_session::Session::query(
         root,
@@ -1305,7 +1305,7 @@ pub(super) struct Profile {
     pub judge: Option<crate::observed::CommandSpec>,
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f4454786f9c90fa2d9a7c106b9af02a8dc3a3e1abc82c96f79758e967a29894d Decodes the installed check profile, comparing registered units and report paths with separate_upload.
+// verus-boundary 4cffbb694d78e8955be0ed1e82dc3a95f39fc8a2093c5f77cffb085061f9ba89 Decodes the installed check profile, comparing registered units and report paths with separate_upload.
 pub(super) fn profile(root: &Path, c: &Config) -> Result<Profile, String> {
     let runner = &c.collection.runner;
     let profile = resolve_profile(
@@ -1415,7 +1415,7 @@ pub fn render(c: &Config, config_path: &str) -> Result<BTreeMap<String, String>,
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5258a705c82fe46b4a9bd6d7bf6a5474e2c90cdc8091d8755d748553c986f678 Supplies YAML and lock file bytes to template_update and the locked reference resolver.
+// verus-boundary 7b068e28748e6be3613e6a2bc74376392d9efcbc0ef83bcf206ff94d8f70417d Supplies YAML and lock file bytes to template_update and the locked reference resolver.
 pub fn render_from(
     c: &Config,
     config_path: &str,
