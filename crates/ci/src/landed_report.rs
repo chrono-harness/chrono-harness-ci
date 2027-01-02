@@ -24,6 +24,20 @@ fn runner_location(standalone:bool,profile:bool) -> (location:(usize,usize))
         if standalone { 2 } else { 0 })
 }
 
+fn runner_trace_site(operation: Option<&str>) -> (profile: Option<bool>)
+    ensures profile == match operation {
+        Some(name) if name@ == "scoped-check-profile"@ => Some(true),
+        Some(name) if name@ == "read-bounded-text"@ => Some(false),
+        _ => None,
+    },
+{
+    match operation {
+        Some(name) if name == "scoped-check-profile" => Some(true),
+        Some(name) if name == "read-bounded-text" => Some(false),
+        _ => None,
+    }
+}
+
 fn runner_marker<'a>(minor:u32,profile:bool,rejected:bool,call:&'a str) -> (marked:&'a str)
     ensures marked@ == if minor >= 14 && profile && rejected { ""@ } else { call@ },
 {
@@ -103,6 +117,35 @@ pub(crate) fn report_prefix(prefix: &str) -> (out: Result<(),ReportPrefixError>)
     if !super::files::lexical_path(prefix.as_bytes()) { return Err(ReportPrefixError::Path); }
     if !artifact_name(prefix.as_bytes()) { return Err(ReportPrefixError::Artifact); }
     Ok(())
+}
+
+pub(crate) enum ReportInvocationError<'a> {
+    Arguments(&'static str),
+    Prefix(ReportPrefixError, &'a str),
+}
+
+pub(crate) fn report_invocation(args: &[String])
+    -> (out: Result<(&String,&String,&String,&String),ReportInvocationError<'_>>)
+    ensures
+        match out {
+            Ok((base, candidate, runner, prefix)) => args.len() == 7
+                && args@[3]@ == "--runner"@ && args@[5]@ == "--upload-prefix"@
+                && (base,candidate,runner,prefix) == (&args@[1],&args@[2],&args@[4],&args@[6]),
+            Err(ReportInvocationError::Arguments(_)) => args.len() != 7
+                || args@[3]@ != "--runner"@ || args@[5]@ != "--upload-prefix"@,
+            Err(ReportInvocationError::Prefix(_, prefix)) => args.len() == 7
+                && args@[3]@ == "--runner"@ && args@[5]@ == "--upload-prefix"@
+                && prefix@ == args@[6]@,
+        },
+{
+    let selected = match report_command(args) {
+        Ok(selected) => selected,
+        Err(error) => return Err(ReportInvocationError::Arguments(error)),
+    };
+    match report_prefix(selected.3) {
+        Ok(()) => Ok(selected),
+        Err(error) => Err(ReportInvocationError::Prefix(error,selected.3.as_str())),
+    }
 }
 
 pub fn project_object(first:Option<u8>,leaf:bool) -> (project:bool)
@@ -360,16 +403,16 @@ pub fn final_result(report_ok: bool, output_ok: bool) -> (result: PublicationRes
 }
 
 /// Publish the paths already observed even when collection fails.
-pub(crate) fn finish_report<S,E,R,P,C>(state: S, collect: R, publish: P, chain: C)
+pub(crate) fn finish_report<S,E,R,P,C>(state: S, prefix: &str, collect: R, publish: P, chain: C)
     -> (out: Result<(),E>)
-    where R: FnOnce(S) -> (S,Result<(),E>), P: FnOnce(S) -> Result<(),E>,
+    where R: FnOnce(S) -> (S,Result<(),E>), P: FnOnce(&str,S) -> Result<(),E>,
         C: FnOnce(E,E) -> E,
     requires collect.requires((state,)),
-        forall|s:S| publish.requires((s,)),
+        forall|s:S| publish.requires((prefix,s)),
         forall|report:E, output:E| chain.requires((report,output)),
     ensures exists|s:S, report:Result<(),E>, output:Result<(),E>|
         #[trigger] collect.ensures((state,),(s,report)) &&
-        #[trigger] publish.ensures((s,),output) &&
+        #[trigger] publish.ensures((prefix,s),output) &&
         match (report,output) {
             (_,Ok(())) => out == report,
             (Ok(()),Err(error)) => out == Err(error),
@@ -381,8 +424,8 @@ pub(crate) fn finish_report<S,E,R,P,C>(state: S, collect: R, publish: P, chain: 
 {
     let (s, report) = collect(state);
     assert(collect.ensures((state,),(s,report)));
-    let output = publish(s);
-    assert(publish.ensures((s,),output));
+    let output = publish(prefix,s);
+    assert(publish.ensures((prefix,s),output));
     match final_result(report.is_ok(), output.is_ok()) {
         PublicationResult::Success | PublicationResult::ReportFailed => report,
         PublicationResult::PublishFailed => output,
@@ -2761,18 +2804,22 @@ impl PathOutput {
 #[derive(Clone, Copy)]
 enum RangeField { Base, Candidate, RequestId, JudgeExit, PublicationExit, Failure, Joined, Status }
 
+spec fn field_keys(field: RangeField) -> (&'static str,&'static str) {
+    match field {
+        RangeField::Base => ("request", "base"),
+        RangeField::Candidate => ("request", "candidate"),
+        RangeField::RequestId => ("request", "request_id"),
+        RangeField::JudgeExit => ("judge", "exit_code"),
+        RangeField::PublicationExit => ("publication", "exit_code"),
+        RangeField::Failure => ("judge", "failure"),
+        RangeField::Joined => ("judge", "owned_work_joined"),
+        RangeField::Status => ("", "status"),
+    }
+}
+
 impl RangeField {
     fn keys(self) -> (pair: (&'static str, &'static str))
-        ensures (pair.0@,pair.1@) == match self {
-            RangeField::Base => ("request"@, "base"@),
-            RangeField::Candidate => ("request"@, "candidate"@),
-            RangeField::RequestId => ("request"@, "request_id"@),
-            RangeField::JudgeExit => ("judge"@, "exit_code"@),
-            RangeField::PublicationExit => ("publication"@, "exit_code"@),
-            RangeField::Failure => ("judge"@, "failure"@),
-            RangeField::Joined => ("judge"@, "owned_work_joined"@),
-            RangeField::Status => (""@, "status"@),
-        },
+        ensures pair == field_keys(self),
     {
         use RangeField::*;
         match self {
@@ -2789,6 +2836,39 @@ impl RangeField {
 }
 
 #[derive(Clone, Copy)]
+enum RangeLookup { Container, Value, ResponseId }
+
+fn range_expression(field: RangeField, part: RangeLookup) -> (expression: String)
+    ensures {
+        let group = field_keys(field).0@;
+        let key = field_keys(field).1@;
+        let parent = if group == ""@ { "response"@ } else { "report[\""@ + group + "\"]"@ };
+        expression@ == match part {
+            RangeLookup::Container => parent,
+            RangeLookup::Value => parent + "[\""@ + key + "\"]"@,
+            RangeLookup::ResponseId => "response[\"request_id\"]"@,
+        }
+    },
+{
+    if matches!(part, RangeLookup::ResponseId) {
+        return "response[\"request_id\"]".to_owned();
+    }
+    let (group, key) = field.keys();
+    let mut parent = if group == "" { "response".to_owned() } else {
+        let mut parent = "report[\"".to_owned();
+        parent.push_str(group);
+        parent.push_str("\"]");
+        parent
+    };
+    if matches!(part, RangeLookup::Value) {
+        parent.push_str("[\"");
+        parent.push_str(key);
+        parent.push_str("\"]");
+    }
+    parent
+}
+
+#[derive(Clone, Copy)]
 enum Markers { Hidden, Carets, Calls }
 
 #[derive(Clone, Copy)]
@@ -2802,6 +2882,22 @@ enum RetainedPhase {
 
 #[derive(Clone, Copy)]
 enum OriginalUse { Report, Stdout, Stderr, Launch }
+
+enum RetainedReadTail { Json, Budget(usize), Stat(usize) }
+
+fn retained_read_tail(phase: RetainedPhase, registration: bool) -> (out: RetainedReadTail)
+    ensures out == match phase {
+        RetainedPhase::ReportJson | RetainedPhase::ResponseJson => RetainedReadTail::Json,
+        RetainedPhase::Budget => RetainedReadTail::Budget(if registration { 51usize } else { 57usize }),
+        _ => RetainedReadTail::Stat(if registration { 49usize } else { 55usize }),
+    },
+{
+    match phase {
+        RetainedPhase::ReportJson | RetainedPhase::ResponseJson => RetainedReadTail::Json,
+        RetainedPhase::Budget => RetainedReadTail::Budget(if registration { 51 } else { 57 }),
+        _ => RetainedReadTail::Stat(if registration { 49 } else { 55 }),
+    }
+}
 
 fn runner_reader_frame(standalone: bool, calls: bool, issue: RunnerFailure)
     -> (out: (usize,&'static str,&'static str))
@@ -2883,6 +2979,42 @@ fn configuration_line(registration: bool, host: bool) -> (line: usize)
     base + if host { 0 } else { 5 }
 }
 
+fn configuration_statement(host: bool, json: bool, calls: bool)
+    -> (out: (&'static str,&'static str))
+    ensures if host {
+        out.0@ == "host = json.loads(Path(\".chrono-harness/config.json\").read_bytes())"@
+        && out.1@ == if !json { "Path(\".chrono-harness/config.json\").read_bytes()"@ }
+            else if calls { ""@ }
+            else { "json.loads(Path(\".chrono-harness/config.json\").read_bytes())"@ }
+    } else {
+        out.0@ == "settings = json.loads(Path(profile_path).read_bytes())"@
+        && out.1@ == if !json { "Path(profile_path).read_bytes()"@ }
+            else if calls { ""@ }
+            else { "json.loads(Path(profile_path).read_bytes())"@ }
+    },
+{
+    let (statement, reader, loads) = if host {
+        (
+            "host = json.loads(Path(\".chrono-harness/config.json\").read_bytes())",
+            "Path(\".chrono-harness/config.json\").read_bytes()",
+            "json.loads(Path(\".chrono-harness/config.json\").read_bytes())",
+        )
+    } else {
+        (
+            "settings = json.loads(Path(profile_path).read_bytes())",
+            "Path(profile_path).read_bytes()",
+            "json.loads(Path(profile_path).read_bytes())",
+        )
+    };
+    (statement,config_marker(json,calls,reader,loads))
+}
+
+fn invalid_profile_raise(line: &str, argument_message: bool) -> (matches: bool)
+    ensures matches == (line@ == "raise TypeError("@ && argument_message),
+{
+    line == "raise TypeError(" && argument_message
+}
+
 fn artifact_lines(registration: bool, slot: bool) -> (lines: (usize,usize))
     ensures lines.0 == (if slot {
         if registration { 34int } else { 40int }
@@ -2922,6 +3054,29 @@ fn scanner_depth(minor: u32, recursion: Option<usize>) -> (depth: Option<usize>)
     match recursion {
         Some(n) if minor == 9 => Some(if n < 6 {0} else {n-6}),
         _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ConfigLimits {
+    python_minor: u32,
+    max_digits: usize,
+    // Number of containers the original configuration loads call can open.
+    max_depth: Option<usize>,
+}
+
+fn trace_config_limits(minor: u32, digits: usize, recursion: Option<usize>) -> (limits: ConfigLimits)
+    ensures
+        limits.python_minor == minor,
+        limits.max_digits == digits,
+        limits.max_depth == if minor == 9 && recursion.is_some() {
+            Some(if recursion.unwrap() > 6 { (recursion.unwrap() - 6) as usize } else { 0 })
+        } else { None },
+{
+    ConfigLimits {
+        python_minor: minor,
+        max_digits: digits,
+        max_depth: scanner_depth(minor,recursion),
     }
 }
 
@@ -3082,6 +3237,58 @@ pub(crate) fn source_line(
 #[derive(Clone, Copy)]
 pub(crate) enum JsonTrace {
     Unicode, Extra, Value, Scanner,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum JsonFrame {
+    DecodeBytes,
+    LoadDocument,
+    ExtraData,
+    DecodeDocument,
+    ExpectValue,
+    ScanValue,
+}
+
+/// The installed source supplies each location. Earlier frame failures
+/// prevent any later frame lookup.
+pub(crate) fn render_json_frames<S, F: Fn(S, JsonFrame) -> (S, bool)>(
+    state: S, kind: JsonTrace, render: F,
+) -> (out: (S, bool))
+    requires forall|s:S,f:JsonFrame| render.requires((s,f)),
+    ensures match kind {
+        JsonTrace::Unicode => render.ensures((state,JsonFrame::DecodeBytes),out),
+        _ => exists|loaded:S,found:bool|
+            #[trigger] render.ensures((state,JsonFrame::LoadDocument),(loaded,found))
+            && if !found { out == (loaded,false) }
+            else if kind == JsonTrace::Extra {
+                render.ensures((loaded,JsonFrame::ExtraData),out)
+            } else {
+                exists|decoded:S,located:bool|
+                    #[trigger] render.ensures((loaded,JsonFrame::DecodeDocument),(decoded,located))
+                    && if !located { out == (decoded,false) }
+                    else { render.ensures((decoded,
+                        if kind == JsonTrace::Value { JsonFrame::ExpectValue }
+                        else { JsonFrame::ScanValue }),out) }
+            },
+    },
+{
+    if matches!(kind, JsonTrace::Unicode) {
+        return render(state, JsonFrame::DecodeBytes);
+    }
+    let (loaded, found) = render(state, JsonFrame::LoadDocument);
+    assert(render.ensures((state,JsonFrame::LoadDocument),(loaded,found)));
+    if !found { return (loaded,false); }
+    if matches!(kind, JsonTrace::Extra) {
+        return render(loaded, JsonFrame::ExtraData);
+    }
+    let (decoded, located) = render(loaded, JsonFrame::DecodeDocument);
+    assert(render.ensures((loaded,JsonFrame::DecodeDocument),(decoded,located)));
+    if !located { return (decoded,false); }
+    render(decoded, if matches!(kind,JsonTrace::Value) {
+        JsonFrame::ExpectValue
+    } else {
+        JsonFrame::ScanValue
+    })
 }
 
 pub(crate) fn json_trace(diagnostic: &str) -> (out: Option<JsonTrace>)
@@ -3338,6 +3545,38 @@ pub(crate) fn snapshot_member<E,F,R>(
             if valid_member(link,inside,file) { Ok(false) } else { Err(rejected()) }
         }
     }
+}
+
+fn snapshot_child<P,E,F,R>(
+    entry: P, directory: bool, regular: bool, link: bool, resolve: F, rejected: R,
+) -> (out: Result<Option<P>,E>)
+    where F: FnOnce(&P) -> Result<(bool,bool),E>, R: FnOnce(&P) -> E,
+    requires resolve.requires((&entry,)), rejected.requires((&entry,)),
+    ensures match out {
+        Ok(Some(child)) => directory && child == entry,
+        Ok(None) => !directory && (regular
+            || exists|inside:bool,file:bool| #[trigger] resolve.ensures((&entry,),Ok((inside,file)))
+                && link && inside && file),
+        Err(error) => !directory && !regular &&
+            (resolve.ensures((&entry,),Err(error))
+                || rejected.ensures((&entry,),error)),
+    },
+{
+    let descend = snapshot_member(directory,regular,link,
+        || -> (result: Result<(bool,bool),E>) ensures resolve.ensures((&entry,),result),
+        {
+            let result = resolve(&entry);
+            assert(resolve.ensures((&entry,),result));
+            result
+        },
+        || -> (error:E) ensures rejected.ensures((&entry,),error),
+        {
+            let error = rejected(&entry);
+            assert(rejected.ensures((&entry,),error));
+            error
+        },
+    )?;
+    Ok(if descend { Some(entry) } else { None })
 }
 
 fn read_full_slot<P,V,E,F>(paths: &mut Vec<P>, slot: P, read: F) -> (out: Result<V,E>)
@@ -3625,13 +3864,6 @@ mod native {
         path::{Path, PathBuf},
     };
 
-    #[derive(Clone, Copy)]
-    enum RangeLookup {
-        Container,
-        Value,
-        ResponseId,
-    }
-
     enum ReportSite {
         Unknown,
         ConfigOpen(bool),
@@ -3656,6 +3888,22 @@ mod native {
         native: String,
         python: String,
         site: ReportSite,
+    }
+
+    // verus-boundary 2c08c0a585148b10d3202d8d9c254f3bf7af762591f7052a3c9b57e6f50bb0a2 Transfers the actual stdin write result and joins the same native child through runner_exchange.
+    fn exchange_child(
+        child: std::process::Child,
+        request: &[u8],
+    ) -> Result<(std::io::Result<()>, std::process::Output), String> {
+        runner_exchange(
+            child,
+            request,
+            |mut child, bytes| {
+                let written = child.stdin.take().expect("piped stdin").write_all(bytes);
+                (child, written)
+            },
+            |child| child.wait_with_output().map_err(|error| error.to_string()),
+        )
     }
 
     impl From<String> for ReportError {
@@ -3809,14 +4057,6 @@ mod native {
             Some(Cow::Owned(text.into_bytes()))
         })();
         ((encoding, start), decoded)
-    }
-
-    #[derive(Clone, Copy, Default)]
-    struct ConfigLimits {
-        python_minor: u32,
-        max_digits: usize,
-        // Number of containers the original configuration loads call can open.
-        max_depth: Option<usize>,
     }
 
     // verus-boundary 0ff634e4e84dd851357133265a68bdfbc033b2538d2f7b7b693e78743fb5e141 Supplies filesystem bytes, path identity, parser observations and serde projections to config_parse.
@@ -4396,30 +4636,31 @@ mod native {
     const LOCAL_SLOT: &str = ".chrono-harness/state/report.json";
     const HOST_CONFIG: &str = ".chrono-harness/config.json";
 
-    // verus-boundary 3f53b48ecf521d5b9608d2575201ef737cc43ed2fe440371029928b467a9bfa2 Walks native directory entries and supplies canonical target observations to snapshot_member.
+    // verus-boundary 548d3478bb118bab49d70f78759cde9554d957013003b7ea5958d50d84b44c9e Walks native directory entries and supplies canonical target observations to snapshot_member.
     fn snapshot_contents(dir: &Path) -> Result<(), String> {
         let mut dirs = vec![dir.to_owned()];
         while let Some(current) = dirs.pop() {
             for entry in fs::read_dir(current).map_err(|e| e.to_string())? {
                 let entry = entry.map_err(|e| e.to_string())?;
                 let kind = entry.file_type().map_err(|e| e.to_string())?;
-                let descend = snapshot_member(
+                let child = snapshot_child(
+                    entry,
                     kind.is_dir(),
                     kind.is_file(),
                     kind.is_symlink(),
-                    || {
+                    |entry| {
                         let target = entry.path().canonicalize().map_err(|e| e.to_string())?;
                         Ok((target.starts_with(dir), target.is_file()))
                     },
-                    || {
+                    |entry| {
                         format!(
                             "unsupported published snapshot member: {}",
                             entry.path().display()
                         )
                     },
                 )?;
-                if descend {
-                    dirs.push(entry.path());
+                if let Some(child) = child {
+                    dirs.push(child.path());
                 }
             }
         }
@@ -4851,7 +5092,7 @@ mod native {
         )
     }
 
-    // verus-boundary a507dcb9d249658fa44aa4829dbe5ebe5da8a54d59f0d043a085df165f283224 Supplies child IO to runner_exchange and the joined output and request operation to consume_runner_output.
+    // verus-boundary b6dd57978557f33bb81b04ef11a3f320f5bfc6fbc91833f65979665b5cf421d1 Supplies child IO to runner_exchange and the joined output and request operation to consume_runner_output.
     fn retained_query(
         root: &Path,
         limits: ConfigLimits,
@@ -4861,10 +5102,10 @@ mod native {
     ) -> Result<Value, ReportError> {
         use std::os::unix::process::ExitStatusExt;
         use std::process::Stdio;
-        let runner_site = |kind| match input["operation"].as_str() {
-            Some("scoped-check-profile") => ReportSite::Runner(true, kind),
-            Some("read-bounded-text") => ReportSite::Runner(false, kind),
-            _ => ReportSite::Unknown,
+        let operation = input["operation"].as_str();
+        let runner_site = |kind| match runner_trace_site(operation) {
+            Some(profile) => ReportSite::Runner(profile, kind),
+            None => ReportSite::Unknown,
         };
         let capability = "retained-artifacts-v1";
         use std::os::unix::process::CommandExt;
@@ -4884,19 +5125,11 @@ mod native {
             })
         });
         let request = python_request(&input, ordered);
-        let (written, output) = runner_exchange(
-            child,
-            &request,
-            |mut child, bytes| {
-                let written = child.stdin.take().expect("piped stdin").write_all(bytes);
-                (child, written)
-            },
-            |child| child.wait_with_output().map_err(|e| e.to_string()),
-        )?;
+        let (written, output) = exchange_child(child, &request)?;
         let broken_pipe = matches!(&written, Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe);
         let (_, result) = consume_runner_output(
             references,
-            input["operation"].as_str().unwrap_or(""),
+            operation.unwrap_or(""),
             &output,
             written.err(),
             broken_pipe,
@@ -4978,7 +5211,7 @@ mod native {
             .map_err(|e| ReportError::file(target, e, minor))
     }
 
-    // verus-boundary b6d0f0500233644d13abc4688ec48d02c560049ef1b5b681fcc9f2cb71fb0c2a Supplies collection, publication and traceback construction to finish_report.
+    // verus-boundary a56cec5e2ff43ca425132747e62ca95e7e45f2380a9506456227583703637ea8 Supplies collection, publication and traceback construction to finish_report.
     fn run(
         root: &Path,
         base: &str,
@@ -4990,6 +5223,7 @@ mod native {
         let mut references = ReferenceOrder::new();
         finish_report(
             Vec::new(),
+            prefix,
             |mut paths| {
                 let result = collect_report(
                     root,
@@ -5017,7 +5251,7 @@ mod native {
                 );
                 (paths, result)
             },
-            |paths| {
+            |prefix, paths| {
                 publish_paths(
                     prefix,
                     paths,
@@ -5069,6 +5303,31 @@ mod native {
     // verus-boundary 054a5d0cc893505dbf5e681d60a962a3bbdc44ec106080c3b932d1b16c9abe78 Returns the Python-facing command diagnostic on failure.
     pub fn python_command(root: &Path, args: &[String]) -> Result<(), String> {
         python_report(root, args, ConfigLimits::default()).map_err(|error| error.python)
+    }
+
+    // verus-boundary 7698c23722c53c1cd9c21fb06d047180596440cbc19753f1e05071e318670e43 Streams installed source through source_line and returns its first selected statement with the raw indentation.
+    fn source_statement<'a>(
+        lines: &mut std::iter::Enumerate<std::str::Lines<'a>>,
+        function: &str,
+        statement: &str,
+    ) -> Option<(usize, &'a str, &'a str)> {
+        let mut inside = false;
+        for (i, raw) in lines {
+            let line = raw.trim();
+            let (selected, matched) = source_line(
+                inside,
+                line.strip_prefix("def ")
+                    .map(|rest| rest.split_once('(').map(|(name, _)| name)),
+                function,
+                line,
+                statement,
+            )?;
+            inside = selected;
+            if matched {
+                return Some((i + 1, raw, line));
+            }
+        }
+        None
     }
 
     struct Trace<'a> {
@@ -5159,7 +5418,7 @@ mod native {
             );
         }
 
-        // verus-boundary 09236099115c66bab54029d8982bbf7accb8a837d6dbdf5a1532b89e0cad3bb8 Reads installed source and passes each declaration and statement to source_line in order.
+        // verus-boundary fbbbcfb458c3d471673c707df88d1d53ea4bf6df41b083d5ff4d85a4d1f22b6f Reads installed source and passes each declaration and statement to source_line in order.
         fn std_frame(
             &self,
             out: &mut String,
@@ -5179,63 +5438,38 @@ mod native {
             };
             let path = base.join(file);
             let src = fs::read_to_string(&path).ok()?;
-            let mut inside = false;
             let mut lines = src.lines().enumerate();
-            while let Some((i, raw)) = lines.next() {
-                let line = raw.trim();
-                let (selected, matched) = source_line(
-                    inside,
-                    line.strip_prefix("def ")
-                        .map(|rest| rest.split_once('(').map(|(name, _)| name)),
-                    function,
-                    line,
-                    statement,
-                )?;
-                inside = selected;
-                if matched {
-                    if frozen_os_frame(file, self.os_source) {
-                        self.header(out, self.os_source, i + 1, function);
-                    } else {
-                        let filename = if file == "os.py" {
-                            self.os_source
-                        } else {
-                            path.to_str()?
-                        };
-                        self.frame(out, filename, i + 1, function, line, marked);
-                        if continuation_line(multiline, self.markers) {
-                            let following = lines.next()?.1;
-                            writeln!(
-                                out,
-                                "    {}",
-                                following.get(raw.len() - raw.trim_start().len()..)?
-                            )
-                            .ok()?;
-                        }
-                    }
-                    return Some(());
+            let (number, raw, line) = source_statement(&mut lines, function, statement)?;
+            if frozen_os_frame(file, self.os_source) {
+                self.header(out, self.os_source, number, function);
+            } else {
+                let filename = if file == "os.py" {
+                    self.os_source
+                } else {
+                    path.to_str()?
+                };
+                self.frame(out, filename, number, function, line, marked);
+                if continuation_line(multiline, self.markers) {
+                    let following = lines.next()?.1;
+                    writeln!(
+                        out,
+                        "    {}",
+                        following.get(raw.len() - raw.trim_start().len()..)?
+                    )
+                    .ok()?;
                 }
             }
-            None
+            Some(())
         }
 
-        // verus-boundary c3c61b63a61188040741ef3e267d1ba3513fa7b4532d67fc790057e181abd63e Supplies observed source locations and binds the failing field to the historical traceback positions.
+        // verus-boundary 1cb6fda38e918b8cb6cf7f3fa6211e4a1f1f325cbb6a46db61e6a6bff0537a0c Supplies observed source locations and binds the failing field to the historical traceback positions.
         fn range_lookup_frames(
             &self,
             out: &mut String,
             field: RangeField,
             part: RangeLookup,
         ) -> Option<()> {
-            let (group, key) = field.keys();
-            let parent = if group.is_empty() {
-                "response".to_owned()
-            } else {
-                format!("report[\"{group}\"]")
-            };
-            let marked = match part {
-                RangeLookup::Container => parent,
-                RangeLookup::Value => format!("{parent}[\"{key}\"]"),
-                RangeLookup::ResponseId => "response[\"request_id\"]".to_owned(),
-            };
+            let marked = range_expression(field, part);
             if self.main_line == 95 {
                 let (line, source) = registration_range_statement(field);
                 self.frame(out, self.script, line, "landed_report", source, &marked);
@@ -5354,7 +5588,7 @@ mod native {
             }
         }
 
-        // verus-boundary 1397058078eaa296b85317609cf73a6a13921870544c04b443dc3e7d22c7c6c6 Binds the retained phase and original use to the historical source location.
+        // verus-boundary ffad05d5b1159b3bbb5bdb48fb391ca0b03fbd5ea75938f384015500c81e2083 Binds the retained phase and original use to the historical source location.
         fn retained_frames(
             &self,
             out: &mut String,
@@ -5443,7 +5677,8 @@ mod native {
                 return Some(());
             }
             let (line, statement, read_call) = retained_statement(phase, registration, usage);
-            let json = matches!(phase, ReportJson | ResponseJson);
+            let tail = retained_read_tail(phase, registration);
+            let json = matches!(tail, RetainedReadTail::Json);
             let marked = if json {
                 if matches!(self.markers, Markers::Calls) {
                     ""
@@ -5454,24 +5689,25 @@ mod native {
                 read_call
             };
             self.frame(out, self.script, line, "landed_report", statement, marked);
-            if json {
-                return self.json_frames(out, diagnostic);
-            }
-            if matches!(phase, Budget) {
-                self.frame(
-                    out,
-                    self.script,
-                    if registration { 51 } else { 57 },
-                    "read_reference",
-                    "raise ValueError(\"landed report exceeds the registered byte limit\")",
-                    "",
-                );
-                return Some(());
-            }
+            let stat_line = match tail {
+                RetainedReadTail::Json => return self.json_frames(out, diagnostic),
+                RetainedReadTail::Budget(line) => {
+                    self.frame(
+                        out,
+                        self.script,
+                        line,
+                        "read_reference",
+                        "raise ValueError(\"landed report exceeds the registered byte limit\")",
+                        "",
+                    );
+                    return Some(());
+                }
+                RetainedReadTail::Stat(line) => line,
+            };
             self.frame(
                 out,
                 self.script,
-                if registration { 49 } else { 55 },
+                stat_line,
                 "read_reference",
                 "limit -= path.stat().st_size",
                 "path.stat()",
@@ -5501,59 +5737,59 @@ mod native {
             None
         }
 
-        // verus-boundary 45dc4043f14a038ae5ea28ed130eb9225768c5035f3dc035b058085f0b251d7c Uses the classified JSON diagnostic to locate the ordered installed source frames.
+        // verus-boundary dde0fe258e9f20a83648e7f40e721b23a58d9cbce34930528b96b39daa27ec48 Uses the classified JSON diagnostic to locate the ordered installed source frames.
         fn json_frames(&self, out: &mut String, diagnostic: &str) -> Option<()> {
             let kind = json_trace(diagnostic)?;
-            if matches!(kind, JsonTrace::Unicode) {
-                let decode = "s.decode(detect_encoding(s), 'surrogatepass')";
-                let marker = if self.minor >= 13 { "" } else { decode };
-                return self.std_frame(
-                    out,
-                    "json/__init__.py",
-                    "loads",
-                    "s = s.decode(detect_encoding(s),",
-                    marker,
-                    false,
-                );
-            }
-            self.std_frame(
-                out,
-                "json/__init__.py",
-                "loads",
-                "return _default_decoder.decode(s)",
-                "_default_decoder.decode(s)",
-                false,
-            )?;
-            if matches!(kind, JsonTrace::Extra) {
-                return self.std_frame(
-                    out,
-                    "json/decoder.py",
-                    "decode",
-                    "raise JSONDecodeError(\"Extra data\", s, end)",
-                    "",
-                    false,
-                );
-            }
-            self.std_frame(
-                out,
-                "json/decoder.py",
-                "decode",
-                "obj, end = self.raw_decode(s, idx=_w(s, 0).end())",
-                "self.raw_decode(s, idx=_w(s, 0).end())",
-                false,
-            )?;
-            let (line, mark) = if matches!(kind, JsonTrace::Value) {
-                (
-                    "raise JSONDecodeError(\"Expecting value\", s, err.value) from None",
-                    "",
-                )
-            } else {
-                (
-                    "obj, end = self.scan_once(s, idx)",
-                    "self.scan_once(s, idx)",
-                )
-            };
-            self.std_frame(out, "json/decoder.py", "raw_decode", line, mark, false)
+            let (_, success) = render_json_frames(out, kind, |out, frame| {
+                use JsonFrame::*;
+                let (file, function, line, marked) = match frame {
+                    DecodeBytes => (
+                        "json/__init__.py",
+                        "loads",
+                        "s = s.decode(detect_encoding(s),",
+                        if self.minor >= 13 {
+                            ""
+                        } else {
+                            "s.decode(detect_encoding(s), 'surrogatepass')"
+                        },
+                    ),
+                    LoadDocument => (
+                        "json/__init__.py",
+                        "loads",
+                        "return _default_decoder.decode(s)",
+                        "_default_decoder.decode(s)",
+                    ),
+                    ExtraData => (
+                        "json/decoder.py",
+                        "decode",
+                        "raise JSONDecodeError(\"Extra data\", s, end)",
+                        "",
+                    ),
+                    DecodeDocument => (
+                        "json/decoder.py",
+                        "decode",
+                        "obj, end = self.raw_decode(s, idx=_w(s, 0).end())",
+                        "self.raw_decode(s, idx=_w(s, 0).end())",
+                    ),
+                    ExpectValue => (
+                        "json/decoder.py",
+                        "raw_decode",
+                        "raise JSONDecodeError(\"Expecting value\", s, err.value) from None",
+                        "",
+                    ),
+                    ScanValue => (
+                        "json/decoder.py",
+                        "raw_decode",
+                        "obj, end = self.scan_once(s, idx)",
+                        "self.scan_once(s, idx)",
+                    ),
+                };
+                let found = self
+                    .std_frame(out, file, function, line, marked, false)
+                    .is_some();
+                (out, found)
+            });
+            success.then_some(())
         }
 
         // verus-boundary 34b3e01f728319a9fe00c86e75c37cc1fa9e6549599e04b57c15e1e8bb062b2c Selects the version-bound diagnostic and supplies the observed error site to the traceback formatter.
@@ -5726,7 +5962,7 @@ mod native {
             out
         }
 
-        // verus-boundary 64af269de3e70c73c53146c73b8f772dc7008ad5fe6425e7294bb1f6c488a006 Observes installed pathlib text and applies the selected profile conversion frames.
+        // verus-boundary afd5f8fb6e2abd2699e335fb9fbee1c1231267ec9bdac6593fe30892dca37f1e Observes installed pathlib text and applies the selected profile conversion frames.
         fn invalid_profile_frames(&self, out: &mut String) -> Option<()> {
             let registration = self.main_line == 95;
             let line = configuration_line(registration, false);
@@ -5761,8 +5997,10 @@ mod native {
                     );
                 }
                 let start = lines.windows(2).position(|pair| {
-                    pair[0].trim() == "raise TypeError("
-                        && pair[1].contains("argument should be a str")
+                    invalid_profile_raise(
+                        pair[0].trim(),
+                        pair[1].contains("argument should be a str"),
+                    )
                 })?;
                 self.frame(
                     out,
@@ -5786,7 +6024,7 @@ mod native {
             Some(())
         }
 
-        // verus-boundary 457915ba61321c18671aedde5227cd22ded08ff8fcb6b6c3ce01511f63ac8761 Finds the source statements for the selected configuration failure and frame mode.
+        // verus-boundary 399c655b4a631ec158de140c5c1848d603d00ac5b7c45029ae8514d3543248bf Finds the source statements for the selected configuration failure and frame mode.
         fn config_frames(
             &self,
             out: &mut String,
@@ -5795,20 +6033,8 @@ mod native {
             diagnostic: &str,
         ) -> Option<()> {
             let line = configuration_line(self.main_line == 95, host);
-            let (statement, reader, loads) = if host {
-                (
-                    "host = json.loads(Path(\".chrono-harness/config.json\").read_bytes())",
-                    "Path(\".chrono-harness/config.json\").read_bytes()",
-                    "json.loads(Path(\".chrono-harness/config.json\").read_bytes())",
-                )
-            } else {
-                (
-                    "settings = json.loads(Path(profile_path).read_bytes())",
-                    "Path(profile_path).read_bytes()",
-                    "json.loads(Path(profile_path).read_bytes())",
-                )
-            };
-            let mark = config_marker(json, matches!(self.markers, Markers::Calls), reader, loads);
+            let (statement, mark) =
+                configuration_statement(host, json, matches!(self.markers, Markers::Calls));
             self.frame(out, self.script, line, "landed_report", statement, mark);
             if json {
                 return self.json_frames(out, diagnostic);
@@ -5820,32 +6046,18 @@ mod native {
                          function: &str,
                          starts: &str,
                          call: Option<&str>|
-             -> Option<String> {
-                let mut inside = false;
-                for (index, raw) in source.lines().enumerate() {
-                    let line = raw.trim();
-                    let (selected, matched) = source_line(
-                        inside,
-                        line.strip_prefix("def ")
-                            .map(|rest| rest.split_once('(').map(|(name, _)| name)),
-                        function,
-                        line,
-                        starts,
-                    )?;
-                    inside = selected;
-                    if matched {
-                        let expr = match call {
-                            Some(value) => value,
-                            None if function == "read_bytes" => {
-                                line.strip_prefix("with ")?.strip_suffix(" as f:")?
-                            }
-                            None => line.strip_prefix("return ")?,
-                        };
-                        self.frame(out, self.pathlib, index + 1, function, line, expr);
-                        return Some(line.to_owned());
+             -> Option<&str> {
+                let (number, _, line) =
+                    source_statement(&mut source.lines().enumerate(), function, starts)?;
+                let expr = match call {
+                    Some(value) => value,
+                    None if function == "read_bytes" => {
+                        line.strip_prefix("with ")?.strip_suffix(" as f:")?
                     }
-                }
-                None
+                    None => line.strip_prefix("return ")?,
+                };
+                self.frame(out, self.pathlib, number, function, line, expr);
+                Some(line)
             };
             frame(out, "read_bytes", "with self.open(mode='rb'", None)?;
             let open = frame(out, "open", "return io.open(self,", None)?;
@@ -5861,7 +6073,7 @@ mod native {
         }
     }
 
-    // verus-boundary c6ae7d1133a61e5ac760d1a6e39f4e75bb29f4173b04c6584160bfbe75a72f73 Projects launcher metadata into trace_limits, scanner_depth, trace_markers and python_report.
+    // verus-boundary c809cf0eca1d9d3464fc384d1fc557eba711433678d1303b810f29c3f09d48f0 Projects launcher metadata into trace_limits, scanner_depth, trace_markers and python_report.
     pub fn traced_python_command(root: &Path, input: &[String]) -> Result<(), String> {
         let [
             origin,
@@ -5891,12 +6103,7 @@ mod native {
             trace_limits(digits, recursion, settings.next().is_some(), |value| {
                 value.parse::<usize>().ok()
             })?;
-        let max_depth = scanner_depth(minor, recursion);
-        let limits = ConfigLimits {
-            python_minor: minor,
-            max_digits,
-            max_depth,
-        };
+        let limits = trace_config_limits(minor, max_digits, recursion);
         let Some(markers) = trace_markers(minor, ranges) else {
             return python_command(root, args);
         };
@@ -5913,18 +6120,18 @@ mod native {
         python_report(root, args, limits).map_err(|error| trace.failure(&error, args.len() != 2))
     }
 
-    // verus-boundary 9323224f45795d9268e4cf406f4f89e7331cfbb2d3e86a0ee48ba8671d69d5d3 Renders report_command and report_prefix errors or passes the admitted original arguments to run.
+    // verus-boundary 49472b31d32743f6bd43180fe8d1d00af7f9910c9e4b9ac79088837093eb2502 Renders report_command and report_prefix errors or passes the admitted original arguments to run.
     pub fn command(args: &[String]) -> Result<String, String> {
-        let (base, candidate, runner, prefix) = report_command(args).map_err(str::to_owned)?;
-        match report_prefix(prefix) {
-            Ok(()) => {}
-            Err(ReportPrefixError::Path) => {
-                return Err(format!("invalid relative path: {prefix:?}"));
-            }
-            Err(ReportPrefixError::Artifact) => {
-                return Err("invalid landed report upload prefix".into());
-            }
-        }
+        let (base, candidate, runner, prefix) =
+            report_invocation(args).map_err(|error| match error {
+                ReportInvocationError::Arguments(message) => message.to_owned(),
+                ReportInvocationError::Prefix(ReportPrefixError::Path, prefix) => {
+                    format!("invalid relative path: {prefix:?}")
+                }
+                ReportInvocationError::Prefix(ReportPrefixError::Artifact, _) => {
+                    "invalid landed report upload prefix".into()
+                }
+            })?;
         let root = std::env::current_dir().map_err(|e| e.to_string())?;
         run(&root, base, candidate, runner, prefix, None)
             .map(|()| String::new())

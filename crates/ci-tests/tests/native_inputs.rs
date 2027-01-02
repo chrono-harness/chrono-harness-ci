@@ -5806,6 +5806,19 @@ mod native {
     // Exercise the public reader and its subprocess protocol with this Rust test
     // executable acting as the exact runner deployed below the host root.
     fn traced_report_runner() {
+        if Path::new("closed-report-input").is_file() {
+            use std::io::Read;
+            use std::os::fd::FromRawFd;
+            // This subprocess owns fd 0. Close its only read end before replying.
+            let mut input = unsafe { fs::File::from_raw_fd(0) };
+            let mut first = [0u8];
+            input.read_exact(&mut first).unwrap();
+            assert_eq!(first, *b"{");
+            drop(input);
+            fs::write("closed-report-input", b"read end closed").unwrap();
+            println!(r#"{{"Err":"reply after closing request input"}}"#);
+            return;
+        }
         if Path::new("watch-runner").is_file() {
             fs::write("watch-runner", b"started").unwrap();
         }
@@ -5830,7 +5843,21 @@ mod native {
                 );
                 println!("{}", json!({"Err":"observed array profile"}));
             }
+            Some("scoped-check-profile") if request["path"].is_null() => {
+                assert_eq!(
+                    raw,
+                    r#"{"operation": "scoped-check-profile", "path": null}"#
+                );
+                println!(
+                    "{}",
+                    json!({"Ok":{"report_path":".chrono-harness/state/check.json","retained_reference":false}})
+                );
+            }
             Some("scoped-check-profile") => {
+                if Path::new("reject-profile-discovery").is_file() {
+                    println!("{}", json!({"Err":"profile discovery refused"}));
+                    return;
+                }
                 if Path::new("invalid-slot").is_file() {
                     println!(
                         "{}",
@@ -5931,6 +5958,10 @@ mod native {
                             return;
                         }
                         assert_eq!(raw, expected);
+                        if Path::new("invalid-retained-response").is_file() {
+                            println!("{}", json!({"Ok":"?"}));
+                            return;
+                        }
                         println!(
                             "{}",
                             json!({"Ok":r#"{"request_id":"request","status":"passed"}"#})
@@ -6078,6 +6109,46 @@ mod native {
         };
         let run = |target: &Path| run_with_limits(target, "0");
         check_missing_verdict_tracebacks(root);
+        let reject_profile = root.join("reject-profile-discovery");
+        fs::write(&reject_profile, b"").unwrap();
+        let absent_output = root.join("profile-refused-output");
+        let refused = run(&absent_output);
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(refused.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(refused.stderr).unwrap(),
+            concat!(
+                "Traceback (most recent call last):\n",
+                "  File \"/fixed/reader.py\", line 95, in <module>\n",
+                "    landed_report(*sys.argv[1:], paths=paths)\n",
+                "  File \"/fixed/reader.py\", line 33, in landed_report\n",
+                "    profile = read({\"operation\": \"scoped-check-profile\", \"path\": profile_path})\n",
+                "  File \"/fixed/reader.py\", line 17, in runner_read\n",
+                "    raise ValueError(reply[\"Err\"])\n",
+                "ValueError: profile discovery refused\n",
+            ),
+        );
+        assert!(!absent_output.exists());
+        fs::remove_file(reject_profile).unwrap();
+        let closed_input = root.join("closed-report-input");
+        fs::write(&closed_input, b"").unwrap();
+        fs::write(
+            &config,
+            json!({"canonical_check":{"profile":["x".repeat(1024 * 1024)]}}).to_string(),
+        )
+        .unwrap();
+        let reply = run(&absent_output);
+        assert_eq!(reply.status.code(), Some(1));
+        assert!(reply.stdout.is_empty());
+        let error = String::from_utf8(reply.stderr).unwrap();
+        assert!(
+            error.ends_with("ValueError: reply after closing request input\n"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&closed_input).unwrap(), b"read end closed");
+        assert!(!absent_output.exists());
+        fs::remove_file(closed_input).unwrap();
+        fs::write(&config, profile).unwrap();
         let output = run(root);
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
@@ -6367,6 +6438,75 @@ mod native {
             fs::read_to_string(&output).unwrap(),
             format!("{prefix}host/.chrono-harness/state/launch\nLANDED_CHECK_PATHS\n")
         );
+        let json_dir = root.join("json");
+        fs::create_dir(&json_dir).unwrap();
+        fs::write(
+            json_dir.join("__init__.py"),
+            b"def loads(s):\n    return _default_decoder.decode(s)\n",
+        )
+        .unwrap();
+        fs::write(
+            json_dir.join("decoder.py"),
+            concat!(
+                "def decode(s):\n",
+                "    obj, end = self.raw_decode(s, idx=_w(s, 0).end())\n",
+                "def raw_decode(s):\n",
+                "    raise JSONDecodeError(\"Expecting value\", s, err.value) from None\n",
+            ),
+        )
+        .unwrap();
+        let invalid_response = root.join("invalid-retained-response");
+        fs::write(&invalid_response, b"").unwrap();
+        let response_output = root.join("invalid-retained-output");
+        fs::write(&requests, b"").unwrap();
+        let reply = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root)
+            .env("GITHUB_OUTPUT", &response_output)
+            .args([
+                "landed-report-python-trace",
+                "registration",
+                "/fixed/reader.py",
+                root.join("pathlib.py").to_str().unwrap(),
+                "3.9.6",
+                "0",
+                "/unused/os.py",
+                "plain",
+                "base",
+                "candidate",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(reply.status.code(), Some(1));
+        assert!(reply.stdout.is_empty());
+        let error = String::from_utf8(reply.stderr).unwrap();
+        assert!(
+            error.contains(concat!(
+                "  File \"/fixed/reader.py\", line 73, in landed_report\n",
+                "    response = json.loads(read_reference(ref, \"read-original\"))\n",
+            )),
+            "{error}",
+        );
+        assert!(
+            error.ends_with(
+                "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)\n"
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&requests).unwrap(),
+            "scoped-check-profile\nread-bounded-text\nread-original\nread-original\n",
+        );
+        assert_eq!(
+            fs::read_to_string(response_output).unwrap(),
+            concat!(
+                "paths<<LANDED_CHECK_PATHS\n",
+                "host/.chrono-harness/state\n",
+                "host/.chrono-harness/state/original\n",
+                "host/.chrono-harness/state/stdout\n",
+                "LANDED_CHECK_PATHS\n",
+            ),
+        );
+        fs::remove_file(invalid_response).unwrap();
         fs::write(&requests, b"").unwrap();
         fs::write(&output, b"").unwrap();
         fs::write(root.join("reject-retained-stderr"), b"").unwrap();
@@ -6564,6 +6704,183 @@ mod native {
                 assert!(!output.exists());
             }
         }
+    }
+
+    fn check_report_frame_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let harness = root.join(".chrono-harness");
+        let bin = harness.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        symlink(env::current_exe().unwrap(), bin.join("chrono-harness")).unwrap();
+        let config = harness.join("config.json");
+        let profile = root.join("profileé.json");
+        let json = root.join("json");
+        fs::create_dir(&json).unwrap();
+        fs::write(
+            json.join("__init__.py"),
+            concat!(
+                "def unrelated(s):\n",
+                "    return _default_decoder.decode(s)\n",
+                "def loads(s):\n",
+                "    return _default_decoder.decode(s)\n",
+                "    return _default_decoder.decode(s)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            json.join("decoder.py"),
+            concat!(
+                "def decode(s):\n",
+                "    raise JSONDecodeError(\"Extra data\", s, end)\n",
+                "    obj, end = self.raw_decode(s, idx=_w(s, 0).end())\n",
+                "def raw_decode(s):\n",
+                "    obj, end = self.scan_once(s, idx)\n",
+                "    raise JSONDecodeError(\"Expecting value\", s, err.value) from None\n",
+            ),
+        )
+        .unwrap();
+        let pathlib = root.join("pathlib.py");
+        fs::write(
+            &pathlib,
+            concat!(
+                "def read_bytes(self):\n",
+                "    with self.open(mode='rb') as f:\n",
+                "        return f.read()\n",
+                "def open(self, mode):\n",
+                "    return io.open(self, 'é')\n",
+            ),
+        )
+        .unwrap();
+        let target = root.join("out");
+        let run = |version: &str, ranges: &str| {
+            let result = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
+                .current_dir(root)
+                .env("GITHUB_OUTPUT", &target)
+                .args([
+                    "landed-report-python-trace",
+                    "registration",
+                    "/fixed/reader.py",
+                    pathlib.to_str().unwrap(),
+                    version,
+                    ranges,
+                    "/unused/os.py",
+                    "plain",
+                    "base",
+                    "candidate",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            String::from_utf8(result.stderr).unwrap()
+        };
+        fs::write(&config, b"?").unwrap();
+        let trace = run("3.9.6", "0");
+        assert!(
+            trace.contains("line 31, in landed_report\n    host = json.loads("),
+            "{trace}"
+        );
+        assert!(
+            trace.contains(&format!(
+                "  File \"{}\", line 4, in loads\n",
+                json.join("__init__.py").display()
+            )),
+            "{trace}"
+        );
+        assert!(
+            trace.contains("line 3, in decode\n") && trace.contains("line 6, in raw_decode\n"),
+            "{trace}"
+        );
+        assert!(!trace.contains("line 2, in decode\n"), "{trace}");
+
+        fs::write(
+            &config,
+            r#"{"canonical_check":{"profile":"profileé.json"}}"#,
+        )
+        .unwrap();
+        fs::write(&profile, b"{} {}").unwrap();
+        let trace = run("3.9.6", "0");
+        assert!(
+            trace.contains("line 36, in landed_report\n    settings = json.loads("),
+            "{trace}"
+        );
+        assert!(trace.contains("line 2, in decode\n"), "{trace}");
+        assert!(!trace.contains("in raw_decode"), "{trace}");
+        fs::remove_file(&profile).unwrap();
+        let trace = run("3.9.6", "0");
+        assert!(
+            trace.contains("line 36, in landed_report\n    settings = json.loads("),
+            "{trace}"
+        );
+        assert!(
+            trace.contains("line 2, in read_bytes\n") && trace.contains("line 5, in open\n"),
+            "{trace}"
+        );
+        assert!(!trace.contains("in loads\n"), "{trace}");
+        let trace = run("3.12.16", "1");
+        assert!(
+            trace.contains("    return io.open(self, 'é')\n           ^^^^^^^^^^^^^^^^^^^\n"),
+            "{trace}"
+        );
+
+        fs::write(&config, r#"{"canonical_check":{"profile":null}}"#).unwrap();
+        fs::write(
+            &pathlib,
+            concat!(
+                "def __init__(self, *args):\n",
+                "    super().__init__(*args)\n",
+                "    raise TypeError(\n",
+                "        'unrelated argument'\n",
+                "    )\n",
+                "    raise TypeError(\n",
+                "        'argument should be a str'\n",
+                "    )\n",
+            ),
+        )
+        .unwrap();
+        let trace = run("3.14.3", "1");
+        assert!(
+            trace.contains("line 2, in __init__\n") && trace.contains("line 6, in __init__\n"),
+            "{trace}"
+        );
+        assert!(!trace.contains("line 3, in __init__\n"), "{trace}");
+    }
+
+    fn check_report_command_arguments() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let harness = root.join(".chrono-harness");
+        fs::create_dir_all(harness.join("bin")).unwrap();
+        let runner = ".chrono-harness/bin/report-runner";
+        symlink(env::current_exe().unwrap(), root.join(runner)).unwrap();
+        fs::write(
+            harness.join("config.json"),
+            r#"{"canonical_check":{"profile":".chrono-harness/config.json"},"policy":{}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("native-report-command"), b"").unwrap();
+        let output = root.join("output");
+        let result = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
+            .current_dir(root)
+            .env("GITHUB_OUTPUT", &output)
+            .args([
+                "landed-report",
+                "different-base",
+                "different-candidate",
+                "--runner",
+                runner,
+                "--upload-prefix",
+                "selected-host",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        assert!(result.stdout.is_empty());
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            "paths<<LANDED_CHECK_PATHS\nselected-host/.chrono-harness/state\nLANDED_CHECK_PATHS\n"
+        );
     }
 
     fn protected_registration_qualifies_only_its_declared_default_baseline() {
@@ -9961,6 +10278,36 @@ mod native {
                         std::process::exit(39);
                     }
                 }
+                "retained-artifacts-v1" if Path::new("native-report-command").is_file() => {
+                    assert!(args[1].ends_with(".chrono-harness/bin/report-runner"));
+                    let mut reader = std::io::stdin().lock();
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let response = match request["operation"].as_str() {
+                        Some("scoped-check-profile") => {
+                            assert_eq!(
+                                request,
+                                json!({"operation":"scoped-check-profile","path":".chrono-harness/config.json"})
+                            );
+                            json!({"report_path":".chrono-harness/state/check.json","retained_reference":false})
+                        }
+                        Some("read-bounded-text") => {
+                            assert_eq!(
+                                request,
+                                json!({"operation":"read-bounded-text","path":".chrono-harness/state/check.json","limit":67108864u64})
+                            );
+                            json!(json!({"schema":"chrono-check-report/v1",
+                                "request":{"base":"different-base","candidate":"different-candidate","request_id":"id"},
+                                "judge":{"exit_code":0,"failure":null,"owned_work_joined":true},
+                                "publication":{"exit_code":0},"response":{"request_id":"id","status":"passed"}}).to_string())
+                        }
+                        other => panic!("unexpected report request {other:?}"),
+                    };
+                    println!("{}", json!({"Ok":response}));
+                    line.clear();
+                    assert_eq!(reader.read_line(&mut line).unwrap(), 0);
+                }
                 "retained-artifacts-v1" => {
                     if let Ok(case) = fs::read_to_string("profile-reply") {
                         return profile_reply(&args, &case);
@@ -10491,6 +10838,8 @@ mod native {
                 }
                 check_traced_report_boundary();
                 check_configuration_trailing_comma();
+                check_report_frame_sources();
+                check_report_command_arguments();
                 cross_platform_judges();
                 let executable = env::current_exe().unwrap();
                 for case in [
