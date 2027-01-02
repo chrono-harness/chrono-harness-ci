@@ -250,8 +250,8 @@ fn failed_render_input_never_calls_the_lock(error:String) {
 
 fn bound_template_answer_selects_only_its_literal_branch() {
     use super::policy::units::{
-        template_branch_character, template_branch_pair, template_repository_matches,
-        template_update, valid_template_branch,
+        template_answer_branch, template_branch_character, template_branch_pair,
+        template_repository_matches, valid_template_branch,
     };
     proof {
         reveal_strlit("A");
@@ -277,13 +277,13 @@ fn bound_template_answer_selects_only_its_literal_branch() {
         assert(!valid_template_branch("x@{y"@));
         assert(valid_template_branch("x.y@q{"@));
     }
-    let same = template_update("A", "a", "\u{85}");
+    let same = template_answer_branch("A", "a", "\u{85}");
     assert(same == Ok::<Option<&str>,&str>(None));
-    let empty = template_update("", "a", "x.y@q{");
-    let control = template_update("b", "a", "\u{85}");
-    let dots = template_update("b", "a", "x..y");
-    let reflog = template_update("b", "a", "x@{y");
-    let different = template_update("b", "a", "x.y@q{");
+    let empty = template_answer_branch("", "a", "x.y@q{");
+    let control = template_answer_branch("b", "a", "\u{85}");
+    let dots = template_answer_branch("b", "a", "x..y");
+    let reflog = template_answer_branch("b", "a", "x@{y");
+    let different = template_answer_branch("b", "a", "x.y@q{");
     assert(empty is Err && control is Err && dots is Err && reflog is Err);
     assert(different == Ok::<Option<&str>,&str>(Some("x.y@q{")));
 }

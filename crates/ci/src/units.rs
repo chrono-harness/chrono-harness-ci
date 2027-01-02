@@ -22,6 +22,17 @@ verus! {
 pub const SCHEMA: &'static str = "chrono-github-units/v1";
 pub const FULL_SCHEMA: &'static str = "chrono-github-units/v2";
 
+pub fn template_update(same:bool,repository:bool,branch:bool,illegal:bool,range:bool,reflog:bool)
+    -> (decision:Result<bool,&'static str>)
+    ensures (decision is Ok) == (same || repository && branch && !illegal && !range && !reflog),
+        decision is Ok ==> decision.unwrap() == !same,
+        decision is Err ==> decision->Err_0@ == "template answers require a bound repository and valid default branch"@,
+{
+    if same { return Ok(false); }
+    if repository && branch && !(illegal || range || reflog) { Ok(true) }
+    else { Err("template answers require a bound repository and valid default branch") }
+}
+
 pub(crate) open spec fn template_repository_matches(repository:&str, template:&str) -> bool {
     &&& repository.spec_bytes().len() == template.spec_bytes().len()
     &&& forall|i:int| 0 <= i < repository.spec_bytes().len() ==>
@@ -66,8 +77,22 @@ pub(crate) open spec fn valid_template_branch(branch:Seq<char>) -> bool {
     &&& forall|i:int| 1 <= i < branch.len() ==> template_branch_pair(branch[i-1], #[trigger] branch[i])
 }
 
-fn template_branch_valid(branch:&str) -> (valid:bool)
-    ensures valid == valid_template_branch(branch@),
+#[derive(PartialEq, Eq)]
+enum TemplateBranchFault { Character, Dots, Reflog }
+
+fn template_branch_fault(branch:&str) -> (fault:Option<TemplateBranchFault>)
+    ensures
+        fault is None ==> branch@.len() == 0 || valid_template_branch(branch@),
+        fault is Some ==> !valid_template_branch(branch@),
+        match fault {
+            Some(TemplateBranchFault::Character) =>
+                exists|i:int| 0 <= i < branch@.len() && !template_branch_character(#[trigger] branch@[i]),
+            Some(TemplateBranchFault::Dots) =>
+                exists|i:int| 1 <= i < branch@.len() && branch@[i-1] == '.' && #[trigger] branch@[i] == '.',
+            Some(TemplateBranchFault::Reflog) =>
+                exists|i:int| 1 <= i < branch@.len() && branch@[i-1] == '@' && #[trigger] branch@[i] == '{',
+            None => true,
+        },
 {
     #[cfg(verus_keep_ghost)]
     use vstd::std_specs::iter::IteratorSpec;
@@ -82,32 +107,46 @@ fn template_branch_valid(branch:&str) -> (valid:bool)
             forall|j:int| 1 <= j < i ==> template_branch_pair(branch@[j-1], #[trigger] branch@[j]),
         decreases branch@.len() - i,
     {
-        let Some(ch) = chars.next() else { return !branch.is_empty(); };
+        let Some(ch) = chars.next() else { return None; };
         proof { assert(ch == branch@[i]); branch@.lemma_seq_skip_skip(i); }
         if is_unicode_control(ch) || matches!(ch, ' '|'~'|'^'|':'|'?'|'*'|'['|'\\') {
             assert(!template_branch_character(branch@[i]));
-            return false;
+            return Some(TemplateBranchFault::Character);
         }
-        if previous == '.' && ch == '.' || previous == '@' && ch == '{' {
+        if previous == '.' && ch == '.' {
             assert(i > 0 && !template_branch_pair(branch@[i-1],branch@[i]));
-            return false;
+            return Some(TemplateBranchFault::Dots);
+        }
+        if previous == '@' && ch == '{' {
+            assert(i > 0 && !template_branch_pair(branch@[i-1],branch@[i]));
+            return Some(TemplateBranchFault::Reflog);
         }
         previous = ch;
         proof { i=i+1; }
     }
 }
 
-pub(crate) fn template_update<'a>(repository:&str, template:&str, branch:&'a str)
+pub(crate) fn template_answer_branch<'a>(repository:&str, template:&str, branch:&'a str)
     -> (decision:Result<Option<&'a str>,&'static str>)
-    ensures decision == if template_repository_matches(repository,template) {
-        Ok(None)
+    ensures if template_repository_matches(repository,template) {
+        decision == Ok::<Option<&str>,&str>(None)
     } else if repository@.len() > 0 && valid_template_branch(branch@) {
-        Ok(Some(branch))
-    } else { Err("template answers require a bound repository and valid default branch") },
+        decision == Ok::<Option<&str>,&str>(Some(branch))
+    } else {
+        decision matches Err(e) && e@ == "template answers require a bound repository and valid default branch"@
+    },
 {
-    if same_template_repository(repository,template) { return Ok(None); }
-    if !repository.is_empty() && template_branch_valid(branch) { Ok(Some(branch)) }
-    else { Err("template answers require a bound repository and valid default branch") }
+    let same = same_template_repository(repository,template);
+    let repository_present = !repository.is_empty();
+    let branch_present = !branch.is_empty();
+    let fault = if same || !repository_present { None } else { template_branch_fault(branch) };
+    let project = template_update(
+        same, repository_present, branch_present,
+        matches!(fault,Some(TemplateBranchFault::Character)),
+        matches!(fault,Some(TemplateBranchFault::Dots)),
+        matches!(fault,Some(TemplateBranchFault::Reflog)),
+    )?;
+    if project { Ok(Some(branch)) } else { Ok(None) }
 }
 
 pub fn transport_environment(inherited:usize,inherited_set:usize,credentials:usize,credential_set:usize,
@@ -931,7 +970,7 @@ pub struct TemplateBranchBinding {
 
 #[cfg(not(verus_keep_ghost))]
 impl TemplateBranchBinding {
-    // verus-boundary d7d55ce622ac6b57592629032e02d4a519ace79a9e79980b69075f834d0ee9d4 Decodes YAML and passes the answer fields to template_update. Projects only its selected branch.
+    // verus-boundary f939cfe333e6464d5f99c722fc7c6ce44d8ca40bc1eba715308f077545948bc4 Decodes YAML and passes the answer fields to template_answer_branch. Projects only its selected branch.
     fn project(&self, config: &mut super::Config, bytes: &[u8]) -> Result<(), String> {
         #[derive(Deserialize)]
         struct Answers {
@@ -940,7 +979,7 @@ impl TemplateBranchBinding {
         }
         let answers: Answers = serde_yaml_ng::from_slice(bytes)
             .map_err(|error| format!("{}: {error}", self.answers))?;
-        let Some(branch) = template_update(
+        let Some(branch) = template_answer_branch(
             &answers.repository,
             &self.template_repository,
             &answers.dev_branch,
