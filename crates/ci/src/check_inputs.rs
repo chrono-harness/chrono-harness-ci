@@ -486,7 +486,7 @@ pub(crate) fn publish(root: &Path, path: &str, bytes: &[u8]) -> Result<(), Strin
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 16955369bd88689b07f28770557913c87ca9c4f1df42d3e98eeb9f0f91aa5fd2 Reads configured pins and the required reports in visit order, hashing bounded originals before manifest publication.
+// verus-boundary bcef293fb7be089976d5d6a104df8a4e15e72c696610542cd79ec17c82b115ac Reads configured pins and the required reports in visit order, hashing bounded originals before manifest publication.
 fn local_manifest(
     req: &InputRequest,
     c: &units::Config,
