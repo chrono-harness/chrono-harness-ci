@@ -5,7 +5,11 @@ use super::profile_selection::Selection;
 use super::single_projection::{
     PushBaseline, configured_baseline, creation_id, first_baseline, push_creation,
 };
+#[cfg(verus_keep_ghost)]
+use super::text_is;
 use super::units::{Gather, Scope};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_literals::text_is;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -448,7 +452,7 @@ pub(crate) fn publish_local_manifest<'a, Verify, Publish>(
         out matches Err(e) && e@ == "local endpoint/CI collection manifest bindings disagree"@
     },
 {
-    if !super::text_is(scope, path) {
+    if !text_is(scope, path) {
         return Err("local endpoint/CI collection manifest bindings disagree".to_owned());
     }
     let checked = verify(path);
