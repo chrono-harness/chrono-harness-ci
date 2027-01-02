@@ -198,14 +198,94 @@ fn reusable_header_omits_registered_trigger_lists(branches:&[String]) {
         "permissions:\n  contents: read\n  actions: read\n"@);
 }
 
+fn report_admission_stops_before_observing_placement(error: String, path: &str) {
+    use super::policy::units::{profile_report_owner, standalone_report_admission};
+    let result = profile_report_owner(
+        path,
+        |seen:&str| -> (out:Result<(),String>) requires seen==path,
+            ensures out==Err::<(),String>(error), { Err(error.clone()) },
+        || -> bool requires false, { true },
+        || -> bool requires false, { false },
+    );
+    assert(result == Err::<(),String>(error));
+    let result = standalone_report_admission(
+        "chrono-ci-check/v3",
+        || -> (r:bool) ensures !r, { false },
+        || -> bool requires false, { true },
+        || -> bool requires false, { false },
+    );
+    assert(result == Err::<(),&str>("standalone branch inventory requires declared scoped units and an uploaded report"));
+}
+
+fn collection_output_inserts_only_a_path_owned_by_the_collection() {
+    use super::policy::units::collection_output_owner;
+    proof {
+        reveal_strlit(".chrono-harness/state/other/report.json");
+        reveal_strlit(".chrono-harness/state/collection/");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii(".chrono-harness/state/other/report.json"));
+        assert(vstd::string::is_ascii(".chrono-harness/state/collection/"));
+        assert(".chrono-harness/state/other/report.json".spec_bytes()[22]
+               != ".chrono-harness/state/collection/".spec_bytes()[22]);
+    }
+    let result = collection_output_owner(
+        ".chrono-harness/state/other/report.json", ".chrono-harness/state/collection/",
+        || -> bool requires false, { true },
+    );
+    assert(result == Err::<(),&str>("collection output collision or outside uploaded artifact directory"));
+}
 fn failed_render_input_never_calls_the_lock(error:String) {
-    use super::policy::units::load_render_input;
-    let locked = load_render_input(
-        Err::<u8,String>(error.clone()),
+    use super::policy::units::load_render_inputs;
+    let locked = load_render_inputs(
+        1u8,
+        Some(".chrono-harness/template-answers.yml"),
         Some((".github/workflows/actions.lock", ".github/workflows/check.yml")),
+        |_:u8, path:&str| -> (out:Result<u8,String>)
+            requires path == ".chrono-harness/template-answers.yml",
+            ensures out == Err::<u8,String>(error), { Err(error.clone()) },
         |_:u8, _:(&str,&str)| -> Result<u8,String> requires false, { Ok(0) },
     );
     assert(locked == Err::<u8,String>(error));
+}
+
+fn bound_template_answer_selects_only_its_literal_branch() {
+    use super::policy::units::{
+        template_answer_branch, template_branch_character, template_branch_pair,
+        template_repository_matches, valid_template_branch,
+    };
+    proof {
+        reveal_strlit("A");
+        reveal_strlit("a");
+        reveal_strlit("b");
+        reveal_strlit("");
+        reveal_strlit("\u{85}");
+        reveal_strlit("x..y");
+        reveal_strlit("x@{y");
+        reveal_strlit("x.y@q{");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("A"));
+        assert(vstd::string::is_ascii("a"));
+        assert(vstd::string::is_ascii("b"));
+        assert("A".spec_bytes()[0] == 65 && "a".spec_bytes()[0] == 97 && "b".spec_bytes()[0] == 98);
+        assert(template_repository_matches("A", "a"));
+        assert(!template_repository_matches("b", "a"));
+        assert(!template_branch_character("\u{85}"@[0]));
+        assert(!valid_template_branch("\u{85}"@));
+        assert(!template_branch_pair("x..y"@[1], "x..y"@[2]));
+        assert(!valid_template_branch("x..y"@));
+        assert(!template_branch_pair("x@{y"@[1], "x@{y"@[2]));
+        assert(!valid_template_branch("x@{y"@));
+        assert(valid_template_branch("x.y@q{"@));
+    }
+    let same = template_answer_branch("A", "a", "\u{85}");
+    assert(same == Ok::<Option<&str>,&str>(None));
+    let empty = template_answer_branch("", "a", "x.y@q{");
+    let control = template_answer_branch("b", "a", "\u{85}");
+    let dots = template_answer_branch("b", "a", "x..y");
+    let reflog = template_answer_branch("b", "a", "x@{y");
+    let different = template_answer_branch("b", "a", "x.y@q{");
+    assert(empty is Err && control is Err && dots is Err && reflog is Err);
+    assert(different == Ok::<Option<&str>,&str>(Some("x.y@q{")));
 }
 }
 
@@ -1708,6 +1788,217 @@ mod projection {
         );
         let steps = yaml["jobs"]["check"]["steps"].as_sequence().unwrap();
         assert_eq!(steps.last().unwrap()["with"]["include-hidden-files"], true);
+    }
+
+    #[test]
+    fn inventory_and_baselines_keep_their_first_error() {
+        use serde_json::json;
+
+        let mut config = host(false).collection;
+        config.initial_inventory = Some(
+            serde_json::from_value(json!({
+                "path":".chrono-harness/ci/../output.json",
+                "profile":{"schema":"unsupported","host_config":".chrono-harness/config.json",
+                    "judges":[{"id":"inventory","executable":"bin/inventory","argv":[],
+                        "selector":"every-initial","after":[],"modes":["inventory"]}],
+                    "timeout_seconds":1,"stdout_limit_bytes":1}
+            }))
+            .unwrap(),
+        );
+        config.bootstrap = vec!["line\rbreak".into()];
+        let reject = |c: &chrono_ci::Config| chrono_ci::render(c, SOURCE).unwrap_err();
+        assert_eq!(
+            reject(&config),
+            "invalid relative path: \".chrono-harness/ci/../output.json\""
+        );
+        config.initial_inventory.as_mut().unwrap().path = config.check_config.clone();
+        assert_eq!(reject(&config), "invalid initial profile/config/limits");
+        let inventory = config.initial_inventory.as_mut().unwrap();
+        inventory.profile.schema = "chrono-initial-check/v2".into();
+        assert_eq!(
+            reject(&config),
+            "initial inventory output must have separate CI-owned path"
+        );
+        config.initial_inventory = None;
+        config.push_baselines = vec![
+            chrono_ci::PushBaseline {
+                ref_prefix: "refs/heads/development/".into(),
+                base_ref: "refs/heads/main".into(),
+            },
+            chrono_ci::PushBaseline {
+                ref_prefix: "refs/heads/development/sub/".into(),
+                base_ref: "refs/heads/development/sub/parent".into(),
+            },
+        ];
+        assert_eq!(reject(&config), "missing/invalid CI settings");
+        config.bootstrap = vec!["bootstrap".into()];
+        assert_eq!(
+            reject(&config),
+            "invalid push baseline: literal branch prefix and separate baseline ref required"
+        );
+        config.push_baselines[1].base_ref = "refs/heads/dev".into();
+        assert_eq!(
+            reject(&config),
+            "ambiguous overlapping push baseline prefixes"
+        );
+        config.push_baselines[1].ref_prefix = "refs/heads/Development/sub/".into();
+        assert!(chrono_ci::render(&config, SOURCE).is_ok());
+        config.push_baselines.clear();
+        config.pull_request_branches = vec![":default".into(), "\u{85}".into()];
+        assert_eq!(
+            reject(&config),
+            "default branch selection takes literal additional branch names"
+        );
+    }
+
+    #[test]
+    fn template_reads_one_bound_answer_before_the_action_lock() {
+        use std::cell::RefCell;
+
+        const ANSWERS: &str = ".chrono-harness/ci/bound-answers.yml";
+        let mut config = host(true);
+        config.template_branch_binding = Some(chrono_ci::units::TemplateBranchBinding {
+            answers: ANSWERS.into(),
+            template_repository: "org/template".into(),
+        });
+        config.collection.push_branches = vec![
+            "HEADS".into(),
+            ":default".into(),
+            "Trunk".into(),
+            "HEADS".into(),
+        ];
+        config.collection.pull_request_branches = vec!["review".into(), ":default".into()];
+        let reads = RefCell::new(Vec::new());
+        let render = |config: &Config, source: &str, answers: &[u8]| {
+            render_from(config, source, |path| {
+                reads.borrow_mut().push(path.to_owned());
+                match path {
+                    ANSWERS => Ok(answers.to_vec()),
+                    LOCK_PATH => Ok(LOCK.as_bytes().to_vec()),
+                    _ => panic!("read outside registered inputs: {path}"),
+                }
+            })
+        };
+        let malformed = render(&config, SOURCE, b"repository: [").unwrap_err();
+        assert!(
+            malformed.starts_with(&format!("{ANSWERS}: ")),
+            "{malformed}"
+        );
+        assert_eq!(reads.take(), [ANSWERS]);
+        let unusable = b"repository: org/consumer\ndev_branch: 'not a branch'\n";
+        assert_eq!(
+            render(&config, SOURCE, unusable).unwrap_err(),
+            "template answers require a bound repository and valid default branch"
+        );
+        assert_eq!(reads.take(), [ANSWERS]);
+
+        let good = b"repository: org/consumer\ndev_branch: Trunk\n";
+        let projected = render(&config, SOURCE, good).unwrap();
+        assert_eq!(reads.take(), [ANSWERS, LOCK_PATH]);
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&projected[WORKFLOW]).unwrap();
+        assert_eq!(
+            yaml["on"]["push"]["branches"],
+            serde_yaml_ng::to_value(["HEADS", "Trunk"]).unwrap()
+        );
+        assert_eq!(
+            yaml["on"]["pull_request"]["branches"],
+            serde_yaml_ng::to_value(["review", "Trunk"]).unwrap()
+        );
+
+        for (repo, branch) in [
+            ("''", "Trunk"),
+            ("org/consumer", "''"),
+            ("org/consumer", "'x~y'"),
+            ("org/consumer", "'x^y'"),
+            ("org/consumer", "'x:y'"),
+            ("org/consumer", "'x?y'"),
+            ("org/consumer", "'x*y'"),
+            ("org/consumer", "'x[y'"),
+            ("org/consumer", "'x\\y'"),
+            ("org/consumer", "\"x\\u0085y\""),
+            ("org/consumer", "'x..y'"),
+            ("org/consumer", "'x@{y'"),
+        ] {
+            let answers = format!("repository: {repo}\ndev_branch: {branch}\n");
+            assert_eq!(
+                render(&config, SOURCE, answers.as_bytes()).unwrap_err(),
+                "template answers require a bound repository and valid default branch",
+                "{repo} {branch}"
+            );
+            assert_eq!(reads.take(), [ANSWERS], "{repo} {branch}");
+        }
+        let same = b"repository: Org/Template\ndev_branch: \"x\\u0085y\"\n";
+        let unprojected = render(&config, SOURCE, same).unwrap();
+        assert_eq!(reads.take(), [ANSWERS, LOCK_PATH]);
+        assert!(unprojected[WORKFLOW].contains("github.event.repository.default_branch"));
+        let refused_lock = render_from(&config, SOURCE, |path| {
+            reads.borrow_mut().push(path.to_owned());
+            match path {
+                ANSWERS => Ok(same.to_vec()),
+                LOCK_PATH => Err("registered lock unavailable".to_owned()),
+                _ => panic!("read outside registered inputs: {path}"),
+            }
+        });
+        assert_eq!(refused_lock.unwrap_err(), "registered lock unavailable");
+        assert_eq!(reads.take(), [ANSWERS, LOCK_PATH]);
+
+        config
+            .template_branch_binding
+            .as_mut()
+            .unwrap()
+            .template_repository = "org/Ä".into();
+        let different = "repository: Org/ä\ndev_branch: '!x.y@q{+]'\n";
+        let output = render(&config, SOURCE, different.as_bytes()).unwrap();
+        assert_eq!(reads.take(), [ANSWERS, LOCK_PATH]);
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&output[WORKFLOW]).unwrap();
+        assert_eq!(
+            yaml["on"]["push"]["branches"],
+            serde_yaml_ng::to_value(["HEADS", r"\!x.y@q{\+\]", "Trunk"]).unwrap()
+        );
+        assert_eq!(
+            yaml["on"]["pull_request"]["branches"],
+            serde_yaml_ng::to_value(["review", r"\!x.y@q{\+\]"]).unwrap()
+        );
+
+        config
+            .template_branch_binding
+            .as_mut()
+            .unwrap()
+            .template_repository = "org/".into();
+        assert_eq!(
+            render(&config, SOURCE, good).unwrap_err(),
+            "template branch binding requires the template owner/repository"
+        );
+        assert!(reads.take().is_empty());
+        assert_eq!(
+            render(&config, ".chrono-harness/ci-other/units.json", good).unwrap_err(),
+            "unit source must belong to host CI configuration"
+        );
+        assert!(reads.take().is_empty());
+    }
+
+    #[test]
+    fn units_reject_jobs_before_literal_collection_outputs() {
+        let mut config = host(true);
+        config.gather.manifest_path = config.gather.report_path.clone();
+        config.gather.download_directory = ".chrono-harness/state/collection/downloads".into();
+        config.units.get_mut("ci").unwrap().name = config.collection.name.clone();
+        let reject = |c: &Config| {
+            render_from(c, SOURCE, |_| panic!("read despite invalid policy")).unwrap_err()
+        };
+        assert_eq!(reject(&config), "unit job name/context collision");
+        config.units.get_mut("ci").unwrap().name = "CI".into();
+        assert_eq!(
+            reject(&config),
+            "collection output collision or outside uploaded artifact directory"
+        );
+        config.gather.manifest_path = ".chrono-harness/state/collection/manifest.json".into();
+        assert_eq!(reject(&config), "download_directory must end /");
+        config.gather.download_directory = ".chrono-harness/state/collection/".into();
+        assert_eq!(
+            reject(&config),
+            "download directory overlaps context/collection outputs"
+        );
     }
 
     #[test]
