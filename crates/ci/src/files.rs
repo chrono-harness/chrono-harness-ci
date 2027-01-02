@@ -313,7 +313,7 @@ pub(crate) fn read_hashed_file(path: &Path, output: impl Write) -> Result<(Strin
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 85a2c1950337e52cb3b8b4e7d991b8500230e61b01464574b6036cfe9004d4c7 Uses the explicit path or the first regular filesystem entry in the supplied or native PATH.
+// verus-boundary adeaf1e19d17fef3aa0d2141f996a9e07ee3b5a3c16ebded4326ec75d84cf580 Uses the explicit path or the first regular filesystem entry in the supplied or native PATH.
 pub fn resolve_program(
     root: &Path,
     program: &str,

@@ -1580,7 +1580,7 @@ pub(crate) fn preparation_candidate<'a>(
 
 #[allow(clippy::too_many_arguments)]
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 65fc60b6c2b647937e55f2d5ea93c01519b152a8d99ce53e436e44e6e4a6d614 Reads Git commits, refs and parents for full_oid, push_base, initial_branch and manual_base and retains the observed check range.
+// verus-boundary 2f8ebe0f36524f876a78704ab6adb6b4456460d71868bf8be5ed818f3824c3a6 Reads Git commits, refs and parents for full_oid, push_base, initial_branch and manual_base and retains the observed check range.
 fn prepare_policy_fixed(
     root: &Path,
     c: &Config,

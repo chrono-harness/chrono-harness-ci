@@ -1899,7 +1899,7 @@ mod native {
         )
     }
 
-    // verus-boundary 2b3a58026d59baa3fe9dcd0dfba10d4066e2c8155d474c3d3ee85f7c528ddcdf Supplies Git tool rows, paths, baseline registration and root to git_program, prepare_outputs and capture_args. Restores protected originals separately.
+    // verus-boundary 75208bc2bf0e39d191e03fe060b4d87c1d3c4a4d82286590b849fd416e2cdfbc Supplies Git tool rows, paths, baseline registration and root to git_program, prepare_outputs and capture_args. Restores protected originals separately.
     fn capture_pair(
         root: &Path,
         c: &Config,

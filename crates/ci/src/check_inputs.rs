@@ -506,7 +506,7 @@ fn local_manifest(
     Ok(evidence)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c9a15882db2897d1d33997d415c0676fe872d3a9ea8901204cc5d59f09340b01 Reads a registered OS variable by flag, reporting invalid names and non-UTF8 values.
+// verus-boundary 05d25aff474f9d3abe67510293c5471116cabfc79c60947338f0a096bbd09d4f Reads a registered OS variable by flag, reporting invalid names and non-UTF8 values.
 fn named_env(opts: &BTreeMap<&str, &str>, flag: &str) -> Result<String, String> {
     read_named_environment(flag, opts.get(flag).copied(), |key| std::env::var(key).ok())
 }

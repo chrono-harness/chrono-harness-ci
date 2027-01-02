@@ -1279,7 +1279,7 @@ pub struct Detector {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 60c780a3d2cbe21e559b3b50bc38799a9366f40e84077330d5943fdc8a83b715 Reads workflow registration and path sets for share_allowed, component_registered and literal path checks.
+// verus-boundary 42fb0d459ac09668bed556d0e1ce3f090f392c9d610fd6785b8976d0eea69467 Reads workflow registration and path sets for share_allowed, component_registered and literal path checks.
 pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
     if c.collection.persistent_cache.is_some() {
         return Err("unit workflows register persistent_cache on the parent provider".into());
@@ -1384,7 +1384,7 @@ pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ac5e09b64af4c230e785029bcacecc1a0811e076d7d531776c4cfad1e761496e Projects the registered directory into YAML after installable checks the checkout anchor.
+// verus-boundary e29688a896a21eac337cd56653e1290f54060522143a7b3092896ebd759961e2 Projects the registered directory into YAML after installable checks the checkout anchor.
 fn install_components(g: &Config, job: &str, body: String) -> Result<String, String> {
     let action = g.component_actions.get(job);
     let checkout = "          persist-credentials: true\n";
@@ -1404,7 +1404,7 @@ fn install_components(g: &Config, job: &str, body: String) -> Result<String, Str
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3654e4d3a74690cee2937f922fb8a8e4e5fefc9675ebc6591d91e852e5c73098 Supplies the rendered upload fragments to unit_uploads after unit_evidence_retention and formats job dependencies.
+// verus-boundary e5055d539e6ed48ab3e72fbfed257f16e2586ccee8dd45291136328b04a701e3 Supplies the rendered upload fragments to unit_uploads after unit_evidence_retention and formats job dependencies.
 fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, String> {
     let key = gated_job_key(unit);
     let mut w = c.workflow(unit)?;
@@ -2120,7 +2120,7 @@ pub(crate) fn requirements(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary bc72064475cf180ab7440a883cfc2f30dad2279c9071d9d5686607c9a9580f1f Projects command_options and provides renderer_input and candidate_inputs reads, checks workflow revision and adjudicator DELTA, visits selected baselines and writes capture and preserve_detection outputs.
+// verus-boundary 239f13eca85f8a7b893ba0e3a1a82824ba34801ed6ec20076ace0d84c213b755 Projects command_options and provides renderer_input and candidate_inputs reads, checks workflow revision and adjudicator DELTA, visits selected baselines and writes capture and preserve_detection outputs.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let (root, path, _, output) = command_options(args, false)?;
     let root = Path::new(root);
