@@ -1194,6 +1194,29 @@ impl<'a> Producer<'a> {
     }
 }
 
+/// Use the measured baseline only when the requested unit has an original
+/// for this exact base. Collection and unselected detection are fresh captures.
+pub(crate) fn capture_baseline<'a, 'b, T, Read>(
+    unit: Option<&'a str>, base: &'b str, read: Read,
+) -> (out: Option<(&'a str, T)>)
+    where Read: FnOnce(&'a str, &'b str) -> Option<T>,
+    requires unit is Some ==> read.requires((unit.unwrap(), base)),
+    ensures match unit {
+        None => out is None,
+        Some(id) => (out is None && read.ensures((id, base), None))
+            || (out matches Some((name, original)) && name == id
+                && read.ensures((id, base), Some(original))),
+    },
+{
+    let id = unit?;
+    let original = read(id, base);
+    assert(read.ensures((id, base), original));
+    match original {
+        Some(source) => Some((id, source)),
+        None => None,
+    }
+}
+
 /// A fresh baseline supplies the candidate checkout and whether it declared the unit.
 pub(crate) fn capture_args<'a>(
     config:&'a str, base:&'a str, candidate:&'a str, output:&'a str,
@@ -1986,9 +2009,8 @@ mod native {
                 "capture-candidate-inputs",
             )?;
         }
-        let archived = unit.and_then(|unit| {
-            c.baseline_unit_original(unit, Some(base))
-                .map(|source| (unit, source))
+        let archived = super::capture_baseline(unit, base, |id, base| {
+            c.baseline_unit_original(id, Some(base))
         });
         if let Some((unit, source)) = archived {
             let current = decode(

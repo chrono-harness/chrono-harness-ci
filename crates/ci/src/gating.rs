@@ -58,6 +58,26 @@ pub fn aggregate_condition(standalone:bool,push_default:bool,pull_default:bool) 
     else { "always()" }
 }
 
+pub(crate) fn gated_job_key(unit: Option<&str>) -> (key: String)
+    ensures key@ == match unit {
+        None => "aggregate"@,
+        Some(name) => job_prefix(name.spec_bytes(), name.spec_bytes().len() as int),
+    },
+{
+    match unit {
+        Some(name) => job_id(name),
+        None => "aggregate".to_owned(),
+    }
+}
+
+pub(crate) fn unit_condition(key: &str) -> (condition: String)
+    ensures condition@ == "    needs: detect\n    if: ${{ needs.detect.outputs."@
+        + key@ + " == 'true' }}\n"@,
+{
+    String::from_str("    needs: detect\n    if: ${{ needs.detect.outputs.")
+        .concat(key).concat(" == 'true' }}\n")
+}
+
 pub fn upload_count(separate_failure:bool,count:usize) -> (ok:bool)
     ensures ok == (count == if separate_failure { 2int } else { 1int }),
 {
@@ -90,10 +110,98 @@ pub fn component_registered(job:&str,unit:bool,checkout:bool,literal:bool,direct
     Component::Accepted
 }
 
+pub(crate) open spec fn checkout_path(prefix: Seq<u8>, action: Seq<u8>) -> bool {
+    prefix == action || (prefix.len() < action.len()
+        && action.take(prefix.len() as int) == prefix && action[prefix.len() as int] == b'/')
+}
+
+pub(crate) fn checkout_contains(path: &[u8], action: &[u8]) -> (included: bool)
+    ensures included == checkout_path(path@, action@),
+{
+    let n = path.len();
+    if n > action.len() {
+        return false;
+    }
+    let prefix = &action[..n];
+    proof {
+        assert(prefix@ =~= action@.take(n as int));
+        if n == action.len() { assert(prefix@ =~= action@); }
+    }
+    if !super::incremental_receipts::equal_bytes(path, prefix) {
+        assert(path@ != action@.take(n as int));
+        assert(path@ != action@);
+        return false;
+    }
+    proof { assert(action@.take(n as int) == path@); }
+    n == action.len() || action[n] == b'/'
+}
+
 pub fn installable(count:usize,registered:bool) -> (valid:bool)
     ensures valid == (!registered || count == 1),
 {
     !registered || count == 1
+}
+
+/// Relative action declarations need a checkout prefix. Keep a lockfile
+/// reference byte-for-byte so GitHub uses the caller's fixed revision.
+pub(crate) fn component_reference(action: &str) -> (out: String)
+    ensures out@ == if action.spec_bytes().len() >= 2
+        && action.spec_bytes()[0] == b'$' && action.spec_bytes()[1] == b'/' {
+        action@
+    } else { "./"@ + action@ },
+{
+    let bytes = action.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'$' && bytes[1] == b'/' {
+        action.to_owned()
+    } else {
+        String::from_str("./").concat(action)
+    }
+}
+
+pub(crate) fn detector_identity(job: &str) -> (out: Result<(), &'static str>)
+    ensures if job@ == "detect"@ { out is Ok }
+        else { out matches Err(e) && e@ == "detector job identity mismatch"@ },
+{
+    if job == "detect" { Ok(()) } else { Err("detector job identity mismatch") }
+}
+
+pub(crate) open spec fn delta_row(path: &String, row: Option<&str>) -> bool {
+    row matches Some(s) && s@ == path@
+}
+
+/// Confirm the judge's paths in their original order. A non-array, a
+/// non-string entry, a different string or a different length is drift.
+pub(crate) fn agreed_delta(
+    paths: &[String], listed: Option<&[Option<&str>]>,
+) -> (out: Result<usize, &'static str>)
+    ensures
+        (out == Ok::<_, &str>(paths.len())) == (listed matches Some(rows)
+            && rows.len() == paths.len() && forall|i: int| 0 <= i < paths.len()
+                ==> #[trigger] delta_row(&paths@[i], rows@[i])),
+        out matches Err(e) ==> e@ == "selection owner changed paths disagree with complete Git DELTA"@,
+        out matches Ok(n) ==> n == paths.len(),
+{
+    let error = "selection owner changed paths disagree with complete Git DELTA";
+    let Some(rows) = listed else { return Err(error); };
+    if rows.len() != paths.len() {
+        return Err(error);
+    }
+    let mut i = 0;
+    while i < paths.len()
+        invariant i <= paths.len(), rows.len() == paths.len(),
+            listed == Some(rows),
+            error@ == "selection owner changed paths disagree with complete Git DELTA"@,
+            forall|j: int| 0 <= j < i ==> #[trigger] delta_row(&paths@[j], rows@[j]),
+        decreases paths.len() - i,
+    {
+        if !policy::text_is(rows[i], &paths[i]) {
+            assert(!delta_row(&paths@[i as int], rows@[i as int]));
+            return Err(error);
+        }
+        assert(delta_row(&paths@[i as int], rows@[i as int]));
+        i += 1;
+    }
+    Ok(paths.len())
 }
 
 pub fn preserve_detection(event:&str,original:bool,registered:bool) -> (keep:bool)
@@ -1248,10 +1356,7 @@ pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
             c.units.keys().any(|unit| job_id(unit) == *job),
             g.detector.sparse_checkout.iter().any(|path| {
                 let path = path.trim_end_matches('/');
-                action == path
-                    || action
-                        .strip_prefix(path)
-                        .is_some_and(|rest| rest.starts_with('/'))
+                checkout_contains(path.as_bytes(), action.as_bytes())
             }),
             policy::identifier(action.as_bytes(), true),
             action.ends_with('/'),
@@ -1291,10 +1396,7 @@ fn install_components(g: &Config, job: &str, body: String) -> Result<String, Str
     let Some(action) = action else {
         return Ok(body);
     };
-    let action = match action.strip_prefix("$/") {
-        Some(path) => format!("$/{path}"),
-        None => format!("./{action}"),
-    };
+    let action = component_reference(action);
     let step = format!(
         "{checkout}      - name: Install registered Chrono components\n        uses: {action}\n",
     );
@@ -1304,6 +1406,7 @@ fn install_components(g: &Config, job: &str, body: String) -> Result<String, Str
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 3654e4d3a74690cee2937f922fb8a8e4e5fefc9675ebc6591d91e852e5c73098 Supplies the rendered upload fragments to unit_uploads after unit_evidence_retention and formats job dependencies.
 fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, String> {
+    let key = gated_job_key(unit);
     let mut w = c.workflow(unit)?;
     if unit.is_none() && c.job_gating.aggregate_name_by_event {
         w.name.push_str(" / ${{ github.event_name }}");
@@ -1337,11 +1440,8 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
         )?;
     }
     let old_if = "    if: ${{ github.event.deleted != true }}\n";
-    let condition = if let Some(unit) = unit {
-        format!(
-            "    needs: detect\n    if: ${{{{ needs.detect.outputs.{} == 'true' }}}}\n",
-            job_id(unit)
-        )
+    let condition = if unit.is_some() {
+        unit_condition(&key)
     } else {
         let needs: Vec<_> = std::iter::once("detect".into())
             .chain(c.units.keys().map(|u| job_id(u)))
@@ -1437,7 +1537,7 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
     body = body.replacen("          fetch-depth: 0\n", checkout, 1);
     body = super::cache::project(
         c.persistent_cache.as_ref(),
-        &unit.map(job_id).unwrap_or("aggregate".into()),
+        &key,
         body,
         "          persist-credentials: true\n",
         "Bootstrap registered tools",
@@ -1447,19 +1547,17 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
         Some("Preserve actual check evidence"),
     )?;
     if let Some(startup) = c.job_gating.startup.as_ref() {
-        let job = unit.map(job_id).unwrap_or("aggregate".into());
         let before = if c
             .persistent_cache
             .as_ref()
-            .is_some_and(|cache| cache.jobs.contains_key(&job))
+            .is_some_and(|cache| cache.jobs.contains_key(&key))
         {
             "Prepare registered caches"
         } else {
             "Bootstrap registered tools"
         };
-        body = super::startup::consumer(startup, &job, body, before)?;
+        body = super::startup::consumer(startup, &key, body, before)?;
     }
-    let key = unit.map(job_id).unwrap_or("aggregate".into());
     let body = install_components(&c.job_gating, &key, body)?;
     Ok(format!("  {key}:\n{body}"))
 }
@@ -2030,9 +2128,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let Projection::Units(c) = load_projection(&no_symlink_parents(root, path)?)? else {
         return Err("detect requires registered unit provider".into());
     };
-    if env("GITHUB_JOB")? != "detect" {
-        return Err("detector job identity mismatch".into());
-    }
+    detector_identity(&env("GITHUB_JOB")?)?;
     let event = env("GITHUB_EVENT_NAME")?;
     let payload =
         crate::codec::json(&fs::read(env("GITHUB_EVENT_PATH")?).map_err(|e| e.to_string())?)?;
@@ -2138,7 +2234,6 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     // Count complete immutable trees before obligation selection.
     // A rename contributes its deleted and added endpoint paths; nothing is truncated.
     let changed_paths = facts.changed_paths(context["base"].as_str(), candidate)?;
-    let count = changed_paths.len();
     let selected = requirements(
         root,
         &c,
@@ -2146,9 +2241,10 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         candidate.into(),
         context["initial"] == true,
     )?;
-    if selected["changed_paths"] != json!(changed_paths) {
-        return Err("selection owner changed paths disagree with complete Git DELTA".into());
-    }
+    let listed = selected["changed_paths"]
+        .as_array()
+        .map(|rows| rows.iter().map(Value::as_str).collect::<Vec<_>>());
+    let count = agreed_delta(&changed_paths, listed.as_deref())?;
     let required: Vec<String> =
         serde_json::from_value(selected["required_units"].clone()).map_err(|e| e.to_string())?;
     if !registered_units(&c.units, &required) {

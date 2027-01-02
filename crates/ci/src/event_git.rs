@@ -34,20 +34,11 @@ impl EventGit {
             bound: header.bound,
         })
     }
-    // verus-boundary f89899e4b16fb2f22da85cab8ee6ead634a4b0368570de153ad38f37ebee0ad0 Observes config, checkout and runner binding for full_oid and pinned_checkout.
+    // verus-boundary f89899e4b16fb2f22da85cab8ee6ead634a4b0368570de153ad38f37ebee0ad0 Supplies the registered config and opens the Git session; verifies the candidate and maps HEAD read errors to the session's original diagnostic.
     pub(crate) fn new(root: &Path, c: &Config, candidate: &str) -> Result<Self, String> {
-        if !full_oid(candidate) {
-            return Err("invalid full candidate OID".into());
-        }
-        let config = c
-            .facts_config
-            .as_deref()
-            .ok_or("CI requires facts_config")?;
+        let config = event_configuration(candidate, c.facts_config.as_deref())?;
         let facts = Self::open(root, &c.runner, config, candidate, false)?;
-        if !facts.bound {
-            return Err("CI requires a full v3 facts_config".into());
-        }
-        facts.verify_config(candidate)?;
+        verify_bound_config(candidate, facts.bound, |id| facts.verify_config(id))?;
         if !pinned_checkout(
             candidate,
             facts.head().map_err(|e| facts.error("E_CI_GIT", e))?.trim(),
@@ -166,6 +157,41 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 verus! {
+pub(crate) fn event_configuration<'a>(
+    candidate: &str, declared: Option<&'a str>,
+) -> (out: Result<&'a str, &'static str>)
+    ensures if !object_id(candidate.spec_bytes()) {
+        out matches Err(e) && e@ == "invalid full candidate OID"@
+    } else {
+        match declared {
+            None => out matches Err(e) && e@ == "CI requires facts_config"@,
+            Some(path) => out == Ok::<_, &str>(path),
+        }
+    },
+{
+    if !full_oid(candidate) {
+        return Err("invalid full candidate OID");
+    }
+    match declared {
+        Some(path) => Ok(path),
+        None => Err("CI requires facts_config"),
+    }
+}
+
+pub(crate) fn verify_bound_config<'a, Check>(
+    candidate: &'a str, bound: bool, check: Check,
+) -> (out: Result<(), String>)
+    where Check: FnOnce(&'a str) -> Result<(), String>,
+    requires bound ==> check.requires((candidate,)),
+    ensures if bound { check.ensures((candidate,), out) }
+        else { out matches Err(e) && e@ == "CI requires a full v3 facts_config"@ },
+{
+    if !bound {
+        return Err("CI requires a full v3 facts_config".to_owned());
+    }
+    check(candidate)
+}
+
 pub fn pinned_checkout(expected:&str,actual:&str) -> (ok:bool)
     ensures ok == (expected@ == actual@ && object_id(expected.spec_bytes())),
 {

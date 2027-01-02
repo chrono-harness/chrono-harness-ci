@@ -1555,6 +1555,29 @@ fn prepare_policy(
         false,
     )
 }
+
+verus! {
+/// A PR checks the workflow merge commit, while the event head identifies
+/// its second parent. A push or manual dispatch uses the original event OID.
+pub(crate) fn preparation_candidate<'a>(
+    event: &str, after: Option<&'a str>, manual: Option<&'a str>, revision: &'a str,
+) -> (out: &'a str)
+    ensures out@ == if event@ == "pull_request"@ { revision@ }
+        else if event@ == "push"@ && after is Some { after.unwrap()@ }
+        else if event@ == "workflow_dispatch"@ && manual is Some { manual.unwrap()@ }
+        else { ""@ },
+{
+    if event == "pull_request" {
+        revision
+    } else {
+        let id = if event == "push" { after }
+            else if event == "workflow_dispatch" { manual }
+            else { None };
+        match id { Some(candidate) => candidate, None => "" }
+    }
+}
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 65fc60b6c2b647937e55f2d5ea93c01519b152a8d99ce53e436e44e6e4a6d614 Reads Git commits, refs and parents for full_oid, push_base, initial_branch and manual_base and retains the observed check range.
@@ -1572,13 +1595,12 @@ fn prepare_policy_fixed(
     if !full_oid(workflow_revision) {
         return Err("workflow source revision must be full OID".into());
     }
-    let event_candidate = match event {
-        "push" => payload["after"].as_str(),
-        "pull_request" => Some(workflow_revision),
-        "workflow_dispatch" => payload["inputs"]["candidate"].as_str(),
-        _ => None,
-    }
-    .unwrap_or_default();
+    let event_candidate = preparation_candidate(
+        event,
+        payload["after"].as_str(),
+        payload["inputs"]["candidate"].as_str(),
+        workflow_revision,
+    );
     let facts = event_git::EventGit::new(root, c, event_candidate)?;
     let result = (|| {
         let string = |v: &Value| {

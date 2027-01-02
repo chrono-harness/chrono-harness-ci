@@ -317,6 +317,62 @@ pub fn bounded_request(bytes: usize) -> (valid: bool)
     bytes <= REQUEST_LIMIT
 }
 
+pub(crate) open spec fn environment_name(bytes: Seq<u8>) -> bool {
+    bytes.len() > 0 && forall|i: int| 0 <= i < bytes.len()
+        ==> #[trigger] bytes[i] != 0 && bytes[i] != b'='
+}
+
+fn valid_environment_name(bytes: &[u8]) -> (valid: bool)
+    ensures valid == environment_name(bytes@),
+{
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(), bytes.len() > 0,
+            forall|j: int| 0 <= j < i ==> #[trigger] bytes@[j] != 0 && bytes@[j] != b'=',
+        decreases bytes.len() - i,
+    {
+        if bytes[i] == 0 || bytes[i] == b'=' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) fn read_named_environment<'a, R>(
+    flag: &str, name: Option<&'a str>, read: R,
+) -> (out: Result<String, String>)
+    where R: FnOnce(&'a str) -> Option<String>,
+    requires name is Some && environment_name(name.unwrap().spec_bytes())
+        ==> read.requires((name.unwrap(),)),
+    ensures match name {
+        None => out matches Err(e) && e@ == "missing registered native input "@ + flag@,
+        Some(key) => if !environment_name(key.spec_bytes()) {
+            out matches Err(e) && e@ == "invalid native input environment binding"@
+        } else {
+            (out matches Ok(s) && read.ensures((key,), Some(s))) ||
+            (out matches Err(e) && read.ensures((key,), None)
+                && e@ == "missing/non-UTF8 native input "@ + key@)
+        },
+    },
+{
+    let Some(key) = name else {
+        return Err(String::from_str("missing registered native input ").concat(flag));
+    };
+    if !valid_environment_name(key.as_bytes()) {
+        return Err("invalid native input environment binding".to_owned());
+    }
+    let value = read(key);
+    assert(read.ensures((key,), value));
+    match value {
+        Some(text) => Ok(text),
+        None => Err(String::from_str("missing/non-UTF8 native input ").concat(key)),
+    }
+}
+
 // Only an absolute supplied path may be observed against the current directory.
 pub fn source_root<F>(absolute: bool, compare: F) -> (out: Result<bool, String>)
     where F: FnOnce() -> Result<bool, String>,
@@ -452,13 +508,7 @@ fn local_manifest(
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary c9a15882db2897d1d33997d415c0676fe872d3a9ea8901204cc5d59f09340b01 Reads a registered OS variable by flag, reporting invalid names and non-UTF8 values.
 fn named_env(opts: &BTreeMap<&str, &str>, flag: &str) -> Result<String, String> {
-    let key = opts
-        .get(flag)
-        .ok_or_else(|| format!("missing registered native input {flag}"))?;
-    if key.is_empty() || key.contains(['=', '\0']) {
-        return Err("invalid native input environment binding".into());
-    }
-    std::env::var(key).map_err(|_| format!("missing/non-UTF8 native input {key}"))
+    read_named_environment(flag, opts.get(flag).copied(), |key| std::env::var(key).ok())
 }
 
 #[cfg(not(verus_keep_ghost))]

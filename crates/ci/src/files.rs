@@ -39,6 +39,26 @@ pub fn lexical_path(b:&[u8]) -> (ok:bool)
     true
 }
 
+/// An explicit program path is resolved as supplied. Only a bare name
+/// can consult the configured search path or the process PATH.
+pub(crate) fn explicit_program_path(program: &[u8]) -> (explicit: bool)
+    ensures explicit == program@.contains(b'/'),
+{
+    let mut i = 0;
+    while i < program.len()
+        invariant i <= program.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] program@[j] != b'/',
+        decreases program.len() - i,
+    {
+        if program[i] == b'/' {
+            assert(program@.contains(b'/'));
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn stream_total(previous:u64, read:u64) -> (total:Option<u64>)
     ensures total is Some <==> previous + read <= u64::MAX,
         total is Some ==> total.unwrap() == previous + read,
@@ -302,7 +322,7 @@ pub fn resolve_program(
     let root = std::path::absolute(root).map_err(|e| e.to_string())?;
     let error = || format!("executable not found: {program}");
     crate::verified_literals::branch(
-        program.contains('/'),
+        explicit_program_path(program.as_bytes()),
         || {
             let candidate = root.join(program);
             candidate.is_file().then_some(candidate).ok_or_else(error)
