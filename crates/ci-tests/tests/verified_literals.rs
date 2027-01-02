@@ -2438,9 +2438,13 @@ fn fixed_event_window_uses_the_detector_fields() {
 #[cfg(verus_keep_ghost)]
 fn component_and_job_projection_preserve_roles(lexical: String) {
     use policy::gating::{detection_for_job, validate_component};
-    let invalid = validate_component("missing", "path", Err(lexical), false, false, false, true);
+    let invalid = validate_component("missing", "path", Err(lexical),
+        || -> (out: (bool, bool, bool, bool)) requires false,
+        { (false, false, false, true) });
     assert(invalid == Err::<(), _>(lexical));
-    let unknown = validate_component("missing", "path", Ok(()), false, false, false, true);
+    let unknown = validate_component("missing", "path", Ok(()),
+        || -> (out: (bool, bool, bool, bool)) ensures out == (false, false, false, true),
+        { (false, false, false, true) });
     assert(unknown matches Err(e) && e@ == "component action names unregistered job "@ + "missing"@);
     let unit = detection_for_job(Some("unit"), Some("gate"));
     let no_gate = detection_for_job(None, None);

@@ -123,22 +123,29 @@ pub fn component_registered(job:&str,unit:bool,checkout:bool,literal:bool,direct
     Component::Accepted
 }
 
-pub(crate) fn validate_component(
-    job: &str, action: &str, lexical: Result<(), String>, unit: bool, checkout: bool,
-    literal: bool, directory: bool,
+pub(crate) fn validate_component<Observe>(
+    job: &str, action: &str, lexical: Result<(), String>, observe: Observe,
 ) -> (out: Result<(), String>)
+    where Observe: FnOnce() -> (bool, bool, bool, bool),
+    requires lexical.is_ok() ==> observe.requires(()),
     ensures match lexical {
         Err(e) => out == Err::<(), String>(e),
-        Ok(()) => if job@ != "detect"@ && job@ != "aggregate"@ && !unit {
-            out matches Err(e) && e@ == "component action names unregistered job "@ + job@
-        } else if !literal || directory {
-            out matches Err(e) && e@ == "component action must be a literal checkout directory: "@ + action@
-        } else if job@ == "detect"@ && !checkout {
-            out matches Err(e) && e@ == "detector checkout does not include component action "@ + action@
-        } else { out == Ok::<(), String>(()) },
+        Ok(()) => exists|facts: (bool, bool, bool, bool)| #[trigger] observe.ensures((), facts) && {
+            let (unit, checkout, literal, directory) = facts;
+            if job@ != "detect"@ && job@ != "aggregate"@ && !unit {
+                out matches Err(e) && e@ == "component action names unregistered job "@ + job@
+            } else if !literal || directory {
+                out matches Err(e) && e@ == "component action must be a literal checkout directory: "@ + action@
+            } else if job@ == "detect"@ && !checkout {
+                out matches Err(e) && e@ == "detector checkout does not include component action "@ + action@
+            } else { out == Ok::<(), String>(()) }
+        },
     },
 {
     lexical?;
+    let facts = observe();
+    assert(observe.ensures((), facts));
+    let (unit, checkout, literal, directory) = facts;
     match component_registered(job, unit, checkout, literal, directory) {
         Component::UnknownJob => Err(String::from_str("component action names unregistered job ").concat(job)),
         Component::InvalidPath => Err(String::from_str("component action must be a literal checkout directory: ").concat(action)),
@@ -1446,18 +1453,19 @@ pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
     }
     for (job, action) in &g.component_actions {
         let action = action.strip_prefix("$/").unwrap_or(action);
-        validate_component(
-            job,
-            action,
-            relative_path(action),
-            c.units.keys().any(|unit| job_id(unit) == *job),
-            g.detector.sparse_checkout.iter().any(|path| {
+        validate_component(job, action, relative_path(action), || {
+            let unit = c.units.keys().any(|unit| job_id(unit) == *job);
+            let checkout = g.detector.sparse_checkout.iter().any(|path| {
                 let path = path.trim_end_matches('/');
                 checkout_contains(path.as_bytes(), action.as_bytes())
-            }),
-            policy::identifier(action.as_bytes(), true),
-            action.ends_with('/'),
-        )?;
+            });
+            (
+                unit,
+                checkout,
+                policy::identifier(action.as_bytes(), true),
+                action.ends_with('/'),
+            )
+        })?;
     }
     if let Some(startup) = &g.startup {
         super::startup::validate(c, startup)?;

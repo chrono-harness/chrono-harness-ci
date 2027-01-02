@@ -1982,6 +1982,7 @@ mod native {
     const PROFILE: &str = ".chrono-harness/ci/check.json";
     const LOCAL_MANIFEST: &str = ".chrono-harness/state/collection/manifest.json";
     const LOCAL_UNIT_REPORT: &str = ".chrono-harness/state/ci/check.json";
+    const LOCAL_CONTEXT: &str = ".chrono-harness/state/collection/worktree-context.json";
     const LOCAL_REPORT_BYTES: u64 = 123456;
     const PREPARE: &str = ".chrono-harness/ci/prepare-build";
     const FACTS: &str = ".chrono-harness/config.json";
@@ -4179,7 +4180,7 @@ mod native {
                 .unwrap();
                 let raw = peer.read(&mut input).unwrap();
                 if Path::new("local-collect").is_file() {
-                    let expected = json!({"operation":"full-collect","context":"local-context.json",
+                    let expected = json!({"operation":"full-collect","context":LOCAL_CONTEXT,
                         "scope":{"kind":"collect","manifest":LOCAL_MANIFEST},
                         "base":BASE,"candidate":CANDIDATE,"profile":PROFILE});
                     assert_eq!(raw, serde_json::to_vec(&expected).unwrap());
@@ -8714,11 +8715,19 @@ mod native {
                 &root.join(".chrono-harness/judges.json"),
                 &serde_json::to_vec(&json!({"schema_version":2,"judges":judges})).unwrap(),
             );
+            let context = json!({"schema_version":2,"run_kind":"delivery","operation":"validate.delta",
+                "base":BASE,"dev_tip":BASE,"candidate":CANDIDATE});
+            let context_bytes = serde_json::to_vec(&context).unwrap();
+            publish(&root.join(LOCAL_CONTEXT), &context_bytes);
+            publish(&root.join(FACTS), b"{}");
+            publish(&root.join(PROFILE), b"{}");
             let previous = json!({"schema":"chrono-check-inputs/v1","request_sha256":digest(b"worktree"),
                 "source":"local","profile":PROFILE,"base":BASE,"candidate":CANDIDATE,"initial":false,
-                "context":{"path":"local-context.json","raw":[],"sha256":digest(b""),"semantic_digest":digest(b"{}")},
+                "context":{"path":LOCAL_CONTEXT,"raw":context_bytes,"sha256":digest(&context_bytes),
+                    "semantic_digest":chrono_ci::value_digest(&context).unwrap()},
                 "scope":{"kind":"collect","manifest":LOCAL_MANIFEST},
-                "evidence":{"current_observation":{"source":"worktree"}},"originals":[]});
+                "evidence":{"current_observation":{"source":"worktree"}},
+                "originals":[{"path":LOCAL_CONTEXT,"sha256":digest(&context_bytes)}]});
             let request = json!({"schema":"chrono-check-input-request/v1","source":"local","host_root":root,
                 "host_config":FACTS,"effective_config":FACTS,"host_config_sha256":digest(b"{}"),
                 "effective_config_sha256":digest(b"{}"),"profile":PROFILE,"profile_sha256":digest(b"{}"),
@@ -8744,7 +8753,9 @@ mod native {
                 "{mode}: {stderr}"
             );
             assert_eq!(
-                fs::read_to_string(root.join("local-report-read")).unwrap(),
+                fs::read_to_string(root.join("local-report-read")).unwrap_or_else(|error| panic!(
+                    "{mode}: local report was not read: {error}; {stderr}"
+                )),
                 LOCAL_UNIT_REPORT
             );
             if mode != "ok" {
@@ -8771,6 +8782,7 @@ mod native {
             assert!(stderr.is_empty());
             let reply: Value = serde_json::from_slice(&result.stdout).unwrap();
             assert_eq!(reply["source"], "local");
+            assert_eq!(reply["originals"][0], previous["originals"][0]);
             for field in ["base", "candidate", "scope", "context"] {
                 assert_eq!(reply[field], previous[field], "{field}");
             }
@@ -11586,10 +11598,15 @@ mod native {
                                 json!(format!("{AGGREGATE_OUT}/"))
                             }
                             Some("bounded-file-sha256") if Path::new("local-collect").is_file() => {
-                                assert_eq!(
-                                    q,
-                                    json!({"operation":"bounded-file-sha256","path":LOCAL_UNIT_REPORT,"limit":LOCAL_REPORT_BYTES})
-                                );
+                                let expected = json!({"operation":"bounded-file-sha256",
+                                    "path":LOCAL_UNIT_REPORT,"limit":LOCAL_REPORT_BYTES});
+                                if q != expected {
+                                    println!(
+                                        "{}",
+                                        json!({"Err": format!("local report call differs: expected {expected}; received {q}")})
+                                    );
+                                    continue;
+                                }
                                 assert!(!Path::new(LOCAL_MANIFEST).exists());
                                 publish(
                                     Path::new("local-report-read"),
