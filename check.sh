@@ -15,4 +15,12 @@ shopt -s noexpand_translation 2>/dev/null || :
 messages=($" line " "%s: "$"line %d: " $"command not found" $"%s: not found")
 TEXTDOMAIN=$saved_domain
 LANG=$saved_lang
+# Each default --native invocation gets a new Cargo directory. Preserve
+# caller-selected output roots and explicit Cargo incremental settings.
+if [[ $# == 1 && $1 == --native &&
+      -z ${CARGO_TARGET_DIR-} && -z ${CARGO_BUILD_TARGET_DIR-} && -z ${CARGO_BUILD_BUILD_DIR-} &&
+      ! ${CARGO_INCREMENTAL+x} && ! ${CARGO_BUILD_INCREMENTAL+x} &&
+      ! ${CARGO_PROFILE_DEV_INCREMENTAL+x} && ! ${CARGO_PROFILE_TEST_INCREMENTAL+x} ]]; then
+    export CARGO_INCREMENTAL=0
+fi
 exec ".chrono-harness/ci/seeds/$asset" component-check-v1 "$0" "${BASH_VERSINFO[0]}" --bash-messages "${messages[@]}" .chrono-harness/ci/native-check.json "$@"

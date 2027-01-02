@@ -28,10 +28,11 @@ mod roadmap_lock {
     }
 }
 use roadmap_lock::{RoadmapAction, roadmap_action};
-// Keep the deployed maintenance script and its command-boundary tests in
-// the host proof inputs. Their behavior is exercised by test.linked-scratch.
+// Include both Bash command-boundary suites and the maintenance script in
+// the host proof inputs. The registered shell operations run these suites.
 const _: &str = include_str!("../maintain-linked.sh");
 const _: &str = include_str!("tests/maintain-linked.sh");
+const _: &str = include_str!("tests/native-launcher.sh");
 
 verus! {
 pub fn native_check_launcher() -> &'static str { include_str!("../../check.sh") }

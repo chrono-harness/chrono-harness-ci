@@ -36,6 +36,7 @@
       "ci": {
         "tests": [
           "test:ci-tests",
+          "test:native-launcher-tests",
           "test:linked-scratch-tests"
         ],
         "report_path": ".chrono-harness/state/ci/check.json"
