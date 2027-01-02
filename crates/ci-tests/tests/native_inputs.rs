@@ -3191,7 +3191,10 @@ mod native {
                 listed.as_object_mut().unwrap().remove("conclusion");
             }
             if multi_transfer(case) {
-                json!([{"jobs":[second, listed, detector]},{"jobs":[prior]}])
+                let mut selected = second.clone();
+                selected["status"] = json!("in_progress");
+                selected["conclusion"] = Value::Null;
+                json!([{"jobs":[selected, listed, detector]},{"jobs":[prior]}])
             } else {
                 json!([{"jobs":[listed,detector]},{"jobs":[prior]}])
             }
@@ -3587,8 +3590,9 @@ mod native {
                 "repos/example/project/actions/jobs/93"
             );
             assert_eq!(
-                processes[3]["argv"][1],
-                "repos/example/project/actions/jobs/94"
+                processes.get(3).map(|row| &row["argv"][1]),
+                Some(&json!("repos/example/project/actions/jobs/94")),
+                "{case}: {diagnostic}"
             );
             if case == "multi-producer" {
                 assert_eq!(processes.len(), 4);
