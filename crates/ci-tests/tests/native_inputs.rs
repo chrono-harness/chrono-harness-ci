@@ -5812,6 +5812,7 @@ mod native {
         let raw = std::io::stdin().lock().lines().next().unwrap().unwrap();
         let retained = Path::new("ordered-reference").is_file();
         let complete_retained = Path::new("retained-flow").is_file();
+        let retained_nondefault = Path::new("retained-nondefault").is_file();
         let request = serde_json::from_str::<Value>(&raw).unwrap();
         if complete_retained {
             let mut calls = fs::OpenOptions::new()
@@ -5848,10 +5849,21 @@ mod native {
                 );
             }
             Some("read-bounded-text") => {
-                assert_eq!(
-                    raw,
-                    r#"{"operation": "read-bounded-text", "path": ".chrono-harness/state/check.json", "limit": 67108864}"#
-                );
+                if retained_nondefault {
+                    let expected = r#"{"operation": "read-bounded-text", "path": ".chrono-harness/state/check.json", "limit": 5}"#;
+                    if raw != expected {
+                        println!(
+                            "{}",
+                            json!({"Err":format!("unexpected bounded request: {raw}")})
+                        );
+                        return;
+                    }
+                } else {
+                    assert_eq!(
+                        raw,
+                        r#"{"operation": "read-bounded-text", "path": ".chrono-harness/state/check.json", "limit": 67108864}"#
+                    );
+                }
                 if let Ok(mode) = fs::read_to_string("runner-reply") {
                     match mode.as_str() {
                         "exit" => {
@@ -5910,10 +5922,15 @@ mod native {
                         );
                     }
                     Some(".chrono-harness/state/stdout") => {
-                        assert_eq!(
-                            raw,
-                            r#"{"operation": "read-original", "original": {"sha256": "out", "path": ".chrono-harness/state/stdout"}}"#
-                        );
+                        let expected = r#"{"operation": "read-original", "original": {"sha256": "out", "path": ".chrono-harness/state/stdout"}}"#;
+                        if retained_nondefault && raw != expected {
+                            println!(
+                                "{}",
+                                json!({"Err":format!("unexpected stdout request: {raw}")})
+                            );
+                            return;
+                        }
+                        assert_eq!(raw, expected);
                         println!(
                             "{}",
                             json!({"Ok":r#"{"request_id":"request","status":"passed"}"#})
@@ -6366,6 +6383,91 @@ mod native {
             fs::read_to_string(&output).unwrap(),
             format!("{prefix}LANDED_CHECK_PATHS\n")
         );
+        fs::remove_file(root.join("reject-retained-stderr")).unwrap();
+        let retained_file = root.join("retained-flow");
+        let original_report = fs::read_to_string(&retained_file).unwrap();
+        let without_launch = original_report
+            .strip_suffix(
+                r#","launch_original":{"sha256":"start","path":".chrono-harness/state/launch"}}}"#,
+            )
+            .unwrap();
+        let without_stdout = without_launch.replace(
+            r#","stdout_original":{"sha256":"out","path":".chrono-harness/state/stdout"}"#,
+            "",
+        );
+        let settings = root.join("profileé.json");
+        fs::write(
+            &settings,
+            r#"{"policy":{"collection_limits":{"report_bytes":5}}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("retained-nondefault"), b"").unwrap();
+        fs::write(root.join(".chrono-harness/state/original"), b"1").unwrap();
+        for (label, document, expected_error, expected_calls, expected_paths) in [
+            (
+                "budget",
+                original_report.clone(),
+                Some("ValueError: landed report exceeds the registered byte limit"),
+                "scoped-check-profile\nread-bounded-text\nread-original\nread-original\n",
+                prefix.to_owned(),
+            ),
+            (
+                "missing-launch",
+                format!("{without_launch}}}}}"),
+                None,
+                calls,
+                prefix.to_owned(),
+            ),
+            (
+                "null-launch",
+                format!("{without_launch},\"launch_original\":null}}}}"),
+                None,
+                calls,
+                prefix.to_owned(),
+            ),
+            (
+                "missing-stdout",
+                format!("{without_stdout}}}}}"),
+                Some("KeyError: 'stdout_original'"),
+                "scoped-check-profile\nread-bounded-text\nread-original\n",
+                concat!(
+                    "paths<<LANDED_CHECK_PATHS\n",
+                    "host/.chrono-harness/state\n",
+                    "host/.chrono-harness/state/original\n",
+                )
+                .to_owned(),
+            ),
+        ] {
+            fs::write(&requests, b"").unwrap();
+            fs::write(&output, b"").unwrap();
+            fs::write(&retained_file, document).unwrap();
+            fs::write(root.join(".chrono-harness/state/stdout"), b"123").unwrap();
+            let stderr_size: &[u8] = if label == "budget" { b"12" } else { b"1" };
+            fs::write(root.join(".chrono-harness/state/stderr"), stderr_size).unwrap();
+            let result = run(&output);
+            let diagnostic = String::from_utf8(result.stderr).unwrap();
+            assert_eq!(
+                result.status.code(),
+                Some(i32::from(expected_error.is_some())),
+                "{label}: {diagnostic}"
+            );
+            assert_eq!(
+                diagnostic.lines().last(),
+                expected_error,
+                "{label}: {diagnostic}"
+            );
+            assert!(result.stdout.is_empty(), "{label}");
+            assert_eq!(
+                fs::read_to_string(&requests).unwrap(),
+                expected_calls,
+                "{label}"
+            );
+            assert_eq!(
+                fs::read_to_string(&output).unwrap(),
+                format!("{expected_paths}LANDED_CHECK_PATHS\n"),
+                "{label}"
+            );
+        }
         fs::write(root.join(".chrono-harness/config.json"), b"{}").unwrap();
         let missing = run(&target);
         assert_eq!(missing.status.code(), Some(1));

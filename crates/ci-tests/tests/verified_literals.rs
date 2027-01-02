@@ -787,9 +787,9 @@ fn scoped_slot_failure_precedes_a_bad_profile_kind() {
         0u8,
         &13u8,
         17,
-        |state: u8, slot: &u8, limit: u64| -> (out: (u8,Result<u8,u8>))
-            ensures out == (state, Err(if *slot == 13 && limit == 17 { 1u8 } else { 2u8 })),
-        { (state, Err(if *slot == 13 && limit == 17 { 1 } else { 2 })) },
+        |state: u8, slot: &u8, operation: &'static str, limit: u64| -> (out: (u8,Result<u8,u8>))
+            ensures out == (state, Err(if *slot == 13 && operation@ == "read-bounded-text"@ && limit == 17 { 1u8 } else { 2u8 })),
+        { (state, Err(if *slot == 13 && operation == "read-bounded-text" && limit == 17 { 1 } else { 2 })) },
         || -> (out: Result<bool,u8>) ensures out == Err(3u8) { Err(3) },
         |_: u8, _: &u8, _: u64, _: u8, _: bool| -> (out: Result<(),u8>)
             ensures out == Err(4u8), { Err(4) },
@@ -971,11 +971,12 @@ fn a_retained_read_charges_the_path_resolved_from_its_own_reference() {
         ensures out == Ok(if *path == 3 { 2u64 } else { 4u64 }),
     { Ok(if *path == 3 { 2 } else { 4 }) };
     let budget_error = || -> (out: u8) ensures out == 9u8, { 9 };
-    let read = |reference: &u8| -> (out: Result<u8,u8>)
-        ensures out == Ok(*reference), { Ok(*reference) };
-    let first = read_charged(&mut paths,&11u8,&mut remaining,locate,stat,budget_error,read);
+    let read = |operation: &str, reference: &u8| -> (out: Result<u8,u8>)
+        ensures out == if operation@ == "read-original"@ { Ok(*reference) } else { Err(8u8) },
+    { if operation == "read-original" { Ok(*reference) } else { Err(8) } };
+    let first = read_charged(&mut paths,&11u8,"read-original",&mut remaining,locate,stat,budget_error,read);
     assert(first == Ok(11u8) && remaining == 3);
-    let second = read_charged(&mut paths,&12u8,&mut remaining,locate,stat,budget_error,read);
+    let second = read_charged(&mut paths,&12u8,"verify-original",&mut remaining,locate,stat,budget_error,read);
     assert(second == Err(9u8) && remaining == 3);
     assert(paths@ =~= seq![3u8,7u8]);
 }
@@ -1016,6 +1017,20 @@ fn an_alias_of_the_full_slot_is_rejected_before_verification() {
         || -> (out: u8) ensures out == 7u8, { 7 },
     );
     assert(result == Err(7u8) && paths@ =~= seq![1u8]);
+}
+
+fn full_publication_and_registry_wait_for_original_verification() {
+    use policy::landed_report::after_full_original;
+    let rejected = after_full_original(1u8,
+        |state:u8| -> (out:(u8,Result<(),u8>)) ensures out == (state,Err(7u8)),
+        { (state,Err(7)) },
+        |_:u8| -> (out:Result<(),u8>) ensures out == Err(8u8), { Err(8) });
+    assert(rejected == Err(7u8));
+    let inspected = after_full_original(1u8,
+        |state:u8| -> (out:(u8,Result<(),u8>)) ensures out == (2u8,Ok(())),
+        { (2,Ok(())) },
+        |state:u8| -> (out:Result<(),u8>) ensures out == Err(state), { Err(state) });
+    assert(inspected == Err(2u8));
 }
 
 fn only_the_decoded_runner_reply_advances_the_request_observation() {

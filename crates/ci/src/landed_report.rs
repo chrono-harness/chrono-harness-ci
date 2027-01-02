@@ -1939,13 +1939,13 @@ fn trailing_comma_diagnostic(bytes: &[u8], failure: JsonFailure, offset: usize)
 // The path is evidence even if metadata cannot be read. A failed runner
 // request still consumes the bytes already observed by stat.
 pub(crate) fn read_charged<P,T,V,E,L,S,B,R>(
-    paths: &mut Vec<P>, reference: &T, remaining: &mut u64,
+    paths: &mut Vec<P>, reference: &T, operation: &str, remaining: &mut u64,
     locate: L, stat: S, limit_error: B, read: R,
 ) -> (out: Result<V,E>)
     where L: FnOnce(&T) -> Result<P,E>, S: FnOnce(&P) -> Result<u64,E>,
-        B: FnOnce() -> E, R: FnOnce(&T) -> Result<V,E>,
+        B: FnOnce() -> E, R: FnOnce(&str,&T) -> Result<V,E>,
     requires locate.requires((reference,)), forall|p:&P| stat.requires((p,)),
-        limit_error.requires(()), read.requires((reference,)),
+        limit_error.requires(()), read.requires((operation,reference)),
     ensures
         (exists|e:E| #[trigger] locate.ensures((reference,),Err(e))
             && out == Err(e) && final(paths)@ == old(paths)@
@@ -1957,7 +1957,7 @@ pub(crate) fn read_charged<P,T,V,E,L,S,B,R>(
                 Err(e) => out == Err(e) && *final(remaining) == *old(remaining),
                 Ok(size) => if size <= *old(remaining) {
                     *final(remaining) as int + size as int == *old(remaining) as int
-                        && read.ensures((reference,),out)
+                        && read.ensures((operation,reference),out)
                 } else {
                     *final(remaining) == *old(remaining) && match out {
                         Err(error) => limit_error.ensures((),error),
@@ -1988,7 +1988,7 @@ pub(crate) fn read_charged<P,T,V,E,L,S,B,R>(
     match charge_original(*remaining, size) {
         Some(left) => {
             *remaining = left;
-            read(reference)
+            read(operation,reference)
         }
         None => Err(limit_error()),
     }
@@ -3266,13 +3266,13 @@ pub(crate) fn scoped_limit<'a,T,E,C,B>(policy: &'a T, collection: C, bytes: B)
 pub(crate) fn scoped_report<S,P,V,T,E,R,K,D>(
     state: S, slot: &P, limit: u64, read: R, kind: K, decode: D,
 ) -> (out: Result<T,E>)
-    where R: FnOnce(S,&P,u64) -> (S,Result<V,E>),
+    where R: FnOnce(S,&P,&'static str,u64) -> (S,Result<V,E>),
         K: FnOnce() -> Result<bool,E>,
         D: FnOnce(S,&P,u64,V,bool) -> Result<T,E>,
-    requires read.requires((state,slot,limit)), kind.requires(()),
+    requires read.requires((state,slot,"read-bounded-text",limit)), kind.requires(()),
         forall|s:S, v:V, retained:bool| decode.requires((s,slot,limit,v,retained)),
     ensures exists|s:S, value:Result<V,E>|
-        #[trigger] read.ensures((state,slot,limit), (s,value)) &&
+        #[trigger] read.ensures((state,slot,"read-bounded-text",limit), (s,value)) &&
         match value {
             Err(error) => out == Err(error),
             Ok(check) => exists|selected: Result<bool,E>| #[trigger] kind.ensures((), selected) &&
@@ -3282,8 +3282,8 @@ pub(crate) fn scoped_report<S,P,V,T,E,R,K,D>(
                 },
         },
 {
-    let (state_after_read, value) = read(state, slot, limit);
-    assert(read.ensures((state,slot,limit), (state_after_read,value)));
+    let (state_after_read, value) = read(state, slot, "read-bounded-text", limit);
+    assert(read.ensures((state,slot,"read-bounded-text",limit), (state_after_read,value)));
     let check = match value { Ok(check) => check, Err(error) => return Err(error) };
     match kind() {
         Err(error) => {
@@ -3373,6 +3373,28 @@ pub(crate) fn verify_full_original<P,E,F,R>(
     let saved = &paths[paths.len() - 1];
     assert(*saved == original);
     verify(saved,text,"verify-original")
+}
+
+/// Publication and registry inspection can only use the state left by
+/// successful verification of the immutable report original.
+pub(crate) fn after_full_original<S,E,V,N>(
+    state: S, verify: V, inspect: N,
+) -> (out: Result<(),E>)
+    where V: FnOnce(S) -> (S,Result<(),E>), N: FnOnce(S) -> Result<(),E>,
+    requires verify.requires((state,)), forall|s:S| inspect.requires((s,)),
+    ensures exists|s:S, verified:Result<(),E>|
+        #[trigger] verify.ensures((state,),(s,verified))
+        && match verified {
+            Err(error) => out == Err(error),
+            Ok(()) => inspect.ensures((s,),out),
+        },
+{
+    let (after, verified) = verify(state);
+    assert(verify.ensures((state,),(after,verified)));
+    match verified {
+        Err(error) => Err(error),
+        Ok(()) => inspect(after),
+    }
 }
 
 fn verdict_position(field: RangeField) -> (i: usize)
@@ -4188,7 +4210,7 @@ mod native {
         Ok(p.into())
     }
 
-    // verus-boundary 6f176e015068f67db94eb6a3af14dd53044f693c2ed02d942960d7f2ca082f8c Supplies path resolution, metadata and the original reader for the same reference to read_charged.
+    // verus-boundary 1c2f1d5142a41eddaf153e6e2db317fb0810871395769b60f7ac7acc1b98b82b Supplies path resolution, metadata and the runner callback for the charged operation and original reference.
     fn original(
         root: &Path,
         reference: &Value,
@@ -4202,6 +4224,7 @@ mod native {
         read_charged(
             paths,
             reference,
+            operation,
             remaining,
             |reference| Ok(path(root, text(field(reference, "path")?)?)?),
             |path| {
@@ -4216,7 +4239,7 @@ mod native {
                 ReportError::from("landed report exceeds the registered byte limit")
                     .at(ReportSite::Retained(RetainedPhase::Budget, source))
             },
-            |reference| read(json!({"operation":operation,"original":reference})),
+            |operation, reference| read(json!({"operation":operation,"original":reference})),
         )
     }
 
@@ -4403,7 +4426,7 @@ mod native {
         Ok(())
     }
 
-    // verus-boundary 0ba1eadba9e26a737a4e014127f0dd403bdb0b1791e7a7d86ee093b3687017d4 Supplies local slot and original bytes to read_full_slot and verify_full_original, then checks publication paths and judges.
+    // verus-boundary 657366b5de38900250ca361f2b575125d433ecf37b7730d9fd3792d234bb0427 Supplies the local slot, observed report fields and original bytes to the full-report checks.
     fn full_report(
         root: &Path,
         limits: ConfigLimits,
@@ -4433,19 +4456,45 @@ mod native {
         }
         let original = path(root, text(&report["report_path"])?)?;
         let same_slot = original == slot;
-        verify_full_original(
-            paths,
-            original,
-            same_slot,
-            raw,
-            |path, text, operation| {
-                read(json!({"operation":operation,"original":{
-                    "path":path,"sha256":crate::files::sha256(text.as_bytes())
-                }}))
-                .map(|_| ())
+        after_full_original(
+            (paths, read),
+            |(paths, read)| {
+                let result = verify_full_original(
+                    paths,
+                    original,
+                    same_slot,
+                    raw,
+                    |path, text, operation| {
+                        read(json!({"operation":operation,"original":{
+                            "path":path,"sha256":crate::files::sha256(text.as_bytes())
+                        }}))
+                        .map(|_| ())
+                    },
+                    || "expected a distinct retained full report".into(),
+                );
+                ((paths, read), result)
             },
-            || "expected a distinct retained full report".into(),
-        )?;
+            |(paths, read)| {
+                inspect_full_publication(
+                    root, limits, settings, base, candidate, &report, paths, read,
+                )
+            },
+        )
+    }
+
+    // verus-boundary ef6c7680f690662606943fa9a1ac5a9f724bc1715be903d0bb2acc1325c05d55 Supplies publication paths, registry bytes and judge facts after the report original is verified.
+    fn inspect_full_publication(
+        root: &Path,
+        limits: ConfigLimits,
+        settings: &Value,
+        base: &str,
+        candidate: &str,
+        report: &Value,
+        paths: &mut Vec<PathBuf>,
+        read: &mut impl FnMut(Value) -> Result<Value, ReportError>,
+    ) -> Result<(), ReportError> {
+        let receipt = &report["publication"];
+        let request = &report["request"];
         let names = receipt["originals"]
             .as_array()
             .ok_or("expected publication originals")?;
@@ -4559,7 +4608,7 @@ mod native {
         .map_err(|error| error.native)
     }
 
-    // verus-boundary de5707b1c40a511fb53a9db2dcab193453d5270c10a3a1a7035e7a7cf7985a2d Supplies selected profile, settings and slot observations to scope_with_slot, scoped_limit, scoped_report and ordered_range_verdict.
+    // verus-boundary 486a4b251e4a620516559a20e3cdfba02a614edd5141a8a9abe5f9bdc46dd8db Supplies profile, settings, runner observations and bindings for the bounded read and range verdict.
     fn collect_report(
         root: &Path,
         limits: ConfigLimits,
@@ -4649,10 +4698,9 @@ mod native {
             (paths, &mut read),
             &slot,
             limit,
-            |(paths, read), slot, limit| {
-                let result =
-                    read(json!({"operation":"read-bounded-text","path":slot,"limit":limit}))
-                        .and_then(|value| decode(max_digits, value));
+            |(paths, read), slot, operation, limit| {
+                let result = read(json!({"operation":operation,"path":slot,"limit":limit}))
+                    .and_then(|value| decode(max_digits, value));
                 ((paths, read), result)
             },
             || {
