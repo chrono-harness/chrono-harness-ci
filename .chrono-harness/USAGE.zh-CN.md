@@ -62,3 +62,11 @@
 升级后用 `mise exec -- chrono-worktree status --host-root .` 查看登记与保护原因。旧登记不会自动改写。核对目标检出的归属、尚未交接的工作和[清理策略](cleanup.json)后，在主检出逐项运行 `mise exec -- chrono-worktree migrate --host-root . --path "$path" --adopt-cleanup-policy`，其中 `path` 是已登记检出的绝对路径。若迁移被拒绝，保留现场并按回执处理。
 
 原策略以创建后 23 小时和 24 小时分别判定复用与删除。现在两者都要求连续空闲 24 小时，首次观察、受管使用和最近写入均须满足窗口。只读访问需使用租约。仍在使用、身份未知、诊断未交接或保全失败的工作继续保留。维护不删除原分支。按回执 `source_preservation` 中的 `original_ref`、`index_ref` 和 `retained_ref` 在新目录[恢复并核对差异](https://github.com/chrono-harness/chrono-harness-example/blob/4f6083cd8f3e1ee8147cf6ff7ed9ef2041fd7d55/README.md#L50)。
+
+### 已交接任务目录中的 Cargo 缓存
+
+主检出先安装 Worktree 0.5.0 或更新版本，再启用[关联维护](worktree.json)。两小时服务持有整机和工作树租约，运行[主检出的维护脚本](maintain-linked.sh)。它只检查 `.chrono-harness/state/编号-任务/target/debug/incremental/`。上层 state 目录仅用于判断是否需要派发，原目录保留。
+
+没有写入和元数据变化超过 24 小时后，脚本可删除只有一个硬链接的 rustc 目标文件、预链接位码和已知增量表。它核对 Cargo 标记、构建锁文件、卷、物理路径、Git 索引和读者。保留活跃或缺少标记的缓存、链接、锁、未知文件、故障诊断、发行工具与原始报告。索引读取失败或删除不完整会报错。
+
+查看 `linked_scratch_maintenance` 中的实际程序、退出码和输出，对照运行前后缓存占用。主检出登记变化时，核实归属后只对该地址执行上面的迁移。回退时先用新程序撤销选择并核旧配置，再恢复旧工作器。Cargo 会在需要时重建已释放文件。
