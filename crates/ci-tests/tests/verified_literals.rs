@@ -675,6 +675,19 @@ fn unit_source_and_budget_limits() {
     assert(fork is None && !invalid && !exact && fits && !repeated);
 }
 
+fn storage_replacement_opens_the_reserved_target(path: &str, member: &str, bytes: &[u8]) {
+    use policy::retained_descriptors::reserved_write;
+    let reserve = |p: &str, m: &str, n: usize| -> (r: Result<u8,String>)
+        ensures p == path && m == member && n == bytes@.len() ==> r == Ok::<u8,String>(17),
+        { Ok(17) };
+    let open = |p:u8| -> (r: Result<u8,String>)
+        ensures p == 17 ==> r matches Err(e) && e@ == "open refused"@,
+        { Err("open refused".to_string()) };
+    let write = |_:u8, _: &[u8]| -> (r: Result<(),String>) ensures r.is_ok() { Ok(()) };
+    let result = reserved_write(path,member,bytes,reserve,open,write);
+    assert(result matches Err(e) && e@ == "open refused"@);
+}
+
 fn storage_short_read_and_host_collision() {
     let partial = policy::retained_descriptors::transferred(32,32,7,6);
     let overflow = policy::retained_descriptors::transferred(usize::MAX,32,32,32);

@@ -826,6 +826,10 @@ mod native {
             ("unit-protocol", "conflict", 1),
             ("empty-id", "conflict", 1),
             ("wrong-candidate", "conflict", 1),
+            ("collect-candidate", "conflict", 1),
+            ("collect-base", "conflict", 1),
+            ("collect-path", "conflict", 1),
+            ("gather-digest", "conflict", 1),
             ("scope", "conflict", 1),
             ("base", "conflict", 1),
             ("digest", "conflict", 1),
@@ -920,11 +924,28 @@ mod native {
                 let hash = write(root,"ui.json",unit.clone());
                 let row = json!({"unit":"ui","path":"state/ui.json","sha256":hash});
                 let manifest = write(root,"manifest.json",json!({"schema":"chrono-ci-collection/v1","reports":[row]}));
+                let gather_digest = if change == "gather-digest" { hash.as_str() } else { manifest.as_str() };
                 write(root,"gather.json",json!({"schema":"chrono-ci-gather/v1","repository":"org/host",
                     "result":{"base":"b","candidate":"c","status":"gathered-unjudged","run_attempt":3,
-                    "manifest_path":"state/manifest.json","manifest_sha256":manifest,
+                    "manifest_path":"state/manifest.json","manifest_sha256":gather_digest,
                     "units":[{"unit":"ui","run":92,"attempt":1,"latest_job_attempt":2,"job_id":231,"report_sha256":hash}]}}));
                 let mut check = envelope(json!({"kind":"collect","manifest":"state/manifest.json"}));
+                match change {
+                    "collect-candidate" => {
+                        check["request"]["candidate"] = json!("different");
+                        check["response"]["evidence"]["candidate"] = json!("different");
+                    }
+                    "collect-base" => {
+                        check["request"]["base"] = json!("different");
+                        check["response"]["evidence"]["base"] = json!("different");
+                    }
+                    "collect-path" => {
+                        check["request"]["scope"]["manifest"] = json!("state/other.json");
+                        check["response"]["evidence"]["execution_scope"]["manifest"] =
+                            json!("state/other.json");
+                    }
+                    _ => {}
+                }
                 if matches!(change, "result-hit" | "result-miss") {
                     check["response"]["results"] = json!([{"id":"other","status":"failed"},
                         {"id":"collect","status":if change=="result-hit" {"failed"} else {"passed"}}]);
@@ -964,6 +985,8 @@ mod native {
                     "scoped report identity"
                 }
                 "digest" | "missing-digest" => "judgment manifest digest",
+                "collect-candidate" | "collect-base" | "collect-path" => "check identity",
+                "gather-digest" => "manifest digest",
                 "operation" | "duplicate" | "late-duplicate" => "operation identity",
                 "missing" | "missing-and-wrong" | "malformed-results" => "build",
                 _ => "",

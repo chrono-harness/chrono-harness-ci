@@ -22,6 +22,30 @@ mod run_trace;
 verus! {
 
 #[cfg(verus_keep_ghost)]
+fn collection_publication_keeps_the_first_error(
+    slot: &str, original: &str, paths: &[String],
+) {
+    use policy::publish_gather;
+    let reference = |s: &str, p: &str, i: &[String]| -> (r: Result<(),u8>)
+        ensures s == slot && p == original && i == paths ==> r == Err::<(),u8>(7)
+        { Err(7) };
+    let rejected = publish_gather(slot,original,paths,reference,
+        |_: &str| -> (r: Result<(),u8>) ensures r == Err::<(),u8>(8) { Err(8) },
+        |_: &str, _: &str| -> (r: Result<(),u8>) ensures r == Err::<(),u8>(9) { Err(9) },
+    );
+    assert(rejected == Err::<(),u8>(7));
+}
+
+#[cfg(verus_keep_ghost)]
+fn bounded_detector_read_preserves_both_arguments(directory: &str, member: &str) {
+    let read = |path: String, limit: u64| -> (out: Result<u64,u8>)
+        ensures path@ == directory@ + "/"@ + member@ && limit == 12345 ==> out == Err::<u64,u8>(13),
+        { Err(13) };
+    let read = policy::read_detector_member(directory,member,12345,read);
+    assert(read == Err::<u64,u8>(13));
+}
+
+#[cfg(verus_keep_ghost)]
 fn template_run_errors_precede_unsuccessful_status(head:&str, tree:&str) {
     use policy::{DevelopmentRun,template_run};
     let bad_id = DevelopmentRun { repo:false, head_repo:true, push:true, branch:true, workflow:true,

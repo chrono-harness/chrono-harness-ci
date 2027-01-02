@@ -67,24 +67,27 @@ impl Storage {
         let value:Value=self.call(json!({"operation":"inventory","fact":{"action":"adoption","producers":["check-original"]}}))?;
         Ok(!value.is_null())
     }
-    // verus-boundary e63b0fe775b7633e3d850f68762f439e62d6a78d9875c7ab662fe92d628daa17 Creates directories through the owning publication channel or the native filesystem.
+    // verus-boundary 4cf5b6f74aee6ce0fe00057f8a4ba8448ba5a0a30d41bcfcafc7b26436dfc058 Creates directories through the owning publication channel or the native filesystem.
     pub fn directory(
         &self,
         root: &Path,
         publication: Option<&str>,
         path: &str,
     ) -> Result<(), String> {
-        let target = crate::files::no_symlink_parents(root, path)?;
-        if let Some(directory) = publication {
-            let member = Path::new(path)
-                .strip_prefix(directory)
-                .map_err(|e| e.to_string())?
-                .to_str()
-                .ok_or("invalid directory member")?;
-            self.publication(json!({"kind":"create-member","path":directory,"name":member}))
-        } else {
-            std::fs::create_dir_all(target).map_err(|e| e.to_string())
-        }
+        create_directory(
+            publication,
+            path,
+            |path| crate::files::no_symlink_parents(root, path),
+            |directory, path| {
+                let member = Path::new(path)
+                    .strip_prefix(directory)
+                    .map_err(|e| e.to_string())?
+                    .to_str()
+                    .ok_or("invalid directory member")?;
+                self.publication(json!({"kind":"create-member","path":directory,"name":member}))
+            },
+            |target| std::fs::create_dir_all(target).map_err(|e| e.to_string()),
+        )
     }
     // verus-boundary c8471f6389222c57e121a1e46bf41a7f845303a6997db6dda654a0f6fba6023d Decodes the retained publication path and adoption flag from storage.
     pub fn start(
@@ -102,22 +105,33 @@ impl Storage {
         let created:Created=self.publication(json!({"kind":"create","parent":parent,"prefix":prefix,"producer":"check-original","consumer_prefix":consumer,"outcome":outcome}))?;
         Ok((created.path, created.adopted))
     }
-    // verus-boundary c66d3c8a91b0d6a47e8317ec0755b113517d917ace7f36143f5eece23e1f9428 Reserves a write with the storage owner, opens without following links and syncs bytes.
+    // verus-boundary 329652fe3b720f6def88b4c14fd658bfe0d65c38def8263e8f7dbfb2956162fa Reserves a write with the storage owner, opens without following links and syncs bytes.
     pub fn replace(&self, path: &str, member: &str, bytes: &[u8]) -> Result<(), String> {
-        let path: PathBuf = self.publication(
-            json!({"kind":"reserve-write","path":path,"name":member,"length":bytes.len()}),
-        )?;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(path)
-            .map_err(|e| e.to_string())?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| e.to_string())
+        reserved_write(
+            path,
+            member,
+            bytes,
+            |path, member, length| {
+                self.publication::<PathBuf>(
+                    json!({"kind":"reserve-write","path":path,"name":member,"length":length}),
+                )
+            },
+            |path| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                    .open(path)
+                    .map_err(|e| e.to_string())
+            },
+            |mut file, bytes| {
+                file.write_all(bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| e.to_string())
+            },
+        )
     }
 }
 #[cfg(not(verus_keep_ghost))]
@@ -218,6 +232,64 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 verus! {
+/// Check the requested path before making either directory change.
+pub(crate) fn create_directory<'a, P, V, M, L>(
+    owner: Option<&'a str>, path: &'a str, validate: V, managed: M, local: L,
+) -> (out: Result<(),String>)
+    where V: FnOnce(&'a str)->Result<P,String>,
+        M: FnOnce(&'a str,&'a str)->Result<(),String>, L: FnOnce(P)->Result<(),String>,
+    requires validate.requires((path,)),
+        owner is Some ==> managed.requires((owner.unwrap(),path)),
+        forall|target:P| local.requires((target,)),
+    ensures exists|checked:Result<P,String>| #[trigger] validate.ensures((path,),checked) &&
+        match checked {
+            Err(e) => out == Err::<(),String>(e),
+            Ok(target) => match owner {
+                Some(directory) => managed.ensures((directory,path),out),
+                None => local.ensures((target,),out),
+            },
+        },
+{
+    let checked = validate(path);
+    assert(validate.ensures((path,),checked));
+    let target = checked?;
+    match owner {
+        Some(directory) => managed(directory,path),
+        None => local(target),
+    }
+}
+
+/// The storage response supplies the actual destination. Preserve each first error.
+pub(crate) fn reserved_write<'a,P,F,R,O,W>(
+    path: &'a str, member: &'a str, bytes: &'a [u8], reserve: R, open: O, write: W,
+) -> (out: Result<(),String>)
+    where
+        R: FnOnce(&'a str,&'a str,usize)->Result<P,String>,
+        O: FnOnce(P)->Result<F,String>,
+        W: FnOnce(F,&'a [u8])->Result<(),String>,
+    requires
+        reserve.requires((path,member,bytes@.len() as usize)),
+        forall|p:P| #[trigger] reserve.ensures((path,member,bytes@.len() as usize),Ok(p)) ==> open.requires((p,)),
+        forall|f:F| write.requires((f,bytes)),
+    ensures exists|reservation:Result<P,String>|
+        #[trigger] reserve.ensures((path,member,bytes@.len() as usize),reservation) &&
+        match reservation {
+            Err(e) => out == Err::<(),String>(e),
+            Ok(p) => exists|opened:Result<F,String>| #[trigger] open.ensures((p,),opened) &&
+                match opened {
+                    Err(e) => out == Err::<(),String>(e),
+                    Ok(f) => write.ensures((f,bytes),out),
+                },
+        },
+{
+    let reservation = reserve(path,member,bytes.len());
+    assert(reserve.ensures((path,member,bytes@.len() as usize),reservation));
+    let target = reservation?;
+    let opened = open(target);
+    assert(open.ensures((target,),opened));
+    write(opened?,bytes)
+}
+
 pub fn descriptor_batch(n:usize,capacity:usize) -> (read:Result<bool,&'static str>)
     ensures (read is Ok) == (n <= capacity), read is Ok ==> read.unwrap() == (n > 0),
         read is Err ==> read->Err_0@ == "invalid retained descriptor count"@,
