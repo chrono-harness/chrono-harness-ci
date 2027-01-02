@@ -1382,7 +1382,7 @@ pub struct Detector {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5999cc62d4b1d4b4159a054cf0d5ce9f66005c72a2e18df3a297d92dcaaf1938 Reads workflow registration and path sets for share_allowed, component_registered and literal path checks.
+// verus-boundary 2ef146eb6a8f0c0a61512f7ebdd97592b093eac9773871405f8000adda17b17b Reads workflow registration and path sets for share_allowed, component_registered and literal path checks.
 pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
     if c.collection.persistent_cache.is_some() {
         return Err("unit workflows register persistent_cache on the parent provider".into());
