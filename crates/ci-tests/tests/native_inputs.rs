@@ -2014,6 +2014,8 @@ mod native {
     .as_bytes();
 
     fn inventory_listing() {
+        let no_follow =
+            std::io::Error::from_raw_os_error(rustix::io::Errno::LOOP.raw_os_error()).to_string();
         for (case, error) in [
             ("tool", Some("inventory string field missing")),
             ("argv", Some("inventory string field missing")),
@@ -2052,7 +2054,7 @@ mod native {
             ),
             ("nonzero", Some("failed listing: all exit 23")),
             ("bad-path", Some("symlink path is not allowed:")),
-            ("reserved-link", Some("symbolic links")),
+            ("reserved-link", Some(no_follow.as_str())),
             ("managed", None),
             ("project-among-neighbors", None),
             ("missing-project", Some("inventory group binding drift")),

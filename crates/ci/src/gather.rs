@@ -1290,14 +1290,15 @@ pub fn available_time<T>(value: T, nanos: u128) -> (result: Result<T, &'static s
 }
 
 /// Continue from the same capture whose streams were charged to this download.
-pub(crate) fn download_attempt<P,D>(
+pub(crate) fn download_attempt<P,D,F:FnOnce()->bool>(
     budget: &mut AcquisitionBudget<D>,
     process: &super::observed::CommandObservation<P>,
     time_left: bool,
     more_attempts: bool,
     allowed_statuses: &[u16],
-    delay_fits: bool,
+    delay_fits: F,
 ) -> (out: (Option<u16>, bool, bool))
+    requires delay_fits.requires(()),
     ensures
         final(budget).deadline == old(budget).deadline,
         final(budget).stdout_remaining as int == if process.stdout_bytes@.len() <= old(budget).stdout_remaining {
@@ -1307,10 +1308,11 @@ pub(crate) fn download_attempt<P,D>(
         parsed(process.stderr_bytes@, out.0),
         out.1 == (time_left && process.failure is None && process.stdout_complete
             && process.stderr_complete && process.exit_code == 0),
+        exists|fits:bool| #[trigger] delay_fits.ensures((),fits) &&
         out.2 == (process.exit_code != 0 && process.failure is None && process.stdout_complete
             && process.stderr_complete && more_attempts
             && (out.0 is Some && allowed_statuses@.contains(out.0.unwrap()))
-            && final(budget).stdout_remaining > 0 && final(budget).stderr_remaining > 0 && delay_fits),
+            && final(budget).stdout_remaining > 0 && final(budget).stderr_remaining > 0 && fits),
 {
     budget.charge(process.stdout_bytes.len(), process.stderr_bytes.len());
     let capture_failed = process.failure.is_some() || !process.stdout_complete || !process.stderr_complete;
@@ -1320,9 +1322,11 @@ pub(crate) fn download_attempt<P,D>(
         None => false,
     };
     let success = download_accepted(time_left, capture_failed, process.exit_code);
+    let fits = delay_fits();
+    assert(delay_fits.ensures((),fits));
     let retry = retry(
         process.exit_code == 0, capture_failed, more_attempts, allowed,
-        budget.stdout_remaining, budget.stderr_remaining, delay_fits,
+        budget.stdout_remaining, budget.stderr_remaining, fits,
     );
     (status, success, retry)
 }
@@ -1705,7 +1709,7 @@ impl<'a> Transport<'a> {
         )
     }
 
-    // verus-boundary 5dd49a2ed54d5962d3e20fab3788d9f22da96db3dbb1815f3980ee4b54a48c14 Observes timed download processes using download_accepted, http_status and retry for the bounded policy.
+    // verus-boundary 98d67e540886da7e54b01809a01fed649388d0296949939cc6eea6c7f99b0869 Observes timed download processes using download_accepted, http_status and retry for the bounded policy.
     fn download(
         &mut self,
         run: u64,
@@ -1774,7 +1778,7 @@ impl<'a> Transport<'a> {
                 budget.is_ok(),
                 attempt < attempts,
                 policy.as_ref().map_or(&[], |p| p.http_statuses.as_slice()),
-                delay.is_some_and(|d| d < deadline.saturating_duration_since(Instant::now())),
+                || delay.is_some_and(|d| d < deadline.saturating_duration_since(Instant::now())),
             );
             if policy.is_some() {
                 record_download(
