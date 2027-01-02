@@ -35,7 +35,8 @@
     "units": {
       "ci": {
         "tests": [
-          "test:ci-tests"
+          "test:ci-tests",
+          "test:linked-scratch-tests"
         ],
         "report_path": ".chrono-harness/state/ci/check.json"
       }
