@@ -641,6 +641,29 @@ fn single_check_rejects_unguarded_writes_and_unverified_restores_before_publicat
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn single_check_preserves_policy_error_before_cache_rejection() {
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    let mut config = single_check();
+    config["persistent_cache"]
+        .as_object_mut()
+        .unwrap()
+        .remove("protected_save");
+    config["bootstrap"] = serde_json::json!(["line\nbreak"]);
+    write(dir, CONFIG, &config.to_string());
+    let generate = || chrono_ci::generate(dir, CONFIG, false).unwrap_err();
+    assert_eq!(generate(), "missing/invalid CI settings");
+    config["bootstrap"] = serde_json::json!(["./bootstrap"]);
+    write(dir, CONFIG, &config.to_string());
+    assert_eq!(
+        generate(),
+        "single-check cache writers require protected_save"
+    );
+    assert!(!dir.join(SINGLE_WORKFLOW).exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn cache_configuration_rejects_schema_then_relative_path_then_host_path() {
     use serde_json::json;
     let root = tempdir().unwrap();

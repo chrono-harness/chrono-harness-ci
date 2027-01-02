@@ -4972,6 +4972,33 @@ mod native {
             return;
         }
         assert_eq!(path, ".chrono-harness/ci/check.json");
+        if let Ok(mode) = fs::read_to_string("profile-reply") {
+            let (unit_report, collection_report) = match mode.as_str() {
+                "full-lexical" => (".chrono-harness/state/ci/../bad", LOCAL_CONTEXT),
+                "full-collection" => (LOCAL_UNIT_REPORT, LOCAL_MANIFEST),
+                "full-context" => (
+                    ".chrono-harness/state/ci/full.json",
+                    ".chrono-harness/state/collection/check.json",
+                ),
+                "full-ready" => (
+                    LOCAL_UNIT_REPORT,
+                    ".chrono-harness/state/collection/check.json",
+                ),
+                _ if mode.starts_with("full-") => panic!("read Full profile after {mode}"),
+                _ => ("", ""),
+            };
+            if !unit_report.is_empty() {
+                log_profile_request(&path);
+                println!(
+                    "{}",
+                    json!({"execution_units":{
+                        "units":{"ci":{"tests":["ci"],"report_path":unit_report}},
+                        "report_path":collection_report
+                    }})
+                );
+                return;
+            }
+        }
         if let Ok(case) = fs::read_to_string("config-reply") {
             let runner = env::current_dir()
                 .unwrap()
@@ -11128,6 +11155,99 @@ mod native {
 
     const STANDALONE_PROFILE: &str = ".chrono-harness/ci/standalone.json";
 
+    fn full_profile_precedes_lock_reads_and_output_publication() {
+        const FULL_COLLECTION: &str = ".chrono-harness/state/collection/full.json";
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut config: Value =
+            serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
+        config["schema"] = json!("chrono-github-units/v2");
+        config["standalone_profile"] = json!(STANDALONE_PROFILE);
+        config["full_contexts"] = json!({
+            "collection":FULL_COLLECTION,
+            "units":{"ci":".chrono-harness/state/ci/full.json"}
+        });
+        let runner = root.join(config["collection"]["runner"].as_str().unwrap());
+        fs::create_dir_all(runner.parent().unwrap()).unwrap();
+        symlink(env::current_exe().unwrap(), runner).unwrap();
+        publish(&root.join(PROVIDER), &serde_json::to_vec(&config).unwrap());
+        // No lock exists during the failure cases. Reaching the lock would
+        // replace the original rejection with a filesystem error.
+        let create = || chrono_ci::generate(&root, PROVIDER, false);
+        for (mode, expected, standalone_only) in [
+            (
+                "full-standalone-refused",
+                "standalone profile refused",
+                true,
+            ),
+            (
+                "full-standalone-empty",
+                "standalone branch inventory requires declared scoped units and an uploaded report",
+                true,
+            ),
+            (
+                "full-lexical",
+                "invalid relative path: \".chrono-harness/state/ci/../bad\"",
+                false,
+            ),
+            (
+                "full-collection",
+                "collection report collides with provider outputs",
+                false,
+            ),
+            (
+                "full-context",
+                "full context overlaps check report publication",
+                false,
+            ),
+        ] {
+            publish(&root.join("profile-reply"), mode.as_bytes());
+            assert_eq!(create(), Err(expected.into()), "{mode}");
+            let reads = fs::read_to_string(root.join("profile-paths")).unwrap();
+            let expected_reads = if standalone_only {
+                vec![STANDALONE_PROFILE]
+            } else {
+                vec![STANDALONE_PROFILE, PROFILE]
+            };
+            assert_eq!(reads.lines().collect::<Vec<_>>(), expected_reads, "{mode}");
+            assert!(!root.join(WORKFLOW).exists());
+            fs::remove_file(root.join("profile-paths")).unwrap();
+        }
+        publish(&root.join("profile-reply"), b"full-ready");
+        publish(
+            &root.join(LOCK),
+            include_bytes!("fixtures/github-actions.lock"),
+        );
+        assert_eq!(create(), Ok(true));
+        let generated = fs::read_to_string(root.join(WORKFLOW)).unwrap();
+        assert!(generated.contains("actions/checkout@v4.4.0"));
+        assert!(generated.contains("actions/upload-artifact@v4.6.2"));
+        assert_eq!(chrono_ci::generate(&root, PROVIDER, true), Ok(false));
+        assert_eq!(fs::read_to_string(root.join(WORKFLOW)).unwrap(), generated);
+
+        config["full_contexts"]["collection"] =
+            json!(".chrono-harness/state/collection/event.json");
+        config["gather"]["report_path"] = config["gather"]["manifest_path"].clone();
+        publish(&root.join(PROVIDER), &serde_json::to_vec(&config).unwrap());
+        fs::remove_file(root.join("profile-paths")).unwrap();
+        assert_eq!(
+            create(),
+            Err("full context must be a separate declared upload input".into())
+        );
+        assert!(!root.join("profile-paths").exists());
+        assert_eq!(fs::read_to_string(root.join(WORKFLOW)).unwrap(), generated);
+    }
+
+    fn log_profile_request(path: &str) {
+        use std::io::Write;
+        let mut log = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open("profile-paths")
+            .unwrap();
+        writeln!(log, "{path}").unwrap();
+    }
+
     fn registered_profile_precedes_generation() {
         let mut config: chrono_ci::units::Config =
             serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
@@ -11279,6 +11399,27 @@ mod native {
         let mut request = String::new();
         input.read_line(&mut request).unwrap();
         assert!(request.ends_with('\n'));
+
+        if case.starts_with("full-") {
+            assert_eq!(
+                serde_json::from_str::<Value>(&request).unwrap(),
+                json!({"operation":"scoped-check-profile","path":STANDALONE_PROFILE})
+            );
+            log_profile_request(STANDALONE_PROFILE);
+            let mut profile = scoped_check_profile();
+            match case {
+                "full-standalone-refused" => {
+                    println!("{}", json!({"Err":"standalone profile refused"}));
+                }
+                "full-standalone-empty" => {
+                    profile["units"] = json!({});
+                    println!("{}", json!({"Ok":profile}));
+                }
+                _ => println!("{}", json!({"Ok":profile})),
+            }
+            assert_eq!(input.read_line(&mut request).unwrap(), 0);
+            return;
+        }
 
         if matches!(
             case,
@@ -11982,6 +12123,7 @@ mod native {
                 }
                 check_profile_reply();
                 registered_profile_precedes_generation();
+                full_profile_precedes_lock_reads_and_output_publication();
                 local_collection_handoff();
                 scoped_replies();
                 check_selected_reply();

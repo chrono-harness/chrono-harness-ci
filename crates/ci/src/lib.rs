@@ -88,7 +88,7 @@ fn artifact_hidden_files(enabled: bool) -> (yaml:&'static str)
     if enabled { "          include-hidden-files: true\n" } else { "" }
 }
 
-fn uses_event_default(branches: &[String]) -> (selected: bool)
+pub(crate) fn uses_event_default(branches: &[String]) -> (selected: bool)
     ensures selected == event_default(branches@),
 {
     allocation::names_batch(branches, ":default")
@@ -387,6 +387,20 @@ pub(crate) fn workflow_delivery_scope(scope:Option<&units::Scope>) -> (name:&str
     }
 }
 
+pub(crate) fn retention_target<'a>(
+    profile: &'a str, scope: Option<&'a units::Scope>, standalone: Option<(&'a str, &'a str)>,
+) -> (out:((&'a str,&'a str),Option<(&'a str,&'a str)>))
+    ensures out.0.0 == profile,
+        out.0.1@ == match scope {
+            None => "all"@,
+            Some(units::Scope::Unit { unit }) => unit@,
+            Some(units::Scope::Collect { .. }) => "collect"@,
+        },
+        out.1 == standalone,
+{
+    ((profile,workflow_delivery_scope(scope)),standalone)
+}
+
 pub(crate) fn selected_cache_job<P,T,V,B>(
     render:Result<T,String>, policy:Option<&P>, validate:V, apply:B,
 ) -> (out:Result<T,String>)
@@ -501,11 +515,15 @@ pub(crate) fn facts_ownership(
 }
 
 pub(crate) open spec fn path_overlap_spec(a: &str, b: &str) -> bool {
-    a@ == b@ ||
-    (a.spec_bytes().len() < b.spec_bytes().len() && b.spec_bytes()[a.spec_bytes().len() as int] == 47 &&
-     cache_action::path_part(b.spec_bytes(),0,a.spec_bytes())) ||
-    (b.spec_bytes().len() < a.spec_bytes().len() && a.spec_bytes()[b.spec_bytes().len() as int] == 47 &&
-     cache_action::path_part(a.spec_bytes(),0,b.spec_bytes()))
+    path_overlap_bytes(a.spec_bytes(),b.spec_bytes())
+}
+
+pub(crate) open spec fn path_overlap_bytes(a:Seq<u8>,b:Seq<u8>) -> bool {
+    a == b ||
+    (a.len() < b.len() && b[a.len() as int] == 47 &&
+     cache_action::path_part(b,0,a)) ||
+    (b.len() < a.len() && a[b.len() as int] == 47 &&
+     cache_action::path_part(a,0,b))
 }
 
 
@@ -550,13 +568,255 @@ pub(crate) fn shell_bytes(input: &[u8]) -> (out: Vec<u8>)
 }
 
 fn overlap(a:&str,b:&str) -> (shared:bool)
-    ensures shared == (a@ == b@ ||
-        (a.spec_bytes().len() < b.spec_bytes().len() && b.spec_bytes()[a.spec_bytes().len() as int] == 47 &&
-         cache_action::path_part(b.spec_bytes(),0,a.spec_bytes())) ||
-        (b.spec_bytes().len() < a.spec_bytes().len() && a.spec_bytes()[b.spec_bytes().len() as int] == 47 &&
-         cache_action::path_part(a.spec_bytes(),0,b.spec_bytes()))),
+    ensures shared == path_overlap_spec(a,b),
 {
-    str::eq(a,b) || under(a.as_bytes(),b.as_bytes()) || under(b.as_bytes(),a.as_bytes())
+    incremental_receipts::equal_bytes(a.as_bytes(),b.as_bytes())
+        || under(a.as_bytes(),b.as_bytes()) || under(b.as_bytes(),a.as_bytes())
+}
+
+pub(crate) open spec fn inventory_separate(path: &str, artifact: &str, inputs: Seq<&str>, judges: Seq<initial::Binding>) -> bool {
+    cache_action::path_part(path.spec_bytes(), 0, ".chrono-harness/ci/".spec_bytes())
+        && !cache_action::path_part(path.spec_bytes(), 0, artifact.spec_bytes())
+        && (forall|i:int| 0 <= i < inputs.len() ==> !path_overlap_spec(path, #[trigger] inputs[i]))
+        && (forall|i:int| 0 <= i < judges.len() ==> !path_overlap_bytes(path.spec_bytes(),vstd::utf8::encode_utf8((#[trigger] judges[i]).executable@)))
+}
+
+pub(crate) fn inventory_ownership(
+    path: &str, artifact: &str, inputs: &[&str], judges: &[initial::Binding],
+) -> (out:Result<(), &'static str>)
+    ensures out.is_ok() == inventory_separate(path,artifact,inputs@,judges@),
+        out is Err ==> out->Err_0@ == "initial inventory output must have separate CI-owned path"@,
+{
+    let error = "initial inventory output must have separate CI-owned path";
+    if !path_starts(path, ".chrono-harness/ci/") || path_starts(path, artifact) { return Err(error); }
+    let mut i = 0;
+    while i < inputs.len()
+        invariant i <= inputs.len(),
+            error@ == "initial inventory output must have separate CI-owned path"@,
+            forall|j:int| 0 <= j < i ==> !path_overlap_spec(path, #[trigger] inputs@[j]),
+        decreases inputs.len() - i,
+    {
+        let collided = overlap(path, inputs[i]);
+        assert(collided == path_overlap_spec(path,inputs@[i as int]));
+        if collided { return Err(error); }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < judges.len()
+        invariant j <= judges.len(),
+            error@ == "initial inventory output must have separate CI-owned path"@,
+            forall|k:int| 0 <= k < j ==> !path_overlap_bytes(path.spec_bytes(),vstd::utf8::encode_utf8((#[trigger] judges@[k]).executable@)),
+        decreases judges.len() - j,
+    {
+        let executable = judges[j].executable.as_str();
+        let collided = overlap(path, executable);
+        assert(collided == path_overlap_bytes(path.spec_bytes(),vstd::utf8::encode_utf8(judges@[j as int].executable@)));
+        if collided { return Err(error); }
+        j += 1;
+    }
+    Ok(())
+}
+
+pub(crate) open spec fn allowed_bootstrap_byte(b: u8) -> bool { b != 0 && b != 10 && b != 13 }
+
+fn clean_bootstrap(text: &str) -> (ok:bool)
+    ensures ok == (forall|i:int| 0 <= i < text.spec_bytes().len() ==> allowed_bootstrap_byte(#[trigger] text.spec_bytes()[i])),
+{
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(), bytes@ == text.spec_bytes(),
+            forall|j:int| 0 <= j < i ==> allowed_bootstrap_byte(#[trigger] bytes@[j]),
+        decreases bytes.len() - i,
+    {
+        if matches!(bytes[i], 0 | 10 | 13) { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) fn workflow_settings(
+    name: &str, runner: &str, push: usize, pull: usize, timeout: u32, bootstrap: &[String],
+) -> (out:Result<(), &'static str>)
+    ensures out.is_ok() == (name@.len()>0 && runner@.len()>0 && push>0 && pull>0 && timeout>0
+        && bootstrap.len()>0 && forall|i:int,j:int| 0 <= i < bootstrap.len()
+            && 0 <= j < vstd::utf8::encode_utf8(bootstrap@[i]@).len()
+            ==> allowed_bootstrap_byte(#[trigger] vstd::utf8::encode_utf8(bootstrap@[i]@)[j])),
+        out is Err ==> out->Err_0@ == "missing/invalid CI settings"@,
+{
+    let error = "missing/invalid CI settings";
+    if name.is_empty() || runner.is_empty() || push == 0 || pull == 0 || timeout == 0 || bootstrap.is_empty() {
+        return Err(error);
+    }
+    let mut i = 0;
+    while i < bootstrap.len()
+        invariant i <= bootstrap.len(),
+            error@ == "missing/invalid CI settings"@,
+            forall|k:int,j:int| 0 <= k < i && 0 <= j < vstd::utf8::encode_utf8(bootstrap@[k]@).len()
+                ==> allowed_bootstrap_byte(#[trigger] vstd::utf8::encode_utf8(bootstrap@[k]@)[j]),
+        decreases bootstrap.len()-i,
+    {
+        let text=bootstrap[i].as_str();
+        let clean=clean_bootstrap(text);
+        assert(text.spec_bytes()==vstd::utf8::encode_utf8(bootstrap@[i as int]@));
+        if !clean { return Err(error); }
+        i += 1;
+    }
+    Ok(())
+}
+
+pub(crate) open spec fn literal_branch_character(ch: char) -> bool {
+    !((ch as int) < 32 || 127 <= (ch as int) <= 159
+      || ch == '*' || ch == '?' || ch == '[' || ch == ']' || ch == '+' || ch == '\\' || ch == ':')
+}
+
+pub(crate) fn literal_event_branch(name: &str) -> (ok:bool)
+    ensures ok == (name@.len()>0 && name@[0] != '!' &&
+        forall|i:int| 0 <= i < name@.len() ==> literal_branch_character(#[trigger] name@[i])),
+{
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    let mut chars = name.chars();
+    let mut first = true;
+    let ghost mut i = 0int;
+    loop
+        invariant
+            0 <= i <= name@.len(), chars.remaining() == name@.skip(i),
+            first == (i == 0),
+            i>0 ==> name@[0] != '!',
+            forall|j:int| 0 <= j < i ==> literal_branch_character(#[trigger] name@[j]),
+        decreases name@.len()-i,
+    {
+        let Some(ch) = chars.next() else { return !name.is_empty(); };
+        proof { assert(ch == name@[i]); name@.lemma_seq_skip_skip(i); }
+        if first && ch=='!' { return false; }
+        first = false;
+        if matches!(ch, '*'|'?'|'['|']'|'+'|'\\'|':') || (ch as u32) < 32 || 127 <= (ch as u32) && (ch as u32) <= 159 {
+            return false;
+        }
+        proof { i=i+1; }
+    }
+}
+
+pub(crate) open spec fn baseline_ref_byte(b:u8, prefix:bool, cr:bool) -> bool {
+    !(b==32 || b==10 || b==0 || (cr && b==13) ||
+      (prefix && (b==42 || b==63 || b==91 || b==92)))
+}
+
+fn baseline_ref_clean(text:&str, prefix:bool, cr:bool) -> (ok:bool)
+    ensures ok == (forall|i:int| 0 <= i < text.spec_bytes().len() ==> baseline_ref_byte(#[trigger] text.spec_bytes()[i],prefix,cr)),
+{
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(), bytes@ == text.spec_bytes(),
+            forall|j:int| 0 <= j < i ==> baseline_ref_byte(#[trigger] bytes@[j],prefix,cr),
+        decreases bytes.len()-i,
+    {
+        let b = bytes[i];
+        if matches!(b, 32|10|0) || cr && b==13 || prefix && matches!(b,42|63|91|92) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) fn creation_baseline_allowed(reference: &str) -> (ok:bool)
+    ensures ok == ((reference@ == ":default"@ ||
+        cache_action::path_part(reference.spec_bytes(),0,"refs/heads/".spec_bytes())) &&
+        (forall|i:int| 0 <= i < reference.spec_bytes().len() ==> baseline_ref_byte(#[trigger] reference.spec_bytes()[i],false,false))),
+{
+    (str::eq(reference,":default") || path_starts(reference,"refs/heads/"))
+        && baseline_ref_clean(reference,false,false)
+}
+
+pub(crate) open spec fn ascii_fold(byte:u8) -> u8 {
+    if 65 <= byte <= 90 { (byte+32) as u8 } else { byte }
+}
+
+pub(crate) open spec fn integration_prefix(text:&str) -> bool {
+    &&& text.spec_bytes().len() >= "refs/heads/integration/".spec_bytes().len()
+    &&& forall|i:int| 0 <= i < "refs/heads/integration/".spec_bytes().len() ==>
+        ascii_fold(#[trigger] text.spec_bytes()[i]) == "refs/heads/integration/".spec_bytes()[i]
+}
+
+fn integration_baseline_prefix(text:&str) -> (found:bool)
+    ensures found == integration_prefix(text),
+{
+    let prefix = "refs/heads/integration/".as_bytes();
+    let bytes = text.as_bytes();
+    if bytes.len() < prefix.len() { return false; }
+    let mut i = 0;
+    while i < prefix.len()
+        invariant
+            prefix@ == "refs/heads/integration/".spec_bytes(), bytes@ == text.spec_bytes(),
+            i <= prefix.len() <= bytes.len(),
+            forall|j:int| 0 <= j < i ==> ascii_fold(#[trigger] bytes@[j]) == prefix@[j],
+        decreases prefix.len()-i,
+    {
+        let byte = bytes[i];
+        let folded = if 65 <= byte && byte <= 90 { byte+32 } else { byte };
+        if folded != prefix[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) open spec fn valid_baseline(prefix: &str, base: &str) -> bool {
+    &&& cache_action::path_part(prefix.spec_bytes(),0,"refs/heads/".spec_bytes())
+    &&& prefix.spec_bytes().len() > "refs/heads/".spec_bytes().len()
+    &&& cache_action::path_part(prefix.spec_bytes(),prefix.spec_bytes().len()-"/".spec_bytes().len(),"/".spec_bytes())
+    &&& (forall|i:int| 0 <= i < prefix.spec_bytes().len() ==> baseline_ref_byte(#[trigger] prefix.spec_bytes()[i],true,true))
+    &&& cache_action::path_part(base.spec_bytes(),0,"refs/heads/".spec_bytes())
+    &&& (forall|i:int| 0 <= i < base.spec_bytes().len() ==> baseline_ref_byte(#[trigger] base.spec_bytes()[i],false,true))
+    &&& !cache_action::path_part(base.spec_bytes(),0,prefix.spec_bytes())
+}
+
+pub(crate) open spec fn prefix_conflict(prefix:&str, previous:Seq<PushBaseline>) -> bool {
+    exists|i:int| 0 <= i < previous.len() &&
+        (cache_action::path_part(prefix.spec_bytes(),0,vstd::utf8::encode_utf8((#[trigger] previous[i]).ref_prefix@)) ||
+         cache_action::path_part(vstd::utf8::encode_utf8(previous[i].ref_prefix@),0,prefix.spec_bytes()))
+}
+
+pub(crate) fn check_baseline(target: bool, prefix: &str, base: &str, previous: &[PushBaseline]) -> (out:Result<(), &'static str>)
+    ensures out == if target && integration_prefix(prefix) {
+        Err("integration/** targets cannot use a development push baseline")
+    } else if !valid_baseline(prefix,base) {
+        Err("invalid push baseline: literal branch prefix and separate baseline ref required")
+    } else if prefix_conflict(prefix,previous@) {
+        Err("ambiguous overlapping push baseline prefixes")
+    } else { Ok(()) },
+{
+    if target && integration_baseline_prefix(prefix) {
+        return Err("integration/** targets cannot use a development push baseline");
+    }
+    if !path_starts(prefix,"refs/heads/") || !path_ends(prefix,"/") ||
+        prefix.as_bytes().len() <= "refs/heads/".as_bytes().len() || !baseline_ref_clean(prefix,true,true) ||
+        !path_starts(base,"refs/heads/") || !baseline_ref_clean(base,false,true) || path_starts(base,prefix)
+    {
+        return Err("invalid push baseline: literal branch prefix and separate baseline ref required");
+    }
+    assert(valid_baseline(prefix,base));
+    let mut i = 0;
+    while i < previous.len()
+        invariant i <= previous.len(), valid_baseline(prefix,base), !(target && integration_prefix(prefix)),
+          forall|j:int| 0 <= j < i ==>
+            !cache_action::path_part(prefix.spec_bytes(),0,vstd::utf8::encode_utf8((#[trigger] previous@[j]).ref_prefix@)) &&
+            !cache_action::path_part(vstd::utf8::encode_utf8(previous@[j].ref_prefix@),0,prefix.spec_bytes()),
+        decreases previous.len()-i,
+    {
+        let prior = previous[i].ref_prefix.as_str();
+        let conflict = path_starts(prefix,prior) || path_starts(prior,prefix);
+        assert(prior.spec_bytes()==vstd::utf8::encode_utf8(previous@[i as int].ref_prefix@));
+        if conflict {
+            assert(prefix_conflict(prefix,previous@));
+            return Err("ambiguous overlapping push baseline prefixes");
+        }
+        i += 1;
+    }
+    assert(!prefix_conflict(prefix,previous@));
+    Ok(())
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize), serde(deny_unknown_fields))]
@@ -1395,152 +1655,120 @@ fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
                 workflow_provider(&c.schema, c.facts_config.as_deref())?;
             }
             WorkflowPolicyStep::Preparation => {
-            if let Some(preparation) = &c.selected_preparation {
-                preparation.validate(c.timeout_minutes)?;
-            }
+                if let Some(preparation) = &c.selected_preparation {
+                    preparation.validate(c.timeout_minutes)?;
+                }
             }
             WorkflowPolicyStep::Paths => {
-            for p in [
-                &c.workflow_path,
-                &c.runner,
-                &c.generator,
-                &c.check_config,
-                &c.context_path,
-            ] {
-                relative_path(p)?;
-            }
+                for p in [
+                    &c.workflow_path,
+                    &c.runner,
+                    &c.generator,
+                    &c.check_config,
+                    &c.context_path,
+                ] {
+                    relative_path(p)?;
+                }
             }
             WorkflowPolicyStep::Ownership => {
                 workflow_path_policy(&c.workflow_path)?;
                 workflow_host_ownership(full_policy, &c.check_config, &c.context_path)?;
             }
             WorkflowPolicyStep::Artifacts => {
-            for directory in std::iter::once(&c.artifact_directory).chain(&c.failure_artifact_directory) {
-                if !path_ends(directory, "/") {
-                    return Err("artifact directories must end /".into());
+                for directory in
+                    std::iter::once(&c.artifact_directory).chain(&c.failure_artifact_directory)
+                {
+                    if !path_ends(directory, "/") {
+                        return Err("artifact directories must end /".into());
+                    }
+                    relative_path(directory.trim_end_matches('/'))?;
                 }
-                relative_path(directory.trim_end_matches('/'))?;
-            }
                 workflow_context_path(&c.context_path, &c.artifact_directory)?;
             }
             WorkflowPolicyStep::Facts => {
-            if let Some(path) = &c.facts_config {
-                relative_path(path)?;
-                facts_ownership(
-                    path,
-                    &c.artifact_directory,
-                    &c.context_path,
-                    &c.runner,
-                    &c.generator,
-                    c.initial_inventory.as_ref().map(|initial| initial.path.as_str()),
-                )?;
-            }
-            }
-            WorkflowPolicyStep::Inventory => {
-            if let Some(initial) = &c.initial_inventory {
-                relative_path(&initial.path)?;
-                initial.profile.validate()?;
-                if !initial.path.starts_with(".chrono-harness/ci/")
-                    || initial.path.starts_with(&c.artifact_directory)
-                    || [
-                        &c.check_config,
+                if let Some(path) = &c.facts_config {
+                    relative_path(path)?;
+                    facts_ownership(
+                        path,
+                        &c.artifact_directory,
                         &c.context_path,
                         &c.runner,
                         &c.generator,
-                        &initial.profile.host_config,
-                    ]
-                    .iter()
-                    .any(|path| overlap(&initial.path, path))
-                    || initial
-                        .profile
-                        .judges
-                        .iter()
-                        .any(|b| overlap(&initial.path, &b.executable))
-                {
-                    return Err("initial inventory output must have separate CI-owned path".into());
+                        c.initial_inventory
+                            .as_ref()
+                            .map(|initial| initial.path.as_str()),
+                    )?;
                 }
             }
+            WorkflowPolicyStep::Inventory => {
+                if let Some(initial) = &c.initial_inventory {
+                    relative_path(&initial.path)?;
+                    initial.profile.validate()?;
+                    inventory_ownership(
+                        &initial.path,
+                        &c.artifact_directory,
+                        &[
+                            &c.check_config,
+                            &c.context_path,
+                            &c.runner,
+                            &c.generator,
+                            &initial.profile.host_config,
+                        ],
+                        &initial.profile.judges,
+                    )?;
+                }
             }
             WorkflowPolicyStep::Settings => {
-            if c.name.is_empty()
-                || c.runs_on.is_empty()
-                || c.push_branches.is_empty()
-                || c.pull_request_branches.is_empty()
-                || c.timeout_minutes == 0
-                || c.bootstrap.is_empty()
-                || c.bootstrap.iter().any(|v| v.contains(['\0', '\n', '\r']))
-            {
-                return Err("missing/invalid CI settings".into());
-            }
+                workflow_settings(
+                    &c.name,
+                    &c.runs_on,
+                    c.push_branches.len(),
+                    c.pull_request_branches.len(),
+                    c.timeout_minutes,
+                    &c.bootstrap,
+                )?;
             }
             WorkflowPolicyStep::Branches => {
-            let target = integration_target(&c.push_branches, &c.pull_request_branches)?;
-            for (push, branches) in [(true, &c.push_branches), (false, &c.pull_request_branches)] {
-                if target {
-                    for branch in branches {
-                        let excluded = branch.strip_prefix('!');
-                        if !target_filter(push, excluded.is_some(), excluded.unwrap_or(branch)) {
-                            return Err(format!(
-                                "filter {branch:?} conflicts with integration/** targets"
-                            ));
+                let target = integration_target(&c.push_branches, &c.pull_request_branches)?;
+                for (push, branches) in
+                    [(true, &c.push_branches), (false, &c.pull_request_branches)]
+                {
+                    if target {
+                        for branch in branches {
+                            let excluded = branch.strip_prefix('!');
+                            if !target_filter(push, excluded.is_some(), excluded.unwrap_or(branch))
+                            {
+                                return Err(format!(
+                                    "filter {branch:?} conflicts with integration/** targets"
+                                ));
+                            }
                         }
                     }
+                    if Config::selects_event_default(branches)
+                        && branches
+                            .iter()
+                            .any(|branch| branch != EVENT_DEFAULT && !literal_event_branch(branch))
+                    {
+                        return Err(
+                            "default branch selection takes literal additional branch names".into(),
+                        );
+                    }
                 }
-                if Config::selects_event_default(branches)
-                    && branches.iter().any(|branch| {
-                        branch != EVENT_DEFAULT
-                            && (branch.is_empty()
-                                || branch.starts_with('!')
-                                || branch.chars().any(|ch| {
-                                    ch.is_control()
-                                        || matches!(ch, '*' | '?' | '[' | ']' | '+' | '\\' | ':')
-                                }))
-                    })
-                {
-                    return Err("default branch selection takes literal additional branch names".into());
+                if !creation_baseline_allowed(&c.branch_creation_base_ref) {
+                    return Err("branch creation requires explicit refs/heads/... baseline".into());
                 }
-            }
-            if (c.branch_creation_base_ref != EVENT_DEFAULT
-                && !c.branch_creation_base_ref.starts_with("refs/heads/"))
-                || c.branch_creation_base_ref.contains([' ', '\n', '\0'])
-            {
-                return Err("branch creation requires explicit refs/heads/... baseline".into());
-            }
                 return Ok(target);
             }
             WorkflowPolicyStep::Baselines => {
-            for (i, rule) in c.push_baselines.iter().enumerate() {
-                // GitHub Actions startsWith in the standalone job is case-insensitive.
-                if target
-                    && rule
-                        .ref_prefix
-                        .to_ascii_lowercase()
-                        .starts_with("refs/heads/integration/")
-                {
-                    return Err("integration/** targets cannot use a development push baseline".into());
+                for (i, rule) in c.push_baselines.iter().enumerate() {
+                    // GitHub Actions startsWith in the standalone job is case-insensitive.
+                    check_baseline(
+                        target,
+                        &rule.ref_prefix,
+                        &rule.base_ref,
+                        &c.push_baselines[..i],
+                    )?;
                 }
-                if !rule.ref_prefix.starts_with("refs/heads/")
-                    || !rule.ref_prefix.ends_with('/')
-                    || rule.ref_prefix.len() <= "refs/heads/".len()
-                    || rule
-                        .ref_prefix
-                        .contains([' ', '\n', '\r', '\0', '*', '?', '[', '\\'])
-                    || !rule.base_ref.starts_with("refs/heads/")
-                    || rule.base_ref.contains([' ', '\n', '\r', '\0'])
-                    || rule.base_ref.starts_with(&rule.ref_prefix)
-                {
-                    return Err(
-                        "invalid push baseline: literal branch prefix and separate baseline ref required"
-                            .into(),
-                    );
-                }
-                if c.push_baselines[..i].iter().any(|other| {
-                    rule.ref_prefix.starts_with(&other.ref_prefix)
-                        || other.ref_prefix.starts_with(&rule.ref_prefix)
-                }) {
-                    return Err("ambiguous overlapping push baseline prefixes".into());
-                }
-            }
             }
         }
         Ok(target)
@@ -1695,7 +1923,8 @@ fn render_job(
         rendered
     };
     let rendered = if c.retention_delivery {
-        let selected = workflow_delivery_scope(scope);
+        let ((profile, selected), standalone) =
+            retention_target(&c.check_config, scope, standalone);
         let delivery = |profile: &str, scope: &str| {
             format!(
                 "{} retention --host-root . --delivered-check {} --scope {} --artifact-id-env CHRONO_DELIVERED_ARTIFACT --artifact-digest-env CHRONO_DELIVERED_DIGEST",
@@ -1704,7 +1933,7 @@ fn render_job(
                 shell(scope)
             )
         };
-        let ordinary = delivery(&c.check_config, selected);
+        let ordinary = delivery(profile, selected);
         let command = match standalone {
             Some((output, profile)) => format!(
                 "if [[ '${{{{ needs.detect.outputs.{output} != '' }}}}' == true ]]; then\n            {}\n          else\n            {ordinary}\n          fi",

@@ -5,6 +5,10 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+use super::single_projection::uses_event_default;
+#[cfg(not(verus_keep_ghost))]
+use super::uses_event_default;
+#[cfg(verus_keep_ghost)]
 use super::{identifier, identifier_byte};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_literals::identifier;
@@ -139,6 +143,268 @@ pub(crate) fn artifact_path_policy<L: FnOnce(&str) -> Result<(),String>>(
     } else {
         Err("unit reports and collection manifests must reside in .chrono-harness/state/".to_owned())
     }
+}
+
+pub(crate) fn render_source(path: &str) -> (out:Result<(), &'static str>)
+    ensures out == if super::cache_action::path_part(path.spec_bytes(),0,".chrono-harness/ci/".spec_bytes()) {
+        Ok(())
+    } else { Err("unit source must belong to host CI configuration") },
+{
+    if super::cache_action::has_part(path.as_bytes(),0,".chrono-harness/ci/".as_bytes()) { Ok(()) }
+    else { Err("unit source must belong to host CI configuration") }
+}
+
+pub(crate) open spec fn owner_repository(name: Seq<char>) -> bool {
+    exists|i:int| 0<i<name.len()-1 && name[i]=='/' &&
+        (forall|j:int| 0<=j<name.len() && j!=i ==> (#[trigger] name[j])!='/')
+}
+
+pub(crate) fn answers_repository(name: &str) -> (out:Result<(), &'static str>)
+    ensures out.is_ok() == owner_repository(name@),
+        out is Err ==> out == Err::<(),&str>("template branch binding requires the template owner/repository"),
+{
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    let mut chars = name.chars();
+    let mut slash = false;
+    let mut component = false;
+    let ghost mut i = 0int;
+    let ghost mut separator = -1int;
+    loop
+        invariant 0 <= i <= name@.len(), chars.remaining() == name@.skip(i),
+            slash == (separator>=0), -1<=separator<i,
+            slash ==> (0<separator && name@[separator]=='/'),
+            component == (i>separator+1),
+            forall|j:int| 0<=j<i && j!=separator ==> (#[trigger] name@[j])!='/',
+        decreases name@.len()-i,
+    {
+        let error = "template branch binding requires the template owner/repository";
+        let Some(ch) = chars.next() else {
+            if slash && component { assert(owner_repository(name@)); return Ok(()); }
+            assert(!owner_repository(name@));
+            return Err(error);
+        };
+        proof { assert(ch == name@[i]); name@.lemma_seq_skip_skip(i); }
+        if ch == '/' {
+            if slash || !component {
+                assert(!owner_repository(name@));
+                return Err(error);
+            }
+            slash = true;
+            component = false;
+            proof { separator = i; }
+        } else {
+            component = true;
+        }
+        proof { i=i+1; }
+    }
+}
+
+pub(crate) fn separate_output<O: FnOnce()->bool>(
+    inside:bool, overlaps:O, error:&'static str,
+) -> (out:Result<(), &'static str>)
+    requires inside ==> overlaps.requires(()),
+    ensures if !inside { out == Err::<(),&str>(error) }
+        else { out.is_ok() && overlaps.ensures((),false)
+            || out == Err::<(),&str>(error) && overlaps.ensures((),true) },
+{
+    if !inside { return Err(error); }
+    let collision = overlaps();
+    assert(overlaps.ensures((),collision));
+    if collision { Err(error) } else { Ok(()) }
+}
+
+pub(crate) fn standalone_report_admission<U,I,O>(schema:&str, units:U, inside:I, overlaps:O)
+    -> (out:Result<(), &'static str>)
+    where U:FnOnce()->bool, I:FnOnce()->bool, O:FnOnce()->bool,
+    requires
+        schema@=="chrono-ci-check/v3"@ ==> units.requires(()),
+        schema@=="chrono-ci-check/v3"@ && units.ensures((),true) ==> inside.requires(()),
+        schema@=="chrono-ci-check/v3"@ && units.ensures((),true) && inside.ensures((),true) ==> overlaps.requires(()),
+    ensures
+        out is Err ==> out == Err::<(),&str>("standalone branch inventory requires declared scoped units and an uploaded report"),
+        if schema@!="chrono-ci-check/v3"@ { out is Err }
+        else {
+            out is Err && (units.ensures((),false) || units.ensures((),true) &&
+                (inside.ensures((),false) || inside.ensures((),true) && overlaps.ensures((),true)))
+            || out is Ok && units.ensures((),true) && inside.ensures((),true) && overlaps.ensures((),false)
+        },
+{
+    let error = "standalone branch inventory requires declared scoped units and an uploaded report";
+    if !str::eq(schema,"chrono-ci-check/v3") { return Err(error); }
+    let registered = units();
+    assert(units.ensures((),registered));
+    if !registered { return Err(error); }
+    let admitted = inside();
+    assert(inside.ensures((),admitted));
+    separate_output(admitted,overlaps,error)
+}
+
+pub(crate) fn profile_key_match(equal:bool) -> (out:Result<(), &'static str>)
+    ensures out == if equal { Ok(()) } else { Err("workflow units differ from check profile assignments") },
+{
+    if equal { Ok(()) } else { Err("workflow units differ from check profile assignments") }
+}
+
+pub(crate) fn profile_report_owner<L,I,O>(path:&str, lexical:L, inside:I, overlaps:O)
+    -> (out:Result<(),String>)
+    where L:FnOnce(&str)->Result<(),String>, I:FnOnce()->bool, O:FnOnce()->bool,
+    requires lexical.requires((path,)),
+        lexical.ensures((path,),Ok(())) ==> inside.requires(()),
+        lexical.ensures((path,),Ok(())) && inside.ensures((),true) ==> overlaps.requires(()),
+    ensures
+        (out matches Err(e) && lexical.ensures((path,),Err(e))) ||
+        lexical.ensures((path,),Ok(())) &&
+          (out is Ok && inside.ensures((),true) && overlaps.ensures((),false) ||
+           (out matches Err(e) && e@ == "unit report must be uploaded and separate from context"@) &&
+             (inside.ensures((),false) || inside.ensures((),true) && overlaps.ensures((),true))),
+{
+    let checked = lexical(path);
+    assert(lexical.ensures((path,),checked));
+    checked?;
+    let admitted = inside();
+    assert(inside.ensures((),admitted));
+    match separate_output(admitted,overlaps,"unit report must be uploaded and separate from context") {
+        Ok(()) => Ok(()),
+        Err(e) => Err(e.to_owned()),
+    }
+}
+
+pub(crate) fn unique_unit_context<C:FnOnce()->bool>(name:bool, context:C) -> (out:Result<(), &'static str>)
+    requires name ==> context.requires(()),
+    ensures
+        if name {
+            out.is_ok() && context.ensures((),true) ||
+            out==Err::<(),&str>("unit job name/context collision") && context.ensures((),false)
+        } else { out==Err::<(),&str>("unit job name/context collision") },
+{
+    let error="unit job name/context collision";
+    if !name { return Err(error); }
+    let fresh=context();
+    assert(context.ensures((),fresh));
+    if fresh { Ok(()) } else { Err(error) }
+}
+
+pub(crate) fn collection_output_owner<F:FnOnce()->bool>(path: &str, artifact: &str, insert:F)
+    -> (out:Result<(), &'static str>)
+    requires super::cache_action::path_part(path.spec_bytes(),0,artifact.spec_bytes()) ==> insert.requires(()),
+    ensures if super::cache_action::path_part(path.spec_bytes(),0,artifact.spec_bytes()) {
+        out.is_ok() && insert.ensures((),true) ||
+        out==Err::<(),&str>("collection output collision or outside uploaded artifact directory") && insert.ensures((),false)
+    } else { out==Err::<(),&str>("collection output collision or outside uploaded artifact directory") },
+{
+    let error="collection output collision or outside uploaded artifact directory";
+    if !super::cache_action::has_part(path.as_bytes(),0,artifact.as_bytes()) { return Err(error); }
+    let fresh=insert();
+    assert(insert.ensures((),fresh));
+    if fresh { Ok(()) } else { Err(error) }
+}
+
+pub(crate) open spec fn filter_escape(ch:char) -> bool {
+    ch=='!' || ch=='+' || ch==']'
+}
+
+pub(crate) open spec fn template_literal(text:Seq<char>, n:int) -> Seq<char>
+    decreases n,
+{
+    if n<=0 { Seq::empty() }
+    else {
+        let ch=text[n-1];
+        let prior=template_literal(text,n-1);
+        if filter_escape(ch) { prior.push('\\').push(ch) } else { prior.push(ch) }
+    }
+}
+
+pub(crate) fn escape_template_branch(branch:&str) -> (out:String)
+    ensures out@ == template_literal(branch@,branch@.len() as int),
+{
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    let mut chars = branch.chars();
+    let mut out = String::new();
+    let ghost mut i=0int;
+    loop
+        invariant 0<=i<=branch@.len(), chars.remaining()==branch@.skip(i),
+            out@==template_literal(branch@,i),
+        decreases branch@.len()-i,
+    {
+        let Some(ch)=chars.next() else { return out; };
+        if matches!(ch,'!'|'+'|']') { out.push('\\'); }
+        out.push(ch);
+        proof {
+            assert(ch==branch@[i]);
+            reveal_with_fuel(template_literal,2);
+            assert(out@ =~= template_literal(branch@,i+1));
+            branch@.lemma_seq_skip_skip(i);
+            i=i+1;
+        }
+    }
+}
+
+pub(crate) open spec fn branch_entry(branch:Seq<char>, literal:Seq<char>) -> Seq<char> {
+    if branch==":default"@ { literal } else { branch }
+}
+
+pub(crate) open spec fn first_branches(items:Seq<String>, literal:Seq<char>, n:int) -> Seq<Seq<char>>
+    decreases n,
+{
+    if n<=0 { Seq::empty() }
+    else {
+        let first=first_branches(items,literal,n-1);
+        let entry=branch_entry(items[n-1]@,literal);
+        if first.contains(entry) { first } else { first.push(entry) }
+    }
+}
+
+fn contains_branch(items:&[String], name:&str) -> (found:bool)
+    ensures found == items@.map_values(|s:String| s@).contains(name@),
+{
+    let mut i=0;
+    while i<items.len()
+        invariant i<=items.len(), forall|j:int| 0<=j<i ==> (#[trigger] items@[j])@!=name@,
+        decreases items.len()-i,
+    {
+        if str::eq(items[i].as_str(), name) {
+            assert(items@.map_values(|s:String| s@)[i as int] == name@);
+            return true;
+        }
+        i+=1;
+    }
+    let ghost values=items@.map_values(|s:String| s@);
+    assert forall|j:int| 0<=j<items.len() implies #[trigger] values[j]!=name@ by {
+        assert(items@[j]@!=name@);
+    }
+    false
+}
+
+pub(crate) fn project_template_branches(items:&mut Vec<String>, literal:&str)
+    ensures final(items)@.map_values(|s:String| s@) == if super::single_projection::event_default(old(items)@) {
+        first_branches(old(items)@,literal@,old(items)@.len() as int)
+    } else { old(items)@.map_values(|s:String| s@) },
+{
+    if !uses_event_default(items.as_slice()) { return; }
+    let mut out:Vec<String>=Vec::new();
+    let mut i=0;
+    while i<items.len()
+        invariant i<=items.len(), items@==old(items)@,
+            out@.map_values(|s:String| s@)==first_branches(items@,literal@,i as int),
+        decreases items.len()-i,
+    {
+        let branch=items[i].as_str();
+        let entry=if str::eq(branch,":default") { literal } else { branch };
+        let ghost before=out@.map_values(|s:String| s@);
+        assert(entry@==branch_entry(items@[i as int]@,literal@));
+        if !contains_branch(out.as_slice(),entry) {
+            let ghost entries=out@;
+            out.push(entry.to_owned());
+            assert(out@.map_values(|s:String| s@) =~= entries.map_values(|s:String| s@).push(entry@));
+        }
+        assert(out@.map_values(|s:String| s@)==first_branches(items@,literal@,i+1)) by {
+            reveal_with_fuel(first_branches,2);
+        }
+        i+=1;
+    }
+    *items=out;
 }
 
 pub(crate) fn load_render_input<S,I,F:FnOnce(S,I)->Result<S,String>>(
@@ -582,28 +848,9 @@ impl TemplateBranchBinding {
             return Ok(());
         }
         // Git ref names can contain literal Actions filter operators such as '+' and '!'.
-        let literal = answers
-            .dev_branch
-            .replace('!', "\\!")
-            .replace('+', "\\+")
-            .replace(']', "\\]");
-        for branches in [&mut config.push_branches, &mut config.pull_request_branches] {
-            if !super::Config::selects_event_default(branches) {
-                continue;
-            }
-            let mut resolved = Vec::new();
-            for branch in branches.iter() {
-                let branch = if branch == super::EVENT_DEFAULT {
-                    &literal
-                } else {
-                    branch
-                };
-                if !resolved.contains(branch) {
-                    resolved.push(branch.clone());
-                }
-            }
-            *branches = resolved;
-        }
+        let literal = escape_template_branch(&answers.dev_branch);
+        project_template_branches(&mut config.push_branches, &literal);
+        project_template_branches(&mut config.pull_request_branches, &literal);
         Ok(())
     }
 }
@@ -1080,12 +1327,11 @@ pub fn validate(c: &Config) -> Result<(), String> {
                     }
                     for (path, workflow) in inputs {
                         crate::units::artifact_path(path)?;
-                        if !separate_upload(
+                        separate_output(
                             Path::new(path).starts_with(&workflow.artifact_directory),
-                            path_overlap(path, &workflow.context_path),
-                        ) {
-                            return Err("full context must be a separate declared upload input".into());
-                        }
+                            || path_overlap(path, &workflow.context_path),
+                            "full context must be a separate declared upload input",
+                        )?;
                     }
                 }
                 _ => {
@@ -1107,35 +1353,23 @@ pub fn validate(c: &Config) -> Result<(), String> {
                     ])
                     .collect();
                 for input in std::iter::once(&contexts.collection).chain(contexts.units.values()) {
-                    if outputs
-                        .iter()
-                        .any(|output| crate::units::path_overlap(input, output))
-                    {
-                        return Err("full context overlaps provider publication".into());
-                    }
+                    separate_output(true, || outputs.iter().any(|output| path_overlap(input, output)),
+                        "full context overlaps provider publication")?;
                 }
                 if let Some(origin) = &contexts.worktree_origin {
-                    if outputs
+                    separate_output(true, || outputs
                         .iter()
                         .copied()
                         .chain(std::iter::once(&contexts.collection))
                         .chain(contexts.units.values())
                         .chain(origin.integration_evidence.iter())
-                        .any(|path| path_overlap(&origin.retained_inputs, path))
-                    {
-                        return Err(
-                            "native retained input path overlaps provider input or publication".into(),
-                        );
-                    }
+                        .any(|path| path_overlap(&origin.retained_inputs, path)),
+                        "native retained input path overlaps provider input or publication")?;
                 }
                 let mut roots = vec![&c.collection.artifact_directory];
                 for unit in c.units.values() {
-                    if roots
-                        .iter()
-                        .any(|root| crate::units::path_overlap(&unit.artifact_directory, root))
-                    {
-                        return Err("full units require separate upload ownership".into());
-                    }
+                    separate_output(true, || roots.iter().any(|root| path_overlap(&unit.artifact_directory, root)),
+                        "full units require separate upload ownership")?;
                     roots.push(&unit.artifact_directory);
                 }
             }
@@ -1167,9 +1401,8 @@ pub fn validate(c: &Config) -> Result<(), String> {
                     relative_path(config)?;
                 }
                 super::validate_policy(&c.workflow(Some(id))?, c.schema == FULL_SCHEMA)?;
-                if !names.insert(unit.name.clone()) || !contexts.insert(unit.context_path.clone()) {
-                    return Err("unit job name/context collision".into());
-                }
+                let fresh_name = names.insert(unit.name.clone());
+                unique_unit_context(fresh_name, || contexts.insert(unit.context_path.clone()))?;
             }
             }
             UnitPolicyStep::Transport => {
@@ -1221,26 +1454,15 @@ pub fn validate(c: &Config) -> Result<(), String> {
             UnitPolicyStep::Collection => {
             for path in [&c.gather.manifest_path, &c.gather.report_path] {
                 crate::units::artifact_path(path)?;
-                if !path.starts_with(&c.collection.artifact_directory) || !contexts.insert(path.clone()) {
-                    return Err(
-                        "collection output collision or outside uploaded artifact directory".into(),
-                    );
-                }
+                collection_output_owner(path, &c.collection.artifact_directory, || contexts.insert(path.clone()))?;
             }
             if !c.gather.download_directory.ends_with('/') {
                 return Err("download_directory must end /".into());
             }
             crate::units::artifact_path(c.gather.download_directory.trim_end_matches('/'))?;
-            if !c
-                .gather
-                .download_directory
-                .starts_with(&c.collection.artifact_directory)
-                || contexts
-                    .iter()
-                    .any(|p| p.starts_with(&c.gather.download_directory))
-            {
-                return Err("download directory overlaps context/collection outputs".into());
-            }
+            let inside = c.gather.download_directory.starts_with(&c.collection.artifact_directory);
+            separate_output(inside, || contexts.iter().any(|p| p.starts_with(&c.gather.download_directory)),
+                "download directory overlaps context/collection outputs")?;
             }
         }
         Ok(contexts)
@@ -1290,19 +1512,17 @@ pub(super) fn profile(root: &Path, c: &Config) -> Result<Profile, String> {
         &c.collection.check_config,
         |path| {
             let scoped = read_scoped_profile(root, runner, path)?;
-            if scoped.schema != "chrono-ci-check/v3"
-                || scoped
-                    .units
-                    .as_object()
-                    .is_none_or(|units| units.is_empty())
-                || !Path::new(&scoped.report_path).starts_with(&c.collection.artifact_directory)
-                || path_overlap(&scoped.report_path, &c.collection.context_path)
-            {
-                return Err(
-                    "standalone branch inventory requires declared scoped units and an uploaded report"
-                        .into(),
-                );
-            }
+            standalone_report_admission(
+                &scoped.schema,
+                || {
+                    scoped
+                        .units
+                        .as_object()
+                        .is_some_and(|units| !units.is_empty())
+                },
+                || Path::new(&scoped.report_path).starts_with(&c.collection.artifact_directory),
+                || path_overlap(&scoped.report_path, &c.collection.context_path),
+            )?;
             Ok(())
         },
         |path| {
@@ -1336,30 +1556,29 @@ pub(super) fn profile(root: &Path, c: &Config) -> Result<Profile, String> {
         },
     )?;
     let units = &profile.units;
-    if units.keys().collect::<Vec<_>>() != c.units.keys().collect::<Vec<_>>() {
-        return Err("workflow units differ from check profile assignments".into());
-    }
+    profile_key_match(units.keys().eq(c.units.keys()))?;
     for (id, unit) in units {
-        crate::units::artifact_path(&unit.report_path)?;
-        if !separate_upload(
-            Path::new(&unit.report_path).starts_with(&c.units[id].artifact_directory),
-            path_overlap(&unit.report_path, &c.units[id].context_path),
-        ) {
-            return Err("unit report must be uploaded and separate from context".into());
-        }
+        profile_report_owner(
+            &unit.report_path,
+            artifact_path,
+            || Path::new(&unit.report_path).starts_with(&c.units[id].artifact_directory),
+            || path_overlap(&unit.report_path, &c.units[id].context_path),
+        )?;
     }
-    if !Path::new(&profile.report_path).starts_with(&c.collection.artifact_directory)
-        || [
-            &c.collection.context_path,
-            &c.gather.manifest_path,
-            &c.gather.report_path,
-            &c.gather.download_directory,
-        ]
-        .iter()
-        .any(|path| crate::units::path_overlap(path, &profile.report_path))
-    {
-        return Err("collection report collides with provider outputs".into());
-    }
+    separate_output(
+        Path::new(&profile.report_path).starts_with(&c.collection.artifact_directory),
+        || {
+            [
+                &c.collection.context_path,
+                &c.gather.manifest_path,
+                &c.gather.report_path,
+                &c.gather.download_directory,
+            ]
+            .iter()
+            .any(|path| path_overlap(path, &profile.report_path))
+        },
+        "collection report collides with provider outputs",
+    )?;
     if let Some(contexts) = &c.full_contexts {
         for input in std::iter::once(&contexts.collection)
             .chain(contexts.units.values())
@@ -1370,13 +1589,14 @@ pub(super) fn profile(root: &Path, c: &Config) -> Result<Profile, String> {
                     .map(|origin| &origin.retained_inputs),
             )
         {
-            if crate::units::path_overlap(input, &profile.report_path)
-                || units
-                    .values()
-                    .any(|u| crate::units::path_overlap(input, &u.report_path))
-            {
-                return Err("full context overlaps check report publication".into());
-            }
+            separate_output(
+                true,
+                || {
+                    path_overlap(input, &profile.report_path)
+                        || units.values().any(|u| path_overlap(input, &u.report_path))
+                },
+                "full context overlaps check report publication",
+            )?;
         }
     }
     Ok(profile)
@@ -1399,9 +1619,7 @@ pub fn render_from(
 ) -> Result<BTreeMap<String, String>, String> {
     validate(c)?;
     relative_path(config_path)?;
-    if !config_path.starts_with(".chrono-harness/ci/") {
-        return Err("unit source must belong to host CI configuration".into());
-    }
+    render_source(config_path)?;
     let binding = c.template_branch_binding.as_ref();
     let projected = load_render_input(
         Ok((c.clone(), read)),
@@ -1409,13 +1627,7 @@ pub fn render_from(
         |(mut resolved, mut read), path| {
             let binding = binding.expect("registered template branch binding");
             relative_path(path)?;
-            if binding.template_repository.split('/').count() != 2
-                || binding.template_repository.split('/').any(str::is_empty)
-            {
-                return Err(
-                    "template branch binding requires the template owner/repository".into(),
-                );
-            }
+            answers_repository(&binding.template_repository)?;
             binding.project(&mut resolved.collection, &read(path)?)?;
             Ok((resolved, read))
         },
