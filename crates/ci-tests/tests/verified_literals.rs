@@ -815,13 +815,55 @@ fn failed_collection_still_publishes_the_observed_paths_and_chains_a_failure() {
     use policy::landed_report::finish_report;
     let result = finish_report(
         0u8,
+        "host/out",
         |_: u8| -> (out: (u8,Result<(),u8>)) ensures out == (2u8,Err(1u8)) { (2,Err(1)) },
-        |state: u8| -> (out: Result<(),u8>) ensures out == Err(state) { Err(state) },
+        |prefix: &str, state: u8| -> (out: Result<(),u8>)
+            ensures out == Err(if prefix@ == "host/out"@ { state } else { 5u8 }),
+        { Err(if prefix == "host/out" { state } else { 5 }) },
         |cause: u8, publication: u8| -> (out: u8)
             ensures out == if cause == 1 && publication == 2 { 3u8 } else { 4u8 },
         { if cause == 1 && publication == 2 { 3 } else { 4 } },
     );
     assert(result == Err(3u8));
+}
+
+fn json_trace_keeps_the_decoder_order_and_stops_at_the_first_missing_frame() {
+    use policy::landed_report::{JsonFrame, JsonTrace, render_json_frames};
+    let result = render_json_frames(0u8, JsonTrace::Value,
+        |state: u8, frame: JsonFrame| -> (out: (u8,bool))
+            ensures out == match frame {
+                JsonFrame::LoadDocument if state == 0 => (1u8,true),
+                JsonFrame::DecodeDocument if state == 1 => (2u8,false),
+                _ => (3u8,false),
+            },
+        {
+            match frame {
+                JsonFrame::LoadDocument if state == 0 => (1,true),
+                JsonFrame::DecodeDocument if state == 1 => (2,false),
+                _ => (3,false),
+            }
+        },
+    );
+    assert(result == (2u8,false));
+
+    let result = render_json_frames(0u8, JsonTrace::Value,
+        |state: u8, frame: JsonFrame| -> (out: (u8,bool))
+            ensures out == match frame {
+                JsonFrame::LoadDocument if state == 0 => (1u8,true),
+                JsonFrame::DecodeDocument if state == 1 => (2u8,true),
+                JsonFrame::ExpectValue if state == 2 => (3u8,true),
+                _ => (4u8,false),
+            },
+        {
+            match frame {
+                JsonFrame::LoadDocument if state == 0 => (1,true),
+                JsonFrame::DecodeDocument if state == 1 => (2,true),
+                JsonFrame::ExpectValue if state == 2 => (3,true),
+                _ => (4,false),
+            }
+        },
+    );
+    assert(result == (3u8,true));
 }
 
 fn invalid_child_stdout_has_priority_over_invalid_stderr() {
