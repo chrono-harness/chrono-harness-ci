@@ -823,7 +823,7 @@ pub struct TemplateBranchBinding {
 
 #[cfg(not(verus_keep_ghost))]
 impl TemplateBranchBinding {
-    // verus-boundary 8a235944740ba0bc17977e1c190846302882709a90aedc3e5e7de74ec79b07aa Decodes YAML answers for template_update and escapes literal GitHub branch filters.
+    // verus-boundary 96844e4be63675053b5b542992b41855680664b750d25b19ef4bbf25bebf6957 Decodes YAML answers for template_update and escapes literal GitHub branch filters.
     fn project(&self, config: &mut super::Config, bytes: &[u8]) -> Result<(), String> {
         #[derive(Deserialize)]
         struct Answers {
@@ -1130,7 +1130,7 @@ impl Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b13abed16bc3265c941f6420d4da4c3b53486cf59dec5bd381a3c0065226a466 Maps host paths, credentials, protected unit originals and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
+// verus-boundary c836c1b68a3f9bd30cf8097704306b5b62cc49ee816d43663649d7fb070c14db Maps host paths, credentials, protected unit originals and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
 pub fn validate(c: &Config) -> Result<(), String> {
     let steps = unit_policy_order();
     crate::verified_literals::visit(BTreeSet::new(), steps.len(), |mut contexts, i| {
@@ -1503,7 +1503,7 @@ pub(super) struct Profile {
     pub judge: Option<crate::observed::CommandSpec>,
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4cffbb694d78e8955be0ed1e82dc3a95f39fc8a2093c5f77cffb085061f9ba89 Decodes the installed check profile, comparing registered units and report paths with separate_upload.
+// verus-boundary 759cc6422aa005f910be6049734b6b949c9ca4b5488a576705a78340f3367a5e Decodes the installed check profile, comparing registered units and report paths with separate_upload.
 pub(super) fn profile(root: &Path, c: &Config) -> Result<Profile, String> {
     let runner = &c.collection.runner;
     let profile = resolve_profile(
@@ -1611,7 +1611,7 @@ pub fn render(c: &Config, config_path: &str) -> Result<BTreeMap<String, String>,
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0ac5ea7fe4ae1fbd4a721d1f8f635750a0529d3697028c8026d7ff12cd2df63f Supplies YAML and lock file bytes to template_update and the locked reference resolver.
+// verus-boundary fa28b87ffcfe630169b58b69136bbbeac26aaa9630416a326df32c8175f08b1d Supplies YAML and lock file bytes to template_update and the locked reference resolver.
 pub fn render_from(
     c: &Config,
     config_path: &str,

@@ -1646,7 +1646,7 @@ impl Config {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary cfb7328be4e17d6ecdd3caceaf288ac3ee9e474db0da5fd3ce9a5d7202a38748 Projects host paths and branch declarations into policy_owned, overlap, integration_target and target_filter. Normalizes baseline prefixes to match Actions startsWith.
+// verus-boundary aca17edbf626a2e124d9e70641e124a13f1daf864fff2a1ab64360888a79a2b4 Projects host paths and branch declarations into policy_owned, overlap, integration_target and target_filter. Normalizes baseline prefixes to match Actions startsWith.
 fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
     let steps = workflow_policy_order();
     crate::verified_literals::visit(false, steps.len(), |target, i| {
@@ -1834,7 +1834,7 @@ fn render_header(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 34de1f4c56493265c3659031ae76f44106c2120481f7ea1edb6c2c0ec230e19b Formats the selected scope, pinned checkout and artifact_hidden_files decisions for the GitHub job.
+// verus-boundary e7837739f8541aa53832d81bd7174330356e3c5219c4603df67c10eb0671ff6c Formats the selected scope, pinned checkout and artifact_hidden_files decisions for the GitHub job.
 fn render_job(
     c: &Config,
     config_path: &str,
