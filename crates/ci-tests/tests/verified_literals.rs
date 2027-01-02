@@ -2249,36 +2249,40 @@ fn required_check_input_admission(n: usize, flag: &str, seen: bool, value: Optio
 }
 
 #[cfg(verus_keep_ghost)]
-fn registered_environment_uses_the_given_key() {
+fn registered_environment_uses_the_given_key(key: &str, invalid_key: &str, observed: String)
+    requires
+        policy::check_inputs::environment_name(key.spec_bytes()),
+        !policy::check_inputs::environment_name(invalid_key.spec_bytes()),
+{
     use policy::check_inputs::read_named_environment;
     let missing = read_named_environment("--event-env", None,
         |_: &str| -> (out: Option<String>) requires false, { None });
-    let invalid = read_named_environment("--event-env", Some("GITHUB=EVENT"),
+    let invalid = read_named_environment("--event-env", Some(invalid_key),
         |_: &str| -> (out: Option<String>) requires false, { None });
-    let unreadable = read_named_environment("--event-env", Some("EVENT"),
-        |key: &str| -> (out: Option<String>)
-            requires key@ == "EVENT"@,
+    let unreadable = read_named_environment("--event-env", Some(key),
+        |actual: &str| -> (out: Option<String>)
+            requires actual@ == key@,
             ensures out.is_none(),
         { None });
-    let empty_value = read_named_environment("--event-env", Some("OTHER_EVENT"),
-        |key: &str| -> (out: Option<String>)
-            requires key@ == "OTHER_EVENT"@,
-            ensures out matches Some(s) && s@ == ""@,
-        { Some(String::new()) });
-    assert(missing matches Err(e) && e@ == "missing registered native input --event-env"@);
+    let value = read_named_environment("--event-env", Some(key),
+        |actual: &str| -> (out: Option<String>)
+            requires actual@ == key@,
+            ensures out == Some(observed),
+        { Some(observed) });
+    assert(missing matches Err(e) && e@ == "missing registered native input "@ + "--event-env"@);
     assert(invalid matches Err(e) && e@ == "invalid native input environment binding"@);
-    assert(unreadable matches Err(e) && e@ == "missing/non-UTF8 native input EVENT"@);
-    assert(empty_value matches Ok(s) && s@ == ""@);
+    assert(unreadable matches Err(e) && e@ == "missing/non-UTF8 native input "@ + key@);
+    assert(value == Ok::<_, String>(observed));
 }
 
 #[cfg(verus_keep_ghost)]
-fn event_git_checks_only_the_bound_config(candidate: &str, problem: String)
-    requires policy::object_id(candidate.spec_bytes()),
+fn event_git_checks_only_the_bound_config(candidate: &str, invalid_id: &str, problem: String)
+    requires policy::object_id(candidate.spec_bytes()), !policy::object_id(invalid_id.spec_bytes()),
 {
-    use policy::event_git::{event_configuration, verify_bound_config};
+    use policy::event_inputs::{event_configuration, verify_bound_config};
     let configuration = event_configuration(candidate, Some("registered.json"));
     assert(configuration == Ok::<_, &str>("registered.json"));
-    let invalid = event_configuration("invalid", None);
+    let invalid = event_configuration(invalid_id, None);
     assert(invalid matches Err(e) && e@ == "invalid full candidate OID"@);
     let missing = event_configuration(candidate, None);
     assert(missing matches Err(e) && e@ == "CI requires facts_config"@);
@@ -2294,32 +2298,50 @@ fn event_git_checks_only_the_bound_config(candidate: &str, problem: String)
 }
 
 #[cfg(verus_keep_ghost)]
-fn detector_checks_actual_job_and_all_paths_in_order(paths: &[String])
-    requires paths.len() == 2, paths@[0]@ == "a"@, paths@[1]@ == "b"@,
+fn detector_checks_actual_job_and_all_paths_in_order(
+    paths: &[String], ordered_rows: &[Option<&str>], reversed_rows: &[Option<&str>],
+    local_action: &str, fixed_action: &str,
+)
+    requires
+        paths.len() == 2,
+        ordered_rows.len() == 2,
+        policy::gating::delta_row(&paths@[0], ordered_rows@[0]),
+        policy::gating::delta_row(&paths@[1], ordered_rows@[1]),
+        reversed_rows.len() == 2,
+        !policy::gating::delta_row(&paths@[0], reversed_rows@[0]),
+        local_action.spec_bytes().len() < 2 || local_action.spec_bytes()[0] != b'$',
+        fixed_action.spec_bytes().len() >= 2,
+        fixed_action.spec_bytes()[0] == b'$', fixed_action.spec_bytes()[1] == b'/',
 {
     use policy::gating::{agreed_delta, component_reference, detector_identity};
     let detect = detector_identity("detect");
     let other = detector_identity("aggregate");
-    assert(detect.is_ok() && other matches Err(e) && e@ == "detector job identity mismatch"@);
-    let ordered_rows: [Option<&str>; 2] = [Some("a"), Some("b")];
-    let reversed_rows: [Option<&str>; 2] = [Some("b"), Some("a")];
-    let unordered: &[Option<&str>] = &reversed_rows;
-    let sequence: &[Option<&str>] = &ordered_rows;
+    assert(detect.is_ok() && (other matches Err(e) && e@ == "detector job identity mismatch"@));
     let missing = agreed_delta(paths, None);
     assert(missing is Err);
-    let ordered = agreed_delta(paths, Some(sequence));
-    let reversed = agreed_delta(paths, Some(unordered));
+    let ordered = agreed_delta(paths, Some(ordered_rows));
+    let reversed = agreed_delta(paths, Some(reversed_rows));
     assert(ordered == Ok::<_, &str>(2) && reversed is Err);
-    let local = component_reference("actions/setup");
-    let fixed = component_reference("$/actions/setup");
-    assert(local@ == "./actions/setup"@ && fixed@ == "$/actions/setup"@);
+    let local = component_reference(local_action);
+    let fixed = component_reference(fixed_action);
+    assert(local@ == "./"@ + local_action@ && fixed@ == fixed_action@);
     let aggregate = policy::gating::gated_job_key(None);
     assert(aggregate@ == "aggregate"@);
-    let when = policy::gating::unit_condition("unit_a");
-    assert(when@ == "    needs: detect\n    if: ${{ needs.detect.outputs.unit_a == 'true' }}\n"@);
-    let same = policy::gating::checkout_contains(b"actions/build", b"actions/build");
-    let child = policy::gating::checkout_contains(b"actions", b"actions/build");
-    let neighbour = policy::gating::checkout_contains(b"action", b"actions/build");
+    let when = policy::gating::unit_condition(aggregate.as_str());
+    assert(when@ == "    needs: detect\n    if: ${{ needs.detect.outputs."@
+        + "aggregate"@ + " == 'true' }}\n"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn component_checkout_requires_a_path_separator(path: &[u8], child_path: &[u8], neighbour_path: &[u8])
+    requires path.len() < child_path.len(), path.len() < neighbour_path.len(),
+        child_path@.take(path.len() as int) == path@,
+        neighbour_path@.take(path.len() as int) == path@,
+        child_path@[path.len() as int] == b'/', neighbour_path@[path.len() as int] != b'/',
+{
+    let same = policy::gating::checkout_contains(path, path);
+    let child = policy::gating::checkout_contains(path, child_path);
+    let neighbour = policy::gating::checkout_contains(path, neighbour_path);
     assert(same && child && !neighbour);
 }
 
@@ -2331,8 +2353,8 @@ fn candidate_inputs_keep_event_roles_distinct() {
     let manual = preparation_candidate("workflow_dispatch", Some("after"), Some("manual"), "revision");
     let absent = preparation_candidate("push", None, Some("manual"), "revision");
     assert(pull@ == "revision"@ && push@ == "after"@ && manual@ == "manual"@ && absent@ == ""@);
-    let direct = policy::files::explicit_program_path(b"bin/judge");
-    let bare = policy::files::explicit_program_path(b"judge");
+    let direct = policy::files::explicit_program_path(&[97, 47, 98]);
+    let bare = policy::files::explicit_program_path(&[98]);
     assert(direct && !bare);
 }
 
