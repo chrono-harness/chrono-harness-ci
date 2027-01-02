@@ -95,6 +95,39 @@ fn under(path:&[u8], parent:&[u8]) -> (inside:bool)
     parent.len() < path.len() && path[parent.len()] == 47 && cache_action::has_part(path,0,parent)
 }
 
+pub(crate) open spec fn quoted_bytes(input: Seq<u8>, count: nat) -> Seq<u8>
+    recommends count <= input.len()
+    decreases count,
+{
+    if count == 0 { seq![39u8] }
+    else {
+        let prior = quoted_bytes(input,(count-1) as nat);
+        if input[count-1] == 39 { prior + seq![39u8,34u8,39u8,34u8,39u8] }
+        else { prior.push(input[count-1]) }
+    }
+}
+
+pub(crate) fn shell_bytes(input: &[u8]) -> (out: Vec<u8>)
+    ensures out@ == quoted_bytes(input@,input.len() as nat).push(39u8),
+{
+    let mut out = vec![39u8];
+    let mut i = 0usize;
+    while i < input.len()
+        invariant i <= input.len(), out@ == quoted_bytes(input@,i as nat),
+        decreases input.len()-i,
+    {
+        let byte = input[i];
+        if byte == b'\'' {
+            out.extend_from_slice(&[b'\'',b'"',b'\'',b'"',b'\'']);
+        } else {
+            out.push(byte);
+        }
+        i += 1;
+    }
+    out.push(b'\'');
+    out
+}
+
 fn overlap(a:&str,b:&str) -> (shared:bool)
     ensures shared == (a@ == b@ ||
         (a.spec_bytes().len() < b.spec_bytes().len() && b.spec_bytes()[a.spec_bytes().len() as int] == 47 &&
@@ -374,6 +407,12 @@ pub fn cli_option(name:&str, fresh:bool) -> (allowed:bool)
         || str::eq(name,"--from") || str::eq(name,"--previous-config"))
 }
 
+pub(crate) fn previous_projection<'a>(input: &'a str, declared: Option<&'a str>) -> (out: &'a str)
+    ensures out == match declared { Some(path) => path, None => input },
+{
+    declared.unwrap_or(input)
+}
+
 pub fn version_line(version: &str) -> (line: String)
     ensures line@ == "chrono-ci "@ + version@,
 {
@@ -512,6 +551,70 @@ pub(crate) fn generation_inputs<T,U,F:FnOnce(&T)->Result<U,String>>(
     let a = first?;
     let b = next(&a)?;
     Ok((a,b))
+}
+
+/// Complete the original staged write before syncing and publishing.
+pub(crate) fn staged_output<S,W,F,R>(
+    state: S, bytes: &[u8], write: W, sync: F, publish: R,
+) -> (out: Result<(),String>)
+    where W: FnOnce(&S,&[u8]) -> Result<(),String>, F: FnOnce(&S) -> Result<(),String>,
+        R: FnOnce() -> Result<(),String>,
+    requires write.requires((&state,bytes)),
+        write.ensures((&state,bytes),Ok(())) ==> sync.requires((&state,)),
+        write.ensures((&state,bytes),Ok(())) && sync.ensures((&state,),Ok(())) ==> publish.requires(()),
+    ensures
+        (out is Err && write.ensures((&state,bytes),out))
+        || (write.ensures((&state,bytes),Ok(())) &&
+            (out is Err && sync.ensures((&state,),out)
+                || sync.ensures((&state,),Ok(())) && publish.ensures((),out))),
+{
+    let written = write(&state,bytes);
+    assert(write.ensures((&state,bytes),written));
+    written?;
+    let synced = sync(&state);
+    assert(sync.ensures((&state,),synced));
+    synced?;
+    publish()
+}
+
+/// Finish adoption only after all observations have been checked.
+pub(crate) fn initialize_output<C,W>(
+    inventory: Option<(&str,&[u8])>, adopt: bool, workflow: (&str,&[u8],bool), config: C, write: W,
+) -> (out: Result<bool,String>)
+    where C: FnOnce() -> Result<(),String>, W: Fn(&str,&[u8]) -> Result<(),String>,
+    requires
+        inventory is Some ==> write.requires(inventory.unwrap()),
+        adopt ==> config.requires(()),
+        !workflow.2 ==> write.requires((workflow.0,workflow.1)),
+    ensures {
+        let ready = inventory is None || write.ensures(inventory.unwrap(),Ok(()));
+        let configured = !adopt || config.ensures((),Ok(()));
+        match out {
+            Ok(changed) => ready && configured && (workflow.2 || write.ensures((workflow.0,workflow.1),Ok(())))
+                && changed == (inventory is Some || adopt || !workflow.2),
+            Err(e) => (inventory is Some && write.ensures(inventory.unwrap(),Err(e)))
+                || (ready && ((adopt && config.ensures((),Err(e)))
+                    || configured && !workflow.2 && write.ensures((workflow.0,workflow.1),Err(e)))),
+        }
+    },
+{
+    if let Some((path,bytes)) = inventory {
+        let result = write(path,bytes);
+        assert(write.ensures((path,bytes),result));
+        result?;
+    }
+    if adopt {
+        let result = config();
+        assert(config.ensures((),result));
+        result?;
+    }
+    let (path,bytes,same) = workflow;
+    if !same {
+        let result = write(path,bytes);
+        assert(write.ensures((path,bytes),result));
+        result?;
+    }
+    Ok(inventory.is_some() || adopt || !same)
 }
 
 /// Only Check may have a second destination. Both files have been preflighted.
@@ -767,9 +870,9 @@ fn scalar(s: &str) -> String {
     serde_json::to_string(s).expect("string serialization")
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e03b82a60d26dcb5c8dbb53c3f1ab8e211492d85a6e11a64d59d18c6f41c07f0 Escapes single quotes for the generated shell command.
+// verus-boundary 6c87571c47e51da5b175cdefe86f968d71cd93025e9293d934ea3b1bd69dc29e Presents the shell_bytes result as UTF-8 for workflow rendering.
 fn shell(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\"'\"'"))
+    String::from_utf8(shell_bytes(s.as_bytes())).expect("quoting preserves UTF-8")
 }
 #[cfg(not(verus_keep_ghost))]
 use verified_literals::{full_oid, hex_content};
@@ -1287,7 +1390,7 @@ fn output_preflight(root: &Path, path: &str, expected: &str, marker: &str) -> Re
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 11cece5142570aa55a7c760ddd0697d725a58766ac622b60d025892c7e28f2c4 Stages output bytes under checked parents and publishes a generated file by rename.
+// verus-boundary 5ded697e60bf86682fec4d67741c8d57aa8b328d4e682c38e7ce41fc9090ae0e Opens an exclusive file under checked parents and supplies write, sync and rename to staged_output.
 fn write_file(root: &Path, path: &str, bytes: &[u8]) -> Result<(), String> {
     let target = no_symlink_parents(root, path)?;
     let parent = target.parent().ok_or("no output parent")?;
@@ -1295,16 +1398,21 @@ fn write_file(root: &Path, path: &str, bytes: &[u8]) -> Result<(), String> {
     let temp = parent.join(format!(".chrono-ci-{}.tmp", std::process::id()));
     let mut opts = fs::OpenOptions::new();
     use std::io::Write;
-    let mut f = opts
+    let f = opts
         .write(true)
         .create_new(true)
         .open(&temp)
         .map_err(|e| e.to_string())?;
-    let result = (|| {
-        f.write_all(bytes).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-        fs::rename(&temp, &target).map_err(|e| e.to_string())
-    })();
+    let result = staged_output(
+        &f,
+        bytes,
+        |file, bytes| {
+            let mut file = *file;
+            file.write_all(bytes).map_err(|e| e.to_string())
+        },
+        |file| file.sync_all().map_err(|e| e.to_string()),
+        || fs::rename(&temp, &target).map_err(|e| e.to_string()),
+    );
     if result.is_err() {
         let _ = fs::remove_file(temp);
     }
@@ -1371,7 +1479,7 @@ pub fn generate(root: &Path, config_path: &str, verify: bool) -> Result<bool, St
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary eabe8cc67b4c866d1cf7a7c4cfca9d55153577952cab674e451b76ac72f55fcc Reads existing host configuration and adopts initial inventory and rendered workflow after preflight checks.
+// verus-boundary b757779d37120342bed00cc5ce21511c9f34f8c10bb5537827b8d8f5ae47c594 Reads host configuration and passes the preflighted inventory, adopted config and workflow to initialize_output.
 pub fn init(root: &Path, input: &Path) -> Result<bool, String> {
     let incoming = match load_projection(input)? {
         Projection::Check(c) => c,
@@ -1395,21 +1503,23 @@ pub fn init(root: &Path, input: &Path) -> Result<bool, String> {
     let initial = inventory_output(&c)?;
     let initial_same =
         inventory_preflight(root, initial.as_ref(), InventoryUse::Init { existing })?;
-    if !initial_same {
-        let (path, bytes) = initial.as_ref().unwrap();
-        write_file(root, path, bytes)?;
-    }
-    if !existing {
-        write_file(
-            root,
-            path,
-            &(serde_json::to_string_pretty(&c).map_err(|e| e.to_string())? + "\n").into_bytes(),
-        )?
-    }
-    if !same {
-        write_file(root, &c.workflow_path, rendered.as_bytes())?
-    }
-    Ok(!existing || !same || !initial_same)
+    let inventory = initial
+        .as_ref()
+        .filter(|_| !initial_same)
+        .map(|(path, bytes)| (*path, bytes.as_slice()));
+    initialize_output(
+        inventory,
+        !existing,
+        (&c.workflow_path, rendered.as_bytes(), same),
+        || {
+            write_file(
+                root,
+                path,
+                &(serde_json::to_string_pretty(&c).map_err(|e| e.to_string())? + "\n").into_bytes(),
+            )
+        },
+        |path, bytes| write_file(root, path, bytes),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 766113b2f1c9509fcb711f96c274b1f1dac8ae38a0c9f269b1eb778d51c441b3 Binds the single-check event and revision to the continuation after checked_pins.
@@ -1586,7 +1696,7 @@ fn prepare_policy_fixed(
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ae3433a548faa91e791f9c11f9b7cc4bc445e5291db32045fb415ba85d145de3 Routes CLI command spellings, stdin and paired options through cli_option to registered native operations.
+// verus-boundary 2293ba025c079006d1f95135ca865172ff4942f302bc873298087463ca296fde Routes CLI command spellings, stdin and paired options through cli_option to registered native operations.
 pub fn dispatch(args: &[String]) -> Result<String, String> {
     if matches!(args, [name] if name == "classify-workflow-dispatch") {
         return active_publisher::classify_dispatch();
@@ -1735,7 +1845,7 @@ pub fn dispatch(args: &[String]) -> Result<String, String> {
             migrate::migrate(
                 &root,
                 previous,
-                opts.get("--previous-config").copied().unwrap_or(previous),
+                previous_projection(previous, opts.get("--previous-config").copied()),
                 config,
             )
         }

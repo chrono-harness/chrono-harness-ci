@@ -61,6 +61,22 @@ fn help_selects_one_language_only_for_explicit_requests() {
     assert!(help(&[]).is_none());
     assert!(help(&["--help".into(), "fr".into()]).is_none());
     assert!(help(&["run-budget".into(), "--help".into()]).is_none());
+    assert!(help(&["--help".into(), "zh-CN".into(), "extra".into()]).is_none());
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        assert!(help(&["--help".into(), OsString::from_vec(vec![255])]).is_none());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap())
+        .current_dir(dir.path())
+        .env_clear()
+        .args(["--help", "zh-CN"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, include_bytes!("../../ci/src/help.zh-CN.txt"));
 }
 
 #[cfg(verus_keep_ghost)]

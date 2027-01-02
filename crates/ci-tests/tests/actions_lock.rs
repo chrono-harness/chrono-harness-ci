@@ -1467,6 +1467,22 @@ mod projection {
     }
 
     #[test]
+    fn invalid_checkout_precedes_invalid_upload() {
+        let config = host(true);
+        let both = LOCK.replace("197814629", "1").replace("192625955", "2");
+        let invalid = |contents: &str| {
+            render_from(&config, SOURCE, |_| Ok(contents.as_bytes().to_vec())).unwrap_err()
+        };
+        let first = invalid(&both);
+        assert!(first.ends_with("for actions/checkout@v4.4.0"), "{first}");
+        let upload = invalid(&LOCK.replace("192625955", "2"));
+        assert!(
+            upload.ends_with("for actions/upload-artifact@v4.6.2"),
+            "{upload}"
+        );
+    }
+
+    #[test]
     fn missing_ambiguous_or_substituted_workflow_dependencies_fail() {
         let config = host(true);
         let malformed = [

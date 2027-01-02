@@ -265,6 +265,20 @@ impl Scope {
     {
         Self::request(scope).argv()
     }
+
+    pub(crate) fn runner_argv(runner: &str, scope: &Option<Self>) -> (args: Vec<String>)
+        ensures args@.len() >= 2 && args@[0]@ == runner@ && args@[1]@ == "check"@,
+            match scope {
+                None => args@.len() == 2,
+                Some(Self::Unit{unit}) => args@.len() == 4 && args@[2]@ == "--unit"@ && args@[3]@ == unit@,
+                Some(Self::Collect{..}) => args@.len() == 3 && args@[2]@ == "--collect"@,
+            },
+    {
+        let mut args = vec![runner.to_owned(), "check".to_owned()];
+        let mut more = Self::short_argv(scope);
+        args.append(&mut more);
+        args
+    }
 }
 }
 
