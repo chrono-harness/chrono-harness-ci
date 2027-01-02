@@ -999,11 +999,17 @@ pub fn require_receipt(unit:bool,digest:bool) -> (ok:bool)
     unit && digest
 }
 
-pub fn retained_diagnostic<E,F:FnOnce()->Result<bool,E>>(failed:bool,adopted:F) -> (keep:Result<bool,E>)
+pub fn retained_diagnostic<T,E,F:FnOnce()->Result<Option<T>,E>>(failed:bool,adopted:F) -> (keep:Result<bool,E>)
     requires failed ==> adopted.requires(()),
-    ensures failed ==> adopted.ensures((),keep), !failed ==> keep == Ok::<bool,E>(false),
+    ensures if failed {
+        exists|reply:Result<Option<T>,E>| #[trigger] adopted.ensures((),reply)
+            && keep == match reply { Ok(value) => Ok(value is Some), Err(error) => Err(error) }
+    } else { keep == Ok::<bool,E>(false) },
 {
-    if failed { adopted() } else { Ok(false) }
+    if !failed { return Ok(false); }
+    let reply = adopted();
+    assert(adopted.ensures((),reply));
+    Ok(reply?.is_some())
 }
 
 /// Publish the same original through reference, local write, and settle.
@@ -1278,6 +1284,17 @@ impl<D> AcquisitionBudget<D> {
         self.stdout_remaining = self.stdout_remaining.saturating_sub(stdout);
         self.stderr_remaining = self.stderr_remaining.saturating_sub(stderr);
     }
+
+    pub(crate) fn charge_capture<P>(&mut self, capture: &super::observed::CommandObservation<P>)
+        ensures
+            final(self).deadline == old(self).deadline,
+            final(self).stdout_remaining as int == if capture.stdout_bytes@.len() <= old(self).stdout_remaining {
+                old(self).stdout_remaining - capture.stdout_bytes@.len() } else { 0 },
+            final(self).stderr_remaining as int == if capture.stderr_bytes@.len() <= old(self).stderr_remaining {
+                old(self).stderr_remaining - capture.stderr_bytes@.len() } else { 0 },
+    {
+        self.charge(capture.stdout_bytes.len(),capture.stderr_bytes.len());
+    }
 }
 
 /// Durations come from the monotonic clock. A zero observation includes a past deadline.
@@ -1314,7 +1331,7 @@ pub(crate) fn download_attempt<P,D,F:FnOnce()->bool>(
             && (out.0 is Some && allowed_statuses@.contains(out.0.unwrap()))
             && final(budget).stdout_remaining > 0 && final(budget).stderr_remaining > 0 && fits),
 {
-    budget.charge(process.stdout_bytes.len(), process.stderr_bytes.len());
+    budget.charge_capture(process);
     let capture_failed = process.failure.is_some() || !process.stdout_complete || !process.stderr_complete;
     let status = http_status(process.stderr_bytes.as_slice());
     let allowed = match status {
@@ -1571,7 +1588,7 @@ impl<'a> Transport<'a> {
         Ok(p.stdout_bytes)
     }
 
-    // verus-boundary e4ac36689616b7fa7e0bdba07879550cbc977ed82730eba9fae66cf28fd9a4d1 Binds observed command IO and environment to transport_limits and cumulative charge.
+    // verus-boundary 5bf87b23c245a04a38242b1607cbb02f3972565c7c2146a687ffe3ff15233204 Binds observed command IO and environment to transport_limits and cumulative charge.
     fn process(
         &mut self,
         args: &[String],
@@ -1609,7 +1626,7 @@ impl<'a> Transport<'a> {
             "stdout_bytes":p.stdout_bytes,"stderr_bytes":p.stderr_bytes,
             "stdout_sha256":p.stdout_sha256,"stderr_sha256":p.stderr_sha256,"exit_code":p.exit_code,"failure":p.failure}));
         if let Some(budget) = &mut self.acquisition {
-            budget.charge(p.stdout_bytes.len(), p.stderr_bytes.len());
+            budget.charge_capture(&p);
         }
         Ok(p)
     }
@@ -3509,7 +3526,7 @@ fn inner(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 554a37bb0bc7e6fb3018498bd4d822df5d0fb3a3e084d1dccf69e5a465a91a1a Publishes the retained gather report and propagates acquisition failures after retained_diagnostic.
+// verus-boundary 26f44137f0ae103c339c057f7aedfca4e155a08ef3b81941a5d8a483780801ef Publishes the retained gather report and propagates acquisition failures after retained_diagnostic.
 pub(super) fn gather(
     root: &Path,
     path: &str,
@@ -3537,7 +3554,7 @@ pub(super) fn gather(
         .path;
     retained.close()?;
     report["retained_report"] = json!(gather_original);
-    if retained_diagnostic(result.is_err(), || transport.storage.adopted())? {
+    if retained_diagnostic(result.is_err(), || transport.storage.adoption())? {
         transport
             .storage
             .publication::<()>(json!({"kind":"retain-diagnostic","path":gather_original}))?;

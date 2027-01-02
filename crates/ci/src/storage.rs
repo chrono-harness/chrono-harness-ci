@@ -29,23 +29,24 @@ fn active<T>(access: impl FnOnce(&RefCell<Sessions>) -> T) -> T {
 pub(crate) struct Storage(Rc<RefCell<Session>>);
 #[cfg(not(verus_keep_ghost))]
 impl Storage {
-    // verus-boundary 5a0dbc1cc5bef1cec48b6bc671f04650f9873c36489494d40e1a056d87f557e3 Upgrades live native session handles or opens retained-artifacts-v1 with the same root and program.
+    // verus-boundary 5a5ed57dbb2536f107a976a551c6b336c7b466f2fb02430f4adef432b6257343 Upgrades live native session handles or opens retained-artifacts-v1 with the same root and program.
     pub fn open(root: &Path, program: &Path) -> Result<Self, String> {
-        let key = (root.to_owned(), program.to_owned());
-        if let Some(session) = active(|all| all.borrow().get(&key).and_then(Weak::upgrade)) {
-            return Ok(Self(session));
-        }
-        let session = Rc::new(RefCell::new(Session::open(
-            root,
-            program,
-            "retained-artifacts-v1",
-        )?));
-        active(|all| {
-            let mut all = all.borrow_mut();
-            all.retain(|_, weak| weak.strong_count() > 0);
-            all.insert(key, Rc::downgrade(&session));
-        });
-        Ok(Self(session))
+        reuse_session(
+            (root.to_owned(), program.to_owned()),
+            |key| active(|all| all.borrow().get(key).and_then(Weak::upgrade)),
+            |(root, program)| {
+                Session::open(root, program, "retained-artifacts-v1")
+                    .map(|session| Rc::new(RefCell::new(session)))
+            },
+            |key, session| {
+                active(|all| {
+                    let mut all = all.borrow_mut();
+                    all.retain(|_, weak| weak.strong_count() > 0);
+                    all.insert(key, Rc::downgrade(session));
+                })
+            },
+        )
+        .map(Self)
     }
     // verus-boundary ac1c99a59393ab66401168b5c446412eefadb9b954ae0d34e100bc979c770757 Reaps the runner on release of the final shared handle.
     pub fn close(self) -> Result<(), String> {
@@ -62,12 +63,11 @@ impl Storage {
     pub fn publication<T: DeserializeOwned>(&self, action: Value) -> Result<T, String> {
         self.call(json!({"operation":"publication","action":action}))
     }
-    // verus-boundary f28cc10ac637ed765709234ec25ea6dca1ee2080052ae975f90e7b749361cef6 Reads the adoption fact returned by retained inventory.
-    pub fn adopted(&self) -> Result<bool, String> {
-        let value:Value=self.call(json!({"operation":"inventory","fact":{"action":"adoption","producers":["check-original"]}}))?;
-        Ok(!value.is_null())
+    // verus-boundary a1b3f7e121f7b0b236ce7319963d5909d8da9d99b7948a7a1ee73362b971da9d Reads the adoption fact returned by retained inventory.
+    pub fn adoption(&self) -> Result<Option<Value>, String> {
+        self.call(json!({"operation":"inventory","fact":{"action":"adoption","producers":["check-original"]}}))
     }
-    // verus-boundary 4cf5b6f74aee6ce0fe00057f8a4ba8448ba5a0a30d41bcfcafc7b26436dfc058 Creates directories through the owning publication channel or the native filesystem.
+    // verus-boundary 82b67ae5e8ed298aa28376d6383ff396560c09789d3c3623a7395c8a9e00b875 Creates directories through the owning publication channel or the native filesystem.
     pub fn directory(
         &self,
         root: &Path,
@@ -79,11 +79,13 @@ impl Storage {
             path,
             |path| crate::files::no_symlink_parents(root, path),
             |directory, path| {
-                let member = Path::new(path)
+                Path::new(path)
                     .strip_prefix(directory)
                     .map_err(|e| e.to_string())?
                     .to_str()
-                    .ok_or("invalid directory member")?;
+                    .ok_or_else(|| "invalid directory member".to_owned())
+            },
+            |directory, member| {
                 self.publication(json!({"kind":"create-member","path":directory,"name":member}))
             },
             |target| std::fs::create_dir_all(target).map_err(|e| e.to_string()),
@@ -135,7 +137,7 @@ impl Storage {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9dee6a69756c7f6330fe6ccc608907e6bf20341f036491e5339b3a0a21f8b069 Forwards OS ownership descriptors to the child exec wrapper with process-local close-on-exec semantics.
+// verus-boundary e9348ad490a16a6e372f07d559ebfa6026c4ddc5a544c82b9d4b0916a8edcd54 Forwards OS ownership descriptors to the child exec wrapper with process-local close-on-exec semantics.
 pub(crate) fn command(program: &Path) -> Result<Command, String> {
     let mut descriptors = Vec::new();
     active(|all| -> Result<(), String> {
@@ -149,16 +151,21 @@ pub(crate) fn command(program: &Path) -> Result<Command, String> {
     command.arg("exec-with-descriptors-v1").arg(program);
     if !descriptors.is_empty() {
         use std::os::unix::process::CommandExt;
-        let mut carrier = Vec::new();
-        if let Some(inherited) = std::env::var_os("CHRONO_PROCESS_FDS") {
-            carrier.push(
-                inherited
+        let inherited = std::env::var_os("CHRONO_PROCESS_FDS")
+            .map(|value| {
+                value
                     .into_string()
-                    .map_err(|_| "non-UTF8 ownership descriptors")?,
-            );
-        }
-        carrier.extend(descriptors.iter().map(|fd| fd.as_raw_fd().to_string()));
-        command.env("CHRONO_PROCESS_FDS", carrier.join(","));
+                    .map_err(|_| "non-UTF8 ownership descriptors")
+            })
+            .transpose()?;
+        let numbers: Vec<_> = descriptors
+            .iter()
+            .map(|fd| fd.as_raw_fd().to_string())
+            .collect();
+        command.env(
+            "CHRONO_PROCESS_FDS",
+            descriptor_carrier(inherited, &numbers),
+        );
         // The child duplicates the descriptors in its own exec wrapper. The parent keeps close-on-exec set.
         unsafe {
             command.pre_exec(move || {
@@ -232,20 +239,92 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 verus! {
+/// Look up and, on a miss, open and remember the same identity.
+pub(crate) fn reuse_session<K, T, E, Get, Open, Remember>(
+    key: K, get: Get, open: Open, remember: Remember,
+) -> (out: Result<T,E>)
+    where Get: FnOnce(&K)->Option<T>, Open: FnOnce(&K)->Result<T,E>,
+        Remember: FnOnce(K,&T),
+    requires forall|k:&K| *k == key ==> get.requires((k,)) && open.requires((k,)),
+        forall|session:&T| remember.requires((key,session)),
+    ensures exists|k:&K, found:Option<T>| *k == key
+        && #[trigger] get.ensures((k,),found) && match found {
+            Some(session) => out == Ok::<T,E>(session),
+            None => exists|opened:Result<T,E>| #[trigger] open.ensures((k,),opened)
+                && out == opened && match opened {
+                    Err(_) => true,
+                    Ok(session) => exists|r:&T| *r == session && #[trigger] remember.ensures((key,r),()),
+                },
+        },
+{
+    let found = get(&key);
+    assert(get.ensures((&key,),found));
+    if let Some(session) = found { return Ok(session); }
+    let opened = open(&key);
+    assert(open.ensures((&key,),opened));
+    let session = opened?;
+    remember(key,&session);
+    assert(remember.ensures((key,&session),()));
+    Ok(session)
+}
+
+pub(crate) open spec fn descriptor_prefix(prefix: Option<String>) -> Seq<char> {
+    match prefix { Some(text) => text@, None => Seq::empty() }
+}
+
+pub(crate) open spec fn descriptor_text(prefix: Option<String>, names: Seq<String>, n: int) -> Seq<char>
+    decreases n,
+{
+    if n <= 0 || n > names.len() { descriptor_prefix(prefix) }
+    else {
+        descriptor_text(prefix,names,n-1)
+            + (if n > 1 || prefix is Some { ","@ } else { Seq::empty() })
+            + names[n-1]@
+    }
+}
+
+pub(crate) fn descriptor_carrier(inherited: Option<String>, names: &[String]) -> (out:String)
+    ensures out@ == descriptor_text(inherited,names@,names.len() as int),
+{
+    let has_prefix = inherited.is_some();
+    let mut out = match inherited { Some(text) => text, None => String::new() };
+    let mut i = 0;
+    while i < names.len()
+        invariant i <= names.len(), has_prefix == (inherited is Some),
+            out@ == descriptor_text(inherited,names@,i as int),
+        decreases names.len()-i,
+    {
+        if i != 0 || has_prefix { out.push_str(","); }
+        out.push_str(names[i].as_str());
+        assert(out@ =~= descriptor_text(inherited,names@,i+1)) by {
+            reveal_with_fuel(descriptor_text,2);
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Check the requested path before making either directory change.
-pub(crate) fn create_directory<'a, P, V, M, L>(
-    owner: Option<&'a str>, path: &'a str, validate: V, managed: M, local: L,
+pub(crate) fn create_directory<'a, P, V, S, M, L>(
+    owner: Option<&'a str>, path: &'a str, validate: V, split: S, managed: M, local: L,
 ) -> (out: Result<(),String>)
     where V: FnOnce(&'a str)->Result<P,String>,
+        S: FnOnce(&'a str,&'a str)->Result<&'a str,String>,
         M: FnOnce(&'a str,&'a str)->Result<(),String>, L: FnOnce(P)->Result<(),String>,
     requires validate.requires((path,)),
-        owner is Some ==> managed.requires((owner.unwrap(),path)),
+        owner is Some ==> split.requires((owner.unwrap(),path)),
+        forall|member:&'a str| owner is Some && #[trigger] split.ensures((owner.unwrap(),path),Ok(member))
+            ==> managed.requires((owner.unwrap(),member)),
         forall|target:P| local.requires((target,)),
     ensures exists|checked:Result<P,String>| #[trigger] validate.ensures((path,),checked) &&
         match checked {
             Err(e) => out == Err::<(),String>(e),
             Ok(target) => match owner {
-                Some(directory) => managed.ensures((directory,path),out),
+                Some(directory) => exists|member:Result<&'a str,String>|
+                    #[trigger] split.ensures((directory,path),member) && match member {
+                        Err(e) => out == Err::<(),String>(e),
+                        Ok(name) => managed.ensures((directory,name),out),
+                    },
                 None => local.ensures((target,),out),
             },
         },
@@ -254,7 +333,11 @@ pub(crate) fn create_directory<'a, P, V, M, L>(
     assert(validate.ensures((path,),checked));
     let target = checked?;
     match owner {
-        Some(directory) => managed(directory,path),
+        Some(directory) => {
+            let member = split(directory,path);
+            assert(split.ensures((directory,path),member));
+            managed(directory,member?)
+        }
         None => local(target),
     }
 }

@@ -3322,7 +3322,13 @@ mod native {
         stdin.rewind().unwrap();
         let mut aggregate = command("aggregate");
         if case.starts_with("descriptor-") {
-            aggregate.env("CHRONO_PROCESS_FDS", "2");
+            use std::os::unix::ffi::OsStringExt;
+            let inherited = match case {
+                "descriptor-empty-prefix" => std::ffi::OsString::new(),
+                "descriptor-nonutf-prefix" => std::ffi::OsString::from_vec(vec![255]),
+                _ => std::ffi::OsString::from("2"),
+            };
+            aggregate.env("CHRONO_PROCESS_FDS", inherited);
         }
         let result = aggregate
             .env("GITHUB_RUN_ATTEMPT", "3")
@@ -3345,11 +3351,17 @@ mod native {
             .output()
             .unwrap();
         let diagnostic = String::from_utf8(result.stderr).unwrap();
-        if matches!(case, "descriptor-short" | "descriptor-truncated") {
-            let expected = if case == "descriptor-short" {
-                "incomplete retained descriptor transfer"
-            } else {
-                "invalid retained descriptor transfer"
+        if matches!(
+            case,
+            "descriptor-short"
+                | "descriptor-truncated"
+                | "descriptor-overflow"
+                | "descriptor-marker"
+        ) {
+            let expected = match case {
+                "descriptor-short" => "incomplete retained descriptor transfer",
+                "descriptor-overflow" => "invalid retained descriptor count",
+                _ => "invalid retained descriptor transfer",
             };
             assert_eq!(result.status.code(), Some(1));
             assert!(result.stdout.is_empty());
@@ -3361,6 +3373,17 @@ mod native {
                     .join(".chrono-harness/state/collection/manifest.json")
                     .exists()
             );
+            return;
+        }
+        if case == "descriptor-nonutf-prefix" {
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            assert_eq!(diagnostic, "E_CI: non-UTF8 ownership descriptors\n");
+            assert_eq!(
+                fs::read(root.join("descriptor-offsets")).unwrap(),
+                b"0\n32\n"
+            );
+            assert!(!root.join("received-descriptors").exists());
             return;
         }
         let read = |path: &str| -> Value {
@@ -3448,7 +3471,9 @@ mod native {
                 5,
                 "unit ci artifact differs from original production output",
             ),
-            "carried" | "descriptor-complete" | "managed-gather" => (7, ""),
+            "carried" | "descriptor-complete" | "descriptor-empty-prefix" | "managed-gather" => {
+                (7, "")
+            }
             "retry-success" => (8, ""),
             "retry-denied" => (
                 5,
@@ -3498,6 +3523,59 @@ mod native {
                     json!(b"HTTP 503: unavailable\n")
                 }
             );
+            if case == "retry-success" {
+                let wire = fs::read_to_string(root.join("transport-limits")).unwrap();
+                let calls: Vec<Value> = wire
+                    .lines()
+                    .map(|row| serde_json::from_str(row).unwrap())
+                    .collect();
+                assert_eq!(calls.len(), processes.len());
+                let cap = 8_388_608;
+                let length = |row: &Value, stream: &str| row[stream].as_array().unwrap().len();
+                let artifacts = length(&processes[3], "stdout_bytes");
+                let next_out = artifacts + length(&processes[4], "stdout_bytes");
+                let next_err =
+                    length(&processes[3], "stderr_bytes") + length(&processes[4], "stderr_bytes");
+                let last_out = next_out
+                    + length(&processes[5], "stdout_bytes")
+                    + length(&processes[6], "stdout_bytes");
+                let last_err = next_err
+                    + length(&processes[5], "stderr_bytes")
+                    + length(&processes[6], "stderr_bytes");
+                assert_ne!(next_out, next_err, "independent cumulative stream charges");
+                let limits = calls
+                    .iter()
+                    .map(|row| row["limit"].as_u64().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    limits,
+                    [
+                        cap,
+                        cap,
+                        cap,
+                        cap,
+                        cap - artifacts as u64,
+                        cap - next_out.max(next_err) as u64,
+                        cap - next_out.max(next_err) as u64,
+                        cap - last_out.max(last_err) as u64
+                    ],
+                    "transport output limits"
+                );
+                for (index, row) in calls.iter().enumerate() {
+                    assert_eq!(row["configured"], 60, "declared timeout");
+                    let seconds = row["duration"]["secs"].as_u64().unwrap();
+                    let nanos = row["duration"]["nanos"].as_u64().unwrap();
+                    if index >= 3 {
+                        assert!(seconds < 60, "bounded transport duration at {index}: {row}");
+                    } else {
+                        assert_eq!(
+                            (seconds, nanos),
+                            (60, 0),
+                            "normal transport duration at {index}"
+                        );
+                    }
+                }
+            }
         }
         if !error.is_empty() {
             assert_eq!(result.status.code(), Some(1), "{case}");
@@ -3515,7 +3593,7 @@ mod native {
             result.status.success() && diagnostic.is_empty(),
             "{diagnostic}"
         );
-        if case == "descriptor-complete" {
+        if matches!(case, "descriptor-complete" | "descriptor-empty-prefix") {
             let offsets = fs::read_to_string(root.join("descriptor-offsets")).unwrap();
             let offsets: Vec<_> = offsets.lines().collect();
             assert!(!offsets.is_empty());
@@ -3523,6 +3601,13 @@ mod native {
             assert!(root.join("received-descriptors").is_file());
         }
         if case == "managed-gather" {
+            let sessions = fs::read_to_string(root.join("gather-sessions")).unwrap();
+            let sessions: Vec<_> = sessions.lines().collect();
+            assert_eq!(
+                sessions.len(),
+                1,
+                "one live retained session across preparation and gather"
+            );
             let raw = fs::read_to_string(root.join("gather-storage")).unwrap();
             let calls: Vec<Value> = raw
                 .lines()
@@ -3603,8 +3688,19 @@ mod native {
         };
         let script = env["MOCK_CASE"].as_str().unwrap();
         if Path::new("transfer-descriptors").is_file() && args.first().is_some_and(|a| a == "api") {
+            use std::os::unix::fs::FileExt;
+            let case = fs::read_to_string("transfer-descriptors").unwrap();
             let descriptors = std::env::var("CHRONO_PROCESS_FDS").unwrap();
-            let descriptors: Vec<_> = descriptors.strip_prefix("2,").unwrap().split(',').collect();
+            let prefix = if case == "descriptor-empty-prefix" {
+                ","
+            } else {
+                "2,"
+            };
+            let descriptors: Vec<_> = descriptors
+                .strip_prefix(prefix)
+                .unwrap()
+                .split(',')
+                .collect();
             assert_eq!(descriptors.len(), 33);
             let unique: std::collections::BTreeSet<_> = descriptors.iter().collect();
             assert_eq!(unique.len(), 33);
@@ -3614,6 +3710,12 @@ mod native {
                     .iter()
                     .all(|fd| fs::metadata(format!("/dev/fd/{fd}")).is_ok())
             );
+            for (position, fd) in descriptors.iter().enumerate() {
+                let file = fs::File::open(format!("/dev/fd/{fd}")).unwrap();
+                let mut value = [0];
+                file.read_exact_at(&mut value, 0).unwrap();
+                assert_eq!(usize::from(value[0]), position, "descriptor order");
+            }
             publish(Path::new("received-descriptors"), b"33");
         }
         if script == "lookup" {
@@ -3923,6 +4025,15 @@ mod native {
                 assert!(command["program"].as_str().unwrap().ends_with("/gh"));
                 assert_eq!(input.read(&mut [0]).unwrap(), 0);
                 let case = fs::read_to_string("transfer-case").unwrap();
+                if case == "retry-success" {
+                    let mut history = fs::OpenOptions::new()
+                        .append(true)
+                        .create(true)
+                        .open("transport-limits")
+                        .unwrap();
+                    writeln!(history,"{}",json!({"duration":request["timeout"],
+                        "limit":command["output_limit_bytes"],"configured":command["timeout_seconds"]})).unwrap();
+                }
                 if args[0] == "run"
                     && retry_case(&case)
                     && (Path::new(&args[8]).ends_with("attempt-1") || case == "retry-exhausted")
@@ -4001,6 +4112,7 @@ mod native {
                     }
                     let attempt = match fault {
                         "parent-attempt" | "newer-failure" => 2,
+                        "detector-carried-read-refused" => 3,
                         _ => 1,
                     };
                     let repository = if fault == "parent-repo" {
@@ -4777,7 +4889,6 @@ mod native {
     fn send_descriptor_batch(offset: usize, scenario: &str) {
         use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
         use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
-        let file = tempfile::tempfile().unwrap();
         let count = match offset {
             0 => 32,
             32 => 1,
@@ -4789,29 +4900,51 @@ mod native {
             .open("descriptor-offsets")
             .unwrap();
         writeln!(history, "{offset}").unwrap();
+        if scenario == "descriptor-overflow" {
+            println!("{}", json!({"Ok":33}));
+            // Offer an invalid transfer too. The announced count is the first error.
+        }
         let sent = match scenario {
             "descriptor-short" => count - 1,
             "descriptor-truncated" => 40,
-            "descriptor-complete" => count,
+            "descriptor-complete"
+            | "descriptor-marker"
+            | "descriptor-overflow"
+            | "descriptor-empty-prefix"
+            | "descriptor-nonutf-prefix" => count,
             _ => panic!("unexpected descriptor case {scenario}"),
         };
-        let fds = [file.as_fd(); 40];
+        let files: Vec<_> = (0..sent)
+            .map(|index| {
+                let mut file = tempfile::tempfile().unwrap();
+                file.write_all(&[u8::try_from(offset + index).unwrap()])
+                    .unwrap();
+                file
+            })
+            .collect();
+        let fds: Vec<_> = files.iter().map(AsFd::as_fd).collect();
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(40))];
         let mut control = SendAncillaryBuffer::new(&mut space);
-        assert!(control.push(SendAncillaryMessage::ScmRights(&fds[..sent])));
+        assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
         let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{}", json!({"Ok":count})).unwrap();
+        if scenario != "descriptor-overflow" {
+            writeln!(stdout, "{}", json!({"Ok":count})).unwrap();
+        }
         stdout.flush().unwrap();
-        assert_eq!(
-            sendmsg(
-                std::io::stdin(),
-                &[IoSlice::new(&[1])],
-                &mut control,
-                SendFlags::empty()
-            )
-            .unwrap(),
+        let marker = if matches!(scenario, "descriptor-marker" | "descriptor-overflow") {
+            2
+        } else {
             1
+        };
+        let sent = sendmsg(
+            std::io::stdin(),
+            &[IoSlice::new(&[marker])],
+            &mut control,
+            SendFlags::empty(),
         );
+        if scenario != "descriptor-overflow" {
+            assert_eq!(sent.unwrap(), 1);
+        }
     }
 
     fn shared_batch(root: &Path, source: &Value, downloaded: &str) {
@@ -8820,7 +8953,10 @@ mod native {
         }
         if let PushCase::Reject(fault, ..) = scenario {
             config["gather"]["environment"]["MOCK_GATHER"] = json!(fault);
-            if fault == "detector-read-refused" {
+            if matches!(
+                fault,
+                "detector-read-refused" | "detector-carried-read-refused"
+            ) {
                 publish(
                     &root.join("exact-detector-read"),
                     b"use a non-default limit",
@@ -9375,6 +9511,11 @@ mod native {
             "GITHUB_RUN_ATTEMPT",
             if matches!(scenario, PushCase::Reject("newer-failure", ..)) {
                 "2"
+            } else if matches!(
+                scenario,
+                PushCase::Reject("detector-carried-read-refused", ..)
+            ) {
+                "3"
             } else {
                 "1"
             },
@@ -9640,10 +9781,22 @@ mod native {
             assert!(original["result"].is_null());
             let processes = original["processes"].as_array().unwrap();
             assert_eq!(processes.len(), requests, "{fault}");
-            if matches!(fault, "changed-manifest" | "detector-read-refused") {
+            if matches!(
+                fault,
+                "changed-manifest" | "detector-read-refused" | "detector-carried-read-refused"
+            ) {
                 assert!(processes[..3].iter().all(|p| p["argv"][0] == "api"));
                 assert_eq!(processes[3]["argv"][0], "run");
                 assert_eq!(processes[3]["exit_code"], 0);
+                if fault == "detector-carried-read-refused" {
+                    assert_eq!(processes[3]["argv"][6], DETECTOR_ARTIFACT);
+                    assert_eq!(
+                        processes[3]["argv"][8],
+                        json!(root.join(
+                            ".chrono-harness/state/collection/downloads/gather-fixture/detect/41/1"
+                        ))
+                    );
+                }
                 assert!(!root.join(SOURCES).exists());
                 assert!(!root.join(RECEIPT).exists());
             } else {
@@ -10693,6 +10846,16 @@ mod native {
                     }
                     let fault = fs::read_to_string("storage-fault").unwrap_or_default();
                     let case = env::var("MOCK_CASE").unwrap_or_default();
+                    if fs::read_to_string("transfer-case")
+                        .is_ok_and(|transfer| transfer == "managed-gather")
+                    {
+                        let mut history = fs::OpenOptions::new()
+                            .append(true)
+                            .create(true)
+                            .open("gather-sessions")
+                            .unwrap();
+                        writeln!(history, "{}", std::process::id()).unwrap();
+                    }
                     let mut inventory_log = (case == "inventory")
                         .then(|| fs::File::create("inventory-storage").unwrap());
                     let mut log = case.starts_with("collection").then(|| {
@@ -11223,6 +11386,10 @@ mod native {
                     "descriptor-complete",
                     "descriptor-short",
                     "descriptor-truncated",
+                    "descriptor-overflow",
+                    "descriptor-marker",
+                    "descriptor-empty-prefix",
+                    "descriptor-nonutf-prefix",
                     "managed-gather",
                 ] {
                     check_native_inputs(PushCase::Transfer(case)).unwrap();
@@ -11274,6 +11441,11 @@ mod native {
                     ("changed-manifest", 4, MANIFEST_CHANGED),
                     (
                         "detector-read-refused",
+                        4,
+                        "storage refused detector manifest",
+                    ),
+                    (
+                        "detector-carried-read-refused",
                         4,
                         "storage refused detector manifest",
                     ),

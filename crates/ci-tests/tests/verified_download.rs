@@ -22,6 +22,21 @@ mod run_trace;
 verus! {
 
 #[cfg(verus_keep_ghost)]
+fn adoption_depends_on_presence_only(failed:bool) {
+    use policy::retained_diagnostic;
+    let absent = retained_diagnostic(failed,
+        || -> (r:Result<Option<bool>,u8>) ensures r == Ok::<Option<bool>,u8>(None) { Ok(None) });
+    let present = retained_diagnostic(failed,
+        || -> (r:Result<Option<bool>,u8>) ensures r == Ok::<Option<bool>,u8>(Some(false)) { Ok(Some(false)) });
+    let refused = retained_diagnostic(failed,
+        || -> (r:Result<Option<bool>,u8>) ensures r == Err::<Option<bool>,u8>(7) { Err(7) });
+    assert(absent == Ok::<bool,u8>(false));
+    assert(present == Ok::<bool,u8>(failed));
+    if failed { assert(refused == Err::<bool,u8>(7)); }
+    else { assert(refused == Ok::<bool,u8>(false)); }
+}
+
+#[cfg(verus_keep_ghost)]
 fn collection_publication_keeps_the_first_error(
     slot: &str, original: &str, paths: &[String],
 ) {
