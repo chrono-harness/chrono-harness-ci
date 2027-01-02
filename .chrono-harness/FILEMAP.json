@@ -4,6 +4,20 @@
   "status": "active",
   "files": [
     {
+      "path": ".chrono-harness/ci/tests/native-launcher.sh",
+      "owner": "native-launcher-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {"kind": "test-execution", "to": "test:native-launcher-tests"},
+        {"kind": "test-execution", "to": "test:ci-tests"}
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [{"path": ".chrono-harness/ci/host_adapters.rs", "operation": "verify.deployed-host"}]
+      }
+    },
+    {
       "path": ".chrono-harness/maintain-linked.sh",
       "owner": "linked-scratch",
       "surface": "product",
@@ -455,6 +469,7 @@
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
+        {"kind": "test-execution", "to": "test:native-launcher-tests"},
         {"kind": "test-execution", "to": "test:linked-scratch-tests"},
         {
           "kind": "test-execution",
@@ -483,6 +498,7 @@
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
+        {"kind": "test-execution", "to": "test:native-launcher-tests"},
         {"kind": "test-execution", "to": "test:linked-scratch-tests"},
         {
           "kind": "test-execution",
@@ -776,6 +792,7 @@
       "surface": "judge-policy",
       "cost": "unmeasured",
       "edges": [
+        {"kind": "test-execution", "to": "test:native-launcher-tests"},
         {"kind": "test-execution", "to": "test:linked-scratch-tests"},
         {
           "kind": "test-execution",
@@ -809,6 +826,7 @@
       "surface": "judge-policy",
       "cost": "unmeasured",
       "edges": [
+        {"kind": "test-execution", "to": "test:native-launcher-tests"},
         {"kind": "test-execution", "to": "test:linked-scratch-tests"},
         {
           "kind": "test-execution",
@@ -849,6 +867,7 @@
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
+        {"kind": "test-execution", "to": "test:native-launcher-tests"},
         {"kind": "test-execution", "to": "test:linked-scratch-tests"},
         {
           "kind": "test-execution",
@@ -1189,10 +1208,11 @@
     },
     {
       "path": "check.sh",
-      "owner": "host",
+      "owner": "native-launcher",
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
+        {"kind": "test-execution", "to": "test:native-launcher-tests"},
         {
           "kind": "test-execution",
           "to": "test:ci-tests"
@@ -2655,6 +2675,11 @@
     }
   ],
   "project_edges": [
+    {"kind": "test-execution", "from": "script:native-launcher", "to": "test:native-launcher-tests"},
+    {"kind": "runtime-input", "from": "tool:bash", "to": "script:native-launcher"},
+    {"kind": "runtime-input", "from": "environment:PATH", "to": "script:native-launcher"},
+    {"kind": "runtime-input", "from": "tool:bash", "to": "script:native-launcher-tests"},
+    {"kind": "runtime-input", "from": "environment:PATH", "to": "script:native-launcher-tests"},
     {"kind": "test-execution", "from": "script:linked-scratch", "to": "test:linked-scratch-tests"},
     {"kind": "runtime-input", "from": "tool:bash", "to": "script:linked-scratch"},
     {"kind": "runtime-input", "from": "environment:PATH", "to": "script:linked-scratch"},
@@ -3091,6 +3116,7 @@
     }
   },
   "test_costs": [
+    {"test": "native-launcher-tests", "cost": "unmeasured"},
     {"test": "linked-scratch-tests", "cost": "unmeasured"},
     {
       "test": "ci-tests",
@@ -3098,6 +3124,11 @@
     }
   ],
   "execution_plans": {
+    "test:native-launcher-tests": {
+      "operations": ["validate.native-launcher", "test.native-launcher"],
+      "timeout_seconds": 30,
+      "output_limit_bytes": 65536
+    },
     "test:linked-scratch-tests": {
       "operations": ["validate.linked-scratch", "test.linked-scratch"],
       "timeout_seconds": 30,
