@@ -1792,7 +1792,7 @@ pub(crate) fn prepare_all(
 }
 #[cfg(not(verus_keep_ghost))]
 #[allow(clippy::too_many_arguments)]
-// verus-boundary 51ab4ea752484ba64b6035ad924a8edcc6621d4b021c98954a4c658373a96e71 Supplies Git and checkout observations to candidate_inputs, binds the scoped program and its configured PATH after job_pins selection and serializes scope and full context.
+// verus-boundary b0a5b13dbf145b44f280b81b8b6e116380d251eeccf0cb5005360b5874bebab0 Supplies Git and checkout observations to candidate_inputs, binds the scoped program and its configured PATH after job_pins selection and serializes scope and full context.
 fn prepare_scope(
     root: &Path,
     path: &str,

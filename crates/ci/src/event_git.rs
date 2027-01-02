@@ -34,7 +34,7 @@ impl EventGit {
             bound: header.bound,
         })
     }
-    // verus-boundary c59c4e9475282ca51e53b7f6d11164ced60d3fd7c389b674e2f2573998d07541 Supplies the registered config and opens the Git session; verifies the candidate and maps HEAD read errors to the session's original diagnostic.
+    // verus-boundary b69ef39efacfc77a689c25fbc03350b3a326f16a26714823d4850139b7ce2765 Supplies the registered config and opens the Git session; verifies the candidate and maps HEAD read errors to the session's original diagnostic.
     pub(crate) fn new(root: &Path, c: &Config, candidate: &str) -> Result<Self, String> {
         let config = event_configuration(candidate, c.facts_config.as_deref())?;
         let facts = Self::open(root, &c.runner, config, candidate, false)?;

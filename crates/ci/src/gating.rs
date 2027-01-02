@@ -1375,7 +1375,7 @@ pub struct Detector {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 42fb0d459ac09668bed556d0e1ce3f090f392c9d610fd6785b8976d0eea69467 Reads workflow registration and path sets for share_allowed, component_registered and literal path checks.
+// verus-boundary 5999cc62d4b1d4b4159a054cf0d5ce9f66005c72a2e18df3a297d92dcaaf1938 Reads workflow registration and path sets for share_allowed, component_registered and literal path checks.
 pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
     if c.collection.persistent_cache.is_some() {
         return Err("unit workflows register persistent_cache on the parent provider".into());
@@ -1485,7 +1485,7 @@ fn install_components(g: &Config, job: &str, body: String) -> Result<String, Str
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e5055d539e6ed48ab3e72fbfed257f16e2586ccee8dd45291136328b04a701e3 Supplies the rendered upload fragments to unit_uploads after unit_evidence_retention and formats job dependencies.
+// verus-boundary 0ad509ae825e75208b689a57019f31aa98c551f0ea1dca078105f6ddd086873d Supplies the rendered upload fragments to unit_uploads after unit_evidence_retention and formats job dependencies.
 fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, String> {
     let key = gated_job_key(unit);
     let mut w = c.workflow(unit)?;
@@ -1641,7 +1641,7 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
 const STANDALONE_EVENT: &str = "github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.event.created == true)";
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ba5826616bb2ca70a0249ad87e1f0b13292ecb539654920746c2dc0aaff7aa41 Formats the detector step from detector_upload and renders registered units with standalone_push and verified job conditions.
+// verus-boundary 8a938d70900bfae89ddd6711d6a10c7c1aa77c01daa98d0ee33bb83c17dcb517 Formats the detector step from detector_upload and renders registered units with standalone_push and verified job conditions.
 pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, String>, String> {
     let g = &c.job_gating;
     let aggregate_scope = c.scope(None);
@@ -2208,7 +2208,7 @@ pub(crate) fn requirements(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 239f13eca85f8a7b893ba0e3a1a82824ba34801ed6ec20076ace0d84c213b755 Projects command_options and provides renderer_input and candidate_inputs reads, checks workflow revision and adjudicator DELTA, visits selected baselines and writes capture and preserve_detection outputs.
+// verus-boundary ff03a7211ca76a8cfd709f7a3e9cc80051ac1f9ff534153018798debbc1aa565 Projects command_options and provides renderer_input and candidate_inputs reads, checks workflow revision and adjudicator DELTA, visits selected baselines and writes capture and preserve_detection outputs.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let (root, path, _, output) = command_options(args, false)?;
     let root = Path::new(root);

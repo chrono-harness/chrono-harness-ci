@@ -1614,7 +1614,7 @@ pub(crate) fn manual_initial(boolean: Option<bool>, text: Option<&str>) -> (out:
 
 #[allow(clippy::too_many_arguments)]
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2f8ebe0f36524f876a78704ab6adb6b4456460d71868bf8be5ed818f3824c3a6 Reads Git commits, refs and parents for full_oid, push_base, initial_branch and manual_base and retains the observed check range.
+// verus-boundary 693a462b264b7e607dc9710cee8071186e5c9c0daff8f7aac93f26f4d8744ba6 Reads Git commits, refs and parents for full_oid, push_base, initial_branch and manual_base and retains the observed check range.
 fn prepare_policy_fixed(
     root: &Path,
     c: &Config,
