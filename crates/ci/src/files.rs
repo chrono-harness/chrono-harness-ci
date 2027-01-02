@@ -39,6 +39,47 @@ pub fn lexical_path(b:&[u8]) -> (ok:bool)
     true
 }
 
+/// An explicit program path is resolved as supplied. Only a bare name
+/// can consult the configured search path or the process PATH.
+pub(crate) fn explicit_program_path(program: &[u8]) -> (explicit: bool)
+    ensures explicit == program@.contains(b'/'),
+{
+    let mut i = 0;
+    while i < program.len()
+        invariant i <= program.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] program@[j] != b'/',
+        decreases program.len() - i,
+    {
+        if program[i] == b'/' {
+            assert(program@.contains(b'/'));
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn program_search_path<T, Inherit: FnOnce() -> Option<T>>(
+    configured: Option<T>, inherited: Inherit,
+) -> (out: Result<T, &'static str>)
+    requires configured.is_none() ==> inherited.requires(()),
+    ensures match configured {
+        Some(path) => out == Ok::<_, &str>(path),
+        None => (out matches Ok(path) && inherited.ensures((), Some(path))) ||
+            (out == Err::<T, &str>("PATH is missing") && inherited.ensures((), None)),
+    },
+{
+    if let Some(path) = configured {
+        return Ok(path);
+    }
+    let result = inherited();
+    assert(inherited.ensures((), result));
+    match result {
+        Some(path) => Ok(path),
+        None => Err("PATH is missing"),
+    }
+}
+
 pub fn stream_total(previous:u64, read:u64) -> (total:Option<u64>)
     ensures total is Some <==> previous + read <= u64::MAX,
         total is Some ==> total.unwrap() == previous + read,
@@ -293,7 +334,7 @@ pub(crate) fn read_hashed_file(path: &Path, output: impl Write) -> Result<(Strin
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 85a2c1950337e52cb3b8b4e7d991b8500230e61b01464574b6036cfe9004d4c7 Uses the explicit path or the first regular filesystem entry in the supplied or native PATH.
+// verus-boundary 37a085a5cec8aaa5bff1a298032160835c87b8da2320fbedac3fa1d330076625 Uses the explicit path or the first regular filesystem entry in the supplied or native PATH.
 pub fn resolve_program(
     root: &Path,
     program: &str,
@@ -302,16 +343,15 @@ pub fn resolve_program(
     let root = std::path::absolute(root).map_err(|e| e.to_string())?;
     let error = || format!("executable not found: {program}");
     crate::verified_literals::branch(
-        program.contains('/'),
+        explicit_program_path(program.as_bytes()),
         || {
             let candidate = root.join(program);
             candidate.is_file().then_some(candidate).ok_or_else(error)
         },
         || {
-            let path = search
-                .map(std::ffi::OsString::from)
-                .or_else(|| std::env::var_os("PATH"))
-                .ok_or("PATH is missing")?;
+            let path = program_search_path(search.map(std::ffi::OsString::from), || {
+                std::env::var_os("PATH")
+            })?;
             std::env::split_paths(&path)
                 .map(|dir| root.join(dir).join(program))
                 .find(|candidate| candidate.is_file())

@@ -2249,6 +2249,273 @@ fn required_check_input_admission(n: usize, flag: &str, seen: bool, value: Optio
 }
 
 #[cfg(verus_keep_ghost)]
+fn registered_environment_uses_the_given_key(key: &str, invalid_key: &str, observed: String)
+    requires
+        policy::check_inputs::environment_name(key.spec_bytes()),
+        !policy::check_inputs::environment_name(invalid_key.spec_bytes()),
+{
+    use policy::check_inputs::read_named_environment;
+    let missing = read_named_environment("--event-env", None,
+        |_: &str| -> (out: Option<String>) requires false, { None });
+    let invalid = read_named_environment("--event-env", Some(invalid_key),
+        |_: &str| -> (out: Option<String>) requires false, { None });
+    let unreadable = read_named_environment("--event-env", Some(key),
+        |actual: &str| -> (out: Option<String>)
+            requires actual@ == key@,
+            ensures out.is_none(),
+        { None });
+    let value = read_named_environment("--event-env", Some(key),
+        |actual: &str| -> (out: Option<String>)
+            requires actual@ == key@,
+            ensures out == Some(observed),
+        { Some(observed) });
+    assert(missing matches Err(e) && e@ == "missing registered native input "@ + "--event-env"@);
+    assert(invalid matches Err(e) && e@ == "invalid native input environment binding"@);
+    assert(unreadable matches Err(e) && e@ == "missing/non-UTF8 native input "@ + key@);
+    assert(value == Ok::<_, String>(observed));
+}
+
+#[cfg(verus_keep_ghost)]
+fn event_git_checks_only_the_bound_config(candidate: &str, invalid_id: &str, problem: String)
+    requires policy::object_id(candidate.spec_bytes()), !policy::object_id(invalid_id.spec_bytes()),
+{
+    use policy::event_inputs::{event_configuration, verify_bound_config};
+    let configuration = event_configuration(candidate, Some("registered.json"));
+    assert(configuration == Ok::<_, &str>("registered.json"));
+    let invalid = event_configuration(invalid_id, None);
+    assert(invalid matches Err(e) && e@ == "invalid full candidate OID"@);
+    let missing = event_configuration(candidate, None);
+    assert(missing matches Err(e) && e@ == "CI requires facts_config"@);
+    let unbound = verify_bound_config(candidate, false,
+        |_: &str| -> (out: Result<(), String>) requires false, { Ok(()) });
+    assert(unbound matches Err(e) && e@ == "CI requires a full v3 facts_config"@);
+    let original = verify_bound_config(candidate, true,
+        |actual: &str| -> (out: Result<(), String>)
+            requires actual@ == candidate@,
+            ensures out == Err::<(), String>(problem),
+        { Err(problem) });
+    assert(original == Err::<(), String>(problem));
+}
+
+#[cfg(verus_keep_ghost)]
+fn detector_checks_actual_job_and_all_paths_in_order(
+    paths: &[String], ordered_rows: &[Option<&str>], reversed_rows: &[Option<&str>],
+    local_action: &str, fixed_action: &str,
+)
+    requires
+        paths.len() == 2,
+        ordered_rows.len() == 2,
+        policy::gating::delta_row(&paths@[0], ordered_rows@[0]),
+        policy::gating::delta_row(&paths@[1], ordered_rows@[1]),
+        reversed_rows.len() == 2,
+        !policy::gating::delta_row(&paths@[0], reversed_rows@[0]),
+        local_action.spec_bytes().len() < 2 || local_action.spec_bytes()[0] != b'$',
+        fixed_action.spec_bytes().len() >= 2,
+        fixed_action.spec_bytes()[0] == b'$', fixed_action.spec_bytes()[1] == b'/',
+{
+    use policy::gating::{agreed_delta, component_reference, detector_identity};
+    let detect = detector_identity("detect");
+    let other = detector_identity("aggregate");
+    assert(detect.is_ok() && (other matches Err(e) && e@ == "detector job identity mismatch"@));
+    let missing = agreed_delta(paths, None);
+    assert(missing is Err);
+    let ordered = agreed_delta(paths, Some(ordered_rows));
+    let reversed = agreed_delta(paths, Some(reversed_rows));
+    assert(ordered == Ok::<_, &str>(2) && reversed is Err);
+    let local = component_reference(local_action);
+    let fixed = component_reference(fixed_action);
+    assert(local@ == "./"@ + local_action@ && fixed@ == fixed_action@);
+    let aggregate = policy::gating::gated_job_key(None);
+    assert(aggregate@ == "aggregate"@);
+    let when = policy::gating::unit_condition(aggregate.as_str());
+    assert(when@ == "    needs: detect\n    if: ${{ needs.detect.outputs."@
+        + "aggregate"@ + " == 'true' }}\n"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn component_checkout_requires_a_path_separator(path: &[u8], child_path: &[u8], neighbour_path: &[u8])
+    requires path.len() < child_path.len(), path.len() < neighbour_path.len(),
+        child_path@.take(path.len() as int) == path@,
+        neighbour_path@.take(path.len() as int) == path@,
+        child_path@[path.len() as int] == b'/', neighbour_path@[path.len() as int] != b'/',
+{
+    let same = policy::gating::checkout_contains(path, path);
+    let child = policy::gating::checkout_contains(path, child_path);
+    let neighbour = policy::gating::checkout_contains(path, neighbour_path);
+    assert(same && child && !neighbour);
+}
+
+#[cfg(verus_keep_ghost)]
+fn workflow_tail_forwards_the_unit_and_aggregate_results(original: String, aggregate_error: String) {
+    use policy::gating::finish_workflow;
+    let stop = finish_workflow(Err::<u8, _>(original), Some("profile"),
+        |_: u8| -> (out: Result<u8, String>) requires false, { Ok(0) },
+        |_: u8, _: &str| -> (out: Result<u8, String>) requires false, { Ok(0) });
+    assert(stop == Err::<u8, _>(original));
+    let stop = finish_workflow(Ok(1u8), Some("profile"),
+        |prefix: u8| -> (out: Result<u8, String>)
+            requires prefix == 1, ensures out == Err::<u8, _>(aggregate_error),
+        { Err(aggregate_error) },
+        |_: u8, _: &str| -> (out: Result<u8, String>) requires false, { Ok(0) });
+    assert(stop == Err::<u8, _>(aggregate_error));
+    let body = finish_workflow(Ok(1u8), Some("profile"),
+        |prefix: u8| -> (out: Result<u8, String>)
+            requires prefix == 1, ensures out == Ok::<_, String>(2),
+        { Ok(2) },
+        |prefix: u8, profile: &str| -> (out: Result<u8, String>)
+            requires prefix == 2, profile@ == "profile"@,
+            ensures out == Ok::<_, String>(3),
+        { Ok(3) });
+    assert(body == Ok::<_, String>(3));
+}
+
+#[cfg(verus_keep_ghost)]
+fn detector_output_retention_and_append_preserve_first_error(raw: &str, failure: String) {
+    use policy::gating::deliver_detection;
+    let result = deliver_detection(true, raw,
+        |input: &str| -> (out: Result<(), String>)
+            requires input@ == raw@, ensures out == Err::<(), _>(failure),
+        { Err(failure.clone()) },
+        |_: &str| -> (out: Result<u8, String>) requires false, { Ok(0) },
+        |_: u8| -> (out: Result<(), String>) requires false, { Ok(()) });
+    assert(result == Err::<(), _>(failure));
+    let result = deliver_detection(false, raw,
+        |_: &str| -> (out: Result<(), String>) requires false, { Ok(()) },
+        |input: &str| -> (out: Result<u8, String>) requires input@ == raw@,
+            ensures out == Err::<u8, _>(failure),
+        { Err(failure) },
+        |_: u8| -> (out: Result<(), String>) requires false, { Ok(()) });
+    assert(result == Err::<(), _>(failure));
+}
+
+#[cfg(verus_keep_ghost)]
+fn event_payload_failure_precedes_revision(event: String, path: String, failure: String) {
+    let result = policy::check_inputs::native_event_inputs(
+        |flag: &'static str| -> (out: Result<String, String>)
+            requires flag@ == "--event-env"@ || flag@ == "--payload-env"@,
+            ensures out == if flag@ == "--event-env"@ { Ok(event) } else { Ok(path) },
+        { if flag == "--event-env" { Ok(event.clone()) } else { Ok(path.clone()) } },
+        |name: String| -> (out: Result<u8, String>)
+            requires name == path,
+            ensures out == Err::<u8, _>(failure),
+        { Err(failure) });
+    assert(result == Err::<_, String>(failure));
+}
+
+#[cfg(verus_keep_ghost)]
+fn preserved_scope_receives_canonical_suffix(scope: Option<policy::units::Scope>)
+    requires scope matches Some(policy::units::Scope::Collect { .. }),
+{
+    let result = policy::units::append_job_arguments(Some(1u8), &scope,
+        |raw: u8, argv: Vec<String>|
+            requires raw == 1, argv.len() == 1, argv@[0]@ == "--collect"@,
+        {});
+    assert(result.is_ok());
+    let missing = policy::units::append_job_arguments(None::<u8>, &scope,
+        |_: u8, _: Vec<String>| requires false, {});
+    assert(missing matches Err(e) && e@ == "missing canonical command"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn fixed_event_window_uses_the_detector_fields() {
+    use policy::single_projection::{detector_range, manual_initial};
+    let missing = detector_range(None, None, None, None);
+    let candidate = detector_range(Some(false), Some("base"), None, None);
+    let source = detector_range(Some(false), Some("base"), Some("candidate"), None);
+    let range = detector_range(Some(false), Some("base"), Some("candidate"), Some("source"));
+    assert(missing == Err::<_, &str>("detector initial missing"));
+    assert(candidate == Err::<_, &str>("event missing string input"));
+    assert(source == Err::<_, &str>("detector source missing"));
+    assert(range == Ok::<_, &str>((false, Some("base"), "candidate", "source")));
+    let false_value = manual_initial(Some(false), None);
+    let true_text = manual_initial(None, Some("true"));
+    let invalid = manual_initial(None, Some(" TRUE "));
+    assert(false_value == Ok::<_, &str>(false));
+    assert(true_text == Ok::<_, &str>(true));
+    assert(invalid is Err);
+}
+
+#[cfg(verus_keep_ghost)]
+fn component_and_job_projection_preserve_roles(lexical: String) {
+    use policy::gating::{detection_for_job, validate_component};
+    let invalid = validate_component("missing", "path", Err(lexical),
+        || -> (out: (bool, bool, bool, bool)) requires false,
+        { (false, false, false, true) });
+    assert(invalid == Err::<(), _>(lexical));
+    let unknown = validate_component("missing", "path", Ok(()),
+        || -> (out: (bool, bool, bool, bool)) ensures out == (false, false, false, true),
+        { (false, false, false, true) });
+    assert(unknown matches Err(e) && e@ == "component action names unregistered job "@ + "missing"@);
+    let unit = detection_for_job(Some("unit"), Some("gate"));
+    let no_gate = detection_for_job(None, None);
+    let aggregate = detection_for_job(None, Some("gate"));
+    assert(unit@ == "needs.detect.outputs.detection"@ && unit@ == no_gate@);
+    assert(aggregate@ == "needs.detect.outputs."@ + "gate"@ + " || needs.detect.outputs.detection"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn declared_search_path_precedes_native_path() {
+    use policy::files::program_search_path;
+    let explicit = program_search_path(Some(1u8),
+        || -> (out: Option<u8>) requires false, { None });
+    assert(explicit == Ok::<_, &str>(1u8));
+    let absent = program_search_path(None,
+        || -> (out: Option<u8>) ensures out.is_none(), { None });
+    assert(absent == Err::<u8, _>("PATH is missing"));
+}
+
+#[cfg(verus_keep_ghost)]
+fn failed_configuration_stops_before_original_head(candidate: &str, original: String) {
+    use policy::event_inputs::{Checkout, bound_checkout};
+    let failed = bound_checkout(candidate, Err(original),
+        |_: &str| -> (out: Result<bool, String>) requires false, { Ok(true) });
+    assert(failed matches Checkout::Config(error) && error == original);
+    let wrong = bound_checkout(candidate, Ok(()),
+        |id: &str| -> (out: Result<bool, String>)
+            requires id@ == candidate@,
+            ensures out == Ok::<_, String>(false),
+        { Ok(false) });
+    assert(wrong matches Checkout::Head(error) && error@ == "checkout is not exact event candidate"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn local_collection_preserves_report_bound_and_manifest_authority(path: &str, error: String) {
+    use policy::check_inputs::{bounded_local_report, publish_local_manifest};
+    let missing = bounded_local_report(None, 123456,
+        |_: &str, _: u64| -> (out: Result<String, String>) requires false, { Err(error.clone()) });
+    assert(missing matches Err(e) && e@ == "required unit missing provider registration"@);
+    let refused = bounded_local_report(Some(path), 123456,
+        |name: &str, limit: u64| -> (out: Result<String, String>)
+            requires name@ == path@, limit == 123456,
+            ensures out == Err::<String, _>(error),
+        { Err(error.clone()) });
+    assert(refused == Err::<(&str, String), _>(error));
+    let invalid = publish_local_manifest(None, path, &[],
+        |_: &str| -> (out: Result<(), String>) requires false, { Ok(()) },
+        |_: &str, _: &[u8]| -> (out: Result<(), String>) requires false, { Ok(()) });
+    assert(invalid matches Err(e) && e@ == "local endpoint/CI collection manifest bindings disagree"@);
+    let rejected = publish_local_manifest(Some(path), path, &[],
+        |name: &str| -> (out: Result<(), String>)
+            requires name@ == path@, ensures out == Err::<(), _>(error),
+        { Err(error) },
+        |_: &str, _: &[u8]| -> (out: Result<(), String>) requires false, { Ok(()) });
+    assert(rejected == Err::<(), _>(error));
+}
+
+#[cfg(verus_keep_ghost)]
+fn candidate_inputs_keep_event_roles_distinct() {
+    use policy::single_projection::preparation_candidate;
+    let pull = preparation_candidate("pull_request", Some("after"), Some("manual"), "revision");
+    let push = preparation_candidate("push", Some("after"), Some("manual"), "revision");
+    let manual = preparation_candidate("workflow_dispatch", Some("after"), Some("manual"), "revision");
+    let absent = preparation_candidate("push", None, Some("manual"), "revision");
+    assert(pull@ == "revision"@ && push@ == "after"@ && manual@ == "manual"@ && absent@ == ""@);
+    let direct = policy::files::explicit_program_path(&[97, 47, 98]);
+    let bare = policy::files::explicit_program_path(&[98]);
+    assert(direct && !bare);
+}
+
+#[cfg(verus_keep_ghost)]
 fn a_two_parent_event_selects_only_the_first_parent(parents: &[String], head: &str)
     requires parents.len() == 2,
         policy::object_id(vstd::utf8::encode_utf8(parents@[0]@)), policy::object_id(head.spec_bytes()),
@@ -4005,6 +4272,11 @@ fn component_actions_run_after_checkout_for_registered_jobs() {
         validate(&config)
             .unwrap_err()
             .contains("checkout does not include component action")
+    );
+    config.job_gating.detector.sparse_checkout = vec![".github/action".into()];
+    assert_eq!(
+        validate(&config).unwrap_err(),
+        "detector checkout does not include component action .github/actions/absent"
     );
     for invalid in ["../foreign", "$/../foreign", "$/", "$//foreign"] {
         config

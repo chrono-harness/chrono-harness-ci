@@ -1555,9 +1555,66 @@ fn prepare_policy(
         false,
     )
 }
+
+verus! {
+/// A PR checks the workflow merge commit, while the event head identifies
+/// its second parent. A push or manual dispatch uses the original event OID.
+pub(crate) fn preparation_candidate<'a>(
+    event: &str, after: Option<&'a str>, manual: Option<&'a str>, revision: &'a str,
+) -> (out: &'a str)
+    ensures out@ == if event@ == "pull_request"@ { revision@ }
+        else if event@ == "push"@ && after is Some { after.unwrap()@ }
+        else if event@ == "workflow_dispatch"@ && manual is Some { manual.unwrap()@ }
+        else { ""@ },
+{
+    if event == "pull_request" {
+        revision
+    } else {
+        let id = if event == "push" { after }
+            else if event == "workflow_dispatch" { manual }
+            else { None };
+        match id { Some(candidate) => candidate, None => "" }
+    }
+}
+
+pub(crate) fn detector_range<'a>(
+    initial: Option<bool>, base: Option<&'a str>, candidate: Option<&'a str>, source: Option<&'a str>,
+) -> (out: Result<(bool, Option<&'a str>, &'a str, &'a str), &'static str>)
+    ensures match (initial, candidate, source) {
+        (None, _, _) => out == Err::<_, &str>("detector initial missing"),
+        (Some(_), None, _) => out == Err::<_, &str>("event missing string input"),
+        (Some(_), Some(_), None) => out == Err::<_, &str>("detector source missing"),
+        (Some(i), Some(c), Some(s)) => out == Ok::<_, &str>((i, base, c, s)),
+    },
+{
+    let Some(initial) = initial else { return Err("detector initial missing"); };
+    let Some(candidate) = candidate else { return Err("event missing string input"); };
+    let Some(source) = source else { return Err("detector source missing"); };
+    Ok((initial, base, candidate, source))
+}
+
+pub(crate) fn manual_initial(boolean: Option<bool>, text: Option<&str>) -> (out: Result<bool, &'static str>)
+    ensures match boolean {
+        Some(value) => out == Ok::<_, &str>(value),
+        None => if text matches Some(value) && value@ == "true"@ { out == Ok::<_, &str>(true) }
+            else if text matches Some(value) && value@ == "false"@ { out == Ok::<_, &str>(false) }
+            else { out == Err::<_, &str>("manual initial must be explicit boolean") },
+    },
+{
+    match boolean {
+        Some(value) => Ok(value),
+        None => match text {
+            Some(value) if value == "true" => Ok(true),
+            Some(value) if value == "false" => Ok(false),
+            _ => Err("manual initial must be explicit boolean"),
+        },
+    }
+}
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 65fc60b6c2b647937e55f2d5ea93c01519b152a8d99ce53e436e44e6e4a6d614 Reads Git commits, refs and parents for full_oid, push_base, initial_branch and manual_base and retains the observed check range.
+// verus-boundary 693a462b264b7e607dc9710cee8071186e5c9c0daff8f7aac93f26f4d8744ba6 Reads Git commits, refs and parents for full_oid, push_base, initial_branch and manual_base and retains the observed check range.
 fn prepare_policy_fixed(
     root: &Path,
     c: &Config,
@@ -1572,13 +1629,12 @@ fn prepare_policy_fixed(
     if !full_oid(workflow_revision) {
         return Err("workflow source revision must be full OID".into());
     }
-    let event_candidate = match event {
-        "push" => payload["after"].as_str(),
-        "pull_request" => Some(workflow_revision),
-        "workflow_dispatch" => payload["inputs"]["candidate"].as_str(),
-        _ => None,
-    }
-    .unwrap_or_default();
+    let event_candidate = preparation_candidate(
+        event,
+        payload["after"].as_str(),
+        payload["inputs"]["candidate"].as_str(),
+        workflow_revision,
+    );
     let facts = event_git::EventGit::new(root, c, event_candidate)?;
     let result = (|| {
         let string = |v: &Value| {
@@ -1587,11 +1643,17 @@ fn prepare_policy_fixed(
                 .ok_or_else(|| "event missing string input".to_string())
         };
         let (initial, base, candidate, source) = if let Some(d) = detection {
+            let (initial, base, candidate, source) = detector_range(
+                d["initial"].as_bool(),
+                d["base"].as_str(),
+                d["candidate"].as_str(),
+                d["source"].as_str(),
+            )?;
             (
-                d["initial"].as_bool().ok_or("detector initial missing")?,
-                d["base"].as_str().map(str::to_owned),
-                string(&d["candidate"])?,
-                d["source"].as_str().ok_or("detector source missing")?,
+                initial,
+                base.map(str::to_owned),
+                candidate.to_owned(),
+                source,
             )
         } else {
             match event {
@@ -1647,12 +1709,8 @@ fn prepare_policy_fixed(
                     )
                 }
                 "workflow_dispatch" => {
-                    let initial = match &payload["inputs"]["initial"] {
-                        Value::Bool(v) => *v,
-                        Value::String(v) if v == "true" => true,
-                        Value::String(v) if v == "false" => false,
-                        _ => return Err("manual initial must be explicit boolean".into()),
-                    };
+                    let value = &payload["inputs"]["initial"];
+                    let initial = manual_initial(value.as_bool(), value.as_str())?;
                     let base = payload["inputs"]["base"].as_str().unwrap_or("");
                     let use_base = manual_base(initial, base.is_empty())?;
                     (

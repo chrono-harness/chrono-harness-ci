@@ -5,7 +5,11 @@ use super::profile_selection::Selection;
 use super::single_projection::{
     PushBaseline, configured_baseline, creation_id, first_baseline, push_creation,
 };
+#[cfg(verus_keep_ghost)]
+use super::text_is;
 use super::units::{Gather, Scope};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_literals::text_is;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -317,6 +321,146 @@ pub fn bounded_request(bytes: usize) -> (valid: bool)
     bytes <= REQUEST_LIMIT
 }
 
+pub(crate) open spec fn environment_name(bytes: Seq<u8>) -> bool {
+    bytes.len() > 0 && forall|i: int| 0 <= i < bytes.len()
+        ==> #[trigger] bytes[i] != 0 && bytes[i] != b'='
+}
+
+fn valid_environment_name(bytes: &[u8]) -> (valid: bool)
+    ensures valid == environment_name(bytes@),
+{
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len()
+        invariant i <= bytes.len(), bytes.len() > 0,
+            forall|j: int| 0 <= j < i ==> #[trigger] bytes@[j] != 0 && bytes@[j] != b'=',
+        decreases bytes.len() - i,
+    {
+        if bytes[i] == 0 || bytes[i] == b'=' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) fn read_named_environment<'a, R>(
+    flag: &str, name: Option<&'a str>, read: R,
+) -> (out: Result<String, String>)
+    where R: FnOnce(&'a str) -> Option<String>,
+    requires name is Some && environment_name(name.unwrap().spec_bytes())
+        ==> read.requires((name.unwrap(),)),
+    ensures match name {
+        None => out matches Err(e) && e@ == "missing registered native input "@ + flag@,
+        Some(key) => if !environment_name(key.spec_bytes()) {
+            out matches Err(e) && e@ == "invalid native input environment binding"@
+        } else {
+            (out matches Ok(s) && read.ensures((key,), Some(s))) ||
+            (out matches Err(e) && read.ensures((key,), None)
+                && e@ == "missing/non-UTF8 native input "@ + key@)
+        },
+    },
+{
+    let Some(key) = name else {
+        return Err(String::from_str("missing registered native input ").concat(flag));
+    };
+    if !valid_environment_name(key.as_bytes()) {
+        return Err("invalid native input environment binding".to_owned());
+    }
+    let value = read(key);
+    assert(read.ensures((key,), value));
+    match value {
+        Some(text) => Ok(text),
+        None => Err(String::from_str("missing/non-UTF8 native input ").concat(key)),
+    }
+}
+
+/// The native producer reads the event first, then the declared payload and
+/// its decoded contents, and only then the registered revision.
+pub(crate) fn native_event_inputs<T, Read, Payload>(
+    read: Read, payload: Payload,
+) -> (out: Result<(String, T, String), String>)
+    where Read: Fn(&'static str) -> Result<String, String>,
+        Payload: FnOnce(String) -> Result<T, String>,
+    requires read.requires(("--event-env",)),
+        forall|event: String| #[trigger] read.ensures(("--event-env",), Ok(event))
+            ==> read.requires(("--payload-env",)),
+        forall|path: String| #[trigger] read.ensures(("--payload-env",), Ok(path))
+            ==> payload.requires((path,)),
+        forall|path: String, value: T| #[trigger] payload.ensures((path,), Ok(value))
+            ==> read.requires(("--revision-env",)),
+    ensures (out matches Err(e) && read.ensures(("--event-env",), Err(e))) ||
+        (exists|event: String| #[trigger] read.ensures(("--event-env",), Ok(event)) &&
+            ((out matches Err(e) && read.ensures(("--payload-env",), Err(e))) ||
+            (exists|path: String| #[trigger] read.ensures(("--payload-env",), Ok(path)) &&
+                ((out matches Err(e) && payload.ensures((path,), Err(e))) ||
+                (exists|value: T| #[trigger] payload.ensures((path,), Ok(value)) &&
+                    ((out matches Err(e) && read.ensures(("--revision-env",), Err(e))) ||
+                    (exists|revision: String| #[trigger] read.ensures(("--revision-env",),Ok(revision))
+                        && out == Ok::<_, String>((event, value, revision))))))))),
+{
+    let event = read("--event-env");
+    assert(read.ensures(("--event-env",), event));
+    let event = event?;
+    let path = read("--payload-env");
+    assert(read.ensures(("--payload-env",), path));
+    let path = path?;
+    let decoded = payload(path);
+    assert(payload.ensures((path,), decoded));
+    let decoded = decoded?;
+    let revision = read("--revision-env");
+    assert(read.ensures(("--revision-env",), revision));
+    Ok((event, decoded, revision?))
+}
+
+pub(crate) fn bounded_local_report<'a, Read>(
+    path: Option<&'a str>, limit: u64, read: Read,
+) -> (out: Result<(&'a str, String), String>)
+    where Read: FnOnce(&'a str, u64) -> Result<String, String>,
+    requires path is Some ==> read.requires((path.unwrap(), limit)),
+    ensures match path {
+        None => out matches Err(e) && e@ == "required unit missing provider registration"@,
+        Some(path) => (out matches Err(e) && read.ensures((path, limit), Err(e))) ||
+            (out matches Ok((observed, hash)) && observed == path
+                && read.ensures((path, limit), Ok(hash))),
+    },
+{
+    match path {
+        Some(path) => {
+            let hash = read(path, limit);
+            assert(read.ensures((path, limit), hash));
+            Ok((path, hash?))
+        },
+        None => Err("required unit missing provider registration".to_owned()),
+    }
+}
+
+pub(crate) fn publish_local_manifest<'a, Verify, Publish>(
+    scope: Option<&str>, path: &'a str, bytes: &'a [u8], verify: Verify, publish: Publish,
+) -> (out: Result<(), String>)
+    where Verify: FnOnce(&'a str) -> Result<(), String>,
+        Publish: FnOnce(&'a str, &'a [u8]) -> Result<(), String>,
+    requires scope.is_some() && scope.unwrap()@ == path@ ==> verify.requires((path,)),
+        scope.is_some() && scope.unwrap()@ == path@ && verify.ensures((path,), Ok(()))
+            ==> publish.requires((path, bytes)),
+    ensures if scope.is_some() && scope.unwrap()@ == path@ {
+        (out matches Err(e) && verify.ensures((path,), Err(e))) ||
+            (verify.ensures((path,), Ok(())) && publish.ensures((path, bytes), out))
+    } else {
+        out matches Err(e) && e@ == "local endpoint/CI collection manifest bindings disagree"@
+    },
+{
+    if !text_is(scope, path) {
+        return Err("local endpoint/CI collection manifest bindings disagree".to_owned());
+    }
+    let checked = verify(path);
+    assert(verify.ensures((path,), checked));
+    checked?;
+    publish(path, bytes)
+}
+
 // Only an absolute supplied path may be observed against the current directory.
 pub fn source_root<F>(absolute: bool, compare: F) -> (out: Result<bool, String>)
     where F: FnOnce() -> Result<bool, String>,
@@ -346,7 +490,7 @@ pub(crate) fn publish(root: &Path, path: &str, bytes: &[u8]) -> Result<(), Strin
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 16955369bd88689b07f28770557913c87ca9c4f1df42d3e98eeb9f0f91aa5fd2 Reads configured pins and the required reports in visit order, hashing bounded originals before manifest publication.
+// verus-boundary bcef293fb7be089976d5d6a104df8a4e15e72c696610542cd79ec17c82b115ac Reads configured pins and the required reports in visit order, hashing bounded originals before manifest publication.
 fn local_manifest(
     req: &InputRequest,
     c: &units::Config,
@@ -395,24 +539,24 @@ fn local_manifest(
         .map_err(|e| e.to_string())?;
     let reports = crate::verified_literals::visit(Vec::new(), required.len(), |mut reports, i| {
         let unit = &required[i];
-        let input = registered
-            .get(unit)
-            .ok_or("required unit missing provider registration")?;
-        let digest: String =
-            crate::runtime_session::Session::query(&req.host_root, &c.collection.runner, "retained-artifacts-v1", json!({"operation":"bounded-file-sha256","path":input.report_path,"limit":report_limit}))
-                .map_err(|e| {
-                format!(
-                    "missing/invalid registered unit report {unit} at {}: {e}",
-                    input.report_path
+        let (path, report) = bounded_local_report(
+            registered.get(unit).map(|input| input.report_path.as_str()),
+            report_limit,
+            |path, limit| {
+                crate::runtime_session::Session::query(
+                    &req.host_root,
+                    &c.collection.runner,
+                    "retained-artifacts-v1",
+                    json!({"operation":"bounded-file-sha256","path":path,"limit":limit}),
                 )
-            })?;
-        reports.push(json!({
-            "unit": unit,
-            "path": input.report_path,
-            "sha256": digest,
-            "runner_sha256": pins["runner_sha256"].as_str().ok_or("runner pin")?,
-            "judge_sha256": pins["judge_sha256"].as_str().ok_or("judge pin")?
-        }));
+                .map_err(|e| {
+                    format!("missing/invalid registered unit report {unit} at {path}: {e}")
+                })
+            },
+        )?;
+        reports.push(json!({"unit": unit, "path": path, "sha256":report,
+            "runner_sha256":pins["runner_sha256"].as_str().ok_or("runner pin")?,
+            "judge_sha256":pins["judge_sha256"].as_str().ok_or("judge pin")?}));
         Ok::<_, String>(reports)
     })?;
     let schema = if full {
@@ -422,25 +566,26 @@ fn local_manifest(
     };
     let manifest = json!({"schema":schema,"reports":reports});
     let raw = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-    if p.scope
-        != Some(Scope::Collect {
-            manifest: c.gather.manifest_path.clone(),
-        })
-    {
-        return Err("local endpoint/CI collection manifest bindings disagree".into());
-    }
-    let unit_paths = registered
-        .values()
-        .map(|u| u.report_path.clone())
-        .collect::<Vec<_>>();
-    let profile = units::profile(&req.host_root, c)?;
-    crate::runtime_session::Session::query::<()>(
-        &req.host_root,
-        &c.collection.runner,
-        "judge-evidence-v1",
-        json!({"operation":"collection-paths","manifest":c.gather.manifest_path,"report":profile.report_path,"units":unit_paths}),
+    let scope = match &p.scope {
+        Some(Scope::Collect { manifest }) => Some(manifest.as_str()),
+        _ => None,
+    };
+    publish_local_manifest(
+        scope,
+        &c.gather.manifest_path,
+        &raw,
+        |manifest| {
+            let unit_paths: Vec<_> = registered.values().map(|unit| &unit.report_path).collect();
+            let profile = units::profile(&req.host_root, c)?;
+            crate::runtime_session::Session::query(
+                &req.host_root,
+                &c.collection.runner,
+                "judge-evidence-v1",
+                json!({"operation":"collection-paths","manifest":manifest,"report":profile.report_path,"units":unit_paths}),
+            )
+        },
+        |path, bytes| publish(&req.host_root, path, bytes),
     )?;
-    publish(&req.host_root, &c.gather.manifest_path, &raw)?;
     let mut evidence = json!({"schema":"chrono-local-collection-inputs/v1","manifest_path":c.gather.manifest_path,"manifest_sha256":sha256(&raw),"manifest":manifest,"expected_executables":pins,"endpoint_evidence":p.evidence,"requirements":requirements});
     // Collection must retain the endpoint producer's actual observation before
     // dispatch preserves it in the final response. Its context remains original.
@@ -450,15 +595,9 @@ fn local_manifest(
     Ok(evidence)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c9a15882db2897d1d33997d415c0676fe872d3a9ea8901204cc5d59f09340b01 Reads a registered OS variable by flag, reporting invalid names and non-UTF8 values.
+// verus-boundary 05d25aff474f9d3abe67510293c5471116cabfc79c60947338f0a096bbd09d4f Reads a registered OS variable by flag, reporting invalid names and non-UTF8 values.
 fn named_env(opts: &BTreeMap<&str, &str>, flag: &str) -> Result<String, String> {
-    let key = opts
-        .get(flag)
-        .ok_or_else(|| format!("missing registered native input {flag}"))?;
-    if key.is_empty() || key.contains(['=', '\0']) {
-        return Err("invalid native input environment binding".into());
-    }
-    std::env::var(key).map_err(|_| format!("missing/non-UTF8 native input {key}"))
+    read_named_environment(flag, opts.get(flag).copied(), |key| std::env::var(key).ok())
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -642,7 +781,7 @@ impl SelectedPreparation {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b51f6884166a1662b0b150a5ada863372cabbd3e88dab124196cec62b30014e6 Supplies stdin, Git, runner originals, environment and decoded fields to standalone_request, provider, unit_request, unit_context, unit_upload, unit_event, aggregate_ready published_event and detector_receipt. Publishes native contexts and endpoint evidence.
+// verus-boundary 34dd4a7f7067bdf4f9f9ecf7014701089310aee610a2209a48eb6093d21a9343 Supplies stdin, Git, runner originals, environment and decoded fields to standalone_request, provider, unit_request, unit_context, unit_upload, unit_event, aggregate_ready published_event and detector_receipt. Publishes native contexts and endpoint evidence.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let mut opts = BTreeMap::new();
     if !paired_arguments(args.len()) {
@@ -734,12 +873,15 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         if req.prepared.is_some() {
             return Err("native preparation cannot consume local prepared endpoints".into());
         }
-        let event = named_env(&opts, "--event-env")?;
-        let payload_path = named_env(&opts, "--payload-env")?;
-        let payload_raw = fs::read(&payload_path)
-            .map_err(|e| format!("native event payload {payload_path}: {e}"))?;
-        let payload: Value = decode(&payload_raw)?;
-        let revision = named_env(&opts, "--revision-env")?;
+        let (event, (payload_path, payload_raw, payload), revision) = native_event_inputs(
+            |flag| named_env(&opts, flag),
+            |path| {
+                let raw =
+                    fs::read(&path).map_err(|e| format!("native event payload {path}: {e}"))?;
+                let decoded: Value = decode(&raw)?;
+                Ok((path, raw, decoded))
+            },
+        )?;
         let route = provider(
             schema == full::SCHEMA,
             schema == units::SCHEMA,

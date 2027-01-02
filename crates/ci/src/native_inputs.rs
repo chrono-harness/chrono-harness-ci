@@ -1194,6 +1194,49 @@ impl<'a> Producer<'a> {
     }
 }
 
+/// Use the measured baseline only when the requested unit has an original
+/// for this exact base. Collection and unselected detection are fresh captures.
+pub(crate) fn capture_baseline<'a, 'b, T, Read>(
+    unit: Option<&'a str>, base: &'b str, read: Read,
+) -> (out: Option<(&'a str, T)>)
+    where Read: FnOnce(&'a str, &'b str) -> Option<T>,
+    requires unit is Some ==> read.requires((unit.unwrap(), base)),
+    ensures match unit {
+        None => out is None,
+        Some(id) => (out is None && read.ensures((id, base), None))
+            || (out matches Some((name, original)) && name == id
+                && read.ensures((id, base), Some(original))),
+    },
+{
+    let id = unit?;
+    let original = read(id, base);
+    assert(read.ensures((id, base), original));
+    match original {
+        Some(source) => Some((id, source)),
+        None => None,
+    }
+}
+
+pub(crate) fn use_baseline<'a, T, Restore, Fresh>(
+    original: Option<(&'a str, T)>, restore: Restore, capture: Fresh,
+) -> (out: Result<(), String>)
+    where Restore: FnOnce(&'a str, T) -> Result<(), String>,
+        Fresh: FnOnce() -> Result<(), String>,
+    requires match original {
+        Some((id, source)) => restore.requires((id, source)),
+        None => capture.requires(()),
+    },
+    ensures match original {
+        Some((id, source)) => restore.ensures((id, source), out),
+        None => capture.ensures((), out),
+    },
+{
+    match original {
+        Some((id, source)) => restore(id, source),
+        None => capture(),
+    }
+}
+
 /// A fresh baseline supplies the candidate checkout and whether it declared the unit.
 pub(crate) fn capture_args<'a>(
     config:&'a str, base:&'a str, candidate:&'a str, output:&'a str,
@@ -1876,7 +1919,7 @@ mod native {
         )
     }
 
-    // verus-boundary 2b3a58026d59baa3fe9dcd0dfba10d4066e2c8155d474c3d3ee85f7c528ddcdf Supplies Git tool rows, paths, baseline registration and root to git_program, prepare_outputs and capture_args. Restores protected originals separately.
+    // verus-boundary 423f768151ad2c4317c2b9b074f4ee7fc6e3061afa9b684bcb32e5099680ba34 Supplies Git tool rows, paths, baseline registration and root to git_program, prepare_outputs and capture_args. Restores protected originals separately.
     fn capture_pair(
         root: &Path,
         c: &Config,
@@ -1986,32 +2029,37 @@ mod native {
                 "capture-candidate-inputs",
             )?;
         }
-        let archived = unit.and_then(|unit| {
-            c.baseline_unit_original(unit, Some(base))
-                .map(|source| (unit, source))
+        let archived = super::capture_baseline(unit, base, |id, base| {
+            c.baseline_unit_original(id, Some(base))
         });
-        if let Some((unit, source)) = archived {
-            let current = decode(
-                &fs::read(no_symlink_parents(root, &candidate_snapshot)?)
-                    .map_err(|e| e.to_string())?,
-            )?;
-            restore_baseline_unit(
-                &base_root, baseline, c, context, unit, source, profile, &current,
-            )?;
-        } else {
-            let registered =
-                unit.is_some_and(|id| baseline["execution_units"]["units"].get(id).is_some());
-            let candidate_root = root.to_str().ok_or("UTF-8 candidate root required")?;
-            let args = capture_args(
-                profile,
-                base,
-                candidate,
-                SNAPSHOT,
-                producer,
-                Some((candidate_root, registered)),
-            );
-            commands.run(&base_root, &inputs, &args, "capture-base-inputs")?;
-        }
+        super::use_baseline(
+            archived,
+            |unit, source| {
+                let current = decode(
+                    &fs::read(no_symlink_parents(root, &candidate_snapshot)?)
+                        .map_err(|e| e.to_string())?,
+                )?;
+                restore_baseline_unit(
+                    &base_root, baseline, c, context, unit, source, profile, &current,
+                )
+            },
+            || {
+                let registered =
+                    unit.is_some_and(|id| baseline["execution_units"]["units"].get(id).is_some());
+                let candidate_root = root.to_str().ok_or("UTF-8 candidate root required")?;
+                let args = capture_args(
+                    profile,
+                    base,
+                    candidate,
+                    SNAPSHOT,
+                    producer,
+                    Some((candidate_root, registered)),
+                );
+                commands
+                    .run(&base_root, &inputs, &args, "capture-base-inputs")
+                    .map(|_| ())
+            },
+        )?;
         let base_snapshot =
             fs::read(no_symlink_parents(&base_root, SNAPSHOT)?).map_err(|e| e.to_string())?;
         write_file(

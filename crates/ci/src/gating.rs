@@ -58,6 +58,39 @@ pub fn aggregate_condition(standalone:bool,push_default:bool,pull_default:bool) 
     else { "always()" }
 }
 
+pub(crate) fn gated_job_key(unit: Option<&str>) -> (key: String)
+    ensures key@ == match unit {
+        None => "aggregate"@,
+        Some(name) => job_prefix(name.spec_bytes(), name.spec_bytes().len() as int),
+    },
+{
+    match unit {
+        Some(name) => job_id(name),
+        None => "aggregate".to_owned(),
+    }
+}
+
+pub(crate) fn unit_condition(key: &str) -> (condition: String)
+    ensures condition@ == "    needs: detect\n    if: ${{ needs.detect.outputs."@
+        + key@ + " == 'true' }}\n"@,
+{
+    String::from_str("    needs: detect\n    if: ${{ needs.detect.outputs.")
+        .concat(key).concat(" == 'true' }}\n")
+}
+
+pub(crate) fn detection_for_job<'a>(unit: Option<&str>, standalone: Option<&'a str>) -> (out: String)
+    ensures out@ == if unit.is_none() && standalone.is_some() {
+        "needs.detect.outputs."@ + standalone.unwrap()@ + " || needs.detect.outputs.detection"@
+    } else { "needs.detect.outputs.detection"@ },
+{
+    if let (None, Some(output)) = (unit, standalone) {
+        String::from_str("needs.detect.outputs.").concat(output)
+            .concat(" || needs.detect.outputs.detection")
+    } else {
+        "needs.detect.outputs.detection".to_owned()
+    }
+}
+
 pub fn upload_count(separate_failure:bool,count:usize) -> (ok:bool)
     ensures ok == (count == if separate_failure { 2int } else { 1int }),
 {
@@ -90,16 +123,194 @@ pub fn component_registered(job:&str,unit:bool,checkout:bool,literal:bool,direct
     Component::Accepted
 }
 
+pub(crate) fn validate_component<Observe>(
+    job: &str, action: &str, lexical: Result<(), String>, observe: Observe,
+) -> (out: Result<(), String>)
+    where Observe: FnOnce() -> (bool, bool, bool, bool),
+    requires lexical.is_ok() ==> observe.requires(()),
+    ensures match lexical {
+        Err(e) => out == Err::<(), String>(e),
+        Ok(()) => exists|facts: (bool, bool, bool, bool)| #[trigger] observe.ensures((), facts) && {
+            let (unit, checkout, literal, directory) = facts;
+            if job@ != "detect"@ && job@ != "aggregate"@ && !unit {
+                out matches Err(e) && e@ == "component action names unregistered job "@ + job@
+            } else if !literal || directory {
+                out matches Err(e) && e@ == "component action must be a literal checkout directory: "@ + action@
+            } else if job@ == "detect"@ && !checkout {
+                out matches Err(e) && e@ == "detector checkout does not include component action "@ + action@
+            } else { out == Ok::<(), String>(()) }
+        },
+    },
+{
+    lexical?;
+    let facts = observe();
+    assert(observe.ensures((), facts));
+    let (unit, checkout, literal, directory) = facts;
+    match component_registered(job, unit, checkout, literal, directory) {
+        Component::UnknownJob => Err(String::from_str("component action names unregistered job ").concat(job)),
+        Component::InvalidPath => Err(String::from_str("component action must be a literal checkout directory: ").concat(action)),
+        Component::OutsideCheckout => Err(String::from_str("detector checkout does not include component action ").concat(action)),
+        Component::Accepted => Ok(()),
+    }
+}
+
+pub(crate) open spec fn checkout_path(prefix: Seq<u8>, action: Seq<u8>) -> bool {
+    prefix == action || (prefix.len() < action.len()
+        && action.take(prefix.len() as int) == prefix && action[prefix.len() as int] == b'/')
+}
+
+pub(crate) fn checkout_contains(path: &[u8], action: &[u8]) -> (included: bool)
+    ensures included == checkout_path(path@, action@),
+{
+    let n = path.len();
+    if n > action.len() {
+        return false;
+    }
+    let prefix = &action[..n];
+    proof {
+        assert(prefix@ =~= action@.take(n as int));
+        if n == action.len() { assert(prefix@ =~= action@); }
+    }
+    if !super::incremental_receipts::equal_bytes(path, prefix) {
+        assert(path@ != action@.take(n as int));
+        assert(path@ != action@);
+        return false;
+    }
+    proof { assert(action@.take(n as int) == path@); }
+    n == action.len() || action[n] == b'/'
+}
+
 pub fn installable(count:usize,registered:bool) -> (valid:bool)
     ensures valid == (!registered || count == 1),
 {
     !registered || count == 1
 }
 
+/// Relative action declarations need a checkout prefix. Keep a lockfile
+/// reference byte-for-byte so GitHub uses the caller's fixed revision.
+pub(crate) fn component_reference(action: &str) -> (out: String)
+    ensures out@ == if action.spec_bytes().len() >= 2
+        && action.spec_bytes()[0] == b'$' && action.spec_bytes()[1] == b'/' {
+        action@
+    } else { "./"@ + action@ },
+{
+    let bytes = action.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'$' && bytes[1] == b'/' {
+        action.to_owned()
+    } else {
+        String::from_str("./").concat(action)
+    }
+}
+
+pub(crate) fn detector_identity(job: &str) -> (out: Result<(), &'static str>)
+    ensures if job@ == "detect"@ { out is Ok }
+        else { out matches Err(e) && e@ == "detector job identity mismatch"@ },
+{
+    if job == "detect" { Ok(()) } else { Err("detector job identity mismatch") }
+}
+
+pub(crate) open spec fn delta_row(path: &String, row: Option<&str>) -> bool {
+    row matches Some(s) && s@ == path@
+}
+
+/// Confirm the judge's paths in their original order. A non-array, a
+/// non-string entry, a different string or a different length is drift.
+pub(crate) fn agreed_delta(
+    paths: &[String], listed: Option<&[Option<&str>]>,
+) -> (out: Result<usize, &'static str>)
+    ensures
+        (out == Ok::<_, &str>(paths.len())) == (listed matches Some(rows)
+            && rows.len() == paths.len() && forall|i: int| 0 <= i < paths.len()
+                ==> #[trigger] delta_row(&paths@[i], rows@[i])),
+        out matches Err(e) ==> e@ == "selection owner changed paths disagree with complete Git DELTA"@,
+        out matches Ok(n) ==> n == paths.len(),
+{
+    let error = "selection owner changed paths disagree with complete Git DELTA";
+    let Some(rows) = listed else { return Err(error); };
+    if rows.len() != paths.len() {
+        return Err(error);
+    }
+    let mut i = 0;
+    while i < paths.len()
+        invariant i <= paths.len(), rows.len() == paths.len(),
+            listed == Some(rows),
+            error@ == "selection owner changed paths disagree with complete Git DELTA"@,
+            forall|j: int| 0 <= j < i ==> #[trigger] delta_row(&paths@[j], rows@[j]),
+        decreases paths.len() - i,
+    {
+        if !policy::text_is(rows[i], &paths[i]) {
+            assert(!delta_row(&paths@[i as int], rows@[i as int]));
+            return Err(error);
+        }
+        assert(delta_row(&paths@[i as int], rows@[i as int]));
+        i += 1;
+    }
+    Ok(paths.len())
+}
+
 pub fn preserve_detection(event:&str,original:bool,registered:bool) -> (keep:bool)
     ensures keep == (event@ == "push"@ && !original && registered),
 {
     event == "push" && registered && !original
+}
+
+/// Preserve the detector bytes before making the same receipt visible to jobs.
+/// A failure of either step takes precedence over all selection flags.
+pub(crate) fn deliver_detection<'a, Sink, Keep, Start, Flags>(
+    preserve: bool, raw: &'a str, retain: Keep, publish: Start, flags: Flags,
+) -> (out: Result<(), String>)
+    where Keep: FnOnce(&'a str) -> Result<(), String>,
+        Start: FnOnce(&'a str) -> Result<Sink, String>,
+        Flags: FnOnce(Sink) -> Result<(), String>,
+    requires preserve ==> retain.requires((raw,)),
+        (!preserve || retain.ensures((raw,), Ok(()))) ==> publish.requires((raw,)),
+        forall|sink: Sink| (!preserve || retain.ensures((raw,), Ok(())))
+            && #[trigger] publish.ensures((raw,), Ok(sink)) ==> flags.requires((sink,)),
+    ensures (preserve && (out matches Err(e) && retain.ensures((raw,), Err(e))))
+        || ((!preserve || retain.ensures((raw,), Ok(()))) &&
+            ((out matches Err(e) && publish.ensures((raw,), Err(e))) ||
+            (exists|sink: Sink| #[trigger] publish.ensures((raw,), Ok(sink))
+                && flags.ensures((sink,), out)))),
+{
+    if preserve {
+        let retained = retain(raw);
+        assert(retain.ensures((raw,), retained));
+        retained?;
+    }
+    let published = publish(raw);
+    assert(publish.ensures((raw,), published));
+    flags(published?)
+}
+
+/// Append the aggregate after all unit fragments, and the optional
+/// standalone fragment only after the aggregate has been rendered.
+pub(crate) fn finish_workflow<'a, T, Aggregate, Standalone>(
+    units: Result<T, String>, standalone: Option<&'a str>, aggregate: Aggregate, render: Standalone,
+) -> (out: Result<T, String>)
+    where Aggregate: FnOnce(T) -> Result<T, String>,
+        Standalone: FnOnce(T, &'a str) -> Result<T, String>,
+    requires units is Ok ==> aggregate.requires((units.unwrap(),)),
+        forall|body: T| units is Ok && standalone is Some
+            && #[trigger] aggregate.ensures((units.unwrap(),), Ok(body))
+                ==> render.requires((body, standalone.unwrap())),
+    ensures match units {
+        Err(e) => out == Err::<T, String>(e),
+        Ok(prefix) => (out matches Err(e) && aggregate.ensures((prefix,), Err(e))) ||
+            (exists|body: T| #[trigger] aggregate.ensures((prefix,), Ok(body))
+                && match standalone {
+                    Some(profile) => render.ensures((body, profile), out),
+                    None => out == Ok::<T, String>(body),
+                }),
+    },
+{
+    let prefix = units?;
+    let merged = aggregate(prefix);
+    assert(aggregate.ensures((prefix,), merged));
+    let body = merged?;
+    match standalone {
+        Some(profile) => render(body, profile),
+        None => Ok(body),
+    }
 }
 
 pub enum Capture<'a> { Shared(&'a str), Detector, None }
@@ -1171,7 +1382,7 @@ pub struct Detector {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 60c780a3d2cbe21e559b3b50bc38799a9366f40e84077330d5943fdc8a83b715 Reads workflow registration and path sets for share_allowed, component_registered and literal path checks.
+// verus-boundary 2ef146eb6a8f0c0a61512f7ebdd97592b093eac9773871405f8000adda17b17b Reads workflow registration and path sets for share_allowed, component_registered and literal path checks.
 pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
     if c.collection.persistent_cache.is_some() {
         return Err("unit workflows register persistent_cache on the parent provider".into());
@@ -1242,36 +1453,19 @@ pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
     }
     for (job, action) in &g.component_actions {
         let action = action.strip_prefix("$/").unwrap_or(action);
-        relative_path(action)?;
-        let registered = component_registered(
-            job,
-            c.units.keys().any(|unit| job_id(unit) == *job),
-            g.detector.sparse_checkout.iter().any(|path| {
+        validate_component(job, action, relative_path(action), || {
+            let unit = c.units.keys().any(|unit| job_id(unit) == *job);
+            let checkout = g.detector.sparse_checkout.iter().any(|path| {
                 let path = path.trim_end_matches('/');
-                action == path
-                    || action
-                        .strip_prefix(path)
-                        .is_some_and(|rest| rest.starts_with('/'))
-            }),
-            policy::identifier(action.as_bytes(), true),
-            action.ends_with('/'),
-        );
-        match registered {
-            Component::UnknownJob => {
-                return Err(format!("component action names unregistered job {job}"));
-            }
-            Component::InvalidPath => {
-                return Err(format!(
-                    "component action must be a literal checkout directory: {action}"
-                ));
-            }
-            Component::OutsideCheckout => {
-                return Err(format!(
-                    "detector checkout does not include component action {action}"
-                ));
-            }
-            Component::Accepted => {}
-        }
+                checkout_contains(path.as_bytes(), action.as_bytes())
+            });
+            (
+                unit,
+                checkout,
+                policy::identifier(action.as_bytes(), true),
+                action.ends_with('/'),
+            )
+        })?;
     }
     if let Some(startup) = &g.startup {
         super::startup::validate(c, startup)?;
@@ -1279,7 +1473,7 @@ pub(crate) fn validate(c: &units::Config, g: &Config) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ac5e09b64af4c230e785029bcacecc1a0811e076d7d531776c4cfad1e761496e Projects the registered directory into YAML after installable checks the checkout anchor.
+// verus-boundary e29688a896a21eac337cd56653e1290f54060522143a7b3092896ebd759961e2 Projects the registered directory into YAML after installable checks the checkout anchor.
 fn install_components(g: &Config, job: &str, body: String) -> Result<String, String> {
     let action = g.component_actions.get(job);
     let checkout = "          persist-credentials: true\n";
@@ -1291,10 +1485,7 @@ fn install_components(g: &Config, job: &str, body: String) -> Result<String, Str
     let Some(action) = action else {
         return Ok(body);
     };
-    let action = match action.strip_prefix("$/") {
-        Some(path) => format!("$/{path}"),
-        None => format!("./{action}"),
-    };
+    let action = component_reference(action);
     let step = format!(
         "{checkout}      - name: Install registered Chrono components\n        uses: {action}\n",
     );
@@ -1302,8 +1493,9 @@ fn install_components(g: &Config, job: &str, body: String) -> Result<String, Str
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3654e4d3a74690cee2937f922fb8a8e4e5fefc9675ebc6591d91e852e5c73098 Supplies the rendered upload fragments to unit_uploads after unit_evidence_retention and formats job dependencies.
+// verus-boundary 0ad509ae825e75208b689a57019f31aa98c551f0ea1dca078105f6ddd086873d Supplies the rendered upload fragments to unit_uploads after unit_evidence_retention and formats job dependencies.
 fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, String> {
+    let key = gated_job_key(unit);
     let mut w = c.workflow(unit)?;
     if unit.is_none() && c.job_gating.aggregate_name_by_event {
         w.name.push_str(" / ${{ github.event_name }}");
@@ -1337,11 +1529,8 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
         )?;
     }
     let old_if = "    if: ${{ github.event.deleted != true }}\n";
-    let condition = if let Some(unit) = unit {
-        format!(
-            "    needs: detect\n    if: ${{{{ needs.detect.outputs.{} == 'true' }}}}\n",
-            job_id(unit)
-        )
+    let condition = if unit.is_some() {
+        unit_condition(&key)
     } else {
         let needs: Vec<_> = std::iter::once("detect".into())
             .chain(c.units.keys().map(|u| job_id(u)))
@@ -1362,12 +1551,7 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
     } else {
         ""
     };
-    let detection = match (unit, c.standalone_detection_output()) {
-        (None, Some(output)) => {
-            format!("needs.detect.outputs.{output} || needs.detect.outputs.detection")
-        }
-        _ => "needs.detect.outputs.detection".into(),
-    };
+    let detection = detection_for_job(unit, c.standalone_detection_output());
     body = body.replacen("          CHRONO_CHECK_SOURCE: ci\n", &format!("          CHRONO_CHECK_SOURCE: ci\n          CHRONO_CI_DETECTION: ${{{{ {detection} }}}}\n{extra}"), 1);
     if let Some((unit, source)) = unit.and_then(|unit| {
         c.full_contexts
@@ -1437,7 +1621,7 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
     body = body.replacen("          fetch-depth: 0\n", checkout, 1);
     body = super::cache::project(
         c.persistent_cache.as_ref(),
-        &unit.map(job_id).unwrap_or("aggregate".into()),
+        &key,
         body,
         "          persist-credentials: true\n",
         "Bootstrap registered tools",
@@ -1447,19 +1631,17 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
         Some("Preserve actual check evidence"),
     )?;
     if let Some(startup) = c.job_gating.startup.as_ref() {
-        let job = unit.map(job_id).unwrap_or("aggregate".into());
         let before = if c
             .persistent_cache
             .as_ref()
-            .is_some_and(|cache| cache.jobs.contains_key(&job))
+            .is_some_and(|cache| cache.jobs.contains_key(&key))
         {
             "Prepare registered caches"
         } else {
             "Bootstrap registered tools"
         };
-        body = super::startup::consumer(startup, &job, body, before)?;
+        body = super::startup::consumer(startup, &key, body, before)?;
     }
-    let key = unit.map(job_id).unwrap_or("aggregate".into());
     let body = install_components(&c.job_gating, &key, body)?;
     Ok(format!("  {key}:\n{body}"))
 }
@@ -1467,7 +1649,7 @@ fn job(c: &units::Config, path: &str, unit: Option<&str>) -> Result<String, Stri
 const STANDALONE_EVENT: &str = "github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.event.created == true)";
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ba5826616bb2ca70a0249ad87e1f0b13292ecb539654920746c2dc0aaff7aa41 Formats the detector step from detector_upload and renders registered units with standalone_push and verified job conditions.
+// verus-boundary 8a938d70900bfae89ddd6711d6a10c7c1aa77c01daa98d0ee33bb83c17dcb517 Formats the detector step from detector_upload and renders registered units with standalone_push and verified job conditions.
 pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, String>, String> {
     let g = &c.job_gating;
     let aggregate_scope = c.scope(None);
@@ -1620,31 +1802,43 @@ pub(crate) fn render(c: &units::Config, path: &str) -> Result<BTreeMap<String, S
         text.push_str(&format!("      - name: Preserve detector evidence\n        if: ${{{{ always() }}}}\n        uses: {}\n        with:\n          name: chrono-detector-evidence-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}\n          path: {}\n          if-no-files-found: error\n{}", c.collection.upload_artifact_action, scalar(directory), super::artifact_hidden_files(c.collection.include_hidden_files)));
         text.push_str(&retention);
     }
-    for id in c.units.keys() {
-        text.push_str(&job(c, path, Some(id))?);
-    }
-    text.push_str(&job(c, path, None)?);
-    if standalone {
-        let mut w = c.collection.clone();
-        w.check_config = c.standalone_profile.clone().unwrap();
-        let body = super::render_job(&w, path, None, "chrono-standalone", false, None)?;
-        let body = if c.generated_template_baseline {
-            body.replace(
-                "          CHRONO_CHECK_SOURCE: ci\n",
-                "          CHRONO_CHECK_SOURCE: ci\n          GH_TOKEN: ${{ github.token }}\n",
-            )
-        } else {
-            body
-        };
-        let body = install_components(g, "aggregate", body)?;
-        let condition = format!("    if: ${{{{ {event_condition} && ({standalone_event}) }}}}\n");
-        text.push_str("  standalone:\n");
-        text.push_str(&body.replacen(
-            "    if: ${{ github.event.deleted != true }}\n",
-            &condition,
-            1,
-        ));
-    }
+    let unit_fragments = (|| {
+        for id in c.units.keys() {
+            text.push_str(&job(c, path, Some(id))?);
+        }
+        Ok::<_, String>(text)
+    })();
+    let text = finish_workflow(
+        unit_fragments,
+        c.standalone_profile.as_deref(),
+        |mut body| {
+            body.push_str(&job(c, path, None)?);
+            Ok(body)
+        },
+        |mut text, profile| {
+            let mut w = c.collection.clone();
+            w.check_config = profile.to_owned();
+            let body = super::render_job(&w, path, None, "chrono-standalone", false, None)?;
+            let body = if c.generated_template_baseline {
+                body.replace(
+                    "          CHRONO_CHECK_SOURCE: ci\n",
+                    "          CHRONO_CHECK_SOURCE: ci\n          GH_TOKEN: ${{ github.token }}\n",
+                )
+            } else {
+                body
+            };
+            let body = install_components(g, "aggregate", body)?;
+            let condition =
+                format!("    if: ${{{{ {event_condition} && ({standalone_event}) }}}}\n");
+            text.push_str("  standalone:\n");
+            text.push_str(&body.replacen(
+                "    if: ${{ github.event.deleted != true }}\n",
+                &condition,
+                1,
+            ));
+            Ok(text)
+        },
+    )?;
     Ok(BTreeMap::from([(c.collection.workflow_path.clone(), text)]))
 }
 
@@ -2022,7 +2216,7 @@ pub(crate) fn requirements(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary bc72064475cf180ab7440a883cfc2f30dad2279c9071d9d5686607c9a9580f1f Projects command_options and provides renderer_input and candidate_inputs reads, checks workflow revision and adjudicator DELTA, visits selected baselines and writes capture and preserve_detection outputs.
+// verus-boundary ff03a7211ca76a8cfd709f7a3e9cc80051ac1f9ff534153018798debbc1aa565 Projects command_options and provides renderer_input and candidate_inputs reads, checks workflow revision and adjudicator DELTA, visits selected baselines and writes capture and preserve_detection outputs.
 pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let (root, path, _, output) = command_options(args, false)?;
     let root = Path::new(root);
@@ -2030,9 +2224,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let Projection::Units(c) = load_projection(&no_symlink_parents(root, path)?)? else {
         return Err("detect requires registered unit provider".into());
     };
-    if env("GITHUB_JOB")? != "detect" {
-        return Err("detector job identity mismatch".into());
-    }
+    detector_identity(&env("GITHUB_JOB")?)?;
     let event = env("GITHUB_EVENT_NAME")?;
     let payload =
         crate::codec::json(&fs::read(env("GITHUB_EVENT_PATH")?).map_err(|e| e.to_string())?)?;
@@ -2138,7 +2330,6 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     // Count complete immutable trees before obligation selection.
     // A rename contributes its deleted and added endpoint paths; nothing is truncated.
     let changed_paths = facts.changed_paths(context["base"].as_str(), candidate)?;
-    let count = changed_paths.len();
     let selected = requirements(
         root,
         &c,
@@ -2146,9 +2337,10 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
         candidate.into(),
         context["initial"] == true,
     )?;
-    if selected["changed_paths"] != json!(changed_paths) {
-        return Err("selection owner changed paths disagree with complete Git DELTA".into());
-    }
+    let listed = selected["changed_paths"]
+        .as_array()
+        .map(|rows| rows.iter().map(Value::as_str).collect::<Vec<_>>());
+    let count = agreed_delta(&changed_paths, listed.as_deref())?;
     let required: Vec<String> =
         serde_json::from_value(selected["required_units"].clone()).map_err(|e| e.to_string())?;
     if !registered_units(&c.units, &required) {
@@ -2214,35 +2406,46 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, String> {
     let raw = serde_json::to_string(&detection).map_err(|e| e.to_string())?;
     // A push with unit-owned inputs has neither a PR publication nor a detector
     // input bundle. Preserve its actual selection for the required upload.
-    if preserve_detection(
+    let preserve = preserve_detection(
         &detection.event,
         detection.input_original.is_some(),
         crate::native_inputs::registered_output(&c).is_some(),
-    ) {
-        let directory = c
-            .job_gating
-            .detector
-            .evidence_directory
-            .as_deref()
-            .ok_or("missing push detector evidence directory")?;
-        super::write_file(root, &format!("{directory}detection.json"), raw.as_bytes())?;
-    }
+    );
     use std::io::Write;
-    let mut f = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(output)
-        .map_err(|e| e.to_string())?;
-    writeln!(f, "detection={raw}").map_err(|e| e.to_string())?;
-    for unit in c.units.keys() {
-        writeln!(
-            f,
-            "{}={}",
-            job_id(unit),
-            detection.required_units.contains(unit)
-        )
-        .map_err(|e| e.to_string())?;
-    }
+    deliver_detection(
+        preserve,
+        &raw,
+        |raw| {
+            let directory = c
+                .job_gating
+                .detector
+                .evidence_directory
+                .as_deref()
+                .ok_or("missing push detector evidence directory")?;
+            super::write_file(root, &format!("{directory}detection.json"), raw.as_bytes())
+        },
+        |raw| {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(output)
+                .map_err(|e| e.to_string())?;
+            writeln!(f, "detection={raw}").map_err(|e| e.to_string())?;
+            Ok(f)
+        },
+        |mut f| {
+            for unit in c.units.keys() {
+                writeln!(
+                    f,
+                    "{}={}",
+                    job_id(unit),
+                    detection.required_units.contains(unit)
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        },
+    )?;
     Ok(serde_json::to_string(
         &json!({"detection":detection,"requirements":selected,"event_inputs":context}),
     )

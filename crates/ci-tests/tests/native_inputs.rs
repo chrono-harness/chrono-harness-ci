@@ -1874,6 +1874,30 @@ fn fixed_capture_ids<'a>(base:&'a str, candidate:&'a str)
     assert(good == Ok::<_,&str>((base,candidate)));
 }
 
+fn capture_baseline_keeps_the_requested_unit_and_base() {
+    use super::policy::native_inputs::capture_baseline;
+    let unselected = capture_baseline(None, "base",
+        |_: &str, _: &str| -> (out: Option<u8>) requires false, { None });
+    assert(unselected is None);
+    let exact = capture_baseline(Some("unit"), "base",
+        |unit: &str, base: &str| -> (out: Option<u8>)
+            requires unit@ == "unit"@ && base@ == "base"@,
+            ensures out == Some(8),
+        { Some(8) });
+    assert(exact matches Some((id, value)) && id@ == "unit"@ && value == 8);
+}
+
+fn restore_refusal_precedes_all_fresh_capture(failure: String) {
+    use super::policy::native_inputs::use_baseline;
+    let result = use_baseline(Some(("ci", 5u8)),
+        |unit: &str, record: u8| -> (out: Result<(), String>)
+            requires unit@ == "ci"@, record == 5,
+            ensures out == Err::<(), _>(failure),
+        { Err(failure) },
+        || -> (out: Result<(), String>) requires false, { Ok(()) });
+    assert(result == Err::<(), _>(failure));
+}
+
 fn unit_originals(config:&str,base:&str,head:&str,file:&str,unit:&str,root:&str) {
     use super::policy::native_inputs::{Producer,capture_args};
     let candidate = capture_args(config,base,head,file,Producer::Unit(unit),None);
@@ -1956,6 +1980,10 @@ mod native {
     const BLOB: &[u8] = b"same installed judge at both endpoints";
     const PROVIDER: &str = ".chrono-harness/ci/units.json";
     const PROFILE: &str = ".chrono-harness/ci/check.json";
+    const LOCAL_MANIFEST: &str = ".chrono-harness/state/collection/manifest.json";
+    const LOCAL_UNIT_REPORT: &str = ".chrono-harness/state/ci/check.json";
+    const LOCAL_CONTEXT: &str = ".chrono-harness/state/collection/worktree-context.json";
+    const LOCAL_REPORT_BYTES: u64 = 123456;
     const PREPARE: &str = ".chrono-harness/ci/prepare-build";
     const FACTS: &str = ".chrono-harness/config.json";
     const WORKFLOW: &str = ".github/workflows/check.yml";
@@ -4151,35 +4179,51 @@ mod native {
                 )
                 .unwrap();
                 let raw = peer.read(&mut input).unwrap();
-                let expected = if Path::new("expected-schedule").is_file() {
-                    let path = fs::read_to_string("expected-schedule").unwrap();
-                    let executable = env::current_dir().unwrap().join(path);
-                    assert_eq!(command["program"], json!(executable));
-                    assert_eq!(
-                        request["expected_sha256"],
-                        digest(&fs::read(executable).unwrap())
-                    );
-                    json!({"operation":"schedule","base":BASE,"candidate":CANDIDATE,
+                if Path::new("local-collect").is_file() {
+                    let expected = json!({"operation":"full-collect","context":LOCAL_CONTEXT,
+                        "scope":{"kind":"collect","manifest":LOCAL_MANIFEST},
+                        "base":BASE,"candidate":CANDIDATE,"profile":PROFILE});
+                    assert_eq!(raw, serde_json::to_vec(&expected).unwrap());
+                    publish(Path::new("local-collect-asked"), &raw);
+                    response = serde_json::to_vec(&json!({"required_units":["ci"]})).unwrap();
+                    stdout = &response;
+                } else {
+                    let expected = if Path::new("expected-schedule").is_file() {
+                        let path = fs::read_to_string("expected-schedule").unwrap();
+                        let executable = env::current_dir().unwrap().join(path);
+                        assert_eq!(command["program"], json!(executable));
+                        assert_eq!(
+                            request["expected_sha256"],
+                            digest(&fs::read(executable).unwrap())
+                        );
+                        json!({"operation":"schedule","base":BASE,"candidate":CANDIDATE,
                         "initial":false,"profile":PROFILE})
-                } else {
-                    json!({"operation":"full-schedule","base":BASE,"candidate":CANDIDATE,"profile":PROFILE})
-                };
-                let query: Value = serde_json::from_slice(&raw).unwrap();
-                assert_eq!(query, expected);
-                assert_eq!(raw, serde_json::to_vec(&expected).unwrap());
-                let selected = if Path::new("multi-units").is_file() {
-                    vec!["ci", "zz"]
-                } else if script.starts_with("prepare-") && script != "prepare-skip" {
-                    vec!["test:ci"]
-                } else if script == "ordinary" {
-                    vec!["ci"]
-                } else {
-                    vec![]
-                };
-                response = serde_json::to_vec(&json!({"required_units":selected,
-                    "global_selected":selected,"changed_paths":["src/lib.rs"]}))
-                .unwrap();
-                stdout = &response;
+                    } else {
+                        json!({"operation":"full-schedule","base":BASE,"candidate":CANDIDATE,"profile":PROFILE})
+                    };
+                    let query: Value = serde_json::from_slice(&raw).unwrap();
+                    assert_eq!(query, expected);
+                    assert_eq!(raw, serde_json::to_vec(&expected).unwrap());
+                    let selected = if Path::new("multi-units").is_file() {
+                        vec!["ci", "zz"]
+                    } else if script.starts_with("prepare-") && script != "prepare-skip" {
+                        vec!["test:ci"]
+                    } else if script == "ordinary" {
+                        vec!["ci"]
+                    } else {
+                        vec![]
+                    };
+                    let (units, paths) =
+                        match fs::read_to_string("detector-selection").ok().as_deref() {
+                            Some("paths") => (vec!["unknown"], json!(["other.rs"])),
+                            Some("unit") => (vec!["unknown"], json!(["src/lib.rs"])),
+                            _ => (selected, json!(["src/lib.rs"])),
+                        };
+                    response = serde_json::to_vec(&json!({"required_units":units,
+                    "global_selected":units,"changed_paths":paths}))
+                    .unwrap();
+                    stdout = &response;
+                }
             }
             "build-inputs" if script.starts_with("prepare-") => {
                 assert_ne!(script, "prepare-skip");
@@ -4968,7 +5012,9 @@ mod native {
         let case = env::var("MOCK_CASE").unwrap();
         if env::var_os("CHECK_INPUTS_FIXTURE").is_some() {
             cfg["registries"] = json!({"judges":".chrono-harness/judges.json"});
-            let report_limit = if Path::new("exact-detector-read").is_file() {
+            let report_limit = if Path::new("local-collect").is_file() {
+                LOCAL_REPORT_BYTES
+            } else if Path::new("exact-detector-read").is_file() {
                 DETECTOR_READ_LIMIT
             } else {
                 1048576
@@ -7683,6 +7729,9 @@ mod native {
         BadUpload(&'static str),
         MissingUnit,
         DetectorDrift,
+        DetectorAdmission(&'static str),
+        DetectorWrite(&'static str),
+        NativeEnvironment(&'static str),
         UnitDrift,
         BadCollectionUpload,
         Needs(Option<&'static str>, &'static str),
@@ -7724,10 +7773,14 @@ mod native {
         let (_, tail) = jobs.split_once("\n  unit_ci:\n").unwrap();
         let (unit, collect) = tail.split_once("\n  aggregate:\n").unwrap();
         assert!(unit.contains("    timeout-minutes: 17\n"));
+        assert!(unit.contains(
+            "    needs: detect\n    if: ${{ needs.detect.outputs.unit_ci == 'true' }}\n"
+        ));
         assert!(unit.contains("    runs-on: \"ubuntu-24.04\"\n"));
         assert!(unit.contains("          'install' 'unit tools'\n"));
         assert!(unit.contains("'check' '--unit' 'ci'\n"));
         assert!(collect.contains("    timeout-minutes: 45\n"));
+        assert!(collect.contains("    needs: [\"detect\",\"unit_ci\"]\n"));
         assert!(collect.contains("'check' '--collect'\n"));
     }
 
@@ -8114,11 +8167,40 @@ mod native {
             config.to_vec()
         };
         let profile = if full { PROFILE } else { FACTS };
+        let unbound = case == "push-unbound-config";
         issue(
             json!({"mode":"config","config":profile,"base":CANDIDATE,"candidate":CANDIDATE,
             "observe_failure":full}),
-            json!({"Ok":{"bound":true}}),
+            json!({"Ok":{"bound":!unbound}}),
         );
+        if unbound {
+            publish(
+                &root.join("git-replies"),
+                &serde_json::to_vec(&answers).unwrap(),
+            );
+            let output = command("detect")
+                .args([
+                    "detect",
+                    "--host-root",
+                    ".",
+                    "--config",
+                    PROVIDER,
+                    "--github-output",
+                    "detector-output",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(output.stderr, b"E_CI: CI requires a full v3 facts_config\n");
+            assert!(output.stdout.is_empty() && !root.join("detector-output").exists());
+            let calls = fs::read_to_string(root.join("git-calls")).unwrap();
+            let actual: Vec<Value> = calls
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(actual, requests);
+            return;
+        }
         issue(
             json!({"op":"verify-config","candidate":CANDIDATE}),
             unit.clone(),
@@ -8593,6 +8675,140 @@ mod native {
             .stdin(Stdio::from(stdin))
             .output()
             .unwrap()
+    }
+
+    fn local_collection_handoff() {
+        for mode in ["ok", "bounded-refused", "paths-refused"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let bin = root.join(".chrono-harness/bin");
+            fs::create_dir_all(&bin).unwrap();
+            symlink(env::current_exe().unwrap(), bin.join("chrono-harness")).unwrap();
+            publish(&bin.join("chrono-judge-ci"), b"registered judge");
+            publish(&root.join("local-collect"), mode.as_bytes());
+            publish(&root.join(LOCAL_UNIT_REPORT), b"original unit report\n");
+            let mut config: Value =
+                serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
+            config["schema"] = json!("chrono-github-units/v2");
+            config["collection"]["include_hidden_files"] = json!(true);
+            config["job_gating"]["detector"]["evidence_directory"] = json!(DETECTOR);
+            config["requirements_program"] = json!(".chrono-harness/bin/chrono-judge-ci");
+            config["full_contexts"] = json!({"worktree_origin":{"retained_inputs":PAIR},
+                "collection":".chrono-harness/state/collection/full.json",
+                "units":{"ci":".chrono-harness/state/ci/full.json"}});
+            publish(&root.join(PROVIDER), &serde_json::to_vec(&config).unwrap());
+            let judges: Vec<_> = [
+                "registration",
+                "filemap",
+                "routes",
+                "projects",
+                "cost",
+                "mixed",
+                "workflow",
+            ]
+            .into_iter()
+            .map(
+                |id| json!({"id":id,"after":[],"executable":".chrono-harness/bin/chrono-judge-ci"}),
+            )
+            .collect();
+            publish(
+                &root.join(".chrono-harness/judges.json"),
+                &serde_json::to_vec(&json!({"schema_version":2,"judges":judges})).unwrap(),
+            );
+            let context = json!({"schema_version":2,"run_kind":"delivery","operation":"validate.delta",
+                "base":BASE,"dev_tip":BASE,"candidate":CANDIDATE});
+            let context_bytes = serde_json::to_vec(&context).unwrap();
+            publish(&root.join(LOCAL_CONTEXT), &context_bytes);
+            publish(&root.join(FACTS), b"{}");
+            publish(&root.join(PROFILE), b"{}");
+            let previous = json!({"schema":"chrono-check-inputs/v1","request_sha256":digest(b"worktree"),
+                "source":"local","profile":PROFILE,"base":BASE,"candidate":CANDIDATE,"initial":false,
+                "context":{"path":LOCAL_CONTEXT,"raw":context_bytes,"sha256":digest(&context_bytes),
+                    "semantic_digest":chrono_ci::value_digest(&context).unwrap()},
+                "scope":{"kind":"collect","manifest":LOCAL_MANIFEST},
+                "evidence":{"current_observation":{"source":"worktree"}},
+                "originals":[{"path":LOCAL_CONTEXT,"sha256":digest(&context_bytes)}]});
+            let request = json!({"schema":"chrono-check-input-request/v1","source":"local","host_root":root,
+                "host_config":FACTS,"effective_config":FACTS,"host_config_sha256":digest(b"{}"),
+                "effective_config_sha256":digest(b"{}"),"profile":PROFILE,"profile_sha256":digest(b"{}"),
+                "selection":{"kind":"collect"},"native_artifacts":null,"prepared":previous});
+            let raw = serde_json::to_vec(&request).unwrap();
+            publish(&root.join("expected-request"), &raw);
+            let mut stdin = tempfile::tempfile().unwrap();
+            stdin.write_all(&raw).unwrap();
+            stdin.rewind().unwrap();
+            let result = Command::new(env::var_os("CHRONO_TEST_CI").unwrap())
+                .current_dir(&root)
+                .env_clear()
+                .env("PATH", &bin)
+                .env("MOCK_CASE", "ordinary")
+                .env("CHECK_INPUTS_FIXTURE", "1")
+                .args(["check-inputs", "--config", PROVIDER])
+                .stdin(Stdio::from(stdin))
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert!(
+                root.join("local-collect-asked").exists(),
+                "{mode}: {stderr}"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("local-report-read")).unwrap_or_else(|error| panic!(
+                    "{mode}: local report was not read: {error}; {stderr}"
+                )),
+                LOCAL_UNIT_REPORT
+            );
+            if mode != "ok" {
+                assert_eq!(result.status.code(), Some(1), "{mode}: {stderr}");
+                assert!(result.stdout.is_empty() && !root.join(LOCAL_MANIFEST).exists());
+                assert_eq!(
+                    root.join("local-paths-checked").exists(),
+                    mode == "paths-refused"
+                );
+                assert!(!root.join("validated-result").exists());
+                if mode == "bounded-refused" {
+                    assert_eq!(
+                        stderr,
+                        format!(
+                            "E_CI: missing/invalid registered unit report ci at {LOCAL_UNIT_REPORT}: local storage refused report\n"
+                        )
+                    );
+                } else {
+                    assert_eq!(stderr, "E_CI: local judge refused collection paths\n");
+                }
+                continue;
+            }
+            assert!(result.status.success(), "{stderr}");
+            assert!(stderr.is_empty());
+            let reply: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(reply["source"], "local");
+            assert_eq!(reply["originals"][0], previous["originals"][0]);
+            for field in ["base", "candidate", "scope", "context"] {
+                assert_eq!(reply[field], previous[field], "{field}");
+            }
+            let report: Value = serde_json::from_slice(
+                &fs::read(root.join(reply["evidence"]["report_path"].as_str().unwrap())).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                report["current_observation"],
+                previous["evidence"]["current_observation"]
+            );
+            let bytes = fs::read(root.join(LOCAL_MANIFEST)).unwrap();
+            let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(manifest["reports"][0]["unit"], "ci");
+            assert_eq!(manifest["reports"][0]["path"], LOCAL_UNIT_REPORT);
+            assert_eq!(
+                manifest["reports"][0]["sha256"],
+                digest(b"original unit report\n")
+            );
+            assert_eq!(report["manifest"], manifest);
+            assert_eq!(report["manifest_sha256"], digest(&bytes));
+            assert!(
+                root.join("local-paths-checked").is_file()
+                    && root.join("validated-result").is_file()
+            );
+        }
     }
 
     fn check_selected_preparation() {
@@ -9282,6 +9498,18 @@ mod native {
         )
         .unwrap()
         {
+            if promotion && path == WORKFLOW {
+                let (detector_and_unit, aggregate) =
+                    content.split_once("\n  aggregate:\n").unwrap();
+                let (_, unit) = detector_and_unit.split_once("\n  unit_ci:\n").unwrap();
+                assert!(
+                    unit.contains("CHRONO_CI_DETECTION: ${{ needs.detect.outputs.detection }}")
+                );
+                assert!(aggregate.contains(
+                    "CHRONO_CI_DETECTION: ${{ needs.detect.outputs.promotion || needs.detect.outputs.detection }}"
+                ));
+                assert!(aggregate.contains("\n  standalone:\n"));
+            }
             publish(&root.join(path), content.as_bytes());
         }
         publish(&root.join(PROFILE), &profile_bytes);
@@ -9393,6 +9621,18 @@ mod native {
         if matches!(scenario, PushCase::DetectorDrift) {
             fs::write(root.join(WORKFLOW), drift).unwrap();
         }
+        if let PushCase::DetectorAdmission(case @ ("paths" | "unit")) = scenario {
+            publish(&root.join("detector-selection"), case.as_bytes());
+        }
+        let detector_original = root.join(DETECTOR).join("detection.json");
+        if let PushCase::DetectorWrite(mode) = scenario {
+            if mode == "retain" {
+                fs::create_dir_all(root.join(DETECTOR)).unwrap();
+                symlink("absent-original", &detector_original).unwrap();
+            } else {
+                fs::create_dir(root.join("detector-output")).unwrap();
+            }
+        }
         if let PushCase::Fixed(
             case @ ("detector" | "revision" | "revision-lock" | "revision-source"),
         ) = scenario
@@ -9416,7 +9656,12 @@ mod native {
             assert_eq!(refused.stderr, b"E_CI: unknown/duplicate detector option\n");
             assert!(refused.stdout.is_empty() && !root.join("detector-output").exists());
         }
-        let detect = command("detect")
+        let job = if matches!(scenario, PushCase::DetectorAdmission("identity")) {
+            "aggregate"
+        } else {
+            "detect"
+        };
+        let detect = command(job)
             .args([
                 "detect",
                 "--host-root",
@@ -9428,6 +9673,36 @@ mod native {
             ])
             .output()
             .unwrap();
+        if let PushCase::DetectorWrite(mode) = scenario {
+            assert_eq!(detect.status.code(), Some(1));
+            assert!(detect.stdout.is_empty());
+            let stderr = String::from_utf8(detect.stderr).unwrap();
+            if mode == "retain" {
+                assert!(stderr.contains("symlink path is not allowed"), "{stderr}");
+                assert!(detector_original.is_symlink());
+                assert!(!root.join("detector-output").exists());
+            } else {
+                assert!(stderr.contains("Is a directory"), "{stderr}");
+                let raw = fs::read(&detector_original).unwrap();
+                let saved: Value = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(saved["candidate"], CANDIDATE);
+                assert_eq!(saved["required_units"], json!(["ci"]));
+            }
+            return Err(stderr);
+        }
+        if let PushCase::DetectorAdmission(case) = scenario {
+            let message = match case {
+                "identity" => "detector job identity mismatch",
+                "paths" => "selection owner changed paths disagree with complete Git DELTA",
+                "unit" => "detector selection not registered by provider",
+                _ => unreachable!(),
+            };
+            assert_eq!(detect.status.code(), Some(1), "{case}");
+            assert_eq!(detect.stderr, format!("E_CI: {message}\n").as_bytes());
+            assert!(detect.stdout.is_empty() && !root.join("detector-output").exists());
+            assert!(!root.join(DETECTOR).join("detection.json").exists());
+            return Err(message.to_owned());
+        }
         if let PushCase::Fixed(
             case @ ("detector" | "revision" | "revision-lock" | "revision-source"),
         ) = scenario
@@ -9761,13 +10036,30 @@ mod native {
                 _ => {}
             }
         }
+        let event_key = match scenario {
+            PushCase::NativeEnvironment("alias") => {
+                check
+                    .env("REGISTERED_EVENT", "push")
+                    .env("GITHUB_EVENT_NAME", "wrong");
+                "REGISTERED_EVENT"
+            }
+            PushCase::NativeEnvironment("absent") => "UNSET_REGISTERED_EVENT",
+            PushCase::NativeEnvironment("invalid") => "INVALID=EVENT",
+            _ => "GITHUB_EVENT_NAME",
+        };
+        if matches!(scenario, PushCase::NativeEnvironment("payload-first")) {
+            publish(&root.join("invalid-payload"), b"!");
+            check
+                .env("GITHUB_EVENT_PATH", "invalid-payload")
+                .env_remove("CHRONO_WORKFLOW_REVISION");
+        }
         let output = check
             .args([
                 "check-inputs",
                 "--config",
                 PROVIDER,
                 "--event-env",
-                "GITHUB_EVENT_NAME",
+                event_key,
                 "--payload-env",
                 "GITHUB_EVENT_PATH",
                 "--revision-env",
@@ -9778,6 +10070,20 @@ mod native {
             .stdin(Stdio::from(stdin))
             .output()
             .unwrap();
+        if let PushCase::NativeEnvironment(mode @ ("absent" | "invalid" | "payload-first")) =
+            scenario
+        {
+            let message = match mode {
+                "absent" => "missing/non-UTF8 native input UNSET_REGISTERED_EVENT",
+                "invalid" => "invalid native input environment binding",
+                _ => "expected value at line 1 column 1",
+            };
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(output.stderr, format!("E_CI: {message}\n").as_bytes());
+            assert!(output.stdout.is_empty() && !root.join(directory).join("event.json").exists());
+            assert!(!root.join("validated-result").exists());
+            return Err(message.to_owned());
+        }
         if let PushCase::Identity(case) = scenario {
             if case != "reuse" {
                 let message = match case {
@@ -10975,6 +11281,23 @@ mod native {
                             Some("full-execution-units") => {
                                 query["profile"]["execution_units"].clone()
                             }
+                            Some("collection-paths") if Path::new("local-collect").is_file() => {
+                                assert_eq!(
+                                    query,
+                                    json!({"operation":"collection-paths","manifest":LOCAL_MANIFEST,
+                                    "report":".chrono-harness/state/collection/check.json","units":[LOCAL_UNIT_REPORT]})
+                                );
+                                assert!(!Path::new(LOCAL_MANIFEST).exists());
+                                publish(Path::new("local-paths-checked"), b"checked");
+                                if fs::read_to_string("local-collect").unwrap() == "paths-refused" {
+                                    println!(
+                                        "{}",
+                                        json!({"Err":"local judge refused collection paths"})
+                                    );
+                                    continue;
+                                }
+                                Value::Null
+                            }
                             Some("validate-schedule") => {
                                 assert_eq!(query["bindings"].as_array().unwrap().len(), 7);
                                 validated = true;
@@ -11266,6 +11589,36 @@ mod native {
                                 assert_eq!(q["fact"]["action"], "adoption");
                                 Value::Null
                             }
+                            Some("validate-preparation-request")
+                                if Path::new("local-collect").is_file() =>
+                            {
+                                assert_eq!(q["request"]["source"], "local");
+                                assert_eq!(q["request"]["selection"], json!({"kind":"collect"}));
+                                assert_eq!(q["request"]["prepared"]["candidate"], CANDIDATE);
+                                json!(format!("{AGGREGATE_OUT}/"))
+                            }
+                            Some("bounded-file-sha256") if Path::new("local-collect").is_file() => {
+                                let expected = json!({"operation":"bounded-file-sha256",
+                                    "path":LOCAL_UNIT_REPORT,"limit":LOCAL_REPORT_BYTES});
+                                if q != expected {
+                                    println!(
+                                        "{}",
+                                        json!({"Err": format!("local report call differs: expected {expected}; received {q}")})
+                                    );
+                                    continue;
+                                }
+                                assert!(!Path::new(LOCAL_MANIFEST).exists());
+                                publish(
+                                    Path::new("local-report-read"),
+                                    LOCAL_UNIT_REPORT.as_bytes(),
+                                );
+                                if fs::read_to_string("local-collect").unwrap() == "bounded-refused"
+                                {
+                                    println!("{}", json!({"Err":"local storage refused report"}));
+                                    continue;
+                                }
+                                json!(digest(&fs::read(LOCAL_UNIT_REPORT).unwrap()))
+                            }
                             Some("validate-preparation-request") => {
                                 assert_eq!(q["request"]["source"], "ci");
                                 if Path::new("replacement-config").is_file() {
@@ -11536,6 +11889,7 @@ mod native {
                     "push-missing-ref",
                     "push-deleted",
                     "push-invalid-candidate",
+                    "push-unbound-config",
                     "remote-default-empty",
                     "remote-64",
                     "remote-prefix",
@@ -11547,6 +11901,7 @@ mod native {
                     check_native_inputs(PushCase::Git(case)).unwrap();
                 }
                 check_profile_reply();
+                local_collection_handoff();
                 scoped_replies();
                 check_selected_reply();
                 runner_lookup();
@@ -11591,6 +11946,16 @@ mod native {
                     check_native_inputs(PushCase::Identity(case)).unwrap_err();
                 }
                 check_native_inputs(PushCase::DetectorDrift).unwrap_err();
+                for case in ["identity", "paths", "unit"] {
+                    check_native_inputs(PushCase::DetectorAdmission(case)).unwrap_err();
+                }
+                for mode in ["retain", "append"] {
+                    check_native_inputs(PushCase::DetectorWrite(mode)).unwrap_err();
+                }
+                for mode in ["absent", "invalid", "payload-first"] {
+                    check_native_inputs(PushCase::NativeEnvironment(mode)).unwrap_err();
+                }
+                check_native_inputs(PushCase::NativeEnvironment("alias")).unwrap();
                 check_native_inputs(PushCase::UnitDrift).unwrap_err();
                 check_native_inputs(PushCase::BadCollectionUpload).unwrap_err();
                 for (raw, error) in [
