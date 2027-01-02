@@ -747,6 +747,305 @@ fn json_errors_retain_the_original_decoding_observation() {
     assert(syntax@ == "["@ && encoding@ == "bad byte"@);
 }
 
+fn wide_config_codec_passes_only_the_body_in_its_detected_order() {
+    use policy::landed_report::{JsonEncoding, config_payload};
+    let bytes = [0u8, 0, 254, 255, 0, 0, 0, 123];
+    let (encoding, prefix, source) = config_payload(&bytes);
+    assert(encoding == JsonEncoding::Utf32Be && prefix == 4);
+    assert(source@ =~= seq![0u8,0,0,123]);
+}
+
+fn config_admission_preserves_registry_error_and_original_recovery_input(source: &[u8]) {
+    use policy::landed_report::config_parse;
+    let registry = config_parse(Err::<u8,u8>(3), source, 640, false, false,
+        |_:u8,_:&[u8],_:bool| -> u8 requires false, { 0 },
+        |_:u8,_:&[u8],_:usize,_:bool| -> Result<u8,u8> requires false, { Ok(0) });
+    assert(registry == Err(3u8));
+    let settings = config_parse(Err::<u8,u8>(3), source, 640, false, true,
+        |_:u8,_:&[u8],_:bool| -> u8 requires false, { 0 },
+        |error:u8,bytes:&[u8],digits:usize,host:bool| -> (out:Result<u8,u8>)
+            requires error == 3, bytes == source, digits == 640, !host,
+            ensures out == Err(error),
+        { Err(error) });
+    assert(settings == Err(3u8));
+}
+
+fn diagnostic_code_lookup_preserves_the_first_name_and_unknown_code() {
+    use policy::landed_report::diagnostic_code_name;
+    let names = [(6, "abort"), (2, "missing"), (6, "later")];
+    let first = diagnostic_code_name(6, &names);
+    let missing = diagnostic_code_name(2, &names);
+    let unknown = diagnostic_code_name(127, &names);
+    assert(first == Some("abort"));
+    assert(missing == Some("missing"));
+    assert(unknown.is_none());
+}
+
+fn scoped_slot_failure_precedes_a_bad_profile_kind() {
+    use policy::landed_report::scoped_report;
+    let result = scoped_report(
+        0u8,
+        &13u8,
+        17,
+        |state: u8, slot: &u8, operation: &'static str, limit: u64| -> (out: (u8,Result<u8,u8>))
+            ensures out == (state, Err(if *slot == 13 && operation@ == "read-bounded-text"@ && limit == 17 { 1u8 } else { 2u8 })),
+        { (state, Err(if *slot == 13 && operation == "read-bounded-text" && limit == 17 { 1 } else { 2 })) },
+        || -> (out: Result<bool,u8>) ensures out == Err(3u8) { Err(3) },
+        |_: u8, _: &u8, _: u64, _: u8, _: bool| -> (out: Result<(),u8>)
+            ensures out == Err(4u8), { Err(4) },
+    );
+    assert(result == Err(1u8));
+}
+
+fn malformed_retained_document_stops_before_publication_and_streams() {
+    use policy::landed_report::retained_report;
+    let result = retained_report(
+        0u8,
+        |state: u8, operation: &'static str| -> (out: (u8,Result<u8,u8>))
+            ensures out == (state, Err(if operation@ == "read-original"@ { 1u8 } else { 2u8 })),
+        { (state, Err(if operation == "read-original" { 1 } else { 2 })) },
+        |state: u8, _: &u8| -> (out: (u8,Result<(),u8>))
+            ensures out == (state, Err(3u8)), { (state, Err(3)) },
+        |_: u8, _: &u8| -> (out: Result<u8,u8>) ensures out == Err(4u8) { Err(4) },
+    );
+    assert(result == Err(1u8));
+}
+
+fn failed_collection_still_publishes_the_observed_paths_and_chains_a_failure() {
+    use policy::landed_report::finish_report;
+    let result = finish_report(
+        0u8,
+        |_: u8| -> (out: (u8,Result<(),u8>)) ensures out == (2u8,Err(1u8)) { (2,Err(1)) },
+        |state: u8| -> (out: Result<(),u8>) ensures out == Err(state) { Err(state) },
+        |cause: u8, publication: u8| -> (out: u8)
+            ensures out == if cause == 1 && publication == 2 { 3u8 } else { 4u8 },
+        { if cause == 1 && publication == 2 { 3 } else { 4 } },
+    );
+    assert(result == Err(3u8));
+}
+
+fn invalid_child_stdout_has_priority_over_invalid_stderr() {
+    use policy::landed_report::child_stream_error;
+    let first = [255u8];
+    let second = [254u8];
+    let diagnostic = child_stream_error(&first, &second, |bytes: &[u8]| -> (out: Option<u8>)
+        ensures out == if bytes.len() == 1 { Some(bytes@[0]) } else { None },
+    { if bytes.len() == 1 { Some(bytes[0]) } else { None } });
+    assert(diagnostic == Some(255u8));
+}
+
+fn diagnostic_source_selection_stays_inside_the_current_function() {
+    use policy::landed_report::source_line;
+    proof {
+        reveal_strlit("return _default_decoder.decode(s)");
+        reveal_strlit("return _default");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("return _default_decoder.decode(s)"));
+        assert("return _default_decoder.decode(s)".spec_bytes() =~= seq![114u8,101,116,117,114,110,32,95,100,101,102,97,117,108,116,95,100,101,99,111,100,101,114,46,100,101,99,111,100,101,40,115,41]);
+        assert(vstd::string::is_ascii("return _default"));
+        assert("return _default".spec_bytes() =~= seq![114u8,101,116,117,114,110,32,95,100,101,102,97,117,108,116]);
+    }
+    let malformed = source_line(true,Some(None),"loads","def broken","return");
+    assert(malformed.is_none());
+    let other = source_line(true,Some(Some("unrelated")),"loads","def unrelated(s):","return");
+    assert(other == Some((false,false)));
+    let first = source_line(true,None,"loads","return _default_decoder.decode(s)","return _default");
+    assert(first == Some((true,true)));
+}
+
+fn json_trace_selects_the_terminal_decoder_frame_from_the_original_error() {
+    use policy::landed_report::{JsonTrace,json_trace};
+    proof {
+        reveal_strlit("UnicodeDecodeError: ");
+        reveal_strlit("ValueError: Exceeds the limit (");
+        reveal_strlit("RecursionError: ");
+        reveal_strlit("json.decoder.JSONDecodeError: ");
+        reveal_strlit("Extra data:");
+        reveal_strlit("Expecting value:");
+        reveal_strlit("json.decoder.JSONDecodeError: Extra data:");
+        reveal_strlit("json.decoder.JSONDecodeError: Expecting value:");
+        reveal_strlit("RecursionError: maximum recursion depth");
+        reveal_strlit("ValueError: Extra data:");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("UnicodeDecodeError: "));
+        assert("UnicodeDecodeError: ".spec_bytes() =~= seq![85u8,110,105,99,111,100,101,68,101,99,111,100,101,69,114,114,111,114,58,32]);
+        assert(vstd::string::is_ascii("ValueError: Exceeds the limit ("));
+        assert("ValueError: Exceeds the limit (".spec_bytes() =~= seq![86u8,97,108,117,101,69,114,114,111,114,58,32,69,120,99,101,101,100,115,32,116,104,101,32,108,105,109,105,116,32,40]);
+        assert(vstd::string::is_ascii("RecursionError: "));
+        assert("RecursionError: ".spec_bytes() =~= seq![82u8,101,99,117,114,115,105,111,110,69,114,114,111,114,58,32]);
+        assert(vstd::string::is_ascii("json.decoder.JSONDecodeError: "));
+        assert("json.decoder.JSONDecodeError: ".spec_bytes() =~= seq![106u8,115,111,110,46,100,101,99,111,100,101,114,46,74,83,79,78,68,101,99,111,100,101,69,114,114,111,114,58,32]);
+        assert(vstd::string::is_ascii("Extra data:"));
+        assert("Extra data:".spec_bytes() =~= seq![69u8,120,116,114,97,32,100,97,116,97,58]);
+        assert(vstd::string::is_ascii("Expecting value:"));
+        assert("Expecting value:".spec_bytes() =~= seq![69u8,120,112,101,99,116,105,110,103,32,118,97,108,117,101,58]);
+        assert(vstd::string::is_ascii("json.decoder.JSONDecodeError: Extra data:"));
+        assert("json.decoder.JSONDecodeError: Extra data:".spec_bytes() =~= seq![106u8,115,111,110,46,100,101,99,111,100,101,114,46,74,83,79,78,68,101,99,111,100,101,69,114,114,111,114,58,32,69,120,116,114,97,32,100,97,116,97,58]);
+        assert(vstd::string::is_ascii("json.decoder.JSONDecodeError: Expecting value:"));
+        assert("json.decoder.JSONDecodeError: Expecting value:".spec_bytes() =~= seq![106u8,115,111,110,46,100,101,99,111,100,101,114,46,74,83,79,78,68,101,99,111,100,101,69,114,114,111,114,58,32,69,120,112,101,99,116,105,110,103,32,118,97,108,117,101,58]);
+        assert(vstd::string::is_ascii("RecursionError: maximum recursion depth"));
+        assert("RecursionError: maximum recursion depth".spec_bytes() =~= seq![82u8,101,99,117,114,115,105,111,110,69,114,114,111,114,58,32,109,97,120,105,109,117,109,32,114,101,99,117,114,115,105,111,110,32,100,101,112,116,104]);
+        assert(vstd::string::is_ascii("ValueError: Extra data:"));
+        assert("ValueError: Extra data:".spec_bytes() =~= seq![86u8,97,108,117,101,69,114,114,111,114,58,32,69,120,116,114,97,32,100,97,116,97,58]);
+    }
+    let extra = json_trace("json.decoder.JSONDecodeError: Extra data:");
+    let missing = json_trace("json.decoder.JSONDecodeError: Expecting value:");
+    let recursion = json_trace("RecursionError: maximum recursion depth");
+    let unrelated = json_trace("ValueError: Extra data:");
+    assert(extra == Some(JsonTrace::Extra) && missing == Some(JsonTrace::Value));
+    assert(recursion == Some(JsonTrace::Scanner) && unrelated.is_none());
+}
+
+fn invalid_trace_settings_preserve_the_first_numeric_diagnostic() {
+    use policy::landed_report::trace_limits;
+    let parse = |raw: &str| -> (out: Option<usize>)
+        ensures out == if raw@ == "640"@ { Some(640usize) } else { None },
+    { if raw == "640" { Some(640) } else { None } };
+    let digits_first = trace_limits("bad", Some("broken"), true, parse);
+    let recursion_first = trace_limits("640", Some("broken"), true, parse);
+    let extra_last = trace_limits("640", Some("640"), true, parse);
+    assert(digits_first matches Err(error) && error@ == "invalid Python integer limit"@);
+    assert(recursion_first matches Err(error) && error@ == "invalid Python recursion limit"@);
+    assert(extra_last matches Err(error) && error@ == "invalid Python diagnostic settings"@);
+}
+
+fn relative_path_errors_precede_report_artifact_name_errors() {
+    use policy::landed_report::{ReportPrefixError, report_prefix};
+    proof {
+        reveal_strlit("../*");
+        reveal_strlit("relative/*");
+        reveal_strlit("relative/report");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("../*"));
+        assert("../*".spec_bytes() =~= seq![46u8,46,47,42]);
+        assert(vstd::string::is_ascii("relative/*"));
+        assert("relative/*".spec_bytes() =~= seq![114u8,101,108,97,116,105,118,101,47,42]);
+        assert(vstd::string::is_ascii("relative/report"));
+        assert("relative/report".spec_bytes() =~= seq![114u8,101,108,97,116,105,118,101,47,114,101,112,111,114,116]);
+        assert(policy::files::unsafe_position("../*".spec_bytes(),0));
+        assert forall|i:int| 0 <= i < "relative/*".spec_bytes().len() implies
+            !policy::files::unsafe_position("relative/*".spec_bytes(),i) by {
+            assert(0 <= i < 10);
+        }
+        assert forall|i:int| 0 <= i < "relative/report".spec_bytes().len() implies
+            !policy::files::unsafe_position("relative/report".spec_bytes(),i) by {
+            assert(0 <= i < 15);
+        }
+    }
+    let outside = report_prefix("../*");
+    let wildcard = report_prefix("relative/*");
+    let path = report_prefix("relative/report");
+    assert(outside == Err(ReportPrefixError::Path));
+    assert(wildcard == Err(ReportPrefixError::Artifact));
+    assert(path == Ok(()));
+}
+
+fn a_runner_write_failure_still_joins_the_same_child() {
+    use policy::landed_report::runner_exchange;
+    let request = [61u8];
+    let result = runner_exchange(
+        3u8,
+        &request,
+        |child: u8, request: &[u8]| -> (out: (u8,Result<(),u8>))
+            ensures out == (
+                if child == 3 && request.len() == 1 && request@[0] == 61 { 5u8 } else { 6u8 },
+                Err(7u8),
+            ),
+        {
+            let after = if child == 3 && request.len() == 1 && request[0] == 61 { 5 } else { 6 };
+            (after, Err(7))
+        },
+        |child: u8| -> (out: Result<(),u8>) ensures out == Err(child), { Err(child) },
+    );
+    assert(result == Err(5u8));
+}
+
+fn a_retained_read_charges_the_path_resolved_from_its_own_reference() {
+    use policy::landed_report::read_charged;
+    let mut paths = Vec::new();
+    let mut remaining = 5u64;
+    let locate = |reference: &u8| -> (out: Result<u8,u8>)
+        ensures out == Ok(if *reference == 11 { 3u8 } else { 7u8 }),
+    { Ok(if *reference == 11 { 3 } else { 7 }) };
+    let stat = |path: &u8| -> (out: Result<u64,u8>)
+        ensures out == Ok(if *path == 3 { 2u64 } else { 4u64 }),
+    { Ok(if *path == 3 { 2 } else { 4 }) };
+    let budget_error = || -> (out: u8) ensures out == 9u8, { 9 };
+    let read = |operation: &str, reference: &u8| -> (out: Result<u8,u8>)
+        ensures out == if operation@ == "read-original"@ { Ok(*reference) } else { Err(8u8) },
+    { if operation == "read-original" { Ok(*reference) } else { Err(8) } };
+    let first = read_charged(&mut paths,&11u8,"read-original",&mut remaining,locate,stat,budget_error,read);
+    assert(first == Ok(11u8) && remaining == 3);
+    let second = read_charged(&mut paths,&12u8,"verify-original",&mut remaining,locate,stat,budget_error,read);
+    assert(second == Err(9u8) && remaining == 3);
+    assert(paths@ =~= seq![3u8,7u8]);
+}
+
+fn a_present_scoped_limit_can_be_invalid_without_becoming_the_default() {
+    use policy::landed_report::scoped_limit;
+    let limits = 2u8;
+    let result = scoped_limit(
+        &1u8,
+        |policy: &u8| -> (out: Result<Option<&u8>,u8>)
+            ensures match out { Ok(Some(value)) => *policy == 1 && *value == 2, Err(7u8) => *policy != 1, _ => false },
+        { if *policy == 1 { Ok(Some(&limits)) } else { Err(7) } },
+        |value: &u8| -> (out: Result<Option<Option<u64>>,u8>)
+            ensures out == if *value == 2 { Ok(Some(None)) } else { Err(8u8) },
+        { if *value == 2 { Ok(Some(None)) } else { Err(8) } },
+    );
+    assert(result == Ok(None));
+}
+
+fn a_snapshot_member_preserves_the_resolution_error_before_rejection() {
+    use policy::landed_report::snapshot_member;
+    let resolution = || -> (out: Result<(bool,bool),u8>) ensures out == Err(8u8) { Err(8) };
+    let rejected = || -> (out: u8) ensures out == 9u8 { 9 };
+    let directory = snapshot_member(true,false,false,resolution,rejected);
+    let other = snapshot_member(false,false,false,resolution,rejected);
+    assert(directory == Ok(true) && other == Err(8u8));
+}
+
+fn an_alias_of_the_full_slot_is_rejected_before_verification() {
+    use policy::landed_report::verify_full_original;
+    let mut paths = vec![1u8];
+    let result = verify_full_original(
+        &mut paths,
+        1u8,
+        true,
+        "original slot bytes",
+        |_: &u8, _: &str, _: &'static str| -> (out: Result<(),u8>) ensures out == Err(6u8), { Err(6) },
+        || -> (out: u8) ensures out == 7u8, { 7 },
+    );
+    assert(result == Err(7u8) && paths@ =~= seq![1u8]);
+}
+
+fn full_publication_and_registry_wait_for_original_verification() {
+    use policy::landed_report::after_full_original;
+    let rejected = after_full_original(1u8,
+        |state:u8| -> (out:(u8,Result<(),u8>)) ensures out == (state,Err(7u8)),
+        { (state,Err(7)) },
+        |_:u8| -> (out:Result<(),u8>) ensures out == Err(8u8), { Err(8) });
+    assert(rejected == Err(7u8));
+    let inspected = after_full_original(1u8,
+        |state:u8| -> (out:(u8,Result<(),u8>)) ensures out == (2u8,Ok(())),
+        { (2,Ok(())) },
+        |state:u8| -> (out:Result<(),u8>) ensures out == Err(state), { Err(state) });
+    assert(inspected == Err(2u8));
+}
+
+fn only_the_decoded_runner_reply_advances_the_request_observation() {
+    use policy::landed_report::consume_runner_output;
+    let write = |error: u8| -> (out:u8) ensures out == error { error };
+    let exit = |_: &u8| -> (out:u8) ensures out == 8u8 { 8 };
+    let decode = |output: &u8| -> (out: Result<u8,u8>) ensures out == Ok(*output) { Ok(*output) };
+    let observe = |state:u8, operation:&str, value:&u8| -> (out:u8)
+        ensures out == if operation@ == "read-original"@ { *value } else { state },
+    { if operation == "read-original" { *value } else { state } };
+    let failed = consume_runner_output(0u8,"read-original",&3u8,Some(9u8),false,false,write,exit,decode,observe);
+    let replied = consume_runner_output(0u8,"read-original",&3u8,Some(9u8),true,true,write,exit,decode,observe);
+    assert(failed == (0u8,Err(9u8)) && replied == (3u8,Ok(3u8)));
+}
+
 fn printability_queries_only_the_non_ascii_scalar() {
     use policy::landed_report::python_printable;
     let unused = |_: char| -> bool requires false, { false };
@@ -8001,7 +8300,11 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
     for p in [&stdout, &stderr, &launch, &report_path] {
         fs::write(root.join(p), b"x").unwrap();
     }
-    let execute = |originals, budget, head, report: &Value| {
+    let with_reply = |originals,
+                      budget,
+                      head,
+                      report: &Value,
+                      reply: Option<(usize, Option<Value>)>| {
         fs::write(
             root.join("profile.json"),
             json!({"policy":{"collection_limits":{"report_bytes":budget}}}).to_string(),
@@ -8016,6 +8319,11 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
             &mut paths,
             |query| {
                 operations.push(query.clone());
+                if let Some((index, result)) = &reply {
+                    if operations.len() == *index {
+                        return result.clone().ok_or_else(|| "original runner error".into());
+                    }
+                }
                 Ok(match query["operation"].as_str().unwrap() {
                     "scoped-check-profile" => {
                         assert_eq!(query["path"], "profile.json");
@@ -8051,6 +8359,8 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
         );
         (result, paths, operations)
     };
+    let execute =
+        |originals, budget, head, report: &Value| with_reply(originals, budget, head, report, None);
     let directory = PathBuf::from(format!("{state}/local"));
     let (ok, paths, operations) = execute(false, 4, "head", &inline);
     assert!(ok.is_ok(), "{ok:?}");
@@ -8113,6 +8423,50 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
         .map(PathBuf::from),
     );
     assert_eq!(paths, expected);
+    // A bad profile kind cannot hide a failure to read or decode its slot.
+    let mut paths = Vec::new();
+    let mut requests = Vec::new();
+    let result = collect(
+        root,
+        "base",
+        "head",
+        &mut paths,
+        |request| {
+            requests.push(request.clone());
+            match request["operation"].as_str() {
+                Some("scoped-check-profile") => Ok(json!({"report_path":slot})),
+                Some("read-bounded-text") => Err("slot read failed".into()),
+                _ => panic!("unexpected request {request}"),
+            }
+        },
+        |_| panic!("unexpected selected configuration"),
+    );
+    assert_eq!(result, Err("slot read failed".into()));
+    assert_eq!(paths, expected[..1]);
+    assert_eq!(requests, operations[..2]);
+    // Return malformed retained text or reject one runner operation without
+    // issuing any of the requests that follow it.
+    for (index, known, reply, error) in [
+        (
+            3,
+            3,
+            Some(json!("{")),
+            "EOF while parsing an object at line 1 column 1",
+        ),
+        (
+            4,
+            6,
+            Some(json!("{")),
+            "EOF while parsing an object at line 1 column 1",
+        ),
+        (5, 7, None, "original runner error"),
+    ] {
+        let (result, paths, requests) =
+            with_reply(true, 4, "head", &retained, Some((index, reply)));
+        assert_eq!(result, Err(error.into()));
+        assert_eq!(paths, expected[..known]);
+        assert_eq!(requests, operations[..index]);
+    }
     // Each of the four originals costs one byte. Stat and budget failure keep
     // the newly observed path, but must not request that original.
     for (budget, known) in [(0, 3), (1, 6), (2, 7), (3, 8)] {
@@ -8134,6 +8488,20 @@ fn landed_artifacts_bind_inline_and_retained_reports_and_preserve_partial_paths(
         assert_eq!(requests, operations[..queries]);
         fs::write(root.join(missing), b"x").unwrap();
     }
+    // Different sizes distinguish using the previous reference's path to stat.
+    fs::write(root.join(&stdout), b"123").unwrap();
+    fs::write(root.join(&stderr), b"12").unwrap();
+    let (result, paths, requests) = execute(true, 5, "head", &retained);
+    assert_eq!(
+        result.unwrap_err(),
+        "landed report exceeds the registered byte limit"
+    );
+    assert_eq!(paths, expected[..7]);
+    let mut expected_requests = operations[..4].to_vec();
+    expected_requests[1]["limit"] = json!(5);
+    assert_eq!(requests, expected_requests);
+    fs::write(root.join(&stdout), b"x").unwrap();
+    fs::write(root.join(&stderr), b"x").unwrap();
     let mut partial = retained.clone();
     let covered = format!("{state}/local/covered");
     fs::create_dir_all(root.join(state).join("local")).unwrap();
@@ -8337,6 +8705,54 @@ fn scoped_settings_preserve_invalid_get_receivers_after_the_slot_is_known() {
             );
         }
     }
+    for (policy, expected) in [
+        (json!({}), Some(67108864u64)),
+        (json!({"collection_limits":{}}), Some(67108864)),
+        (json!({"collection_limits":{"report_bytes":0}}), Some(0)),
+        (json!({"collection_limits":{"report_bytes":null}}), None),
+    ] {
+        fs::write(
+            tmp.path().join("settings.json"),
+            json!({"policy":policy}).to_string(),
+        )
+        .unwrap();
+        let mut paths = Vec::new();
+        let mut calls = Vec::new();
+        let result = collect(
+            tmp.path(),
+            "base",
+            "head",
+            &mut paths,
+            |request| {
+                calls.push(request.clone());
+                if request["operation"] == "scoped-check-profile" {
+                    Ok(json!({"report_path":".chrono-harness/state/local/check.json"}))
+                } else {
+                    Err("slot read marker".into())
+                }
+            },
+            |_| panic!("selected an external config"),
+        );
+        assert_eq!(paths, [PathBuf::from(".chrono-harness/state/local")]);
+        assert_eq!(
+            calls[0],
+            json!({"operation":"scoped-check-profile","path":"settings.json"})
+        );
+        match expected {
+            Some(limit) => {
+                assert_eq!(result.unwrap_err(), "slot read marker");
+                assert_eq!(calls.len(), 2);
+                assert_eq!(
+                    calls[1],
+                    json!({"operation":"read-bounded-text","path":".chrono-harness/state/local/check.json","limit":limit})
+                );
+            }
+            None => {
+                assert_eq!(result.unwrap_err(), "invalid report byte limit");
+                assert_eq!(calls.len(), 1);
+            }
+        }
+    }
 }
 
 #[test]
@@ -8383,6 +8799,7 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
             |input| match input["operation"].as_str().unwrap() {
                 "read-bounded-text" => {
                     assert_eq!(input["path"], slot);
+                    assert_eq!(input["limit"], 64 << 20);
                     Ok(json!(raw))
                 }
                 "verify-original" => {
@@ -8420,9 +8837,42 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
         ]
         .concat()
     );
+    let mut aliased = report.clone();
+    aliased["report_path"] = json!(slot);
+    aliased["request"]["observations"]["report_path"] = json!(slot);
+    let (result, paths) = run(&aliased, true);
+    assert_eq!(
+        result.unwrap_err(),
+        "expected a distinct retained full report"
+    );
+    assert_eq!(paths, receipt_paths[..1]);
+    // The same legacy object is admissible as a host config but must preserve
+    // the shared parser's original error when read as the judges registry.
+    let legacy = r#"{"schema":"chrono-git-configs/v2","unused":NaN}"#;
+    fs::write(root.join(host), legacy).unwrap();
+    assert!(run(&report, true).0.is_ok());
+    fs::write(root.join("judges.json"), legacy).unwrap();
+    let (result, paths) = run(&report, true);
+    assert_eq!(
+        result.unwrap_err(),
+        serde_json::from_str::<Value>(legacy)
+            .unwrap_err()
+            .to_string()
+    );
+    assert_eq!(
+        paths,
+        [receipt_paths.as_slice(), &[PathBuf::from(&snapshot)]].concat()
+    );
+    fs::write(root.join(host), r#"{"schema":"chrono-git-configs/v2"}"#).unwrap();
+    fs::write(root.join("judges.json"), b"{").unwrap();
     let (result, paths) = run(&report, false);
     assert_eq!(result.unwrap_err(), "original mismatch");
     assert_eq!(paths, receipt_paths);
+    fs::write(
+        root.join("judges.json"),
+        json!({"schema_version":2,"judges":[binding]}).to_string(),
+    )
+    .unwrap();
     let mut duplicate = report.clone();
     duplicate["judges"] = json!([report["judges"][0], report["judges"][0]]);
     assert_eq!(
@@ -8480,9 +8930,18 @@ fn landed_local_full_report_uses_selected_configuration_and_checks_original_verd
     fs::write(root.join(&snapshot).join("inside"), b"original").unwrap();
     symlink("inside", root.join(&snapshot).join("alias")).unwrap();
     assert!(run(&report, true).0.is_ok());
-    symlink(root.join(host), root.join(&snapshot).join("outside")).unwrap();
+    let nested = root.join(&snapshot).join("nested");
+    fs::create_dir(&nested).unwrap();
+    let outside = nested.join("outside");
+    symlink(root.join(host), &outside).unwrap();
     let (result, paths) = run(&report, true);
-    assert!(result.is_err());
+    assert_eq!(
+        result.unwrap_err(),
+        format!(
+            "unsupported published snapshot member: {}",
+            outside.display()
+        )
+    );
     assert_eq!(paths, receipt_paths);
 }
 
@@ -8516,6 +8975,14 @@ fn python_child_error_quotes_nonprinting_unicode_in_command_arguments() {
             )
         );
     }
+    assert_eq!(
+        child_diagnostic("runner", "capability", 2, b"a\xff", b"\xfe"),
+        "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 1: invalid start byte"
+    );
+    assert_eq!(
+        child_diagnostic("runner", "capability", 2, b"a", b"\xfe"),
+        "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xfe in position 0: invalid start byte"
+    );
 }
 
 #[test]
@@ -8527,6 +8994,27 @@ fn python_landing_command_reports_original_argument_file_and_document_errors() {
     assert_eq!(
         child_error,
         "subprocess.CalledProcessError: Command '[\'runner\', \'retained-artifacts-v1\']' died with <Signals.SIGABRT: 6>."
+    );
+    let unknown = chrono_ci::landed_report::child_diagnostic(
+        "runner",
+        "retained-artifacts-v1",
+        i32::MIN,
+        b"",
+        b"",
+    );
+    assert_eq!(
+        unknown,
+        "subprocess.CalledProcessError: Command '[\'runner\', \'retained-artifacts-v1\']' died with unknown signal 2147483648."
+    );
+    assert_eq!(
+        chrono_ci::landed_report::child_diagnostic(
+            "runner",
+            "retained-artifacts-v1",
+            -i32::MAX,
+            b"",
+            b"",
+        ),
+        "subprocess.CalledProcessError: Command '[\'runner\', \'retained-artifacts-v1\']' died with unknown signal 2147483647."
     );
 
     let temp = tempfile::tempdir().unwrap();
@@ -8831,8 +9319,129 @@ fn traced_report_attributes_arity_to_each_historical_launcher() {
                 "\x1b[31mlanded_report\x1b[0m\x1b[1;31m(*sys.argv[1:], paths=paths)\x1b[0m"
             )
         );
+        assert!(error.contains(
+            "\n    \x1b[31m~~~~~~~~~~~~~\x1b[0m\x1b[1;31m^^^^^^^^^^^^^^^^^^^^^^^^^^^^\x1b[0m\n"
+        ));
         assert!(error.contains("\x1b[1;35mTypeError\x1b[0m: \x1b[35m"));
     }
+}
+
+#[test]
+fn landed_report_rejects_cli_metadata_in_observed_order() {
+    use chrono_ci::landed_report::{command, traced_python_command};
+    let root = tempfile::tempdir().unwrap();
+    for (settings, expected) in [
+        ("1/bad/no/extra", "invalid Python integer limit"),
+        ("1/640/no/extra", "invalid Python recursion limit"),
+        ("1/640/128/extra", "invalid Python diagnostic settings"),
+    ] {
+        let args = [
+            "registration",
+            "reader.py",
+            "pathlib.py",
+            "3.9.6",
+            settings,
+            "os.py",
+            "plain",
+            "base",
+            "candidate",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            traced_python_command(root.path(), &args),
+            Err(expected.into())
+        );
+    }
+    let args = [
+        "landed-report",
+        "base",
+        "candidate",
+        "--runnerr",
+        "runner",
+        "--upload-prefix",
+        "../*",
+    ]
+    .map(str::to_owned);
+    assert_eq!(
+        command(&args[..6]),
+        Err("usage: landed-report BASE CANDIDATE --runner PATH --upload-prefix DIR".into())
+    );
+    assert_eq!(
+        command(&args),
+        Err("expected --runner PATH --upload-prefix DIR".into())
+    );
+    let mut args = args;
+    args[3] = "--runner".into();
+    assert_eq!(
+        command(&args),
+        Err("invalid relative path: \"../*\"".into())
+    );
+    args[6] = "relative/*".into();
+    assert_eq!(
+        command(&args),
+        Err("invalid landed report upload prefix".into())
+    );
+}
+
+#[test]
+fn traced_json_selects_the_first_statement_in_the_named_function() {
+    use chrono_ci::landed_report::traced_python_command;
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join(".chrono-harness")).unwrap();
+    fs::create_dir(root.join("json")).unwrap();
+    fs::write(root.join(".chrono-harness/config.json"), b"{} {}").unwrap();
+    let init = root.join("json/__init__.py");
+    let decoder = root.join("json/decoder.py");
+    fs::write(
+        &init,
+        concat!(
+            "def decoy(s):\n",
+            "    return _default_decoder.decode(s)\n",
+            "def loads(s):\n",
+            "    return _default_decoder.decode(s)\n",
+            "    return _default_decoder.decode(s)\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &decoder,
+        concat!(
+            "def decode(s):\n",
+            "    raise JSONDecodeError(\"Extra data\", s, end)\n",
+            "def raw_decode(s):\n",
+            "    obj, end = self.scan_once(s, idx)\n",
+        ),
+    )
+    .unwrap();
+    let pathlib = root.join("pathlib.py");
+    let args = [
+        "registration",
+        "/fixed/reader.py",
+        pathlib.to_str().unwrap(),
+        "3.9.6",
+        "0",
+        "/unused/os.py",
+        "plain",
+        "base",
+        "candidate",
+    ]
+    .map(str::to_owned);
+    let diagnostic = "json.decoder.JSONDecodeError: Extra data: line 1 column 4 (char 3)";
+    let trace = traced_python_command(root, &args).unwrap_err();
+    assert!(trace.contains(&format!(
+        "  File \"{}\", line 4, in loads\n    return _default_decoder.decode(s)\n  File \"{}\", line 2, in decode\n",
+        init.display(), decoder.display()
+    )), "{trace}");
+    assert!(!trace.contains("in raw_decode"));
+    assert!(trace.ends_with(diagnostic), "{trace}");
+    fs::write(
+        &init,
+        b"def malformed\ndef loads(s):\n    return _default_decoder.decode(s)\n",
+    )
+    .unwrap();
+    assert_eq!(traced_python_command(root, &args), Err(diagnostic.into()));
 }
 
 #[test]

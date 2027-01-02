@@ -64,6 +64,47 @@ pub fn report_flags(runner:&str,upload:&str) -> (ok:bool)
     runner == "--runner" && upload == "--upload-prefix"
 }
 
+pub(crate) fn report_command(args: &[String]) -> (out: Result<(&String,&String,&String,&String),&'static str>)
+    ensures if args.len() != 7 {
+        out matches Err(error) && error@ ==
+            "usage: landed-report BASE CANDIDATE --runner PATH --upload-prefix DIR"@
+        }
+        else if args@[3]@ != "--runner"@ || args@[5]@ != "--upload-prefix"@ {
+            out matches Err(error) && error@ == "expected --runner PATH --upload-prefix DIR"@
+        } else {
+            out == Ok((&args@[1],&args@[2],&args@[4],&args@[6]))
+        },
+{
+    if args.len() != 7 {
+        return Err("usage: landed-report BASE CANDIDATE --runner PATH --upload-prefix DIR");
+    }
+    if !report_flags(args[3].as_str(),args[5].as_str()) {
+        return Err("expected --runner PATH --upload-prefix DIR");
+    }
+    Ok((&args[1],&args[2],&args[4],&args[6]))
+}
+
+pub(crate) enum ReportPrefixError { Path, Artifact }
+
+pub(crate) fn report_prefix(prefix: &str) -> (out: Result<(),ReportPrefixError>)
+    ensures {
+        let p = prefix.spec_bytes();
+        let relative = p.len() > 0 && p[0] != 47 &&
+            !(p[0] == 46 && (p.len() == 1 || p[1] == 47)) &&
+            (forall|i:int| 0 <= i < p.len() ==> !#[trigger] super::files::unsafe_position(p,i));
+        if !relative { out == Err(ReportPrefixError::Path) }
+        else if forall|i:int| 0 <= i < p.len() ==>
+            !(#[trigger] p[i] == 13 || p[i] == 10 || p[i] == 42 || p[i] == 63 || p[i] == 91
+                || p[i] == 93 || p[i] == 33 || p[i] == 123 || p[i] == 125) {
+            out == Ok(())
+        } else { out == Err(ReportPrefixError::Artifact) }
+    },
+{
+    if !super::files::lexical_path(prefix.as_bytes()) { return Err(ReportPrefixError::Path); }
+    if !artifact_name(prefix.as_bytes()) { return Err(ReportPrefixError::Artifact); }
+    Ok(())
+}
+
 pub fn project_object(first:Option<u8>,leaf:bool) -> (project:bool)
     ensures project == (first == Some(123u8) && !leaf),
 {
@@ -315,6 +356,42 @@ pub fn final_result(report_ok: bool, output_ok: bool) -> (result: PublicationRes
         (false, true) => PublicationResult::ReportFailed,
         (true, false) => PublicationResult::PublishFailed,
         (false, false) => PublicationResult::Chained,
+    }
+}
+
+/// Publish the paths already observed even when collection fails.
+pub(crate) fn finish_report<S,E,R,P,C>(state: S, collect: R, publish: P, chain: C)
+    -> (out: Result<(),E>)
+    where R: FnOnce(S) -> (S,Result<(),E>), P: FnOnce(S) -> Result<(),E>,
+        C: FnOnce(E,E) -> E,
+    requires collect.requires((state,)),
+        forall|s:S| publish.requires((s,)),
+        forall|report:E, output:E| chain.requires((report,output)),
+    ensures exists|s:S, report:Result<(),E>, output:Result<(),E>|
+        #[trigger] collect.ensures((state,),(s,report)) &&
+        #[trigger] publish.ensures((s,),output) &&
+        match (report,output) {
+            (_,Ok(())) => out == report,
+            (Ok(()),Err(error)) => out == Err(error),
+            (Err(cause),Err(error)) => match out {
+                Err(chained) => chain.ensures((cause,error),chained),
+                Ok(()) => false,
+            },
+        },
+{
+    let (s, report) = collect(state);
+    assert(collect.ensures((state,),(s,report)));
+    let output = publish(s);
+    assert(publish.ensures((s,),output));
+    match final_result(report.is_ok(), output.is_ok()) {
+        PublicationResult::Success | PublicationResult::ReportFailed => report,
+        PublicationResult::PublishFailed => output,
+        PublicationResult::Chained => {
+            let (Err(cause), Err(error)) = (report,output) else {
+                unreachable!()
+            };
+            Err(chain(cause,error))
+        }
     }
 }
 
@@ -576,7 +653,7 @@ enum JsonFailure {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn { Stop(JsonFailure), Value, Key, Colon, Comma(bool), Open(bool), Close }
 
-spec fn byte_at(bytes: Seq<u8>, i: int) -> u8 {
+pub(crate) open spec fn byte_at(bytes: Seq<u8>, i: int) -> u8 {
     if 0 <= i < bytes.len() { bytes[i] } else { 0 }
 }
 
@@ -587,10 +664,10 @@ fn peek(bytes: &[u8], i: usize) -> (b: u8)
 }
 
 #[derive(Clone, Copy)]
-enum JsonEncoding { Utf8, Utf16Le, Utf16Be, Utf32Le, Utf32Be }
+pub(crate) enum JsonEncoding { Utf8, Utf16Le, Utf16Be, Utf32Le, Utf32Be }
 
 /// CPython json.detect_encoding gives four-byte BOMs precedence over two-byte BOMs.
-spec fn detected_encoding(bytes: Seq<u8>) -> (JsonEncoding, int) {
+pub(crate) open spec fn detected_encoding(bytes: Seq<u8>) -> (JsonEncoding, int) {
     let b0 = byte_at(bytes, 0); let b1 = byte_at(bytes, 1);
     let b2 = byte_at(bytes, 2); let b3 = byte_at(bytes, 3);
     if bytes.len() >= 4 && b0 == 255 && b1 == 254 && b2 == 0 && b3 == 0 { (JsonEncoding::Utf32Le, 4) }
@@ -632,6 +709,37 @@ fn config_encoding(bytes: &[u8]) -> (encoding: (JsonEncoding, usize))
     if bytes.len() == 2 && a == 0 { return (JsonEncoding::Utf16Be, 0); }
     if bytes.len() == 2 && b == 0 { return (JsonEncoding::Utf16Le, 0); }
     (JsonEncoding::Utf8, 0)
+}
+
+/// Select the original payload after the detected signature. Keep the
+/// encoding and offset to diagnose a codec failure on the same file.
+pub(crate) fn config_payload(bytes: &[u8]) -> (out: (JsonEncoding, usize, &[u8]))
+    ensures
+        (out.0, out.1 as int) == detected_encoding(bytes@),
+        out.1 <= bytes.len(),
+        out.2@ == bytes@.subrange(out.1 as int, bytes.len() as int),
+{
+    let (encoding, start) = config_encoding(bytes);
+    (encoding, start, member_slice(bytes, start, bytes.len()))
+}
+
+/// The decoder and its diagnostic use the same width and byte order.
+fn wide_config_codec(encoding: JsonEncoding) -> (codec: Option<(bool, bool, &'static str)>)
+    ensures codec == match encoding {
+        JsonEncoding::Utf8 => None,
+        JsonEncoding::Utf16Le => Some((false, true, "utf-16-le")),
+        JsonEncoding::Utf16Be => Some((false, false, "utf-16-be")),
+        JsonEncoding::Utf32Le => Some((true, true, "utf-32-le")),
+        JsonEncoding::Utf32Be => Some((true, false, "utf-32-be")),
+    },
+{
+    match encoding {
+        JsonEncoding::Utf8 => None,
+        JsonEncoding::Utf16Le => Some((false, true, "utf-16-le")),
+        JsonEncoding::Utf16Be => Some((false, false, "utf-16-be")),
+        JsonEncoding::Utf32Le => Some((true, true, "utf-32-le")),
+        JsonEncoding::Utf32Be => Some((true, false, "utf-32-be")),
+    }
 }
 
 spec fn wide_failure(bytes: Seq<u8>, start: int, utf32: bool, little: bool) -> Option<(int, int, bool)>
@@ -910,6 +1018,110 @@ fn scan_document(bytes: &[u8]) -> (result: (JsonFailure, usize))
         (result.0, result.1 as int) == document_error(bytes@, 0, Expect::Value, Seq::empty(), false, 0, None),
 {
     scan_json(bytes, 0, false, 0, None)
+}
+
+enum LegacyConfig<'a> { Rejected, Object(&'a [u8]), Operand(&'a [u8]) }
+
+/// A serde rejection can still be a valid Python document. Only a complete,
+/// UTF-8 document can supply the legacy object or operand.
+fn legacy_config_document(bytes: &[u8], utf8: bool, max_digits: usize)
+    -> (out: LegacyConfig<'_>)
+    ensures
+        match out {
+            LegacyConfig::Rejected => !utf8 ||
+                ({
+                    let start = whitespace_end(bytes@, 0);
+                    let end = before_json_space(bytes@, bytes.len() as int);
+                    start >= end || document_error(bytes@.subrange(start, end), 0,
+                        Expect::Value, Seq::empty(), false, max_digits, None).0 != JsonFailure::Rejected
+                }),
+            LegacyConfig::Object(doc) | LegacyConfig::Operand(doc) =>
+                utf8 && doc.len() > 0 &&
+                doc@ == bytes@.subrange(whitespace_end(bytes@, 0),
+                    before_json_space(bytes@, bytes.len() as int)) &&
+                document_error(doc@, 0, Expect::Value, Seq::empty(), false, max_digits, None).0
+                    == JsonFailure::Rejected &&
+                (out is Object) == (doc@[0] == 123),
+        },
+{
+    if !utf8 { return LegacyConfig::Rejected; }
+    let start = skip_json_space(bytes, 0);
+    let end = trim_json_end(bytes, bytes.len());
+    if start >= end { return LegacyConfig::Rejected; }
+    let doc = member_slice(bytes, start, end);
+    if !matches!(scan_json(doc, 0, false, max_digits, None).0, JsonFailure::Rejected) {
+        return LegacyConfig::Rejected;
+    }
+    if doc[0] == b'{' { LegacyConfig::Object(doc) } else { LegacyConfig::Operand(doc) }
+}
+
+fn recover_legacy_config<'a,T,E,P,O,H>(
+    input: LegacyConfig<'a>, error: E, host: bool, project: P, operand: O, host_error: H,
+) -> (out: Result<T,E>)
+    where P: FnOnce(&'a [u8]) -> Option<T>, O: FnOnce(&'a [u8]) -> T,
+        H: FnOnce(T,E) -> E,
+    requires
+        input is Object ==> project.requires((input->Object_0,)),
+        input is Operand ==> operand.requires((input->Operand_0,)),
+        forall|value:T| input is Operand && host && #[trigger] operand.ensures((input->Operand_0,), value)
+            ==> host_error.requires((value,error)),
+    ensures match input {
+        LegacyConfig::Rejected => out == Err(error),
+        LegacyConfig::Object(doc) => match out {
+            Ok(value) => project.ensures((doc,),Some(value)),
+            Err(reported) => reported == error && project.ensures((doc,),None),
+        },
+        LegacyConfig::Operand(doc) => if host {
+            exists|value:T| #[trigger] operand.ensures((doc,),value)
+                && out is Err && host_error.ensures((value,error),out->Err_0)
+        } else {
+            out is Ok && operand.ensures((doc,),out->Ok_0)
+        },
+    },
+{
+    match input {
+        LegacyConfig::Rejected => Err(error),
+        LegacyConfig::Object(doc) => match project(doc) {
+            Some(value) => Ok(value),
+            None => Err(error),
+        },
+        LegacyConfig::Operand(doc) => {
+            let value = operand(doc);
+            assert(operand.ensures((doc,),value));
+            if host { Err(host_error(value,error)) } else { Ok(value) }
+        }
+    }
+}
+
+/// Legacy config recovery is enabled only for the host and project settings.
+/// Registries keep the shared parser's original error and never recover it.
+pub(crate) fn config_parse<'a,T,E,A,B>(
+    parsed: Result<T,E>, source: &'a [u8], max_digits: usize, host: bool, project_settings: bool,
+    project: A, recover: B,
+) -> (out: Result<T,E>)
+    where A: FnOnce(T,&'a [u8],bool) -> T, B: FnOnce(E,&'a [u8],usize,bool) -> Result<T,E>,
+    requires host || project_settings ==> match parsed {
+        Ok(value) => project.requires((value,source,host)),
+        Err(error) => recover.requires((error,source,max_digits,host)),
+    },
+    ensures if !host && !project_settings { out == parsed } else {
+        match parsed {
+            Ok(value) => match out {
+                Ok(projected) => project.ensures((value,source,host), projected),
+                Err(_) => false,
+            },
+            Err(error) => recover.ensures((error,source,max_digits,host), out),
+        }
+    },
+{
+    if host || project_settings {
+        match parsed {
+            Ok(value) => Ok(project(value,source,host)),
+            Err(error) => recover(error,source,max_digits,host),
+        }
+    } else {
+        parsed
+    }
 }
 
 /// Runner replies and embedded text accept one UTF-8 signature. Configuration
@@ -1375,6 +1587,12 @@ fn repr_member(mut key: String, value: &str) -> (member: String)
     key
 }
 
+fn repr_primitive(value: Option<bool>) -> (text: String)
+    ensures text@ == match value { None => "None"@, Some(true) => "True"@, Some(false) => "False"@ },
+{
+    match value { None => "None", Some(true) => "True", Some(false) => "False" }.to_owned()
+}
+
 fn unicode_version(minor: u32) -> (version: (usize, &'static str))
     ensures version.0 < 5,
         (version.0, version.1@) == match minor {
@@ -1426,6 +1644,88 @@ fn push_decimal_position(out: &mut String, position: u128)
     }
     out.push(digit);
     assert(out@ =~= old(out)@ + decimal_position(position as nat));
+}
+
+/// Choose the already observed name for a signal only on a negative status.
+fn child_signal<F>(code: i32, name: F) -> (out: Option<(u32,Option<&'static str>)>)
+    where F: FnOnce(i32) -> Option<&'static str>,
+    requires forall|number:i32| name.requires((number,)),
+    ensures if code >= 0 { out.is_none() } else {
+        out.is_some() && out.unwrap().0 as int == -(code as int) &&
+        if code == i32::MIN { out.unwrap().1.is_none() }
+        else { name.ensures(((-code) as i32,),out.unwrap().1) }
+    },
+{
+    if code >= 0 { return None; }
+    if code == i32::MIN { return Some((2147483648u32,None)); }
+    let number = -code;
+    let observed = name(number);
+    assert(name.ensures((number,),observed));
+    Some((number as u32,observed))
+}
+
+/// The native consumer supplies platform codes and their registered names.
+pub(crate) fn diagnostic_code_name(code: i32, names: &[(i32, &'static str)])
+    -> (name: Option<&'static str>)
+    ensures match name {
+        Some(text) => exists|i:int| 0 <= i < names.len() && names@[i] == (code,text)
+            && forall|j:int| 0 <= j < i ==> (#[trigger] names@[j]).0 != code,
+        None => forall|i:int| 0 <= i < names.len() ==> (#[trigger] names@[i]).0 != code,
+    },
+{
+    let mut index = 0;
+    while index < names.len()
+        invariant index <= names.len(),
+            forall|i:int| 0 <= i < index ==> (#[trigger] names@[i]).0 != code,
+        decreases names.len() - index,
+    {
+        let (number, text) = names[index];
+        if number == code {
+            assert(names@[index as int] == (code,text));
+            return Some(text);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn file_error_message(
+    os: Option<(i32,&str,&str,&str)>, display: &str,
+) -> (out: String)
+    ensures out@ == match os {
+        None => "OSError: "@ + display@,
+        Some((code,kind,reason,path)) => kind@ + ": [Errno "@
+            + (if code < 0 { "-"@ + decimal_position((-(code as int)) as nat) }
+                else { decimal_position(code as nat) }) + "] "@ + reason@ + ": "@ + path@,
+    },
+{
+    let Some((code,kind,reason,path)) = os else {
+        let mut out = "OSError: ".to_owned();
+        out.push_str(display);
+        return out;
+    };
+    let mut out = kind.to_owned();
+    out.push_str(": [Errno ");
+    let signed = code as i64;
+    let magnitude = if code < 0 {
+        out.push_str("-");
+        -signed
+    } else { signed };
+    assert(magnitude as int == if code < 0 { -(code as int) } else { code as int });
+    assert(magnitude >= 0);
+    assert(out@ =~= kind@ + ": [Errno "@ + if code < 0 { "-"@ } else { Seq::<char>::empty() });
+    push_decimal_position(&mut out,magnitude as u128);
+    assert(out@ =~= kind@ + ": [Errno "@
+        + (if code < 0 { "-"@ + decimal_position((-(code as int)) as nat) }
+            else { decimal_position(code as nat) }));
+    out.push_str("] ");
+    out.push_str(reason);
+    out.push_str(": ");
+    out.push_str(path);
+    assert(out@ =~= kind@ + ": [Errno "@
+        + (if code < 0 { "-"@ + decimal_position((-(code as int)) as nat) }
+            else { decimal_position(code as nat) }) + "] "@ + reason@ + ": "@ + path@);
+    out
 }
 
 spec fn integer_error(limit: usize, width: usize) -> Seq<char> {
@@ -1638,39 +1938,57 @@ fn trailing_comma_diagnostic(bytes: &[u8], failure: JsonFailure, offset: usize)
 
 // The path is evidence even if metadata cannot be read. A failed runner
 // request still consumes the bytes already observed by stat.
-fn read_charged<P,V,E,S,B,R>(
-    paths: &mut Vec<P>, path: P, remaining: &mut u64, stat: S, limit_error: B, read: R,
+pub(crate) fn read_charged<P,T,V,E,L,S,B,R>(
+    paths: &mut Vec<P>, reference: &T, operation: &str, remaining: &mut u64,
+    locate: L, stat: S, limit_error: B, read: R,
 ) -> (out: Result<V,E>)
-    where S: FnOnce() -> Result<u64,E>, B: FnOnce() -> E, R: FnOnce() -> Result<V,E>,
-    requires stat.requires(()), limit_error.requires(()), read.requires(()),
+    where L: FnOnce(&T) -> Result<P,E>, S: FnOnce(&P) -> Result<u64,E>,
+        B: FnOnce() -> E, R: FnOnce(&str,&T) -> Result<V,E>,
+    requires locate.requires((reference,)), forall|p:&P| stat.requires((p,)),
+        limit_error.requires(()), read.requires((operation,reference)),
     ensures
-        final(paths)@ == old(paths)@.push(path),
-        (exists|e:E| #[trigger] stat.ensures((), Err(e))
-            && out == Err(e) && *final(remaining) == *old(remaining))
-        || (exists|size:u64| #[trigger] stat.ensures((), Ok(size)) && (
-            if size <= *old(remaining) {
-                *final(remaining) as int + size as int == *old(remaining) as int
-                    && read.ensures((), out)
-            } else {
-                *final(remaining) == *old(remaining) && match out {
-                    Err(error) => limit_error.ensures((), error),
-                    Ok(_) => false,
-                }
-            })),
+        (exists|e:E| #[trigger] locate.ensures((reference,),Err(e))
+            && out == Err(e) && final(paths)@ == old(paths)@
+            && *final(remaining) == *old(remaining))
+        || (exists|p:P, observed:Result<u64,E>| #[trigger] locate.ensures((reference,),Ok(p))
+            && final(paths)@ == old(paths)@.push(p)
+            && #[trigger] stat.ensures((&p,),observed)
+            && match observed {
+                Err(e) => out == Err(e) && *final(remaining) == *old(remaining),
+                Ok(size) => if size <= *old(remaining) {
+                    *final(remaining) as int + size as int == *old(remaining) as int
+                        && read.ensures((operation,reference),out)
+                } else {
+                    *final(remaining) == *old(remaining) && match out {
+                        Err(error) => limit_error.ensures((),error),
+                        Ok(_) => false,
+                    }
+                },
+            }),
 {
-    paths.push(path);
-    let size = match stat() {
+    let path = match locate(reference) {
         Err(error) => {
-            assert(stat.ensures((), Err(error)));
+            assert(locate.ensures((reference,),Err(error)));
+            return Err(error);
+        }
+        Ok(path) => path,
+    };
+    assert(locate.ensures((reference,),Ok(path)));
+    paths.push(path);
+    let saved = &paths[paths.len() - 1];
+    assert(*saved == path);
+    let size = match stat(saved) {
+        Err(error) => {
+            assert(stat.ensures((saved,),Err(error)));
             return Err(error);
         }
         Ok(size) => size,
     };
-    assert(stat.ensures((), Ok(size)));
+    assert(stat.ensures((saved,),Ok(size)));
     match charge_original(*remaining, size) {
         Some(left) => {
             *remaining = left;
-            read()
+            read(operation,reference)
         }
         None => Err(limit_error()),
     }
@@ -1795,6 +2113,26 @@ fn publication_paths<'a, P, E, N: Fn(usize) -> Result<&'a str,E>,
 // process precedes both these decisions, and parsing comes after them.
 enum ProcessOutcome<E> { Write(E), Exit, Decode }
 
+/// Join the child after writing the request, including when the write failed.
+/// A wait error takes priority over the write or exit diagnosis.
+pub(crate) fn runner_exchange<C,W,O,E,S,J>(child: C, request: &[u8], send: S, join: J)
+    -> (out: Result<(W,O),E>)
+    where S: FnOnce(C,&[u8]) -> (C,W), J: FnOnce(C) -> Result<O,E>,
+    requires send.requires((child,request)), forall|c:C| join.requires((c,)),
+    ensures exists|c:C, written:W| #[trigger] send.ensures((child,request),(c,written)) &&
+        match out {
+            Err(error) => join.ensures((c,),Err(error)),
+            Ok((result,output)) => result == written && join.ensures((c,),Ok(output)),
+        },
+{
+    let (c,written) = send(child, request);
+    assert(send.ensures((child,request),(c,written)));
+    match join(c) {
+        Err(error) => Err(error),
+        Ok(output) => Ok((written,output)),
+    }
+}
+
 fn process_outcome<E>(error: Option<E>, broken_pipe: bool, success: bool)
     -> (step: ProcessOutcome<E>)
     ensures
@@ -1807,6 +2145,64 @@ fn process_outcome<E>(error: Option<E>, broken_pipe: bool, success: bool)
         if !broken_pipe { return ProcessOutcome::Write(e); }
     }
     if success { ProcessOutcome::Decode } else { ProcessOutcome::Exit }
+}
+
+/// Only a successfully decoded reply updates the observations for the request.
+/// A terminal process failure outranks any text on its stdout.
+pub(crate) fn consume_runner_output<S,O,W,V,E,F,X,D,A>(
+    state: S, operation: &str, output: &O, write_error: Option<W>, broken_pipe: bool, success: bool,
+    write_failure: F, exit_failure: X, decode: D, observe: A,
+) -> (out: (S,Result<V,E>))
+    where F: FnOnce(W) -> E, X: FnOnce(&O) -> E, D: FnOnce(&O) -> Result<V,E>,
+        A: FnOnce(S,&str,&V) -> S,
+    requires forall|error:W| write_failure.requires((error,)),
+        exit_failure.requires((output,)), decode.requires((output,)),
+        forall|value:&V| observe.requires((state,operation,value)),
+    ensures if write_error.is_some() && !broken_pipe {
+        out.0 == state && match out.1 {
+            Err(error) => write_failure.ensures((write_error.unwrap(),),error), _ => false,
+        }
+    } else if !success {
+        out.0 == state && match out.1 {
+            Err(error) => exit_failure.ensures((output,),error), _ => false,
+        }
+    } else {
+        decode.ensures((output,),out.1) && match out.1 {
+            Ok(value) => observe.ensures((state,operation,&value),out.0),
+            Err(_) => out.0 == state,
+        }
+    },
+{
+    match process_outcome(write_error,broken_pipe,success) {
+        ProcessOutcome::Write(error) => (state,Err(write_failure(error))),
+        ProcessOutcome::Exit => (state,Err(exit_failure(output))),
+        ProcessOutcome::Decode => match decode(output) {
+            Err(error) => (state,Err(error)),
+            Ok(value) => {
+                assert(decode.ensures((output,),Ok(value)));
+                let observed = observe(state,operation,&value);
+                assert(observe.ensures((state,operation,&value),observed));
+                (observed,Ok(value))
+            }
+        },
+    }
+}
+
+/// Check both streams in the same order as the original text-mode child.
+pub(crate) fn child_stream_error<'a, E, F>(
+    stdout: &'a [u8], stderr: &'a [u8], inspect: F,
+) -> (error: Option<E>)
+    where F: Fn(&'a [u8]) -> Option<E>,
+    requires inspect.requires((stdout,)), inspect.requires((stderr,)),
+    ensures (error.is_some() && inspect.ensures((stdout,),error)) ||
+        (inspect.ensures((stdout,),None) && inspect.ensures((stderr,),error)),
+{
+    let first = inspect(stdout);
+    assert(inspect.ensures((stdout,),first));
+    match first {
+        Some(error) => Some(error),
+        None => inspect(stderr),
+    }
 }
 
 // Presence of Ok, including a JSON null, takes priority over Err. The
@@ -2185,6 +2581,12 @@ struct ReferenceOrder<T> {
     pending: std::collections::VecDeque<T>,
 }
 
+struct StreamReferences<T> {
+    stdout: Option<T>,
+    stderr: Option<T>,
+    launch: Option<T>,
+}
+
 spec fn optional_reference<T>(reference: Option<T>) -> Seq<T> {
     match reference { Some(value) => seq![value], None => Seq::empty() }
 }
@@ -2207,7 +2609,7 @@ impl<T> ReferenceOrder<T> {
 
     fn observe<P, S, R>(&mut self, operation: &str, retained: P, slot: S, streams: R)
         where P: FnOnce() -> bool, S: FnOnce() -> Option<Option<T>>,
-            R: FnOnce() -> Option<(Option<T>, Option<T>, Option<T>)>,
+            R: FnOnce() -> Option<StreamReferences<T>>,
         requires retained.requires(()), slot.requires(()), streams.requires(()),
         ensures
             if operation@ == "scoped-check-profile"@ {
@@ -2226,10 +2628,10 @@ impl<T> ReferenceOrder<T> {
             } else if operation@ == "read-original"@ && old(self).expect_report {
                 &&& final(self).expect_reference == old(self).expect_reference
                 &&& !final(self).expect_report
-                &&& exists|observed: Option<(Option<T>, Option<T>, Option<T>)>| #[trigger] streams.ensures((), observed)
+                &&& exists|observed: Option<StreamReferences<T>>| #[trigger] streams.ensures((), observed)
                     && match observed {
                         None => final(self).pending@ == old(self).pending@,
-                        Some((stdout, stderr, launch)) => final(self).pending@ == old(self).pending@
+                        Some(StreamReferences { stdout, stderr, launch }) => final(self).pending@ == old(self).pending@
                             + optional_reference(stdout) + optional_reference(stderr) + optional_reference(launch),
                     }
             } else { *final(self) == *old(self) },
@@ -2244,7 +2646,7 @@ impl<T> ReferenceOrder<T> {
             }
         } else if operation == "read-original" && self.expect_report {
             self.expect_report = false;
-            if let Some((stdout, stderr, launch)) = streams() {
+            if let Some(StreamReferences { stdout, stderr, launch }) = streams() {
                 self.enqueue(stdout);
                 self.enqueue(stderr);
                 self.enqueue(launch);
@@ -2389,6 +2791,98 @@ impl RangeField {
 #[derive(Clone, Copy)]
 enum Markers { Hidden, Carets, Calls }
 
+#[derive(Clone, Copy)]
+enum RunnerFailure { Exit, BadJson, Rejected }
+
+#[derive(Clone, Copy)]
+enum RetainedPhase {
+    ReferenceSchema, Publication, MissingOriginal, StreamCopy, Incomplete,
+    InvalidSource, InvalidSlot, ReportJson, ResponseJson, Stat, Budget,
+}
+
+#[derive(Clone, Copy)]
+enum OriginalUse { Report, Stdout, Stderr, Launch }
+
+fn runner_reader_frame(standalone: bool, calls: bool, issue: RunnerFailure)
+    -> (out: (usize,&'static str,&'static str))
+    ensures out.0 == (match issue {
+        RunnerFailure::Exit => 13int,
+        RunnerFailure::BadJson => 17int,
+        RunnerFailure::Rejected => 19int,
+    }) - if standalone { 2int } else { 0int },
+    out.2@ == if calls { ""@ } else { match issue {
+        RunnerFailure::Exit => "subprocess.run("@,
+        RunnerFailure::BadJson => "json.loads(result.stdout)"@,
+        RunnerFailure::Rejected => ""@,
+    } },
+{
+    let (_,shift) = runner_location(standalone,false);
+    match issue {
+        RunnerFailure::Exit => (13-shift,"result = subprocess.run(",if calls { "" } else { "subprocess.run(" }),
+        RunnerFailure::BadJson => (17-shift,"reply = json.loads(result.stdout)",if calls { "" } else { "json.loads(result.stdout)" }),
+        RunnerFailure::Rejected => (19-shift,"raise ValueError(reply[\"Err\"])",""),
+    }
+}
+
+fn retained_statement(phase: RetainedPhase, registration: bool, usage: OriginalUse)
+    -> (out: (usize,&'static str,&'static str))
+    ensures out.0 == if phase == RetainedPhase::ResponseJson || usage == OriginalUse::Stdout {
+        if registration { 73usize } else { 86usize }
+    } else { match usage {
+        OriginalUse::Report => if registration { 54usize } else { 60usize },
+        OriginalUse::Stdout => if registration { 73usize } else { 86usize },
+        OriginalUse::Stderr => if registration { 75usize } else { 88usize },
+        OriginalUse::Launch => if registration { 77usize } else { 90usize },
+    } },
+{
+    let observed = if matches!(phase,RetainedPhase::ResponseJson) { OriginalUse::Stdout } else { usage };
+    match observed {
+        OriginalUse::Report => (if registration { 54 } else { 60 },
+            "report = json.loads(read_reference(original, \"read-original\"))", "read_reference(original, \"read-original\")"),
+        OriginalUse::Stdout => (if registration { 73 } else { 86 },
+            "response = json.loads(read_reference(ref, \"read-original\"))", "read_reference(ref, \"read-original\")"),
+        OriginalUse::Stderr => (if registration { 75 } else { 88 },
+            "read_reference(ref, \"verify-original\")", "read_reference(ref, \"verify-original\")"),
+        OriginalUse::Launch => (if registration { 77 } else { 90 },
+            "read_reference(judge[\"launch_original\"], \"verify-original\")",
+            "read_reference(judge[\"launch_original\"], \"verify-original\")"),
+    }
+}
+
+fn registration_range_statement(field: RangeField) -> (out: (usize,&'static str))
+    ensures out.0 == match field {
+        RangeField::Base | RangeField::Candidate => 84usize,
+        RangeField::RequestId => 85usize,
+        RangeField::JudgeExit | RangeField::PublicationExit => 86usize,
+        RangeField::Failure | RangeField::Joined => 87usize,
+        RangeField::Status => 88usize,
+    },
+{
+    use RangeField::*;
+    match field {
+        Base | Candidate => (84,r#"if (report["request"]["base"] != base or report["request"]["candidate"] != candidate"#),
+        RequestId => (85,r#"or report["request"]["request_id"] != response["request_id"]"#),
+        JudgeExit | PublicationExit => (86,r#"or report["judge"]["exit_code"] != 0 or report["publication"]["exit_code"] != 0"#),
+        Failure | Joined => (87,r#"or report["judge"]["failure"] is not None or not report["judge"]["owned_work_joined"]"#),
+        Status => (88,r#"or response["status"] != "passed"):"#),
+    }
+}
+
+fn copier_range_position(field: RangeField) -> (out: (usize,usize,usize))
+    ensures out.0 < 8, range_fields()[out.0 as int] == field,
+        out.1 == 126 + out.0 * 2, out.2 == 98 + out.0,
+{
+    let i = verdict_position(field);
+    (i,126+i*2,98+i)
+}
+
+fn configuration_line(registration: bool, host: bool) -> (line: usize)
+    ensures line == (if registration { 31usize } else { 37usize }) + if host { 0usize } else { 5usize },
+{
+    let (_,base) = legacy_line_numbers(registration);
+    base + if host { 0 } else { 5 }
+}
+
 fn artifact_lines(registration: bool, slot: bool) -> (lines: (usize,usize))
     ensures lines.0 == (if slot {
         if registration { 34int } else { 40int }
@@ -2431,10 +2925,14 @@ fn scanner_depth(minor: u32, recursion: Option<usize>) -> (depth: Option<usize>)
     }
 }
 
+pub(crate) open spec fn trace_style(color: bool, code: &str, text: Seq<char>) -> Seq<char> {
+    if color && text.len() > 0 {
+        "\x1b["@ + code@ + "m"@ + text + "\x1b[0m"@
+    } else { text }
+}
+
 fn trace_text(color: bool, code: &str, text: &str) -> (out: String)
-    ensures out@ == if color && text@.len() > 0 {
-        "\x1b["@ + code@ + "m"@ + text@ + "\x1b[0m"@
-    } else { text@ },
+    ensures out@ == trace_style(color,code,text@),
 {
     if !color || text.is_empty() { return text.to_owned(); }
     let mut out = "\x1b[".to_owned();
@@ -2477,6 +2975,208 @@ fn trace_source(out: &mut String, before: &str, prefix: &str, body: &str, after:
     out.push_str(body);
     out.push_str(after);
     out.push_str("\n");
+}
+
+fn frozen_os_frame(file: &str, source: &str) -> (header_only: bool)
+    ensures header_only == (file@ == "os.py"@ && path_part(source.spec_bytes(),0,"<".spec_bytes())),
+{
+    file == "os.py" && has_part(source.as_bytes(),0,"<".as_bytes())
+}
+
+fn continuation_line(multiline: bool, markers: Markers) -> (show: bool)
+    ensures show == (multiline && markers == Markers::Calls),
+{
+    multiline && matches!(markers, Markers::Calls)
+}
+
+fn omitted_trace_lines(out: &mut String, count: usize)
+    ensures final(out)@ == old(out)@ + if count > 0 {
+        "    ...<"@ + decimal_position(count as nat) + " lines>...\n"@
+    } else { Seq::<char>::empty() },
+{
+    if count > 0 {
+        out.push_str("    ...<");
+        push_decimal_position(out,count as u128);
+        out.push_str(" lines>...\n");
+    }
+}
+
+fn trace_diagnostic_tail(out: &mut String, color: bool, original: &str, split: Option<(&str,&str)>)
+    ensures final(out)@ == old(out)@ + match split {
+        None => original@,
+        Some((kind,message)) => trace_style(color,"1;35",kind@) + ": "@ + trace_style(color,"35",message@),
+    },
+{
+    if let Some((kind,message)) = split {
+        out.push_str(&trace_text(color,"1;35",kind));
+        out.push_str(": ");
+        out.push_str(&trace_text(color,"35",message));
+    } else {
+        out.push_str(original);
+    }
+}
+
+/// The underline widths come from the same UTF-8 slices rendered above them.
+pub(crate) fn marked_source<R>(
+    out: &mut String, color: bool, before: &str, prefix: &str, body: &str, after: &str,
+    repeat: R,
+)
+    where R: Fn(&'static str,usize) -> String,
+    requires forall|ch:&'static str,n:usize| repeat.requires((ch,n)),
+    ensures exists|spaces:String, tildes:String, carets:String|
+        #[trigger] repeat.ensures((" ",before.spec_bytes().len() as usize),spaces)
+        && #[trigger] repeat.ensures(("~",prefix.spec_bytes().len() as usize),tildes)
+        && #[trigger] repeat.ensures(("^",body.spec_bytes().len() as usize),carets) &&
+        final(out)@ == old(out)@ + "    "@ + before@ + trace_style(color,"31",prefix@)
+            + trace_style(color,"1;31",body@) + after@ + "\n"@
+            + "    "@ + spaces@ + trace_style(color,"31",tildes@)
+            + trace_style(color,"1;31",carets@) + ""@ + "\n"@,
+{
+    trace_source(out,before,&trace_text(color,"31",prefix),&trace_text(color,"1;31",body),after);
+    assert(out@ =~= old(out)@ + "    "@ + before@ + trace_style(color,"31",prefix@)
+        + trace_style(color,"1;31",body@) + after@ + "\n"@);
+    let spaces = repeat(" ",before.as_bytes().len());
+    let tildes = repeat("~",prefix.as_bytes().len());
+    let carets = repeat("^",body.as_bytes().len());
+    assert(repeat.ensures((" ",before.spec_bytes().len() as usize),spaces));
+    assert(repeat.ensures(("~",prefix.spec_bytes().len() as usize),tildes));
+    assert(repeat.ensures(("^",body.spec_bytes().len() as usize),carets));
+    let tilde_style = trace_text(color,"31",&tildes);
+    let caret_style = trace_text(color,"1;31",&carets);
+    let ghost first_line = out@;
+    trace_source(out,&spaces,&tilde_style,&caret_style,"");
+    assert(out@ == first_line + "    "@ + spaces@ + tilde_style@ + caret_style@ + ""@ + "\n"@);
+    assert(exists|s:String, t:String, c:String| #[trigger] repeat.ensures((" ",before.spec_bytes().len() as usize),s)
+        && #[trigger] repeat.ensures(("~",prefix.spec_bytes().len() as usize),t)
+        && #[trigger] repeat.ensures(("^",body.spec_bytes().len() as usize),c)
+        && out@ == old(out)@ + "    "@ + before@ + trace_style(color,"31",prefix@)
+            + trace_style(color,"1;31",body@) + after@ + "\n"@ + "    "@ + s@
+            + trace_style(color,"31",t@) + trace_style(color,"1;31",c@) + ""@ + "\n"@);
+}
+
+/// A malformed function declaration stops the scan. A different definition
+/// closes the preceding function even if the following statement would match.
+pub(crate) fn source_line(
+    inside: bool, definition: Option<Option<&str>>, function: &str,
+    line: &str, statement: &str,
+) -> (out: Option<(bool,bool)>)
+    ensures match definition {
+        Some(None) => out.is_none(),
+        _ => {
+            let selected = match definition {
+                Some(Some(name)) => name@ == function@,
+                _ => inside,
+            };
+            out == Some((selected,selected && path_part(line.spec_bytes(),0,statement.spec_bytes())))
+        },
+    },
+{
+    let selected = match definition {
+        Some(Some(name)) => name == function,
+        Some(None) => return None,
+        None => inside,
+    };
+    Some((selected,selected && has_part(line.as_bytes(),0,statement.as_bytes())))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum JsonTrace {
+    Unicode, Extra, Value, Scanner,
+}
+
+pub(crate) fn json_trace(diagnostic: &str) -> (out: Option<JsonTrace>)
+    ensures out == if path_part(diagnostic.spec_bytes(),0,"UnicodeDecodeError: ".spec_bytes()) {
+        Some(JsonTrace::Unicode)
+    } else if path_part(diagnostic.spec_bytes(),0,"ValueError: Exceeds the limit (".spec_bytes())
+        || path_part(diagnostic.spec_bytes(),0,"RecursionError: ".spec_bytes()) {
+        Some(JsonTrace::Scanner)
+    } else if path_part(diagnostic.spec_bytes(),0,"json.decoder.JSONDecodeError: ".spec_bytes()) {
+        let start = "json.decoder.JSONDecodeError: ".spec_bytes().len() as int;
+        if path_part(diagnostic.spec_bytes(),start,"Extra data:".spec_bytes()) { Some(JsonTrace::Extra) }
+        else if path_part(diagnostic.spec_bytes(),start,"Expecting value:".spec_bytes()) { Some(JsonTrace::Value) }
+        else { Some(JsonTrace::Scanner) }
+    } else { None },
+{
+    let bytes = diagnostic.as_bytes();
+    let json = "json.decoder.JSONDecodeError: ".as_bytes();
+    if has_part(bytes,0,"UnicodeDecodeError: ".as_bytes()) {
+        Some(JsonTrace::Unicode)
+    } else if has_part(bytes,0,"ValueError: Exceeds the limit (".as_bytes())
+        || has_part(bytes,0,"RecursionError: ".as_bytes()) {
+        Some(JsonTrace::Scanner)
+    } else if has_part(bytes,0,json) {
+        assert(json.len() <= bytes.len()) by { reveal(path_part); }
+        if has_part(bytes,json.len(),"Extra data:".as_bytes()) { Some(JsonTrace::Extra) }
+        else if has_part(bytes,json.len(),"Expecting value:".as_bytes()) { Some(JsonTrace::Value) }
+        else { Some(JsonTrace::Scanner) }
+    } else { None }
+}
+
+pub(crate) enum DiagnosticText<'a> { Text(&'a str), PathType(&'a str) }
+
+pub(crate) fn select_diagnostic<'a>(
+    minor: u32, original: &'a str, modern: Option<&'a str>, path_type: Option<&'a str>,
+) -> (out: DiagnosticText<'a>)
+    ensures out == if minor >= 12 && path_type.is_some() { DiagnosticText::PathType(path_type.unwrap()) }
+        else if minor >= 13 && modern.is_some() { DiagnosticText::Text(modern.unwrap()) }
+        else if minor >= 11 && original@ == "TypeError: string indices must be integers"@ {
+            DiagnosticText::Text("TypeError: string indices must be integers, not 'str'")
+        } else { DiagnosticText::Text(original) },
+{
+    let (names,paths,commas) = modern_diagnostic(minor);
+    if paths {
+        if let Some(name) = path_type { return DiagnosticText::PathType(name); }
+    }
+    if commas {
+        if let Some(message) = modern { return DiagnosticText::Text(message); }
+    }
+    if names && original == "TypeError: string indices must be integers" {
+        DiagnosticText::Text("TypeError: string indices must be integers, not 'str'")
+    } else { DiagnosticText::Text(original) }
+}
+
+fn path_type_diagnostic(name: &str) -> (out: String)
+    ensures out@ == "TypeError: argument should be a str or an os.PathLike object where __fspath__ returns a str, not '"@
+        + name@ + "'"@,
+{
+    let mut out = "TypeError: argument should be a str or an os.PathLike object where __fspath__ returns a str, not '".to_owned();
+    out.push_str(name);
+    out.push_str("'");
+    out
+}
+
+/// Keep the metadata errors in the same order as the original launcher.
+pub(crate) fn trace_limits<'a,F>(
+    digits: &'a str, recursion: Option<&'a str>, extra: bool, parse: F,
+) -> (out: Result<(usize,Option<usize>), &'static str>)
+    where F: Fn(&'a str) -> Option<usize>,
+    requires forall|value:&'a str| parse.requires((value,)),
+    ensures exists|max_digits:Option<usize>| #[trigger] parse.ensures((digits,),max_digits)
+        && match max_digits {
+            None => out == Err("invalid Python integer limit"),
+            Some(n) => match recursion {
+                None => out == if extra { Err("invalid Python diagnostic settings") } else { Ok((n,None)) },
+                Some(raw) => exists|depth:Option<usize>| #[trigger] parse.ensures((raw,),depth)
+                    && out == match depth {
+                        None => Err("invalid Python recursion limit"),
+                        Some(depth) => if extra { Err("invalid Python diagnostic settings") } else { Ok((n,Some(depth))) },
+                    },
+            },
+        },
+{
+    let digits_value = parse(digits);
+    assert(parse.ensures((digits,),digits_value));
+    let Some(max_digits) = digits_value else { return Err("invalid Python integer limit"); };
+    let depth = match recursion {
+        None => None,
+        Some(raw) => {
+            let depth = parse(raw);
+            assert(parse.ensures((raw,),depth));
+            if depth.is_none() { return Err("invalid Python recursion limit"); }
+            depth
+        },
+    };
+    if extra { Err("invalid Python diagnostic settings") } else { Ok((max_digits,depth)) }
 }
 
 // A scoped profile can fail before its settings are usable. Its runner slot
@@ -2524,6 +3224,79 @@ fn report_limit(setting: Option<Option<u64>>) -> (limit: Option<u64>)
     match setting { None => Some(64u64 << 20), Some(n) => n }
 }
 
+/// Missing limits and missing byte counts use the default. A present invalid
+/// value reaches report_limit as Some(None), and a bad receiver keeps its error.
+pub(crate) fn scoped_limit<'a,T,E,C,B>(policy: &'a T, collection: C, bytes: B)
+    -> (out: Result<Option<u64>,E>)
+    where C: FnOnce(&'a T) -> Result<Option<&'a T>,E>,
+        B: FnOnce(&'a T) -> Result<Option<Option<u64>>,E>,
+    requires collection.requires((policy,)), forall|limits:&'a T| bytes.requires((limits,)),
+    ensures exists|found:Result<Option<&'a T>,E>| #[trigger] collection.ensures((policy,),found)
+        && match found {
+            Err(error) => out == Err(error),
+            Ok(None) => out == Ok(Some(67108864u64)),
+            Ok(Some(limits)) => exists|count:Result<Option<Option<u64>>,E>|
+                #[trigger] bytes.ensures((limits,),count) && match count {
+                    Err(error) => out == Err(error),
+                    Ok(None) => out == Ok(Some(67108864u64)),
+                    Ok(Some(configured)) => out == Ok(configured),
+                },
+        },
+{
+    let found = collection(policy);
+    assert(collection.ensures((policy,),found));
+    match found {
+        Err(error) => Err(error),
+        Ok(None) => Ok(report_limit(None)),
+        Ok(Some(limits)) => match bytes(limits) {
+            Err(error) => {
+                assert(bytes.ensures((limits,),Err(error)));
+                Err(error)
+            }
+            Ok(count) => {
+                assert(bytes.ensures((limits,),Ok(count)));
+                Ok(report_limit(count))
+            }
+        },
+    }
+}
+
+// Consume the bounded slot before inspecting its profile's report kind. The
+// retained consumer receives that same slot and limit, with the same reader.
+pub(crate) fn scoped_report<S,P,V,T,E,R,K,D>(
+    state: S, slot: &P, limit: u64, read: R, kind: K, decode: D,
+) -> (out: Result<T,E>)
+    where R: FnOnce(S,&P,&'static str,u64) -> (S,Result<V,E>),
+        K: FnOnce() -> Result<bool,E>,
+        D: FnOnce(S,&P,u64,V,bool) -> Result<T,E>,
+    requires read.requires((state,slot,"read-bounded-text",limit)), kind.requires(()),
+        forall|s:S, v:V, retained:bool| decode.requires((s,slot,limit,v,retained)),
+    ensures exists|s:S, value:Result<V,E>|
+        #[trigger] read.ensures((state,slot,"read-bounded-text",limit), (s,value)) &&
+        match value {
+            Err(error) => out == Err(error),
+            Ok(check) => exists|selected: Result<bool,E>| #[trigger] kind.ensures((), selected) &&
+                match selected {
+                    Err(error) => out == Err(error),
+                    Ok(retained) => decode.ensures((s,slot,limit,check,retained), out),
+                },
+        },
+{
+    let (state_after_read, value) = read(state, slot, "read-bounded-text", limit);
+    assert(read.ensures((state,slot,"read-bounded-text",limit), (state_after_read,value)));
+    let check = match value { Ok(check) => check, Err(error) => return Err(error) };
+    match kind() {
+        Err(error) => {
+            assert(kind.ensures((), Err(error)));
+            Err(error)
+        }
+        Ok(retained) => {
+            assert(kind.ensures((), Ok(retained)));
+            decode(state_after_read, slot, limit, check, retained)
+        }
+    }
+}
+
 fn full_publication(version: bool, scope: bool, schema: bool, slot: bool, local: bool, report: bool)
     -> (ok: bool)
     ensures ok == (version && scope && schema && slot && local && report),
@@ -2535,6 +3308,93 @@ fn snapshot_directory(published: bool, requested: bool, state_root: bool) -> (ok
     ensures ok == (published && requested && !state_root),
 {
     published && requested && !state_root
+}
+
+/// Directory entries are visited without resolving symlinks. Resolve other
+/// non-regular entries before deciding whether the published tree admits them.
+pub(crate) fn snapshot_member<E,F,R>(
+    directory: bool, regular: bool, link: bool, resolve: F, rejected: R,
+) -> (out: Result<bool,E>)
+    where F: FnOnce() -> Result<(bool,bool),E>, R: FnOnce() -> E,
+    requires resolve.requires(()), rejected.requires(()),
+    ensures if directory || regular {
+        out == Ok(directory)
+    } else {
+        (exists|error:E| #[trigger] resolve.ensures((),Err(error)) && out == Err(error))
+        || (exists|inside:bool,file:bool| #[trigger] resolve.ensures((),Ok((inside,file)))
+            && if link && inside && file { out == Ok(false) } else {
+                match out { Err(e) => rejected.ensures((),e), Ok(_) => false }
+            })
+    },
+{
+    if directory || regular { return Ok(directory); }
+    match resolve() {
+        Err(error) => {
+            assert(resolve.ensures((),Err(error)));
+            Err(error)
+        }
+        Ok((inside,file)) => {
+            assert(resolve.ensures((),Ok((inside,file))));
+            if valid_member(link,inside,file) { Ok(false) } else { Err(rejected()) }
+        }
+    }
+}
+
+fn read_full_slot<P,V,E,F>(paths: &mut Vec<P>, slot: P, read: F) -> (out: Result<V,E>)
+    where F: FnOnce(&P,&'static str,u64) -> Result<V,E>,
+    requires forall|p:&P| read.requires((p,"read-bounded-text",67108864u64)),
+    ensures final(paths)@ == old(paths)@.push(slot),
+        read.ensures((&slot,"read-bounded-text",67108864u64),out),
+{
+    paths.push(slot);
+    let saved = &paths[paths.len() - 1];
+    assert(*saved == slot);
+    read(saved,"read-bounded-text",67108864u64)
+}
+
+/// A publication cannot use its slot as its own immutable original. Once
+/// admitted, keep the original path even if verifying the exact slot text fails.
+pub(crate) fn verify_full_original<P,E,F,R>(
+    paths: &mut Vec<P>, original: P, same_slot: bool, text: &str, verify: F, rejected: R,
+) -> (out: Result<(),E>)
+    where F: FnOnce(&P,&str,&'static str) -> Result<(),E>, R: FnOnce() -> E,
+    requires forall|p:&P| verify.requires((p,text,"verify-original")), rejected.requires(()),
+    ensures if same_slot {
+        final(paths)@ == old(paths)@ && match out {
+            Err(error) => rejected.ensures((),error), Ok(()) => false,
+        }
+    } else {
+        final(paths)@ == old(paths)@.push(original) &&
+            verify.ensures((&original,text,"verify-original"),out)
+    },
+{
+    if same_slot { return Err(rejected()); }
+    paths.push(original);
+    let saved = &paths[paths.len() - 1];
+    assert(*saved == original);
+    verify(saved,text,"verify-original")
+}
+
+/// Publication and registry inspection can only use the state left by
+/// successful verification of the immutable report original.
+pub(crate) fn after_full_original<S,E,V,N>(
+    state: S, verify: V, inspect: N,
+) -> (out: Result<(),E>)
+    where V: FnOnce(S) -> (S,Result<(),E>), N: FnOnce(S) -> Result<(),E>,
+    requires verify.requires((state,)), forall|s:S| inspect.requires((s,)),
+    ensures exists|s:S, verified:Result<(),E>|
+        #[trigger] verify.ensures((state,),(s,verified))
+        && match verified {
+            Err(error) => out == Err(error),
+            Ok(()) => inspect.ensures((s,),out),
+        },
+{
+    let (after, verified) = verify(state);
+    assert(verify.ensures((state,),(after,verified)));
+    match verified {
+        Err(error) => Err(error),
+        Ok(()) => inspect(after),
+    }
 }
 
 fn verdict_position(field: RangeField) -> (i: usize)
@@ -2624,6 +3484,45 @@ fn stream_complete<E, F: FnOnce() -> Result<bool, E>>(complete: bool, digest_mat
 
 #[derive(Clone, Copy)]
 enum JudgeStream { Stdout, Stderr, Launch }
+
+/// Read the published report before inspecting its publication. Only a valid
+/// publication supplies the judge streams, with the evidence collected so far.
+pub(crate) fn retained_report<S,V,E,R,P,T>(state: S, read: R, publication: P, streams: T)
+    -> (out: Result<(V,V),E>)
+    where R: FnOnce(S,&'static str) -> (S,Result<V,E>),
+        P: FnOnce(S,&V) -> (S,Result<(),E>),
+        T: FnOnce(S,&V) -> Result<V,E>,
+    requires read.requires((state,"read-original")),
+        forall|s:S, report:&V| publication.requires((s,report)),
+        forall|s:S, report:&V| streams.requires((s,report)),
+    ensures exists|s:S, value:Result<V,E>|
+        #[trigger] read.ensures((state,"read-original"),(s,value)) &&
+        match value {
+            Err(error) => out == Err(error),
+            Ok(report) => exists|t:S, observed:Result<(),E>|
+                #[trigger] publication.ensures((s,&report),(t,observed)) &&
+                match observed {
+                    Err(error) => out == Err(error),
+                    Ok(()) => match out {
+                        Err(error) => streams.ensures((t,&report),Err(error)),
+                        Ok((value,response)) => value == report &&
+                            streams.ensures((t,&report),Ok(response)),
+                    },
+                },
+        },
+{
+    let (s, value) = read(state, "read-original");
+    assert(read.ensures((state,"read-original"),(s,value)));
+    let report = match value { Ok(report) => report, Err(error) => return Err(error) };
+    assert(read.ensures((state,"read-original"),(s,Ok(report))));
+    let (t, observed) = publication(s, &report);
+    assert(publication.ensures((s,&report),(t,observed)));
+    if let Err(error) = observed { return Err(error); }
+    match streams(t, &report) {
+        Err(error) => Err(error),
+        Ok(response) => Ok((report,response)),
+    }
+}
 
 // Pass the same evidence, budget and reader through the successful prefix.
 // A failed observation returns the state it produced and stops the traversal.
@@ -2725,36 +3624,6 @@ mod native {
         io::Write,
         path::{Path, PathBuf},
     };
-
-    #[derive(Clone, Copy)]
-    enum RunnerFailure {
-        Exit,
-        BadJson,
-        Rejected,
-    }
-
-    #[derive(Clone, Copy)]
-    enum RetainedPhase {
-        ReferenceSchema,
-        Publication,
-        MissingOriginal,
-        StreamCopy,
-        Incomplete,
-        InvalidSource,
-        InvalidSlot,
-        ReportJson,
-        ResponseJson,
-        Stat,
-        Budget,
-    }
-
-    #[derive(Clone, Copy)]
-    enum OriginalUse {
-        Report,
-        Stdout,
-        Stderr,
-        Launch,
-    }
 
     #[derive(Clone, Copy)]
     enum RangeLookup {
@@ -2872,82 +3741,74 @@ mod native {
         )
     }
 
-    // verus-boundary 567f2681ec9bfabc298a452ca01e7635bba5e98e453ffe5eb233f128cfe86a44 Supplies native UTF-8 bytes and parser diagnostics to scan_json and the shape-specific field decoder.
+    // verus-boundary e8a3c4b8c4916dc2c762dced7791b92e6b835a74ee62ab7171518cac8fb7c978 Supplies UTF-8 validity, serde projections and the native host subscript diagnostic to the strict legacy recovery path.
     fn legacy_config_json(
         bytes: &[u8],
-        mut error: ReportError,
+        error: ReportError,
         max_digits: usize,
         host: bool,
     ) -> Result<Value, ReportError> {
-        if std::str::from_utf8(bytes).is_err() {
-            return Err(error);
-        }
-        let start = skip_json_space(bytes, 0);
-        let Some(end) = bytes.iter().rposition(|b| !matches!(*b, 9 | 10 | 13 | 32)) else {
-            return Err(error);
-        };
-        let doc = &bytes[start..=end];
-        if !matches!(
-            scan_json(doc, 0, false, max_digits, None).0,
-            JsonFailure::Rejected
-        ) {
-            return Err(error);
-        }
-        if doc[0] == b'{' {
-            return projected_config(doc, ConfigShape::Host).ok_or(error);
-        }
         // The first operation on the decoded root is subscripting with
         // "canonical_check". Its diagnostic needs the scalar kind, never its magnitude.
-        let operand = subscript_operand(doc);
-        if !host {
-            return Ok(operand);
-        }
-        error.python = field(&operand, "canonical_check").unwrap_err().python;
-        error.site = ReportSite::ProfileKey(false);
-        Err(error)
+        recover_legacy_config(
+            legacy_config_document(bytes, std::str::from_utf8(bytes).is_ok(), max_digits),
+            error,
+            host,
+            |doc| projected_config(doc, ConfigShape::Host),
+            subscript_operand,
+            |operand, mut error| {
+                error.python = field(&operand, "canonical_check").unwrap_err().python;
+                error.site = ReportSite::ProfileKey(false);
+                error
+            },
+        )
     }
 
-    // verus-boundary 8a652b18d15eb5e3f8c623f71f502489d24ef9e62099ce907dfaae55489f2348 Decodes UTF-8, UTF-16 or UTF-32 with standard codecs according to config_encoding.
-    fn config_text(bytes: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    // verus-boundary e9c4183818c60b590849eacf8eafecbd86787cd5b893bce5fdfc2788747533e5 Uses the selected original suffix, width and byte order in the standard codecs.
+    fn config_text(bytes: &[u8]) -> ((JsonEncoding, usize), Option<std::borrow::Cow<'_, [u8]>>) {
         use std::borrow::Cow;
-        let (encoding, prefix) = config_encoding(bytes);
-        let source = &bytes[prefix..];
-        let text: String = match encoding {
-            JsonEncoding::Utf8 => return Some(Cow::Borrowed(source)),
-            JsonEncoding::Utf16Le | JsonEncoding::Utf16Be => {
-                let units = source.chunks_exact(2);
-                if !units.remainder().is_empty() {
-                    return None;
-                }
-                let decoded = units.map(|unit| {
-                    let word = [unit[0], unit[1]];
-                    if matches!(encoding, JsonEncoding::Utf16Le) {
-                        u16::from_le_bytes(word)
-                    } else {
-                        u16::from_be_bytes(word)
+        let (encoding, start, source) = config_payload(bytes);
+        let decoded = (|| {
+            let Some((utf32, little, _)) = wide_config_codec(encoding) else {
+                return Some(Cow::Borrowed(source));
+            };
+            let text: String = match utf32 {
+                false => {
+                    let units = source.chunks_exact(2);
+                    if !units.remainder().is_empty() {
+                        return None;
                     }
-                });
-                char::decode_utf16(decoded).collect::<Result<_, _>>().ok()?
-            }
-            JsonEncoding::Utf32Le | JsonEncoding::Utf32Be => {
-                let units = source.chunks_exact(4);
-                if !units.remainder().is_empty() {
-                    return None;
-                }
-                units
-                    .map(|unit| {
-                        let word = [unit[0], unit[1], unit[2], unit[3]];
-                        let value = if matches!(encoding, JsonEncoding::Utf32Le) {
-                            u32::from_le_bytes(word)
+                    let decoded = units.map(|unit| {
+                        let word = [unit[0], unit[1]];
+                        if little {
+                            u16::from_le_bytes(word)
                         } else {
-                            u32::from_be_bytes(word)
-                        };
-                        char::from_u32(value)
-                    })
-                    .collect::<Option<_>>()?
-            }
-        };
-        Some(Cow::Owned(text.into_bytes()))
+                            u16::from_be_bytes(word)
+                        }
+                    });
+                    char::decode_utf16(decoded).collect::<Result<_, _>>().ok()?
+                }
+                true => {
+                    let units = source.chunks_exact(4);
+                    if !units.remainder().is_empty() {
+                        return None;
+                    }
+                    units
+                        .map(|unit| {
+                            let word = [unit[0], unit[1], unit[2], unit[3]];
+                            let value = if little {
+                                u32::from_le_bytes(word)
+                            } else {
+                                u32::from_be_bytes(word)
+                            };
+                            char::from_u32(value)
+                        })
+                        .collect::<Option<_>>()?
+                }
+            };
+            Some(Cow::Owned(text.into_bytes()))
+        })();
+        ((encoding, start), decoded)
     }
 
     #[derive(Clone, Copy, Default)]
@@ -2958,7 +3819,7 @@ mod native {
         max_depth: Option<usize>,
     }
 
-    // verus-boundary c0377f2d3b0d9f4cfd12e3ede35069b06ca072adc79038f2b2dd166898ed8b73 Reads filesystem bytes and attaches configuration error sites to decoder and scanner observations.
+    // verus-boundary 0ff634e4e84dd851357133265a68bdfbc033b2538d2f7b7b693e78743fb5e141 Supplies filesystem bytes, path identity, parser observations and serde projections to config_parse.
     fn read_json(
         root: &Path,
         path: &Path,
@@ -2979,17 +3840,11 @@ mod native {
                 ..ReportError::file(relative, error, python_minor)
             }
         })?;
-        let utf8_signature = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
-        let decoded = config_text(&bytes);
+        let ((encoding, prefix), decoded) = config_text(&bytes);
+        let utf8_signature = matches!(encoding, JsonEncoding::Utf8) && prefix != 0;
         if decoded.is_none() {
-            let (encoding, prefix) = config_encoding(&bytes);
-            let (name, utf32, little) = match encoding {
-                JsonEncoding::Utf16Le => ("utf-16-le", false, true),
-                JsonEncoding::Utf16Be => ("utf-16-be", false, false),
-                JsonEncoding::Utf32Le => ("utf-32-le", true, true),
-                JsonEncoding::Utf32Be => ("utf-32-be", true, false),
-                JsonEncoding::Utf8 => unreachable!("UTF-8 bytes are borrowed before parsing"),
-            };
+            let (utf32, little, name) =
+                wide_config_codec(encoding).expect("UTF-8 bytes are borrowed before parsing");
             if let Some((first, end, range)) = wide_decode_error(&bytes, prefix, utf32, little) {
                 let reason = if range {
                     "code point not in range(0x110000)"
@@ -3040,30 +3895,32 @@ mod native {
                 e.at(ReportSite::ConfigJson(host, None))
             }
         });
-        if host || project_settings {
-            // A successfully decoded serde number can still represent a Python integer
-            // (a rounded large integer or negative zero). Only its token fixes its type.
-            return match parsed {
-                Ok(mut value) => {
-                    if value.is_f64() {
-                        return Ok(subscript_operand(bytes.trim_ascii()));
-                    }
-                    if let Some(operand) = value
-                        .get_mut("canonical_check")
-                        .filter(|v| host && v.is_f64())
-                    {
-                        let source = config_members(bytes.trim_ascii(), ConfigShape::Host)
-                            .and_then(|mut members| members.remove("canonical_check"));
-                        if let Some((_, source)) = source {
-                            *operand = subscript_operand(source);
-                        }
-                    }
-                    Ok(value)
+        config_parse(
+            parsed,
+            bytes,
+            max_digits,
+            host,
+            project_settings,
+            |mut value, bytes, host| {
+                // A successfully decoded serde number can still represent a Python integer
+                // (a rounded large integer or negative zero). Only its token fixes its type.
+                if value.is_f64() {
+                    return subscript_operand(bytes.trim_ascii());
                 }
-                Err(error) => legacy_config_json(bytes, error, max_digits, host),
-            };
-        }
-        parsed
+                if let Some(operand) = value
+                    .get_mut("canonical_check")
+                    .filter(|v| host && v.is_f64())
+                {
+                    let source = config_members(bytes.trim_ascii(), ConfigShape::Host)
+                        .and_then(|mut members| members.remove("canonical_check"));
+                    if let Some((_, source)) = source {
+                        *operand = subscript_operand(source);
+                    }
+                }
+                value
+            },
+            |error, bytes, max_digits, host| legacy_config_json(bytes, error, max_digits, host),
+        )
     }
 
     // verus-boundary 094c8d6b62405952d22c938f20543b25c0291d091a1741966681ee6587e39484 Observes the registered Unicode age and categories for non-ASCII scalars.
@@ -3085,13 +3942,12 @@ mod native {
         })
     }
 
-    // verus-boundary de379ca98f953d8c656282648c7dac328a4cd45ab2fec04360132f0e8158db41 Maps serde JSON variants to native scalar display and verified repr_member and repr_container formatting.
+    // verus-boundary b6744fa964e9f376068a9e04a2a2d149b6f7ff673cdb377c53d8df3165734a58 Supplies serde types and iteration order to the original Python scalar and container renderers.
     fn python_repr(value: &Value, minor: u32) -> String {
         match value {
             Value::String(s) => python_string(s, minor),
-            Value::Null => "None".into(),
-            Value::Bool(true) => "True".into(),
-            Value::Bool(false) => "False".into(),
+            Value::Null => repr_primitive(None),
+            Value::Bool(value) => repr_primitive(Some(*value)),
             Value::Number(n) => n.to_string(),
             Value::Array(values) => repr_container(
                 false,
@@ -3112,32 +3968,31 @@ mod native {
         }
     }
 
-    // verus-boundary 119f78c820fdd9c64561f62bbf0fd8c73bceabf24abb20563e296a529943c984 Renders platform filesystem errors for the command diagnostic wire format.
+    // verus-boundary 60316e3396aa91e324bb8b7de5234f8d1968484890356134034c124468a00bbf Supplies platform errno constants, display reason and the original quoted path to diagnostic_code_name and file_error_message.
     fn file_diagnostic(path: &Path, error: &std::io::Error, minor: u32) -> String {
         use rustix::io::Errno;
         let Some(code) = error.raw_os_error() else {
-            return format!("OSError: {error}");
+            return file_error_message(None, &error.to_string());
         };
-        let kind = match Errno::from_raw_os_error(code) {
-            Errno::NOENT => "FileNotFoundError",
-            Errno::ISDIR => "IsADirectoryError",
-            Errno::NOTDIR => "NotADirectoryError",
-            Errno::ACCESS | Errno::PERM => "PermissionError",
-            Errno::EXIST => "FileExistsError",
-            Errno::PIPE => "BrokenPipeError",
-            Errno::INTR => "InterruptedError",
-            Errno::AGAIN => "BlockingIOError",
-            Errno::TIMEDOUT => "TimeoutError",
-            _ => "OSError",
-        };
+        const NAMES: &[(i32, &str)] = &[
+            (Errno::NOENT.raw_os_error(), "FileNotFoundError"),
+            (Errno::ISDIR.raw_os_error(), "IsADirectoryError"),
+            (Errno::NOTDIR.raw_os_error(), "NotADirectoryError"),
+            (Errno::ACCESS.raw_os_error(), "PermissionError"),
+            (Errno::PERM.raw_os_error(), "PermissionError"),
+            (Errno::EXIST.raw_os_error(), "FileExistsError"),
+            (Errno::PIPE.raw_os_error(), "BrokenPipeError"),
+            (Errno::INTR.raw_os_error(), "InterruptedError"),
+            (Errno::AGAIN.raw_os_error(), "BlockingIOError"),
+            (Errno::TIMEDOUT.raw_os_error(), "TimeoutError"),
+        ];
+        let kind = diagnostic_code_name(code, NAMES).unwrap_or("OSError");
         let text = error.to_string();
         let reason = text
             .strip_suffix(&format!(" (os error {code})"))
             .unwrap_or(&text);
-        format!(
-            "{kind}: [Errno {code}] {reason}: {}",
-            python_string(&path.to_string_lossy(), minor)
-        )
+        let path = python_string(&path.to_string_lossy(), minor);
+        file_error_message(Some((code, kind, reason, &path)), &text)
     }
 
     // verus-boundary d4a4dd5e918619d3ee8f683c7f4f3bd06023473cb68b0d3fda58596e80a54092 Reads the first invalid offset and optional nonzero width from the standard decoder of these same bytes.
@@ -3145,52 +4000,52 @@ mod native {
         utf8_decode_error(bytes, error.valid_up_to(), error.error_len())
     }
 
-    // verus-boundary 1fb447ba2eab2ef8f40bce147a0af9ba8061904546bdf79631abfe0ee016079c Maps platform-specific rustix signal constants to their operating system names.
+    // verus-boundary 20b21da3c1478c76aae6f9dcda1c18b1a03e06142a9a6d6b4c8191023afc2886 Supplies the platform-specific rustix signal constants and compatibility names to diagnostic_code_name.
     fn signal_name(number: i32) -> Option<&'static str> {
         use rustix::process::Signal;
-        Some(match Signal::from_named_raw(number)? {
-            Signal::HUP => "SIGHUP",
-            Signal::INT => "SIGINT",
-            Signal::QUIT => "SIGQUIT",
-            Signal::ILL => "SIGILL",
-            Signal::TRAP => "SIGTRAP",
-            Signal::ABORT => "SIGABRT",
-            Signal::BUS => "SIGBUS",
-            Signal::FPE => "SIGFPE",
-            Signal::KILL => "SIGKILL",
-            Signal::USR1 => "SIGUSR1",
-            Signal::SEGV => "SIGSEGV",
-            Signal::USR2 => "SIGUSR2",
-            Signal::PIPE => "SIGPIPE",
-            Signal::ALARM => "SIGALRM",
-            Signal::TERM => "SIGTERM",
-            Signal::CHILD => "SIGCHLD",
-            Signal::CONT => "SIGCONT",
-            Signal::STOP => "SIGSTOP",
-            Signal::TSTP => "SIGTSTP",
-            Signal::TTIN => "SIGTTIN",
-            Signal::TTOU => "SIGTTOU",
-            Signal::URG => "SIGURG",
-            Signal::XCPU => "SIGXCPU",
-            Signal::XFSZ => "SIGXFSZ",
-            Signal::VTALARM => "SIGVTALRM",
-            Signal::PROF => "SIGPROF",
-            Signal::WINCH => "SIGWINCH",
-            Signal::IO => "SIGIO",
-            Signal::SYS => "SIGSYS",
+        const NAMES: &[(i32, &str)] = &[
+            (Signal::HUP.as_raw(), "SIGHUP"),
+            (Signal::INT.as_raw(), "SIGINT"),
+            (Signal::QUIT.as_raw(), "SIGQUIT"),
+            (Signal::ILL.as_raw(), "SIGILL"),
+            (Signal::TRAP.as_raw(), "SIGTRAP"),
+            (Signal::ABORT.as_raw(), "SIGABRT"),
+            (Signal::BUS.as_raw(), "SIGBUS"),
+            (Signal::FPE.as_raw(), "SIGFPE"),
+            (Signal::KILL.as_raw(), "SIGKILL"),
+            (Signal::USR1.as_raw(), "SIGUSR1"),
+            (Signal::SEGV.as_raw(), "SIGSEGV"),
+            (Signal::USR2.as_raw(), "SIGUSR2"),
+            (Signal::PIPE.as_raw(), "SIGPIPE"),
+            (Signal::ALARM.as_raw(), "SIGALRM"),
+            (Signal::TERM.as_raw(), "SIGTERM"),
+            (Signal::CHILD.as_raw(), "SIGCHLD"),
+            (Signal::CONT.as_raw(), "SIGCONT"),
+            (Signal::STOP.as_raw(), "SIGSTOP"),
+            (Signal::TSTP.as_raw(), "SIGTSTP"),
+            (Signal::TTIN.as_raw(), "SIGTTIN"),
+            (Signal::TTOU.as_raw(), "SIGTTOU"),
+            (Signal::URG.as_raw(), "SIGURG"),
+            (Signal::XCPU.as_raw(), "SIGXCPU"),
+            (Signal::XFSZ.as_raw(), "SIGXFSZ"),
+            (Signal::VTALARM.as_raw(), "SIGVTALRM"),
+            (Signal::PROF.as_raw(), "SIGPROF"),
+            (Signal::WINCH.as_raw(), "SIGWINCH"),
+            (Signal::IO.as_raw(), "SIGIO"),
+            (Signal::SYS.as_raw(), "SIGSYS"),
             #[cfg(target_os = "linux")]
-            Signal::STKFLT => "SIGSTKFLT",
+            (Signal::STKFLT.as_raw(), "SIGSTKFLT"),
             #[cfg(target_os = "linux")]
-            Signal::POWER => "SIGPWR",
+            (Signal::POWER.as_raw(), "SIGPWR"),
             #[cfg(target_os = "macos")]
-            Signal::INFO => "SIGINFO",
+            (Signal::INFO.as_raw(), "SIGINFO"),
             #[cfg(target_os = "macos")]
-            Signal::EMT => "SIGEMT",
-            _ => return None,
-        })
+            (Signal::EMT.as_raw(), "SIGEMT"),
+        ];
+        diagnostic_code_name(number, NAMES)
     }
 
-    // verus-boundary 89da198ded2be7d26bc1648940693890db3b4d004acb820938e32a8e01d116ea Formats child status and byte diagnostics with platform-specific signal names.
+    // verus-boundary 3c7964c4bda76e654cde87d9c25d32785be3e8a09f2ad1cc7895a9311fbecf43 Supplies both UTF-8 observations and platform signal names to child_stream_error and child_signal.
     pub fn child_diagnostic(
         runner: &str,
         capability: &str,
@@ -3198,19 +4053,17 @@ mod native {
         stdout: &[u8],
         stderr: &[u8],
     ) -> String {
-        for bytes in [stdout, stderr] {
-            if let Err(error) = std::str::from_utf8(bytes) {
-                return invalid_utf8(bytes, error);
-            }
+        if let Some(error) = child_stream_error(stdout, stderr, |bytes| {
+            std::str::from_utf8(bytes)
+                .err()
+                .map(|error| invalid_utf8(bytes, error))
+        }) {
+            return error;
         }
-        let status = if code >= 0 {
-            format!("returned non-zero exit status {code}.")
-        } else {
-            let signal = code.unsigned_abs();
-            match i32::try_from(signal).ok().and_then(signal_name) {
-                Some(name) => format!("died with <Signals.{name}: {signal}>."),
-                None => format!("died with unknown signal {signal}."),
-            }
+        let status = match child_signal(code, signal_name) {
+            None => format!("returned non-zero exit status {code}."),
+            Some((signal, Some(name))) => format!("died with <Signals.{name}: {signal}>."),
+            Some((signal, None)) => format!("died with unknown signal {signal}."),
         };
         format!(
             "subprocess.CalledProcessError: Command '[{}, {}]' {status}",
@@ -3357,7 +4210,7 @@ mod native {
         Ok(p.into())
     }
 
-    // verus-boundary 6829f4064bdf94ca0b83fb5fcd2756eed6fcdb5399e4fd4521f0bfd51f094a73 Provides native metadata and original reader callbacks to read_charged.
+    // verus-boundary 1c2f1d5142a41eddaf153e6e2db317fb0810871395769b60f7ac7acc1b98b82b Supplies path resolution, metadata and the runner callback for the charged operation and original reference.
     fn original(
         root: &Path,
         reference: &Value,
@@ -3368,16 +4221,17 @@ mod native {
         paths: &mut Vec<PathBuf>,
         read: &mut impl FnMut(Value) -> Result<Value, ReportError>,
     ) -> Result<Value, ReportError> {
-        let p = path(root, text(field(reference, "path")?)?)?;
         read_charged(
             paths,
-            p.clone(),
+            reference,
+            operation,
             remaining,
-            || {
-                fs::metadata(root.join(&p))
+            |reference| Ok(path(root, text(field(reference, "path")?)?)?),
+            |path| {
+                fs::metadata(root.join(path))
                     .map(|metadata| metadata.len())
                     .map_err(|error| {
-                        ReportError::file(&p, error, python_minor)
+                        ReportError::file(path, error, python_minor)
                             .at(ReportSite::Retained(RetainedPhase::Stat, source))
                     })
             },
@@ -3385,11 +4239,11 @@ mod native {
                 ReportError::from("landed report exceeds the registered byte limit")
                     .at(ReportSite::Retained(RetainedPhase::Budget, source))
             },
-            || read(json!({"operation":operation,"original":reference})),
+            |operation, reference| read(json!({"operation":operation,"original":reference})),
         )
     }
 
-    // verus-boundary 24e6b6a87b37a2e360e4cc48609108818a3a8d52e5489747d93a0ab6f2c527c9 Projects JSON into retained_publication, publication_paths and retained_streams with a shared byte budget.
+    // verus-boundary f084c8631913a97f711695425cf8caa605198efa7ebbb11c6d83e1b793ee13fe Supplies JSON and filesystem observations to retained_report, publication_paths and retained_streams.
     fn retained(
         root: &Path,
         check: &Value,
@@ -3411,119 +4265,130 @@ mod native {
         let source = path(root, text(field(reference, "path")?)?)
             .map_err(|e| ReportError::from(e).at(stage(InvalidSource)))?;
         paths.push(source.clone());
-        let report = decode(
-            max_digits,
-            original(
-                root,
-                reference,
-                "read-original",
-                OriginalUse::Report,
-                &mut limit,
-                limits.python_minor,
-                paths,
-                read,
-            )?,
-        )
-        .map_err(|e| e.at(stage(ReportJson)))?;
-        let published = retained_publication(|kind| -> Result<bool, ReportError> {
-            use PublicationField::*;
-            Ok(match kind {
-                Schema => field(&report, "schema")? == "chrono-check-report/v2",
-                Source => field(&report, "retained_report")? == &json!(source),
-                NoInlineResponse => report.get("response").is_none(),
-                Slot => field(field(&report, "publication")?, "slot")? == &json!(slot),
-            })
-        })?;
-        if !published {
-            return Err(
-                ReportError::from("unexpected retained check publication").at(stage(Publication))
-            );
-        }
-        let names = field(field(&report, "publication")?, "originals")?
-            .as_array()
-            .ok_or("expected publication originals")?;
-        publication_paths(
-            paths,
-            names.len(),
-            false,
-            |i| text(&names[i]).map_err(ReportError::from),
-            |name| {
-                let p = path(root, name)?;
-                if !root.join(&p).is_file() {
-                    return Err(
-                        ReportError::from(format!("missing publication original: {name}"))
-                            .at(stage(MissingOriginal)),
-                    );
-                }
-                let covered = p.starts_with(slot.parent().unwrap());
-                Ok((p, covered))
-            },
-        )?;
-        let judge = field(&report, "judge")?;
-        if !references_only(
-            judge.get("stdout").is_some(),
-            judge.get("stderr").is_some(),
-            judge.get("stdout_bytes").is_some(),
-            judge.get("stderr_bytes").is_some(),
-        ) {
-            return Err(ReportError::from(
-                "retained process contains a second stream representation",
-            )
-            .at(stage(StreamCopy)));
-        }
-        let launch = judge.get("launch_original").filter(|v| !v.is_null());
-        let (_, response) = retained_streams(
+        retained_report(
             (paths, &mut limit, read),
-            launch.is_some(),
-            |(paths, remaining, read), stream, operation| {
-                let value = (|| {
-                    let (name, source) = match stream {
-                        JudgeStream::Stdout => ("stdout", OriginalUse::Stdout),
-                        JudgeStream::Stderr => ("stderr", OriginalUse::Stderr),
-                        JudgeStream::Launch => {
-                            return original(
+            |(paths, remaining, read), operation| {
+                let value = original(
+                    root,
+                    reference,
+                    operation,
+                    OriginalUse::Report,
+                    remaining,
+                    limits.python_minor,
+                    paths,
+                    read,
+                )
+                .and_then(|value| decode(max_digits, value).map_err(|e| e.at(stage(ReportJson))));
+                ((paths, remaining, read), value)
+            },
+            |(paths, remaining, read), report| {
+                let publication = (|| {
+                    let published = retained_publication(|kind| -> Result<bool, ReportError> {
+                        use PublicationField::*;
+                        Ok(match kind {
+                            Schema => field(report, "schema")? == "chrono-check-report/v2",
+                            Source => field(report, "retained_report")? == &json!(source),
+                            NoInlineResponse => report.get("response").is_none(),
+                            Slot => field(field(report, "publication")?, "slot")? == &json!(slot),
+                        })
+                    })?;
+                    if !published {
+                        return Err(ReportError::from("unexpected retained check publication")
+                            .at(stage(Publication)));
+                    }
+                    let names = field(field(report, "publication")?, "originals")?
+                        .as_array()
+                        .ok_or("expected publication originals")?;
+                    publication_paths(
+                        paths,
+                        names.len(),
+                        false,
+                        |i| text(&names[i]).map_err(ReportError::from),
+                        |name| {
+                            let p = path(root, name)?;
+                            if !root.join(&p).is_file() {
+                                return Err(ReportError::from(format!(
+                                    "missing publication original: {name}"
+                                ))
+                                .at(stage(MissingOriginal)));
+                            }
+                            let covered = p.starts_with(slot.parent().unwrap());
+                            Ok((p, covered))
+                        },
+                    )?;
+                    Ok::<_, ReportError>(())
+                })();
+                ((paths, remaining, read), publication)
+            },
+            |(paths, remaining, read), report| {
+                let judge = field(report, "judge")?;
+                if !references_only(
+                    judge.get("stdout").is_some(),
+                    judge.get("stderr").is_some(),
+                    judge.get("stdout_bytes").is_some(),
+                    judge.get("stderr_bytes").is_some(),
+                ) {
+                    return Err(ReportError::from(
+                        "retained process contains a second stream representation",
+                    )
+                    .at(stage(StreamCopy)));
+                }
+                let launch = judge.get("launch_original").filter(|v| !v.is_null());
+                let (_, response) = retained_streams(
+                    (paths, remaining, read),
+                    launch.is_some(),
+                    |(paths, remaining, read), stream, operation| {
+                        let value = (|| {
+                            let (name, source) = match stream {
+                                JudgeStream::Stdout => ("stdout", OriginalUse::Stdout),
+                                JudgeStream::Stderr => ("stderr", OriginalUse::Stderr),
+                                JudgeStream::Launch => {
+                                    return original(
+                                        root,
+                                        launch.expect("only scheduled when present"),
+                                        operation,
+                                        OriginalUse::Launch,
+                                        remaining,
+                                        limits.python_minor,
+                                        paths,
+                                        read,
+                                    );
+                                }
+                            };
+                            let reference = field(judge, &format!("{name}_original"))?;
+                            let complete = field(judge, &format!("{name}_complete"))? == true;
+                            if !stream_complete(complete, || -> Result<bool, ReportError> {
+                                Ok(field(reference, "sha256")?
+                                    == field(judge, &format!("{name}_sha256"))?)
+                            })? {
+                                return Err(ReportError::from(format!(
+                                    "incomplete or mismatched judge {name}"
+                                ))
+                                .at(stage(Incomplete)));
+                            }
+                            let value = original(
                                 root,
-                                launch.expect("only scheduled when present"),
+                                reference,
                                 operation,
-                                OriginalUse::Launch,
+                                source,
                                 remaining,
                                 limits.python_minor,
                                 paths,
                                 read,
-                            );
-                        }
-                    };
-                    let reference = field(judge, &format!("{name}_original"))?;
-                    let complete = field(judge, &format!("{name}_complete"))? == true;
-                    if !stream_complete(complete, || -> Result<bool, ReportError> {
-                        Ok(field(reference, "sha256")? == field(judge, &format!("{name}_sha256"))?)
-                    })? {
-                        return Err(ReportError::from(format!(
-                            "incomplete or mismatched judge {name}"
-                        ))
-                        .at(stage(Incomplete)));
-                    }
-                    let value = original(
-                        root,
-                        reference,
-                        operation,
-                        source,
-                        remaining,
-                        limits.python_minor,
-                        paths,
-                        read,
-                    )?;
-                    match stream {
-                        JudgeStream::Stdout => {
-                            decode(max_digits, value).map_err(|e| e.at(stage(ResponseJson)))
-                        }
-                        _ => Ok(value),
-                    }
-                })();
-                ((paths, remaining, read), value)
+                            )?;
+                            match stream {
+                                JudgeStream::Stdout => {
+                                    decode(max_digits, value).map_err(|e| e.at(stage(ResponseJson)))
+                                }
+                                _ => Ok(value),
+                            }
+                        })();
+                        ((paths, remaining, read), value)
+                    },
+                );
+                response
             },
-        );
-        Ok((report, response?))
+        )
     }
 
     // The local, unscoped runner publishes one slot. CI unit and collection reports
@@ -3531,30 +4396,37 @@ mod native {
     const LOCAL_SLOT: &str = ".chrono-harness/state/report.json";
     const HOST_CONFIG: &str = ".chrono-harness/config.json";
 
-    // verus-boundary 9d755dabb22f245312d545542861665d3f1437af8117bda13eacb34242851df8 Reads filesystem directory entries and checks non-regular members against valid_member.
+    // verus-boundary 3f53b48ecf521d5b9608d2575201ef737cc43ed2fe440371029928b467a9bfa2 Walks native directory entries and supplies canonical target observations to snapshot_member.
     fn snapshot_contents(dir: &Path) -> Result<(), String> {
         let mut dirs = vec![dir.to_owned()];
         while let Some(current) = dirs.pop() {
             for entry in fs::read_dir(current).map_err(|e| e.to_string())? {
                 let entry = entry.map_err(|e| e.to_string())?;
                 let kind = entry.file_type().map_err(|e| e.to_string())?;
-                if kind.is_dir() {
-                    dirs.push(entry.path());
-                } else if !kind.is_file() {
-                    let target = entry.path().canonicalize().map_err(|e| e.to_string())?;
-                    if !valid_member(kind.is_symlink(), target.starts_with(dir), target.is_file()) {
-                        return Err(format!(
+                let descend = snapshot_member(
+                    kind.is_dir(),
+                    kind.is_file(),
+                    kind.is_symlink(),
+                    || {
+                        let target = entry.path().canonicalize().map_err(|e| e.to_string())?;
+                        Ok((target.starts_with(dir), target.is_file()))
+                    },
+                    || {
+                        format!(
                             "unsupported published snapshot member: {}",
                             entry.path().display()
-                        ));
-                    }
+                        )
+                    },
+                )?;
+                if descend {
+                    dirs.push(entry.path());
                 }
             }
         }
         Ok(())
     }
 
-    // verus-boundary ef22e42ed410cf4716b9d4b263778b7218c97199e535a560b12f46d0df9e9ffb Reads and identifies the original publication and visits all judge JSON records for confirms_range, confirm_judge and full_verdict.
+    // verus-boundary 657366b5de38900250ca361f2b575125d433ecf37b7730d9fd3792d234bb0427 Supplies the local slot, observed report fields and original bytes to the full-report checks.
     fn full_report(
         root: &Path,
         limits: ConfigLimits,
@@ -3565,8 +4437,9 @@ mod native {
         read: &mut impl FnMut(Value) -> Result<Value, ReportError>,
     ) -> Result<(), ReportError> {
         let slot = path(root, LOCAL_SLOT)?;
-        paths.push(slot.clone());
-        let bytes = read(json!({"operation":"read-bounded-text","path":slot,"limit":64 << 20}))?;
+        let bytes = read_full_slot(paths, slot.clone(), |path, operation, limit| {
+            read(json!({"operation":operation,"path":path,"limit":limit}))
+        })?;
         let raw = text(&bytes)?;
         let report: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
         let receipt = &report["publication"];
@@ -3582,13 +4455,46 @@ mod native {
             return Err("unexpected local full report publication".into());
         }
         let original = path(root, text(&report["report_path"])?)?;
-        if original == slot {
-            return Err("expected a distinct retained full report".into());
-        }
-        paths.push(original.clone());
-        read(
-            json!({"operation":"verify-original","original":{"path":original,"sha256":crate::files::sha256(raw.as_bytes())}}),
-        )?;
+        let same_slot = original == slot;
+        after_full_original(
+            (paths, read),
+            |(paths, read)| {
+                let result = verify_full_original(
+                    paths,
+                    original,
+                    same_slot,
+                    raw,
+                    |path, text, operation| {
+                        read(json!({"operation":operation,"original":{
+                            "path":path,"sha256":crate::files::sha256(text.as_bytes())
+                        }}))
+                        .map(|_| ())
+                    },
+                    || "expected a distinct retained full report".into(),
+                );
+                ((paths, read), result)
+            },
+            |(paths, read)| {
+                inspect_full_publication(
+                    root, limits, settings, base, candidate, &report, paths, read,
+                )
+            },
+        )
+    }
+
+    // verus-boundary ef6c7680f690662606943fa9a1ac5a9f724bc1715be903d0bb2acc1325c05d55 Supplies publication paths, registry bytes and judge facts after the report original is verified.
+    fn inspect_full_publication(
+        root: &Path,
+        limits: ConfigLimits,
+        settings: &Value,
+        base: &str,
+        candidate: &str,
+        report: &Value,
+        paths: &mut Vec<PathBuf>,
+        read: &mut impl FnMut(Value) -> Result<Value, ReportError>,
+    ) -> Result<(), ReportError> {
+        let receipt = &report["publication"];
+        let request = &report["request"];
         let names = receipt["originals"]
             .as_array()
             .ok_or("expected publication originals")?;
@@ -3702,7 +4608,7 @@ mod native {
         .map_err(|error| error.native)
     }
 
-    // verus-boundary bd8206e99a6e9de537aee0011512c206e5e177b1419edeac7836916a572d9ec5 Reads the selected profile and report for scope_with_slot and ordered_range_verdict and supplies observed field values.
+    // verus-boundary 486a4b251e4a620516559a20e3cdfba02a614edd5141a8a9abe5f9bdc46dd8db Supplies profile, settings, runner observations and bindings for the bounded read and range verdict.
     fn collect_report(
         root: &Path,
         limits: ConfigLimits,
@@ -3773,29 +4679,39 @@ mod native {
         let settings = selected.unwrap_or(host);
         let policy = field(&settings, "policy")
             .map_err(|error| error.at(ReportSite::SettingsPolicy("settings[\"policy\"]")))?;
-        let fields = settings_members(policy, "settings[\"policy\"].get")?;
-        let collection_limits = fields
-            .get("collection_limits")
-            .map(|value| {
-                settings_members(
-                    value,
+        let limit = scoped_limit(
+            policy,
+            |policy| -> Result<_, ReportError> {
+                Ok(settings_members(policy, "settings[\"policy\"].get")?.get("collection_limits"))
+            },
+            |limits| {
+                Ok(settings_members(
+                    limits,
                     "settings[\"policy\"].get(\"collection_limits\", {}).get",
-                )
-            })
-            .transpose()?;
-        let configured = collection_limits.and_then(|limits| limits.get("report_bytes"));
-        let limit =
-            report_limit(configured.map(Value::as_u64)).ok_or("invalid report byte limit")?;
-        let check = decode(
-            max_digits,
-            read(json!({"operation":"read-bounded-text","path":slot,"limit":limit}))?,
-        )?;
-        let (report, response) = match field(&profile, "retained_reference")?
-            .as_bool()
-            .ok_or("missing retained_reference")?
-        {
-            true => retained(root, &check, &slot, limit, limits, paths, &mut read)?,
-            false => {
+                )?
+                .get("report_bytes")
+                .map(Value::as_u64))
+            },
+        )?
+        .ok_or("invalid report byte limit")?;
+        let (report, response) = scoped_report(
+            (paths, &mut read),
+            &slot,
+            limit,
+            |(paths, read), slot, operation, limit| {
+                let result = read(json!({"operation":operation,"path":slot,"limit":limit}))
+                    .and_then(|value| decode(max_digits, value));
+                ((paths, read), result)
+            },
+            || {
+                field(&profile, "retained_reference")?
+                    .as_bool()
+                    .ok_or_else(|| "missing retained_reference".into())
+            },
+            |(paths, read), slot, limit, check, is_retained| {
+                if is_retained {
+                    return retained(root, &check, slot, limit, limits, paths, read);
+                }
                 if field(&check, "schema")? != "chrono-check-report/v1" {
                     return Err(ReportError::from("expected an inline check report")
                         .at(ReportSite::InlineSchema));
@@ -3803,9 +4719,9 @@ mod native {
                 let response = field(&check, "response")
                     .map_err(|e| e.at(ReportSite::Response))?
                     .clone();
-                (check, response)
-            }
-        };
+                Ok((check, response))
+            },
+        )?;
         let confirmed = ordered_range_verdict(|kind| -> Result<bool, ReportError> {
             use RangeField::*;
             let (group, key) = kind.keys();
@@ -3837,7 +4753,7 @@ mod native {
         Ok(())
     }
 
-    // verus-boundary 09142d8079aa126d19249b3d861fd8ac723230be57ebee99aa0aa278325fd08e Projects wire slots and streams into ReferenceOrder::observe.
+    // verus-boundary bfc411758e96d2bcae091fa25e516095c4d8929265f9d855537664bf718ef7ce Decodes wire slots and named stream references for ReferenceOrder::observe.
     fn observe_reference_response(
         order: &mut ReferenceOrder<serde_yaml_ng::Value>,
         operation: &str,
@@ -3871,12 +4787,10 @@ mod native {
                     .as_str()
                     .and_then(|doc| serde_json::from_str::<Report>(doc).ok())
                     .and_then(|doc| doc.judge)
-                    .map(|judge| {
-                        (
-                            judge.stdout_original,
-                            judge.stderr_original,
-                            judge.launch_original,
-                        )
+                    .map(|judge| StreamReferences {
+                        stdout: judge.stdout_original,
+                        stderr: judge.stderr_original,
+                        launch: judge.launch_original,
                     })
             },
         );
@@ -3937,7 +4851,7 @@ mod native {
         )
     }
 
-    // verus-boundary d2e3f5bcd24ff42aa2e13f47b77386b5a3e3a52f937955748d50522972415746 Executes the retained runner and decodes replies through process_outcome, runner_reply and ReferenceOrder.
+    // verus-boundary a507dcb9d249658fa44aa4829dbe5ebe5da8a54d59f0d043a085df165f283224 Supplies child IO to runner_exchange and the joined output and request operation to consume_runner_output.
     fn retained_query(
         root: &Path,
         limits: ConfigLimits,
@@ -3955,7 +4869,7 @@ mod native {
         let capability = "retained-artifacts-v1";
         use std::os::unix::process::CommandExt;
         let mut command = std::process::Command::new(root.join(runner));
-        let mut child = command
+        let child = command
             .arg0(runner)
             .current_dir(root)
             .arg(capability)
@@ -3970,18 +4884,30 @@ mod native {
             })
         });
         let request = python_request(&input, ordered);
-        let written = child.stdin.take().expect("piped stdin").write_all(&request);
-        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        let (written, output) = runner_exchange(
+            child,
+            &request,
+            |mut child, bytes| {
+                let written = child.stdin.take().expect("piped stdin").write_all(bytes);
+                (child, written)
+            },
+            |child| child.wait_with_output().map_err(|e| e.to_string()),
+        )?;
         let broken_pipe = matches!(&written, Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe);
-        match process_outcome(written.err(), broken_pipe, output.status.success()) {
-            ProcessOutcome::Write(error) => return Err(error.to_string().into()),
-            ProcessOutcome::Decode => {}
-            ProcessOutcome::Exit => {
+        let (_, result) = consume_runner_output(
+            references,
+            input["operation"].as_str().unwrap_or(""),
+            &output,
+            written.err(),
+            broken_pipe,
+            output.status.success(),
+            |error| error.to_string().into(),
+            |output| {
                 let code = output
                     .status
                     .code()
                     .unwrap_or_else(|| -output.status.signal().unwrap_or(1));
-                return Err(ReportError {
+                ReportError {
                     native: format!("{capability} exited {code}"),
                     site: runner_site(RunnerFailure::Exit),
                     python: child_diagnostic(
@@ -3991,34 +4917,40 @@ mod native {
                         &output.stdout,
                         &output.stderr,
                     ),
-                });
-            }
-        }
-        let reply = parse_json(&output.stdout, limits.max_digits).map_err(|e| {
-            if e.python
-                .starts_with("json.decoder.JSONDecodeError: Expecting value:")
-            {
-                e.at(runner_site(RunnerFailure::BadJson))
-            } else {
-                e
-            }
-        })?;
-        let value = runner_reply(reply.get("Ok"), || match field(&reply, "Err") {
-            Err(error) => error,
-            Ok(detail) => ReportError {
-                native: detail.to_string(),
-                site: runner_site(RunnerFailure::Rejected),
-                python: format!(
-                    "ValueError: {}",
-                    detail
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| python_repr(detail, limits.python_minor))
-                ),
+                }
             },
-        })?;
-        observe_reference_response(references, input["operation"].as_str().unwrap_or(""), value);
-        Ok(value.clone())
+            |output| {
+                let reply = parse_json(&output.stdout, limits.max_digits).map_err(|e| {
+                    if e.python
+                        .starts_with("json.decoder.JSONDecodeError: Expecting value:")
+                    {
+                        e.at(runner_site(RunnerFailure::BadJson))
+                    } else {
+                        e
+                    }
+                })?;
+                runner_reply(reply.get("Ok"), || match field(&reply, "Err") {
+                    Err(error) => error,
+                    Ok(detail) => ReportError {
+                        native: detail.to_string(),
+                        site: runner_site(RunnerFailure::Rejected),
+                        python: format!(
+                            "ValueError: {}",
+                            detail
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| python_repr(detail, limits.python_minor))
+                        ),
+                    },
+                })
+                .cloned()
+            },
+            |references, operation, value| {
+                observe_reference_response(references, operation, value);
+                references
+            },
+        );
+        result
     }
 
     // verus-boundary 46566f2e6ece4447ddbc49437a7831cd83fc219520de3bd87613141bf5a53491 Appends PathOutput::encode bytes to the native GitHub output descriptor.
@@ -4046,7 +4978,7 @@ mod native {
             .map_err(|e| ReportError::file(target, e, minor))
     }
 
-    // verus-boundary f5ba024b1129790ea2cc665faec7e59fef664a6da5dce27c7efd548bfdfb4cbe Binds report collection and path publication IO to final_result and chained_diagnostic.
+    // verus-boundary b6d0f0500233644d13abc4688ec48d02c560049ef1b5b681fcc9f2cb71fb0c2a Supplies collection, publication and traceback construction to finish_report.
     fn run(
         root: &Path,
         base: &str,
@@ -4056,50 +4988,48 @@ mod native {
         python_limits: Option<ConfigLimits>,
     ) -> Result<(), ReportError> {
         let mut references = ReferenceOrder::new();
-        let mut paths = vec![];
-        let result = collect_report(
-            root,
-            python_limits.unwrap_or_default(),
-            base,
-            candidate,
-            &mut paths,
-            |input| {
-                if let Some(limits) = python_limits {
-                    retained_query(root, limits, runner, input, &mut references)
-                } else {
-                    crate::runtime_session::Session::query(
-                        root,
-                        runner,
-                        "retained-artifacts-v1",
-                        input,
-                    )
-                    .map_err(Into::into)
-                }
+        finish_report(
+            Vec::new(),
+            |mut paths| {
+                let result = collect_report(
+                    root,
+                    python_limits.unwrap_or_default(),
+                    base,
+                    candidate,
+                    &mut paths,
+                    |input| {
+                        if let Some(limits) = python_limits {
+                            retained_query(root, limits, runner, input, &mut references)
+                        } else {
+                            crate::runtime_session::Session::query(
+                                root,
+                                runner,
+                                "retained-artifacts-v1",
+                                input,
+                            )
+                            .map_err(Into::into)
+                        }
+                    },
+                    |file| {
+                        crate::runtime_session::Session::selected_config(root, runner, file)
+                            .map_err(Into::into)
+                    },
+                );
+                (paths, result)
             },
-            |file| {
-                crate::runtime_session::Session::selected_config(root, runner, file)
-                    .map_err(Into::into)
+            |paths| {
+                publish_paths(
+                    prefix,
+                    paths,
+                    python_limits.unwrap_or_default().python_minor,
+                )
             },
-        );
-        let publication = publish_paths(
-            prefix,
-            paths,
-            python_limits.unwrap_or_default().python_minor,
-        );
-        match final_result(result.is_ok(), publication.is_ok()) {
-            PublicationResult::Success | PublicationResult::ReportFailed => result,
-            PublicationResult::PublishFailed => publication,
-            PublicationResult::Chained => {
-                let (Err(cause), Err(publication)) = (result, publication) else {
-                    unreachable!("the two failed operations carry both diagnostics")
-                };
-                Err(ReportError {
-                    native: publication.native.clone(),
-                    python: chained_diagnostic(&cause.python, &publication.python),
-                    site: ReportSite::During(Box::new(cause), Box::new(publication)),
-                })
-            }
-        }
+            |cause, publication| ReportError {
+                native: publication.native.clone(),
+                python: chained_diagnostic(&cause.python, &publication.python),
+                site: ReportSite::During(Box::new(cause), Box::new(publication)),
+            },
+        )
     }
 
     // verus-boundary 8a8de9cca762eff6ce23738b039d941d99f2db126fe9fc39d30c77d01e3f4f63 Renders original argument errors for python_arguments or submits the selected range.
@@ -4196,7 +5126,7 @@ mod native {
             self.mark_line(out, source, start, expression, prefix);
         }
 
-        // verus-boundary b960a195d5301f0a03817564aab050f46ca32a5002eb10f68050cd66767224b0 Appends styled source and caret bytes through trace_source at the supplied offsets.
+        // verus-boundary a93a4af3df8f488bde3a633dd89f992afd98dca1b3534cdc3a63f89cee8e006b Projects matched source slices into marked_source and supplies native glyph repetition.
         fn mark_line(
             &self,
             out: &mut String,
@@ -4205,19 +5135,14 @@ mod native {
             expression: &str,
             prefix: usize,
         ) {
-            trace_source(
+            marked_source(
                 out,
+                self.color,
                 &source[..start],
-                &self.styled("31", &expression[..prefix]),
-                &self.styled("1;31", &expression[prefix..]),
+                &expression[..prefix],
+                &expression[prefix..],
                 &source[start + expression.len()..],
-            );
-            trace_source(
-                out,
-                &" ".repeat(start),
-                &self.styled("31", &"~".repeat(prefix)),
-                &self.styled("1;31", &"^".repeat(expression.len() - prefix)),
-                "",
+                |glyph, width| glyph.repeat(width),
             );
         }
 
@@ -4234,7 +5159,7 @@ mod native {
             );
         }
 
-        // verus-boundary 3c8108b0dfe3f65e676b57e9f9e94b0813b0f4a917e3c60ed2396a79530fbd98 Reads installed standard library source locations for the traceback renderer.
+        // verus-boundary 09236099115c66bab54029d8982bbf7accb8a837d6dbdf5a1532b89e0cad3bb8 Reads installed source and passes each declaration and statement to source_line in order.
         fn std_frame(
             &self,
             out: &mut String,
@@ -4258,11 +5183,17 @@ mod native {
             let mut lines = src.lines().enumerate();
             while let Some((i, raw)) = lines.next() {
                 let line = raw.trim();
-                if let Some(rest) = line.strip_prefix("def ") {
-                    inside = rest.split_once('(')?.0 == function;
-                }
-                if inside && line.starts_with(statement) {
-                    if file == "os.py" && self.os_source.starts_with('<') {
+                let (selected, matched) = source_line(
+                    inside,
+                    line.strip_prefix("def ")
+                        .map(|rest| rest.split_once('(').map(|(name, _)| name)),
+                    function,
+                    line,
+                    statement,
+                )?;
+                inside = selected;
+                if matched {
+                    if frozen_os_frame(file, self.os_source) {
                         self.header(out, self.os_source, i + 1, function);
                     } else {
                         let filename = if file == "os.py" {
@@ -4271,7 +5202,7 @@ mod native {
                             path.to_str()?
                         };
                         self.frame(out, filename, i + 1, function, line, marked);
-                        if multiline && matches!(self.markers, Markers::Calls) {
+                        if continuation_line(multiline, self.markers) {
                             let following = lines.next()?.1;
                             writeln!(
                                 out,
@@ -4287,15 +5218,13 @@ mod native {
             None
         }
 
-        // verus-boundary e526bc4251df4218e2b46125b7b818956d3f08a24f79ae40d15d5058f2736df2 Renders range lookup errors using RangeField keys and the source-specific statement.
+        // verus-boundary c3c61b63a61188040741ef3e267d1ba3513fa7b4532d67fc790057e181abd63e Supplies observed source locations and binds the failing field to the historical traceback positions.
         fn range_lookup_frames(
             &self,
             out: &mut String,
             field: RangeField,
             part: RangeLookup,
         ) -> Option<()> {
-            use RangeField::*;
-            use std::fmt::Write;
             let (group, key) = field.keys();
             let parent = if group.is_empty() {
                 "response".to_owned()
@@ -4308,25 +5237,7 @@ mod native {
                 RangeLookup::ResponseId => "response[\"request_id\"]".to_owned(),
             };
             if self.main_line == 95 {
-                let (line, source) = match field {
-                    Base | Candidate => (
-                        84,
-                        r#"if (report["request"]["base"] != base or report["request"]["candidate"] != candidate"#,
-                    ),
-                    RequestId => (
-                        85,
-                        r#"or report["request"]["request_id"] != response["request_id"]"#,
-                    ),
-                    JudgeExit | PublicationExit => (
-                        86,
-                        r#"or report["judge"]["exit_code"] != 0 or report["publication"]["exit_code"] != 0"#,
-                    ),
-                    Failure | Joined => (
-                        87,
-                        r#"or report["judge"]["failure"] is not None or not report["judge"]["owned_work_joined"]"#,
-                    ),
-                    Status => (88, r#"or response["status"] != "passed"):"#),
-                };
+                let (line, source) = registration_range_statement(field);
                 self.frame(out, self.script, line, "landed_report", source, &marked);
                 return Some(());
             }
@@ -4363,13 +5274,13 @@ mod native {
                     self.mark_line(out, &format!("    {predicate}"), 4, predicate, 0)
                 };
                 continuation(out, predicates[0].1);
-                writeln!(out, "    ...<6 lines>...").ok()?;
+                omitted_trace_lines(out, 6);
                 continuation(out, predicates[7].1);
                 self.mark_line(out, "):", 0, ")", 0);
             } else {
                 self.frame(out, self.script, 97, "landed_report", statement, call);
             }
-            let i = verdict_position(field);
+            let (i, decision_line, lambda_line) = copier_range_position(field);
             let (name, lambda) = predicates[i];
             let decisions = Path::new(self.script)
                 .parent()?
@@ -4380,16 +5291,16 @@ mod native {
             self.frame(
                 out,
                 decisions.to_str()?,
-                126 + i * 2,
+                decision_line,
                 "report_passed",
                 &format!("if not {check}:"),
                 &check,
             );
-            self.frame(out, self.script, 98 + i, "<lambda>", lambda, &marked);
+            self.frame(out, self.script, lambda_line, "<lambda>", lambda, &marked);
             Some(())
         }
 
-        // verus-boundary fa19f7d54b6570f2d7405d2af395335c3a798ec9d030927f48c22e1fbea37495 Formats runner IO errors with runner_location and runner_marker.
+        // verus-boundary 2fe8731de85d632ece5c0ef7bff8580e4513dade1de7275efcf90bed5b65b710 Supplies subprocess source to the selected runner frames and historical line positions.
         fn runner_frames(
             &self,
             out: &mut String,
@@ -4398,7 +5309,7 @@ mod native {
         ) -> Option<()> {
             use std::fmt::Write;
             let standalone = self.main_line == 95;
-            let (line, shift) = runner_location(standalone, profile);
+            let (line, _) = runner_location(standalone, profile);
             let (source, call) = if profile {
                 (
                     "profile = read({\"operation\": \"scoped-check-profile\", \"path\": profile_path})",
@@ -4417,17 +5328,11 @@ mod native {
                 call,
             );
             self.frame(out, self.script, line, "landed_report", source, marked);
+            let long = matches!(self.markers, Markers::Calls);
+            let (line, source, marked) = runner_reader_frame(standalone, long, issue);
+            self.frame(out, self.script, line, "runner_read", source, marked);
             match issue {
                 RunnerFailure::Exit => {
-                    let long = matches!(self.markers, Markers::Calls);
-                    self.frame(
-                        out,
-                        self.script,
-                        13 - shift,
-                        "runner_read",
-                        "result = subprocess.run(",
-                        if long { "" } else { "subprocess.run(" },
-                    );
                     if long {
                         writeln!(out, "        [\".chrono-harness/bin/chrono-harness\", \"retained-artifacts-v1\"],").ok()?;
                         writeln!(out, "        input=json.dumps(request) + \"\\n\", capture_output=True, text=True, check=True,").ok()?;
@@ -4442,36 +5347,14 @@ mod native {
                         true,
                     )
                 }
-                RunnerFailure::Rejected => {
-                    self.frame(
-                        out,
-                        self.script,
-                        19 - shift,
-                        "runner_read",
-                        "raise ValueError(reply[\"Err\"])",
-                        "",
-                    );
-                    Some(())
-                }
+                RunnerFailure::Rejected => Some(()),
                 RunnerFailure::BadJson => {
-                    self.frame(
-                        out,
-                        self.script,
-                        17 - shift,
-                        "runner_read",
-                        "reply = json.loads(result.stdout)",
-                        if matches!(self.markers, Markers::Calls) {
-                            ""
-                        } else {
-                            "json.loads(result.stdout)"
-                        },
-                    );
                     self.json_frames(out, "json.decoder.JSONDecodeError: Expecting value:")
                 }
             }
         }
 
-        // verus-boundary 1f9d66454c2d98b0944c35676f9911b9a45fb8fdb73d1fa8b544fd405942e69e Formats retained original errors using artifact_lines and installed pathlib source.
+        // verus-boundary 1397058078eaa296b85317609cf73a6a13921870544c04b443dc3e7d22c7c6c6 Binds the retained phase and original use to the historical source location.
         fn retained_frames(
             &self,
             out: &mut String,
@@ -4559,37 +5442,7 @@ mod native {
                 );
                 return Some(());
             }
-            let use_site = if matches!(phase, ResponseJson) {
-                OriginalUse::Stdout
-            } else {
-                usage
-            };
-            let (copier, standalone, statement, read_call) = match use_site {
-                OriginalUse::Report => (
-                    60,
-                    54,
-                    "report = json.loads(read_reference(original, \"read-original\"))",
-                    "read_reference(original, \"read-original\")",
-                ),
-                OriginalUse::Stdout => (
-                    86,
-                    73,
-                    "response = json.loads(read_reference(ref, \"read-original\"))",
-                    "read_reference(ref, \"read-original\")",
-                ),
-                OriginalUse::Stderr => (
-                    88,
-                    75,
-                    "read_reference(ref, \"verify-original\")",
-                    "read_reference(ref, \"verify-original\")",
-                ),
-                OriginalUse::Launch => (
-                    90,
-                    77,
-                    "read_reference(judge[\"launch_original\"], \"verify-original\")",
-                    "read_reference(judge[\"launch_original\"], \"verify-original\")",
-                ),
-            };
+            let (line, statement, read_call) = retained_statement(phase, registration, usage);
             let json = matches!(phase, ReportJson | ResponseJson);
             let marked = if json {
                 if matches!(self.markers, Markers::Calls) {
@@ -4600,7 +5453,7 @@ mod native {
             } else {
                 read_call
             };
-            report(out, copier, standalone, statement, marked);
+            self.frame(out, self.script, line, "landed_report", statement, marked);
             if json {
                 return self.json_frames(out, diagnostic);
             }
@@ -4648,9 +5501,10 @@ mod native {
             None
         }
 
-        // verus-boundary 32f52e09032fb2960406306cf5638e147900540820338725e92f373327c4d01e Maps JSON and Unicode diagnostics to locations in the installed interpreter sources.
+        // verus-boundary 45dc4043f14a038ae5ea28ed130eb9225768c5035f3dc035b058085f0b251d7c Uses the classified JSON diagnostic to locate the ordered installed source frames.
         fn json_frames(&self, out: &mut String, diagnostic: &str) -> Option<()> {
-            if diagnostic.starts_with("UnicodeDecodeError: ") {
+            let kind = json_trace(diagnostic)?;
+            if matches!(kind, JsonTrace::Unicode) {
                 let decode = "s.decode(detect_encoding(s), 'surrogatepass')";
                 let marker = if self.minor >= 13 { "" } else { decode };
                 return self.std_frame(
@@ -4662,13 +5516,6 @@ mod native {
                     false,
                 );
             }
-            let reason = if diagnostic.starts_with("ValueError: Exceeds the limit (")
-                || diagnostic.starts_with("RecursionError: ")
-            {
-                diagnostic
-            } else {
-                diagnostic.strip_prefix("json.decoder.JSONDecodeError: ")?
-            };
             self.std_frame(
                 out,
                 "json/__init__.py",
@@ -4677,7 +5524,7 @@ mod native {
                 "_default_decoder.decode(s)",
                 false,
             )?;
-            if reason.starts_with("Extra data:") {
+            if matches!(kind, JsonTrace::Extra) {
                 return self.std_frame(
                     out,
                     "json/decoder.py",
@@ -4695,7 +5542,7 @@ mod native {
                 "self.raw_decode(s, idx=_w(s, 0).end())",
                 false,
             )?;
-            let (line, mark) = if reason.starts_with("Expecting value:") {
+            let (line, mark) = if matches!(kind, JsonTrace::Value) {
                 (
                     "raise JSONDecodeError(\"Expecting value\", s, err.value) from None",
                     "",
@@ -4709,7 +5556,7 @@ mod native {
             self.std_frame(out, "json/decoder.py", "raw_decode", line, mark, false)
         }
 
-        // verus-boundary bcf6645941db4e7aad36711b6eb1c72f9d87b4c69e263071524dd58c5262cd06 Renders the reported error site with modern_diagnostic, trace markers and chained_diagnostic.
+        // verus-boundary 34b3e01f728319a9fe00c86e75c37cc1fa9e6549599e04b57c15e1e8bb062b2c Selects the version-bound diagnostic and supplies the observed error site to the traceback formatter.
         fn failure(&self, error: &ReportError, arity: bool) -> String {
             use ReportSite::*;
             if let During(cause, publication) = &error.site {
@@ -4718,20 +5565,18 @@ mod native {
                     &self.failure(publication, false),
                 );
             }
-            let (names, paths, commas) = modern_diagnostic(self.minor);
+            let (modern, path_type) = match &error.site {
+                ConfigJson(_, modern) => (modern.as_deref(), None),
+                ProfilePath(name) => (None, Some(*name)),
+                _ => (None, None),
+            };
             let path_diagnostic;
-            let diagnostic = match &error.site {
-                ProfilePath(name) if paths => {
-                    path_diagnostic = format!(
-                        "TypeError: argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{name}'"
-                    );
+            let diagnostic = match select_diagnostic(self.minor, &error.python, modern, path_type) {
+                DiagnosticText::Text(text) => text,
+                DiagnosticText::PathType(name) => {
+                    path_diagnostic = path_type_diagnostic(name);
                     &path_diagnostic
                 }
-                ConfigJson(_, Some(modern)) if commas => modern,
-                _ if names && error.python == "TypeError: string indices must be integers" => {
-                    "TypeError: string indices must be integers, not 'str'"
-                }
-                _ => &error.python,
             };
             let mut out = String::from("Traceback (most recent call last):\n");
             let registration = self.main_line == 95;
@@ -4867,13 +5712,12 @@ mod native {
                     );
                 }
             }
-            if let Some((kind, message)) = diagnostic.split_once(": ") {
-                out.push_str(&self.styled("1;35", kind));
-                out.push_str(": ");
-                out.push_str(&self.styled("35", message));
-            } else {
-                out.push_str(diagnostic);
-            }
+            trace_diagnostic_tail(
+                &mut out,
+                self.color,
+                diagnostic,
+                diagnostic.split_once(": "),
+            );
             if let ConfigDecode(_, Some(codec)) = error.site {
                 if self.minor >= 11 {
                     out.push_str(&format!("\ndecoding with '{codec}' codec failed"));
@@ -4882,10 +5726,10 @@ mod native {
             out
         }
 
-        // verus-boundary eacf611ffc9491e9666a2c8a76e27d096cac35e7696cdf835c824b597b53f6f4 Reads installed pathlib source for the profile conversion error frame.
+        // verus-boundary 64af269de3e70c73c53146c73b8f772dc7008ad5fe6425e7294bb1f6c488a006 Observes installed pathlib text and applies the selected profile conversion frames.
         fn invalid_profile_frames(&self, out: &mut String) -> Option<()> {
-            use std::fmt::Write;
-            let line = self.config_line + 5;
+            let registration = self.main_line == 95;
+            let line = configuration_line(registration, false);
             self.frame(
                 out,
                 self.script,
@@ -4897,7 +5741,7 @@ mod native {
             let source = fs::read_to_string(self.pathlib).ok()?;
             let lines: Vec<_> = source.lines().collect();
             let locate = |statement: &str| lines.iter().position(|s| s.trim() == statement);
-            if self.minor < 12 {
+            if !modern_diagnostic(self.minor).1 {
                 for (function, prefix) in [
                     ("__new__", "self = cls._from_parts(args"),
                     ("_from_parts", "drv, root, parts = self._parse_args(args)"),
@@ -4928,24 +5772,21 @@ mod native {
                     lines[start].trim(),
                     "",
                 );
-                if matches!(self.markers, Markers::Calls) {
+                if continuation_line(true, self.markers) {
                     let end = lines[start + 1..]
                         .iter()
                         .position(|s| s.trim_end().ends_with(')'))?
                         + start
                         + 1;
-                    let count = end - start - 1;
-                    if count > 0 {
-                        writeln!(out, "    ...<{count} lines>...").unwrap();
-                    }
+                    omitted_trace_lines(out, end - start - 1);
                     let indent = lines[start].len() - lines[start].trim_start().len();
-                    writeln!(out, "    {}", &lines[end][indent..]).unwrap();
+                    trace_source(out, &lines[end][indent..], "", "", "");
                 }
             }
             Some(())
         }
 
-        // verus-boundary 947ab1fef6c17326c930d71a713991fe1c1a0cae98cdcefa10772e6fa50d837a Locates native configuration-reader source lines and applies config_marker.
+        // verus-boundary 457915ba61321c18671aedde5227cd22ded08ff8fcb6b6c3ce01511f63ac8761 Finds the source statements for the selected configuration failure and frame mode.
         fn config_frames(
             &self,
             out: &mut String,
@@ -4953,16 +5794,15 @@ mod native {
             json: bool,
             diagnostic: &str,
         ) -> Option<()> {
-            let (line, statement, reader, loads) = if host {
+            let line = configuration_line(self.main_line == 95, host);
+            let (statement, reader, loads) = if host {
                 (
-                    self.config_line,
                     "host = json.loads(Path(\".chrono-harness/config.json\").read_bytes())",
                     "Path(\".chrono-harness/config.json\").read_bytes()",
                     "json.loads(Path(\".chrono-harness/config.json\").read_bytes())",
                 )
             } else {
                 (
-                    self.config_line + 5,
                     "settings = json.loads(Path(profile_path).read_bytes())",
                     "Path(profile_path).read_bytes()",
                     "json.loads(Path(profile_path).read_bytes())",
@@ -4984,10 +5824,16 @@ mod native {
                 let mut inside = false;
                 for (index, raw) in source.lines().enumerate() {
                     let line = raw.trim();
-                    if line.starts_with("def ") {
-                        inside = line.strip_prefix("def ")?.split_once('(')?.0 == function;
-                    }
-                    if inside && line.starts_with(starts) {
+                    let (selected, matched) = source_line(
+                        inside,
+                        line.strip_prefix("def ")
+                            .map(|rest| rest.split_once('(').map(|(name, _)| name)),
+                        function,
+                        line,
+                        starts,
+                    )?;
+                    inside = selected;
+                    if matched {
                         let expr = match call {
                             Some(value) => value,
                             None if function == "read_bytes" => {
@@ -5015,7 +5861,7 @@ mod native {
         }
     }
 
-    // verus-boundary 95eb7fa7d4f6adf35e6e437165dce8552a609a081da0e1b799c29090d591097d Parses native interpreter provenance for diagnostic_source, scanner_depth, trace_markers and python_report.
+    // verus-boundary c6ae7d1133a61e5ac760d1a6e39f4e75bb29f4173b04c6584160bfbe75a72f73 Projects launcher metadata into trace_limits, scanner_depth, trace_markers and python_report.
     pub fn traced_python_command(root: &Path, input: &[String]) -> Result<(), String> {
         let [
             origin,
@@ -5039,19 +5885,12 @@ mod native {
             .unwrap_or(0);
         let mut settings = ranges.split('/');
         let ranges = settings.next().unwrap_or_default();
-        let max_digits = settings
-            .next()
-            .unwrap_or("0")
-            .parse::<usize>()
-            .map_err(|_| "invalid Python integer limit")?;
-        let recursion = settings
-            .next()
-            .map(str::parse::<usize>)
-            .transpose()
-            .map_err(|_| "invalid Python recursion limit")?;
-        if settings.next().is_some() {
-            return Err("invalid Python diagnostic settings".into());
-        }
+        let digits = settings.next().unwrap_or("0");
+        let recursion = settings.next();
+        let (max_digits, recursion) =
+            trace_limits(digits, recursion, settings.next().is_some(), |value| {
+                value.parse::<usize>().ok()
+            })?;
         let max_depth = scanner_depth(minor, recursion);
         let limits = ConfigLimits {
             python_minor: minor,
@@ -5074,19 +5913,17 @@ mod native {
         python_report(root, args, limits).map_err(|error| trace.failure(&error, args.len() != 2))
     }
 
-    // verus-boundary db043b1e7194ea9a7e525c3ff221dabb6e74aeacfd96cd65a5ad90a32f35a1ce Decodes runner and upload CLI fields through report_flags and artifact_name and renders native report errors.
+    // verus-boundary 9323224f45795d9268e4cf406f4f89e7331cfbb2d3e86a0ee48ba8671d69d5d3 Renders report_command and report_prefix errors or passes the admitted original arguments to run.
     pub fn command(args: &[String]) -> Result<String, String> {
-        let [_, base, candidate, runner_flag, runner, prefix_flag, prefix] = args else {
-            return Err(
-                "usage: landed-report BASE CANDIDATE --runner PATH --upload-prefix DIR".into(),
-            );
-        };
-        if !report_flags(runner_flag, prefix_flag) {
-            return Err("expected --runner PATH --upload-prefix DIR".into());
-        }
-        crate::files::relative_path(prefix)?;
-        if !artifact_name(prefix.as_bytes()) {
-            return Err("invalid landed report upload prefix".into());
+        let (base, candidate, runner, prefix) = report_command(args).map_err(str::to_owned)?;
+        match report_prefix(prefix) {
+            Ok(()) => {}
+            Err(ReportPrefixError::Path) => {
+                return Err(format!("invalid relative path: {prefix:?}"));
+            }
+            Err(ReportPrefixError::Artifact) => {
+                return Err("invalid landed report upload prefix".into());
+            }
         }
         let root = std::env::current_dir().map_err(|e| e.to_string())?;
         run(&root, base, candidate, runner, prefix, None)

@@ -2017,7 +2017,9 @@ mod native {
             ("tool", Some("inventory string field missing")),
             ("argv", Some("inventory string field missing")),
             ("operation", Some("inventory string field missing")),
+            ("operation-write-refused", Some("write refused")),
             ("stderr-order", Some("listing binaries differ:")),
+            ("malformed-cargo-row", Some("malformed listing executable")),
             (
                 "stdout-before-binaries",
                 Some("invalid utf-8 sequence of 1 bytes from index 1"),
@@ -2032,6 +2034,16 @@ mod native {
             ),
             ("duplicate", Some("malformed/duplicate libtest listing")),
             ("short-suite", Some("incomplete libtest listing")),
+            ("unfinished-tests", Some("incomplete libtest listing")),
+            ("missing-suite", Some("incomplete libtest listing")),
+            (
+                "unexpected-row",
+                Some("unexpected libtest listing:   unexpected row \t"),
+            ),
+            (
+                "overflowing-count",
+                Some("unexpected libtest listing: 1 test, 184467440737095516160 benchmarks"),
+            ),
             ("capture", Some("failed listing: all: read error")),
             (
                 "partial",
@@ -2062,11 +2074,18 @@ mod native {
                 "ignored-nonzero",
                 Some("failed listing: all-ignored exit 23"),
             ),
+            (
+                "ignored-member",
+                Some("ignored tests cannot establish complete coverage"),
+            ),
             ("group-omission", Some("inventory omission/addition:")),
             ("report-refused", Some("inventory report refused")),
             ("refused", Some("write refused")),
             ("receipt-refused", Some("receipt refused")),
             ("separator", None),
+            ("fractional-timeout", None),
+            ("listing-frames", None),
+            ("group-binary-order", None),
             ("valid", None),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -2082,7 +2101,7 @@ mod native {
                 "tool" => all["tool"] = Value::Null,
                 "argv" => all["argv"][1] = json!(0),
                 "separator" => all["argv"] = json!(["inventory-all", "--", "--exact", ""]),
-                "operation" => {
+                "operation" | "operation-write-refused" => {
                     all.as_object_mut().unwrap().remove("operation");
                 }
                 _ => {}
@@ -2124,10 +2143,14 @@ mod native {
                 "unfiltered_action":"all","groups":{"main":"group"},
                 "binaries":{"all":["alpha","beta"],"group":["alpha","beta"]},
                 "tools":{"cargo":"./inventory-stub"},"report_directory":"reports",
-                "timeout_seconds":2.0,"output_limit_bytes":8192
+                "timeout_seconds":if case == "fractional-timeout" { 1.25 } else { 2.0 },
+                "output_limit_bytes":8192
             });
             if case == "stderr-before-lookup" {
                 config["binaries"].as_object_mut().unwrap().remove("all");
+            }
+            if case == "group-binary-order" {
+                config["binaries"]["group"] = json!(["beta", "alpha"]);
             }
             publish(&root.join("projects.json"), projects.to_string().as_bytes());
             publish(&root.join("inventory.json"), config.to_string().as_bytes());
@@ -2135,6 +2158,7 @@ mod native {
                 case,
                 "managed"
                     | "refused"
+                    | "operation-write-refused"
                     | "receipt-refused"
                     | "bad-path"
                     | "group-omission"
@@ -2164,7 +2188,7 @@ mod native {
                     actions,
                     match case {
                         "bad-path" => "",
-                        "refused" => "all.stdout\nall.stderr\n",
+                        "refused" | "operation-write-refused" => "all.stdout\nall.stderr\n",
                         "receipt-refused" | "complete-refused" => {
                             "all.stdout\nall.stderr\nreceipts.json\n"
                         }
@@ -2276,6 +2300,18 @@ mod native {
                     b"inventory-all\n"
                 );
             }
+            if case == "operation-write-refused" {
+                assert_eq!(
+                    fs::read(reports.join("all.stdout")).unwrap(),
+                    INVENTORY_LISTING
+                );
+                assert!(!reports.join("all.stderr").exists());
+                assert!(!reports.join("receipts.json").exists());
+                assert_eq!(
+                    fs::read(root.join("listing-calls")).unwrap(),
+                    b"inventory-all\n"
+                );
+            }
             if case == "receipt-refused" {
                 assert_eq!(fs::read(reports.join("all.stdout")).unwrap(), b"\xff");
                 assert_eq!(fs::read(reports.join("all.stderr")).unwrap(), b"\xfe");
@@ -2331,7 +2367,21 @@ mod native {
             }
             if matches!(
                 case,
-                "ignored-nonzero" | "group-omission" | "report-refused"
+                "unfinished-tests"
+                    | "missing-suite"
+                    | "unexpected-row"
+                    | "malformed-cargo-row"
+                    | "overflowing-count"
+            ) {
+                assert_eq!(
+                    fs::read(root.join("listing-calls")).unwrap(),
+                    b"inventory-all\n",
+                    "{case}"
+                );
+            }
+            if matches!(
+                case,
+                "ignored-nonzero" | "ignored-member" | "group-omission" | "report-refused"
             ) {
                 let count = if case == "ignored-nonzero" { 2 } else { 3 };
                 let calls = if count == 2 {
@@ -2381,7 +2431,18 @@ mod native {
                 assert_eq!(output.status.code(), Some(1), "{case}: {error}");
                 assert!(output.stdout.is_empty(), "{case}");
                 if rejects_project
-                    || matches!(case, "not-adopted" | "complete-refused" | "retain-refused")
+                    || matches!(
+                        case,
+                        "not-adopted"
+                            | "complete-refused"
+                            | "retain-refused"
+                            | "unfinished-tests"
+                            | "missing-suite"
+                            | "unexpected-row"
+                            | "malformed-cargo-row"
+                            | "overflowing-count"
+                            | "ignored-member"
+                    )
                 {
                     assert_eq!(error, format!("E_CI: {expected}\n"), "{case}");
                 } else {
@@ -2400,7 +2461,12 @@ mod native {
                     !rejects_project
                         && !matches!(
                             case,
-                            "tool" | "argv" | "refused" | "bad-path" | "not-adopted"
+                            "tool"
+                                | "argv"
+                                | "refused"
+                                | "operation-write-refused"
+                                | "bad-path"
+                                | "not-adopted"
                         ),
                     "{case}"
                 );
@@ -3456,7 +3522,15 @@ mod native {
                     request["expected_sha256"],
                     digest(b"inventory listing fixture")
                 );
-                assert_eq!(request["timeout"], json!({"secs":2,"nanos":0}));
+                let fractional = env["INVENTORY_CASE"] == "fractional-timeout";
+                let timeout = if fractional {
+                    json!({"secs":1,"nanos":250000000})
+                } else {
+                    json!({"secs":2,"nanos":0})
+                };
+                assert_eq!(request["timeout"], timeout);
+                assert_eq!(command["timeout_seconds"], 2);
+                assert_eq!(command["output_limit_bytes"], 8192);
                 assert_eq!(input.read(&mut [0]).unwrap(), 0);
                 let ignored =
                     fs::read("listing-calls").unwrap() == b"inventory-all\ninventory-all\n";
@@ -3480,6 +3554,8 @@ mod native {
                         exit = 23;
                         stderr = b"\xfe";
                         b"\xff"
+                    } else if env["INVENTORY_CASE"] == "ignored-member" {
+                        b"one: test\n1 test, 0 benchmarks\n0 tests, 0 benchmarks\n"
                     } else {
                         b"0 tests, 0 benchmarks\n\n0 tests, 0 benchmarks\n"
                     }
@@ -3497,6 +3573,11 @@ mod native {
                             stderr = INVENTORY_REVERSED_BINARIES;
                             b"unexpected row\n"
                         }
+                        "malformed-cargo-row" => {
+                            stderr = b"     Running tests/beta.rs (target/beta-00ae)\n\
+                                       Running tests/alpha.rs (target/alpha-deadbeef\n";
+                            b"unexpected row\n"
+                        }
                         "stdout-before-binaries" => {
                             stderr = INVENTORY_REVERSED_BINARIES;
                             b"x\xff"
@@ -3511,6 +3592,24 @@ mod native {
                         }
                         "duplicate" => b"one: test\none: test\n2 tests, 0 benchmarks\n",
                         "short-suite" => b"one: test\n1 test, 0 benchmarks\ntwo: test\n",
+                        "unfinished-tests" => {
+                            b"one: test\n1 test, 0 benchmarks\ntwo: test\n1 test, 0 benchmarks\nleftover: test\n"
+                        }
+                        "missing-suite" => b"one: test\n1 test, 0 benchmarks\n",
+                        "unexpected-row" => {
+                            b"one: test\n1 test, 0 benchmarks\n  unexpected row \t\n1 test, 1 benchmark\n"
+                        }
+                        "overflowing-count" => b"one: test\n1 test, 184467440737095516160 benchmarks\n",
+                        "listing-frames" => {
+                            stderr = b"noise\r\n     Running tests/alpha.rs (legacy (target/alpha-deadbeef)\r\n\
+                                       \r\n     Running tests/beta.rs (target/beta-00ae)";
+                            b"one: test\r\n+01 tests, +0 benchmark\r\n\r\n\
+                              two, 0 benchmarks: test\r\n1 test, 0 benchmarks"
+                        }
+                        "group-binary-order" if action == "inventory-group" => {
+                            stderr = INVENTORY_REVERSED_BINARIES;
+                            b"two, 0 benchmarks: test\n1 test, 0 benchmarks\none: test\n1 test, 0 benchmarks\n"
+                        }
                         "group-omission" if action == "inventory-group" => {
                             b"one: test\n1 test, 0 benchmarks\n\n0 tests, 0 benchmarks\n"
                         }
@@ -5712,7 +5811,17 @@ mod native {
         }
         let raw = std::io::stdin().lock().lines().next().unwrap().unwrap();
         let retained = Path::new("ordered-reference").is_file();
+        let complete_retained = Path::new("retained-flow").is_file();
+        let retained_nondefault = Path::new("retained-nondefault").is_file();
         let request = serde_json::from_str::<Value>(&raw).unwrap();
+        if complete_retained {
+            let mut calls = fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open("retained-requests")
+                .unwrap();
+            writeln!(calls, "{}", request["operation"].as_str().unwrap()).unwrap();
+        }
         match request["operation"].as_str() {
             Some("scoped-check-profile") if request["path"].is_array() => {
                 assert_eq!(
@@ -5740,10 +5849,21 @@ mod native {
                 );
             }
             Some("read-bounded-text") => {
-                assert_eq!(
-                    raw,
-                    r#"{"operation": "read-bounded-text", "path": ".chrono-harness/state/check.json", "limit": 67108864}"#
-                );
+                if retained_nondefault {
+                    let expected = r#"{"operation": "read-bounded-text", "path": ".chrono-harness/state/check.json", "limit": 5}"#;
+                    if raw != expected {
+                        println!(
+                            "{}",
+                            json!({"Err":format!("unexpected bounded request: {raw}")})
+                        );
+                        return;
+                    }
+                } else {
+                    assert_eq!(
+                        raw,
+                        r#"{"operation": "read-bounded-text", "path": ".chrono-harness/state/check.json", "limit": 67108864}"#
+                    );
+                }
                 if let Ok(mode) = fs::read_to_string("runner-reply") {
                     match mode.as_str() {
                         "exit" => {
@@ -5770,6 +5890,10 @@ mod native {
                         "encoding-first" => std::io::stdout().write_all(b"[1234,\xff]").unwrap(),
                         "missing" => println!("{{}}"),
                         "nested" => println!("{}", json!({"Err":{"key":[null,true,"x",{},[]]}})),
+                        "nested-mixed" => println!(
+                            "{}",
+                            json!({"Err":{"key":[null,true,false,42,-1.25,"x",{},[]]}})
+                        ),
                         "printable" => {
                             println!("{}", json!({"Err":["\u{1f} !~\u{7f}\u{80}é\u{1fae8}"]}))
                         }
@@ -5784,6 +5908,58 @@ mod native {
                 } else {
                     println!("{}", json!({"Err":"runner rejected report"}));
                 }
+            }
+            Some("read-original") if complete_retained => {
+                match request["original"]["path"].as_str() {
+                    Some(".chrono-harness/state/original") => {
+                        assert_eq!(
+                            raw,
+                            r#"{"operation": "read-original", "original": {"sha256": "abcd", "path": ".chrono-harness/state/original"}}"#
+                        );
+                        println!(
+                            "{}",
+                            json!({"Ok":fs::read_to_string("retained-flow").unwrap()})
+                        );
+                    }
+                    Some(".chrono-harness/state/stdout") => {
+                        let expected = r#"{"operation": "read-original", "original": {"sha256": "out", "path": ".chrono-harness/state/stdout"}}"#;
+                        if retained_nondefault && raw != expected {
+                            println!(
+                                "{}",
+                                json!({"Err":format!("unexpected stdout request: {raw}")})
+                            );
+                            return;
+                        }
+                        assert_eq!(raw, expected);
+                        println!(
+                            "{}",
+                            json!({"Ok":r#"{"request_id":"request","status":"passed"}"#})
+                        );
+                    }
+                    _ => panic!("unexpected retained read {raw}"),
+                }
+            }
+            Some("verify-original") if complete_retained => {
+                match request["original"]["path"].as_str() {
+                    Some(".chrono-harness/state/stderr") => {
+                        assert_eq!(
+                            raw,
+                            r#"{"operation": "verify-original", "original": {"sha256": "err", "path": ".chrono-harness/state/stderr"}}"#
+                        );
+                        if Path::new("reject-retained-stderr").is_file() {
+                            println!("{}", json!({"Err":"retained stderr rejected"}));
+                            return;
+                        }
+                    }
+                    Some(".chrono-harness/state/launch") => {
+                        assert_eq!(
+                            raw,
+                            r#"{"operation": "verify-original", "original": {"sha256": "start", "path": ".chrono-harness/state/launch"}}"#
+                        );
+                    }
+                    _ => panic!("unexpected retained verification {raw}"),
+                }
+                println!("{}", json!({"Ok":null,"Err":"success with null must win"}));
             }
             Some("read-original") if retained => {
                 assert_eq!(
@@ -5914,6 +6090,10 @@ mod native {
             ("exit", "non-zero exit status 7"),
             ("missing", "KeyError: 'Err'"),
             ("nested", "ValueError: {'key': [None, True, 'x', {}, []]}"),
+            (
+                "nested-mixed",
+                "ValueError: {'key': [None, True, False, 42, -1.25, 'x', {}, []]}",
+            ),
             ("printable", r"ValueError: ['\x1f !~\x7f\x80é\U0001fae8']"),
             ("ok-null", "expected a JSON string"),
         ] {
@@ -6150,6 +6330,144 @@ mod native {
         );
         let expected = b"previous=value\npaths<<LANDED_CHECK_PATHS\nhost/.chrono-harness/state\nhost/.chrono-harness/state/original\nLANDED_CHECK_PATHS\n";
         assert_eq!(fs::read(&target).unwrap(), expected);
+        fs::write(
+            root.join("retained-flow"),
+            concat!(
+                r#"{"schema":"chrono-check-report/v2","retained_report":".chrono-harness/state/original","#,
+                r#""request":{"base":"base","candidate":"candidate","request_id":"request"},"#,
+                r#""publication":{"slot":".chrono-harness/state/check.json","exit_code":0,"originals":[]},"#,
+                r#""judge":{"exit_code":0,"failure":null,"owned_work_joined":true,"#,
+                r#""stdout_complete":true,"stdout_sha256":"out","stdout_original":{"sha256":"out","path":".chrono-harness/state/stdout"},"#,
+                r#""stderr_complete":true,"stderr_sha256":"err","stderr_original":{"sha256":"err","path":".chrono-harness/state/stderr"},"#,
+                r#""launch_original":{"sha256":"start","path":".chrono-harness/state/launch"}}}"#,
+            ),
+        )
+        .unwrap();
+        for name in ["stdout", "stderr", "launch"] {
+            fs::write(root.join(".chrono-harness/state").join(name), b"x").unwrap();
+        }
+        let requests = root.join("retained-requests");
+        let output = root.join("retained-output");
+        let prefix = concat!(
+            "paths<<LANDED_CHECK_PATHS\n",
+            "host/.chrono-harness/state\n",
+            "host/.chrono-harness/state/original\n",
+            "host/.chrono-harness/state/stdout\n",
+            "host/.chrono-harness/state/stderr\n",
+        );
+        let calls = "scoped-check-profile\nread-bounded-text\nread-original\nread-original\nverify-original\n";
+        let complete = run(&output);
+        assert!(complete.status.success(), "{:?}", complete.stderr);
+        assert!(complete.stdout.is_empty());
+        assert_eq!(
+            fs::read_to_string(&requests).unwrap(),
+            format!("{calls}verify-original\n")
+        );
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            format!("{prefix}host/.chrono-harness/state/launch\nLANDED_CHECK_PATHS\n")
+        );
+        fs::write(&requests, b"").unwrap();
+        fs::write(&output, b"").unwrap();
+        fs::write(root.join("reject-retained-stderr"), b"").unwrap();
+        let refused = run(&output);
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(refused.stdout.is_empty());
+        assert!(
+            String::from_utf8(refused.stderr)
+                .unwrap()
+                .contains("ValueError: retained stderr rejected")
+        );
+        assert_eq!(fs::read_to_string(&requests).unwrap(), calls);
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            format!("{prefix}LANDED_CHECK_PATHS\n")
+        );
+        fs::remove_file(root.join("reject-retained-stderr")).unwrap();
+        let retained_file = root.join("retained-flow");
+        let original_report = fs::read_to_string(&retained_file).unwrap();
+        let without_launch = original_report
+            .strip_suffix(
+                r#","launch_original":{"sha256":"start","path":".chrono-harness/state/launch"}}}"#,
+            )
+            .unwrap();
+        let without_stdout = without_launch.replace(
+            r#","stdout_original":{"sha256":"out","path":".chrono-harness/state/stdout"}"#,
+            "",
+        );
+        let settings = root.join("profileé.json");
+        fs::write(
+            &settings,
+            r#"{"policy":{"collection_limits":{"report_bytes":5}}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("retained-nondefault"), b"").unwrap();
+        fs::write(root.join(".chrono-harness/state/original"), b"1").unwrap();
+        for (label, document, expected_error, expected_calls, expected_paths) in [
+            (
+                "budget",
+                original_report.clone(),
+                Some("ValueError: landed report exceeds the registered byte limit"),
+                "scoped-check-profile\nread-bounded-text\nread-original\nread-original\n",
+                prefix.to_owned(),
+            ),
+            (
+                "missing-launch",
+                format!("{without_launch}}}}}"),
+                None,
+                calls,
+                prefix.to_owned(),
+            ),
+            (
+                "null-launch",
+                format!("{without_launch},\"launch_original\":null}}}}"),
+                None,
+                calls,
+                prefix.to_owned(),
+            ),
+            (
+                "missing-stdout",
+                format!("{without_stdout}}}}}"),
+                Some("KeyError: 'stdout_original'"),
+                "scoped-check-profile\nread-bounded-text\nread-original\n",
+                concat!(
+                    "paths<<LANDED_CHECK_PATHS\n",
+                    "host/.chrono-harness/state\n",
+                    "host/.chrono-harness/state/original\n",
+                )
+                .to_owned(),
+            ),
+        ] {
+            fs::write(&requests, b"").unwrap();
+            fs::write(&output, b"").unwrap();
+            fs::write(&retained_file, document).unwrap();
+            fs::write(root.join(".chrono-harness/state/stdout"), b"123").unwrap();
+            let stderr_size: &[u8] = if label == "budget" { b"12" } else { b"1" };
+            fs::write(root.join(".chrono-harness/state/stderr"), stderr_size).unwrap();
+            let result = run(&output);
+            let diagnostic = String::from_utf8(result.stderr).unwrap();
+            assert_eq!(
+                result.status.code(),
+                Some(i32::from(expected_error.is_some())),
+                "{label}: {diagnostic}"
+            );
+            assert_eq!(
+                diagnostic.lines().last(),
+                expected_error,
+                "{label}: {diagnostic}"
+            );
+            assert!(result.stdout.is_empty(), "{label}");
+            assert_eq!(
+                fs::read_to_string(&requests).unwrap(),
+                expected_calls,
+                "{label}"
+            );
+            assert_eq!(
+                fs::read_to_string(&output).unwrap(),
+                format!("{expected_paths}LANDED_CHECK_PATHS\n"),
+                "{label}"
+            );
+        }
         fs::write(root.join(".chrono-harness/config.json"), b"{}").unwrap();
         let missing = run(&target);
         assert_eq!(missing.status.code(), Some(1));
@@ -9781,6 +10099,7 @@ mod native {
                                     env::var("INVENTORY_CASE").unwrap().as_str(),
                                     "managed"
                                         | "refused"
+                                        | "operation-write-refused"
                                         | "receipt-refused"
                                         | "bad-path"
                                         | "group-omission"
@@ -9891,8 +10210,10 @@ mod native {
                                             );
                                             continue;
                                         }
-                                        if env::var("INVENTORY_CASE").unwrap() == "refused"
-                                            && name == "all.stderr"
+                                        if matches!(
+                                            env::var("INVENTORY_CASE").unwrap().as_str(),
+                                            "refused" | "operation-write-refused"
+                                        ) && name == "all.stderr"
                                         {
                                             println!("{}", json!({"Err":"write refused"}));
                                             continue;

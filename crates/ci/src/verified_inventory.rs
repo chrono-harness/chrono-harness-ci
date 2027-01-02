@@ -194,7 +194,7 @@ proof fn mapped_count<A, B>(items: Set<A>, project: spec_fn(A) -> B)
     }
 }
 
-proof fn member_count<K: Ord + DeepView>(items: &BTreeSet<K>)
+pub(crate) proof fn member_count<K: Ord + DeepView>(items: &BTreeSet<K>)
     requires vstd::laws_cmp::obeys_cmp_deep_eq::<K>(), btree_set_inv(items),
     ensures items.deep_view().len() == items@.len(),
 {
