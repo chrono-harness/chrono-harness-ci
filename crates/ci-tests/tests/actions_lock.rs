@@ -1755,7 +1755,9 @@ mod projection {
             serde_json::from_value(json!({
                 "path":".chrono-harness/ci/../output.json",
                 "profile":{"schema":"unsupported","host_config":".chrono-harness/config.json",
-                    "judges":[],"timeout_seconds":1,"stdout_limit_bytes":1}
+                    "judges":[{"id":"inventory","executable":"bin/inventory","argv":[],
+                        "selector":"every-initial","after":[],"modes":["inventory"]}],
+                    "timeout_seconds":1,"stdout_limit_bytes":1}
             }))
             .unwrap(),
         );
