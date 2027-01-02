@@ -45,14 +45,15 @@ pub use self::gather::{
     AcquisitionBudget, GatherOriginals, LatestAttempt, available_time, baseline_result,
     check_context, composition, download_accepted, downloaded_original, execution_identity,
     latest_attempt, native_parent, obligations, original_attempt, original_field, producer_matches,
-    retained_result, transport_limits,
+    retained_diagnostic, retained_result, transport_limits,
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use self::gather::{
-    CheckStep, DevelopmentRun, Evidence, canonical_check, checked_development, checked_page,
-    deliver, named_check, one_check, passed_check, promotion_observation, publish_gather,
-    read_detector_member, step_observations, successful_job, template_job, template_observation,
-    template_receipt, template_run, transport_error, transport_observation,
+    CheckStep, DevelopmentRun, Evidence, attached_transport, canonical_check, checked_development,
+    checked_page, deliver, downloaded_unit, named_check, one_check, passed_check,
+    promotion_observation, publish_gather, read_detector_member, step_observations, successful_job,
+    template_job, template_observation, template_receipt, template_run, transport_error,
+    transport_observation,
 };
 #[cfg(not(verus_keep_ghost))]
 pub use crate::gather::{

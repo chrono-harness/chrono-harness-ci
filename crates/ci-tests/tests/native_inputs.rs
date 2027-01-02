@@ -3146,7 +3146,16 @@ mod native {
 
     const UPLOAD: &str = "chrono-unit-ci-41-1";
     const DOWNLOADED: &str = ".chrono-harness/state/collection/downloads/gather-fixture/ci/41/1/";
+    const SECOND_UPLOAD: &str = "chrono-unit-zz-41-2";
+    const FIRST_MULTI: &str =
+        ".chrono-harness/state/collection/downloads/gather-fixture-ci/ci/41/1/";
+    const SECOND_DOWNLOADED: &str =
+        ".chrono-harness/state/collection/downloads/gather-fixture-zz/zz/41/2/";
     const GATHER_REPORT: &str = ".chrono-harness/state/collection/gather.json";
+
+    fn multi_transfer(case: &str) -> bool {
+        matches!(case, "multi-report" | "multi-context" | "multi-producer")
+    }
 
     fn retry_case(case: &str) -> bool {
         matches!(case, "retry-success" | "retry-denied" | "retry-exhausted")
@@ -3157,6 +3166,8 @@ mod native {
         let run = format!("repos/{REPOSITORY}/actions/runs/41");
         let job = json!({"id":93,"run_id":41,"run_attempt":2,"head_sha":CANDIDATE,
             "name":"CI / proofs and consumers","status":"completed","conclusion":"success"});
+        let second = json!({"id":94,"run_id":41,"run_attempt":3,"head_sha":CANDIDATE,
+            "name":"Second native unit","status":"completed","conclusion":"success"});
         let response = if args == ["api", &run] {
             json!({"id":41,"run_attempt":3,"head_sha":CANDIDATE,"event":"push",
                 "status":"in_progress","path":WORKFLOW,"repository":{"full_name":REPOSITORY}})
@@ -3179,13 +3190,22 @@ mod native {
             if case == "missing" {
                 listed.as_object_mut().unwrap().remove("conclusion");
             }
-            json!([{"jobs":[listed,detector]},{"jobs":[prior]}])
+            if multi_transfer(case) {
+                let mut selected = second.clone();
+                selected["status"] = json!("in_progress");
+                selected["conclusion"] = Value::Null;
+                json!([{"jobs":[selected, listed, detector]},{"jobs":[prior]}])
+            } else {
+                json!([{"jobs":[listed,detector]},{"jobs":[prior]}])
+            }
         } else if args == ["api", "repos/example/project/actions/jobs/93"] {
             let mut detail = job;
             if matches!(case, "stale" | "first") {
                 detail["run_attempt"] = json!(1);
             }
             detail
+        } else if args == ["api", "repos/example/project/actions/jobs/94"] && multi_transfer(case) {
+            second
         } else if args
             == [
                 "api",
@@ -3194,15 +3214,31 @@ mod native {
                 "--slurp",
             ]
         {
-            json!([{"artifacts":[{"id":92,"name":UPLOAD,"expired":false,
+            let first = json!({"id":92,"name":UPLOAD,"expired":false,
                 "workflow_run":{"id":41,"head_sha":CANDIDATE},
-                "archive_download_url":"https://api.github.com/repos/example/project/actions/artifacts/92/zip"}]}])
+                "archive_download_url":"https://api.github.com/repos/example/project/actions/artifacts/92/zip"});
+            if multi_transfer(case) {
+                json!([{"artifacts":[{"id":95,"name":SECOND_UPLOAD,"expired":false,
+                    "workflow_run":{"id":41,"head_sha":CANDIDATE},
+                    "archive_download_url":"https://api.github.com/repos/example/project/actions/artifacts/95/zip"}]},
+                    {"artifacts":[first]}])
+            } else {
+                json!([{"artifacts":[first]}])
+            }
         } else if args[0] == "run" {
             assert_eq!(args.len(), 9);
+            let second = multi_transfer(case) && args[6] == SECOND_UPLOAD;
             assert_eq!(
                 &args[..8],
                 [
-                    "run", "download", "41", "--repo", REPOSITORY, "--name", UPLOAD, "--dir"
+                    "run",
+                    "download",
+                    "41",
+                    "--repo",
+                    REPOSITORY,
+                    "--name",
+                    if second { SECOND_UPLOAD } else { UPLOAD },
+                    "--dir"
                 ]
             );
             let path = Path::new(&args[8]);
@@ -3215,21 +3251,37 @@ mod native {
                         .join("attempt-2")
                 );
             } else {
-                assert!(path.ends_with(DOWNLOADED), "{path:?}");
+                let expected = if second {
+                    SECOND_DOWNLOADED
+                } else if multi_transfer(case) {
+                    FIRST_MULTI
+                } else {
+                    DOWNLOADED
+                };
+                assert!(path.ends_with(expected), "{path:?}");
             }
             for member in ["event.json", "check.json"] {
-                let mut bytes =
-                    fs::read(Path::new(".chrono-harness/state/ci").join(member)).unwrap();
+                let source = if second {
+                    ".chrono-harness/state/zz"
+                } else {
+                    ".chrono-harness/state/ci"
+                };
+                let mut bytes = fs::read(Path::new(source).join(member)).unwrap();
                 if (matches!(
                     case,
                     "context" | "adoption-false" | "reference-refused" | "settle-refused"
                 ) && member == "event.json")
                     || (case == "report" && member == "check.json")
+                    || (second
+                        && matches!(
+                            (case, member),
+                            ("multi-context", "event.json") | ("multi-report", "check.json")
+                        ))
                 {
                     bytes.push(b'\n');
                 }
                 publish(&path.join(member), &bytes);
-                if case == "context" {
+                if case == "context" || second && case == "multi-context" {
                     break;
                 } // A missing report must not mask the context error.
             }
@@ -3302,13 +3354,61 @@ mod native {
                 .to_string(),
         };
         let detected = fs::read_to_string(root.join("detector-output")).unwrap();
+        let (detected, last) = if multi_transfer(case) {
+            (detected.strip_suffix("unit_zz=true\n").unwrap(), true)
+        } else {
+            (detected.as_str(), false)
+        };
         let detection = detected
             .strip_prefix("detection=")
             .unwrap()
             .strip_suffix("\nunit_ci=true\n")
             .unwrap();
-        let needs = json!({"detect":{"result":"success","outputs":{"detection":detection,"unit_ci":"true"}},
+        let mut needs = json!({"detect":{"result":"success","outputs":{"detection":detection,"unit_ci":"true"}},
             "unit_ci":{"result":"success","outputs":{"production":production}}});
+        if multi_transfer(case) {
+            assert!(last);
+            let mut second: Value = serde_json::from_slice(&raw_event).unwrap();
+            second["native_run"]["job"] = json!("unit_zz");
+            second["native_run"]["run_attempt"] = json!(2);
+            second["canonical_argv"][3] = json!("zz");
+            second["scope"]["unit"] = json!("zz");
+            publish(
+                &root.join(".chrono-harness/state/zz/event.json"),
+                second.to_string().as_bytes(),
+            );
+            publish(
+                &root.join(".chrono-harness/state/zz/check.json"),
+                b"{\"artifacts\":{}}",
+            );
+            let output = command("unit_zz")
+                .env("GITHUB_RUN_ATTEMPT", "2")
+                .args([
+                    "production",
+                    "--host-root",
+                    ".",
+                    "--config",
+                    PROVIDER,
+                    "--unit",
+                    "zz",
+                    "--github-output",
+                    "second-job-output",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+            let mut receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(receipt["artifact"], SECOND_UPLOAD);
+            if case == "multi-producer" {
+                receipt["native_run"]["job"] = json!("unit_ci");
+            }
+            needs["detect"]["outputs"]["unit_zz"] = json!("true");
+            needs["unit_zz"] =
+                json!({"result":"success","outputs":{"production":receipt.to_string()}});
+        }
         request["selection"] = json!({"kind":"collect"});
         request["native_artifacts"]["directory"] = json!(".chrono-harness/state/collection/");
         let raw = serde_json::to_vec(&request).unwrap();
@@ -3322,7 +3422,13 @@ mod native {
         stdin.rewind().unwrap();
         let mut aggregate = command("aggregate");
         if case.starts_with("descriptor-") {
-            aggregate.env("CHRONO_PROCESS_FDS", "2");
+            use std::os::unix::ffi::OsStringExt;
+            let inherited = match case {
+                "descriptor-empty-prefix" => std::ffi::OsString::new(),
+                "descriptor-nonutf-prefix" => std::ffi::OsString::from_vec(vec![255]),
+                _ => std::ffi::OsString::from("2"),
+            };
+            aggregate.env("CHRONO_PROCESS_FDS", inherited);
         }
         let result = aggregate
             .env("GITHUB_RUN_ATTEMPT", "3")
@@ -3345,11 +3451,25 @@ mod native {
             .output()
             .unwrap();
         let diagnostic = String::from_utf8(result.stderr).unwrap();
-        if matches!(case, "descriptor-short" | "descriptor-truncated") {
-            let expected = if case == "descriptor-short" {
-                "incomplete retained descriptor transfer"
-            } else {
-                "invalid retained descriptor transfer"
+        if case == "transport-missing" {
+            assert_eq!(result.status.code(), Some(1));
+            assert_eq!(diagnostic, "E_CI: executable not found: gh\n");
+            assert!(result.stdout.is_empty());
+            assert!(!root.join(GATHER_REPORT).exists());
+            assert!(!root.join("transport-binding-called").exists());
+            return;
+        }
+        if matches!(
+            case,
+            "descriptor-short"
+                | "descriptor-truncated"
+                | "descriptor-overflow"
+                | "descriptor-marker"
+        ) {
+            let expected = match case {
+                "descriptor-short" => "incomplete retained descriptor transfer",
+                "descriptor-overflow" => "invalid retained descriptor count",
+                _ => "invalid retained descriptor transfer",
             };
             assert_eq!(result.status.code(), Some(1));
             assert!(result.stdout.is_empty());
@@ -3361,6 +3481,17 @@ mod native {
                     .join(".chrono-harness/state/collection/manifest.json")
                     .exists()
             );
+            return;
+        }
+        if case == "descriptor-nonutf-prefix" {
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            assert_eq!(diagnostic, "E_CI: non-UTF8 ownership descriptors\n");
+            assert_eq!(
+                fs::read(root.join("descriptor-offsets")).unwrap(),
+                b"0\n32\n"
+            );
+            assert!(!root.join("received-descriptors").exists());
             return;
         }
         let read = |path: &str| -> Value {
@@ -3439,6 +3570,81 @@ mod native {
         let original = read(path);
         let processes = original["processes"].as_array().unwrap();
         let manifest = ".chrono-harness/state/collection/manifest.json";
+        if multi_transfer(case) {
+            let error = if case == "multi-producer" {
+                "unit zz original producer binding invalid"
+            } else {
+                "unit zz artifact differs from original production output"
+            };
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            assert_eq!(
+                diagnostic,
+                format!("E_CI: {error}; original gather: {path}\n")
+            );
+            assert_eq!(original["error"], error);
+            assert!(original["result"].is_null());
+            assert!(!root.join(manifest).exists());
+            assert_eq!(
+                processes[2]["argv"][1],
+                "repos/example/project/actions/jobs/93"
+            );
+            assert_eq!(
+                processes.get(3).map(|row| &row["argv"][1]),
+                Some(&json!("repos/example/project/actions/jobs/94")),
+                "{case}: {diagnostic}"
+            );
+            if case == "multi-producer" {
+                assert_eq!(processes.len(), 4);
+                assert!(!root.join(FIRST_MULTI).exists());
+            } else {
+                assert_eq!(
+                    processes.len(),
+                    8,
+                    "only one artifact listing, first workflow read, then second download"
+                );
+                assert_eq!(
+                    processes[4]["argv"][1],
+                    "repos/example/project/actions/runs/41/artifacts?per_page=100"
+                );
+                assert_eq!(processes[5]["argv"][6], UPLOAD);
+                assert_eq!(
+                    processes[6]["argv"][1],
+                    format!("repos/{REPOSITORY}/contents/{WORKFLOW}?ref={CANDIDATE}")
+                );
+                assert_eq!(processes[7]["argv"][6], SECOND_UPLOAD);
+                assert_eq!(
+                    fs::read(root.join(FIRST_MULTI).join("event.json")).unwrap(),
+                    context
+                );
+                assert_eq!(
+                    fs::read(root.join(FIRST_MULTI).join("check.json")).unwrap(),
+                    report
+                );
+                assert_eq!(
+                    root.join(SECOND_DOWNLOADED).join("check.json").exists(),
+                    case == "multi-report"
+                );
+                let calls: Vec<Value> = fs::read_to_string(root.join("multi-retention"))
+                    .unwrap()
+                    .lines()
+                    .map(|row| serde_json::from_str(row).unwrap())
+                    .collect();
+                assert_eq!(calls.len(), 2);
+                assert_eq!(calls[0]["kind"], "reference");
+                assert_eq!(calls[0]["path"], path);
+                assert_eq!(
+                    calls[0]["inputs"],
+                    json!([
+                        ".chrono-harness/state/collection/downloads/gather-fixture-ci",
+                        ".chrono-harness/state/collection/downloads/gather-fixture-zz"
+                    ])
+                );
+                assert_eq!(calls[1]["kind"], "settle");
+                assert_eq!(calls[1]["path"], path);
+            }
+            return;
+        }
         let rejected = "unit ci latest native execution did not uniquely succeed";
         let (count, error) = match case {
             "missing" => (2, rejected),
@@ -3448,7 +3654,11 @@ mod native {
                 5,
                 "unit ci artifact differs from original production output",
             ),
-            "carried" | "descriptor-complete" | "managed-gather" => (7, ""),
+            "carried"
+            | "descriptor-complete"
+            | "descriptor-empty-prefix"
+            | "managed-gather"
+            | "transport-path" => (7, ""),
             "retry-success" => (8, ""),
             "retry-denied" => (
                 5,
@@ -3498,6 +3708,59 @@ mod native {
                     json!(b"HTTP 503: unavailable\n")
                 }
             );
+            if case == "retry-success" {
+                let wire = fs::read_to_string(root.join("transport-limits")).unwrap();
+                let calls: Vec<Value> = wire
+                    .lines()
+                    .map(|row| serde_json::from_str(row).unwrap())
+                    .collect();
+                assert_eq!(calls.len(), processes.len());
+                let cap = 8_388_608;
+                let length = |row: &Value, stream: &str| row[stream].as_array().unwrap().len();
+                let artifacts = length(&processes[3], "stdout_bytes");
+                let next_out = artifacts + length(&processes[4], "stdout_bytes");
+                let next_err =
+                    length(&processes[3], "stderr_bytes") + length(&processes[4], "stderr_bytes");
+                let last_out = next_out
+                    + length(&processes[5], "stdout_bytes")
+                    + length(&processes[6], "stdout_bytes");
+                let last_err = next_err
+                    + length(&processes[5], "stderr_bytes")
+                    + length(&processes[6], "stderr_bytes");
+                assert_ne!(next_out, next_err, "independent cumulative stream charges");
+                let limits = calls
+                    .iter()
+                    .map(|row| row["limit"].as_u64().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    limits,
+                    [
+                        cap,
+                        cap,
+                        cap,
+                        cap,
+                        cap - artifacts as u64,
+                        cap - next_out.max(next_err) as u64,
+                        cap - next_out.max(next_err) as u64,
+                        cap - last_out.max(last_err) as u64
+                    ],
+                    "transport output limits"
+                );
+                for (index, row) in calls.iter().enumerate() {
+                    assert_eq!(row["configured"], 60, "declared timeout");
+                    let seconds = row["duration"]["secs"].as_u64().unwrap();
+                    let nanos = row["duration"]["nanos"].as_u64().unwrap();
+                    if index >= 3 {
+                        assert!(seconds < 60, "bounded transport duration at {index}: {row}");
+                    } else {
+                        assert_eq!(
+                            (seconds, nanos),
+                            (60, 0),
+                            "normal transport duration at {index}"
+                        );
+                    }
+                }
+            }
         }
         if !error.is_empty() {
             assert_eq!(result.status.code(), Some(1), "{case}");
@@ -3515,7 +3778,7 @@ mod native {
             result.status.success() && diagnostic.is_empty(),
             "{diagnostic}"
         );
-        if case == "descriptor-complete" {
+        if matches!(case, "descriptor-complete" | "descriptor-empty-prefix") {
             let offsets = fs::read_to_string(root.join("descriptor-offsets")).unwrap();
             let offsets: Vec<_> = offsets.lines().collect();
             assert!(!offsets.is_empty());
@@ -3523,6 +3786,13 @@ mod native {
             assert!(root.join("received-descriptors").is_file());
         }
         if case == "managed-gather" {
+            let sessions = fs::read_to_string(root.join("gather-sessions")).unwrap();
+            let sessions: Vec<_> = sessions.lines().collect();
+            assert_eq!(
+                sessions.len(),
+                1,
+                "one live retained session across preparation and gather"
+            );
             let raw = fs::read_to_string(root.join("gather-storage")).unwrap();
             let calls: Vec<Value> = raw
                 .lines()
@@ -3603,8 +3873,19 @@ mod native {
         };
         let script = env["MOCK_CASE"].as_str().unwrap();
         if Path::new("transfer-descriptors").is_file() && args.first().is_some_and(|a| a == "api") {
+            use std::os::unix::fs::FileExt;
+            let case = fs::read_to_string("transfer-descriptors").unwrap();
             let descriptors = std::env::var("CHRONO_PROCESS_FDS").unwrap();
-            let descriptors: Vec<_> = descriptors.strip_prefix("2,").unwrap().split(',').collect();
+            let prefix = if case == "descriptor-empty-prefix" {
+                ","
+            } else {
+                "2,"
+            };
+            let descriptors: Vec<_> = descriptors
+                .strip_prefix(prefix)
+                .unwrap()
+                .split(',')
+                .collect();
             assert_eq!(descriptors.len(), 33);
             let unique: std::collections::BTreeSet<_> = descriptors.iter().collect();
             assert_eq!(unique.len(), 33);
@@ -3614,6 +3895,12 @@ mod native {
                     .iter()
                     .all(|fd| fs::metadata(format!("/dev/fd/{fd}")).is_ok())
             );
+            for (position, fd) in descriptors.iter().enumerate() {
+                let file = fs::File::open(format!("/dev/fd/{fd}")).unwrap();
+                let mut value = [0];
+                file.read_exact_at(&mut value, 0).unwrap();
+                assert_eq!(usize::from(value[0]), position, "descriptor order");
+            }
             publish(Path::new("received-descriptors"), b"33");
         }
         if script == "lookup" {
@@ -3880,7 +4167,9 @@ mod native {
                 let query: Value = serde_json::from_slice(&raw).unwrap();
                 assert_eq!(query, expected);
                 assert_eq!(raw, serde_json::to_vec(&expected).unwrap());
-                let selected = if script.starts_with("prepare-") && script != "prepare-skip" {
+                let selected = if Path::new("multi-units").is_file() {
+                    vec!["ci", "zz"]
+                } else if script.starts_with("prepare-") && script != "prepare-skip" {
                     vec!["test:ci"]
                 } else if script == "ordinary" {
                     vec!["ci"]
@@ -3923,6 +4212,25 @@ mod native {
                 assert!(command["program"].as_str().unwrap().ends_with("/gh"));
                 assert_eq!(input.read(&mut [0]).unwrap(), 0);
                 let case = fs::read_to_string("transfer-case").unwrap();
+                if matches!(case.as_str(), "transport-path" | "transport-missing") {
+                    publish(Path::new("transport-binding-called"), b"launched");
+                    assert_eq!(env["PATH"], "preferred");
+                    assert_eq!(
+                        command["program"],
+                        json!(env::current_dir().unwrap().join("preferred/gh")),
+                        "transport search path"
+                    );
+                    assert_eq!(request["expected_sha256"], digest(b"preferred transport"));
+                }
+                if case == "retry-success" {
+                    let mut history = fs::OpenOptions::new()
+                        .append(true)
+                        .create(true)
+                        .open("transport-limits")
+                        .unwrap();
+                    writeln!(history,"{}",json!({"duration":request["timeout"],
+                        "limit":command["output_limit_bytes"],"configured":command["timeout_seconds"]})).unwrap();
+                }
                 if args[0] == "run"
                     && retry_case(&case)
                     && (Path::new(&args[8]).ends_with("attempt-1") || case == "retry-exhausted")
@@ -4001,6 +4309,7 @@ mod native {
                     }
                     let attempt = match fault {
                         "parent-attempt" | "newer-failure" => 2,
+                        "detector-carried-read-refused" => 3,
                         _ => 1,
                     };
                     let repository = if fault == "parent-repo" {
@@ -4667,6 +4976,10 @@ mod native {
             cfg["execution_units"] = json!({"report_path":".chrono-harness/state/collection/check.json",
                 "units":{"ci":{"tests":["ci"],"report_path":".chrono-harness/state/ci/check.json"}},
                 "collection_limits":{"report_bytes":report_limit}});
+            if Path::new("multi-units").is_file() {
+                cfg["execution_units"]["units"]["zz"] =
+                    json!({"tests":["zz"],"report_path":".chrono-harness/state/zz/check.json"});
+            }
         }
         if case.starts_with("release-data-") {
             let version = if base { "1.95.0" } else { "1.99.1" };
@@ -4777,7 +5090,6 @@ mod native {
     fn send_descriptor_batch(offset: usize, scenario: &str) {
         use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
         use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
-        let file = tempfile::tempfile().unwrap();
         let count = match offset {
             0 => 32,
             32 => 1,
@@ -4789,29 +5101,51 @@ mod native {
             .open("descriptor-offsets")
             .unwrap();
         writeln!(history, "{offset}").unwrap();
+        if scenario == "descriptor-overflow" {
+            println!("{}", json!({"Ok":33}));
+            // Offer an invalid transfer too. The announced count is the first error.
+        }
         let sent = match scenario {
             "descriptor-short" => count - 1,
             "descriptor-truncated" => 40,
-            "descriptor-complete" => count,
+            "descriptor-complete"
+            | "descriptor-marker"
+            | "descriptor-overflow"
+            | "descriptor-empty-prefix"
+            | "descriptor-nonutf-prefix" => count,
             _ => panic!("unexpected descriptor case {scenario}"),
         };
-        let fds = [file.as_fd(); 40];
+        let files: Vec<_> = (0..sent)
+            .map(|index| {
+                let mut file = tempfile::tempfile().unwrap();
+                file.write_all(&[u8::try_from(offset + index).unwrap()])
+                    .unwrap();
+                file
+            })
+            .collect();
+        let fds: Vec<_> = files.iter().map(AsFd::as_fd).collect();
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(40))];
         let mut control = SendAncillaryBuffer::new(&mut space);
-        assert!(control.push(SendAncillaryMessage::ScmRights(&fds[..sent])));
+        assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
         let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{}", json!({"Ok":count})).unwrap();
+        if scenario != "descriptor-overflow" {
+            writeln!(stdout, "{}", json!({"Ok":count})).unwrap();
+        }
         stdout.flush().unwrap();
-        assert_eq!(
-            sendmsg(
-                std::io::stdin(),
-                &[IoSlice::new(&[1])],
-                &mut control,
-                SendFlags::empty()
-            )
-            .unwrap(),
+        let marker = if matches!(scenario, "descriptor-marker" | "descriptor-overflow") {
+            2
+        } else {
             1
+        };
+        let sent = sendmsg(
+            std::io::stdin(),
+            &[IoSlice::new(&[marker])],
+            &mut control,
+            SendFlags::empty(),
         );
+        if scenario != "descriptor-overflow" {
+            assert_eq!(sent.unwrap(), 1);
+        }
     }
 
     fn shared_batch(root: &Path, source: &Value, downloaded: &str) {
@@ -8813,6 +9147,22 @@ mod native {
         }
         config["gather"]["environment"]["MOCK_CASE"] = json!(case);
         if let PushCase::Transfer(case) = scenario {
+            if matches!(case, "transport-path" | "transport-missing") {
+                config["gather"]["environment"]["PATH"] = json!("preferred");
+                if case == "transport-path" {
+                    publish(&root.join("preferred/gh"), b"preferred transport");
+                }
+            }
+            if multi_transfer(case) {
+                publish(&root.join("multi-units"), b"two selected units");
+                let mut second = config["units"]["ci"].clone();
+                second["name"] = json!("Second native unit");
+                second["context_path"] = json!(".chrono-harness/state/zz/event.json");
+                second["artifact_directory"] = json!(".chrono-harness/state/zz/");
+                config["units"]["zz"] = second;
+                config["job_gating"]["component_actions"]["unit_zz"] =
+                    config["job_gating"]["component_actions"]["unit_ci"].clone();
+            }
             if retry_case(case) {
                 config["gather"]["download_retry"] =
                     json!({"max_attempts":2,"delay_seconds":1,"http_statuses":[503]});
@@ -8820,7 +9170,10 @@ mod native {
         }
         if let PushCase::Reject(fault, ..) = scenario {
             config["gather"]["environment"]["MOCK_GATHER"] = json!(fault);
-            if fault == "detector-read-refused" {
+            if matches!(
+                fault,
+                "detector-read-refused" | "detector-carried-read-refused"
+            ) {
                 publish(
                     &root.join("exact-detector-read"),
                     b"use a non-default limit",
@@ -8866,6 +9219,10 @@ mod native {
                 "collection":".chrono-harness/state/collection/full.json",
                 "units":{"ci":".chrono-harness/state/ci/full.json"}
             });
+            if root.join("multi-units").is_file() {
+                config["full_contexts"]["units"]["zz"] =
+                    json!(".chrono-harness/state/zz/full.json");
+            }
             b"{}".to_vec()
         };
         let promotion = matches!(scenario, PushCase::Promotion(_));
@@ -9375,6 +9732,11 @@ mod native {
             "GITHUB_RUN_ATTEMPT",
             if matches!(scenario, PushCase::Reject("newer-failure", ..)) {
                 "2"
+            } else if matches!(
+                scenario,
+                PushCase::Reject("detector-carried-read-refused", ..)
+            ) {
+                "3"
             } else {
                 "1"
             },
@@ -9640,10 +10002,22 @@ mod native {
             assert!(original["result"].is_null());
             let processes = original["processes"].as_array().unwrap();
             assert_eq!(processes.len(), requests, "{fault}");
-            if matches!(fault, "changed-manifest" | "detector-read-refused") {
+            if matches!(
+                fault,
+                "changed-manifest" | "detector-read-refused" | "detector-carried-read-refused"
+            ) {
                 assert!(processes[..3].iter().all(|p| p["argv"][0] == "api"));
                 assert_eq!(processes[3]["argv"][0], "run");
                 assert_eq!(processes[3]["exit_code"], 0);
+                if fault == "detector-carried-read-refused" {
+                    assert_eq!(processes[3]["argv"][6], DETECTOR_ARTIFACT);
+                    assert_eq!(
+                        processes[3]["argv"][8],
+                        json!(root.join(
+                            ".chrono-harness/state/collection/downloads/gather-fixture/detect/41/1"
+                        ))
+                    );
+                }
                 assert!(!root.join(SOURCES).exists());
                 assert!(!root.join(RECEIPT).exists());
             } else {
@@ -10693,6 +11067,16 @@ mod native {
                     }
                     let fault = fs::read_to_string("storage-fault").unwrap_or_default();
                     let case = env::var("MOCK_CASE").unwrap_or_default();
+                    if fs::read_to_string("transfer-case")
+                        .is_ok_and(|transfer| transfer == "managed-gather")
+                    {
+                        let mut history = fs::OpenOptions::new()
+                            .append(true)
+                            .create(true)
+                            .open("gather-sessions")
+                            .unwrap();
+                        writeln!(history, "{}", std::process::id()).unwrap();
+                    }
                     let mut inventory_log = (case == "inventory")
                         .then(|| fs::File::create("inventory-storage").unwrap());
                     let mut log = case.starts_with("collection").then(|| {
@@ -11043,10 +11427,21 @@ mod native {
                             }
                             Some("publication") => match q["action"]["kind"].as_str() {
                                 Some("create") => {
-                                    let dir = format!(
+                                    let mut dir = format!(
                                         "{}/gather-fixture",
                                         q["action"]["parent"].as_str().unwrap()
                                     );
+                                    if fs::read_to_string("transfer-case")
+                                        .is_ok_and(|c| multi_transfer(&c))
+                                    {
+                                        let artifact =
+                                            q["action"]["outcome"]["artifact"].as_str().unwrap();
+                                        dir.push_str(match artifact {
+                                            UPLOAD => "-ci",
+                                            SECOND_UPLOAD => "-zz",
+                                            _ => panic!("unexpected artifact {artifact}"),
+                                        });
+                                    }
                                     fs::create_dir_all(&dir).unwrap();
                                     let adopted = fs::read_to_string("transfer-case")
                                         .is_ok_and(|c| c == "managed-gather");
@@ -11073,7 +11468,19 @@ mod native {
                                     }
                                     Value::Null
                                 }
-                                Some("retain-diagnostic" | "reference" | "settle") => Value::Null,
+                                Some("retain-diagnostic" | "reference" | "settle") => {
+                                    if fs::read_to_string("transfer-case")
+                                        .is_ok_and(|c| multi_transfer(&c))
+                                    {
+                                        let mut log = fs::OpenOptions::new()
+                                            .append(true)
+                                            .create(true)
+                                            .open("multi-retention")
+                                            .unwrap();
+                                        writeln!(log, "{}", q["action"]).unwrap();
+                                    }
+                                    Value::Null
+                                }
                                 other => panic!("unexpected publication operation {other:?}"),
                             },
                             other => panic!("unexpected retained artifact operation {other:?}"),
@@ -11223,7 +11630,16 @@ mod native {
                     "descriptor-complete",
                     "descriptor-short",
                     "descriptor-truncated",
+                    "descriptor-overflow",
+                    "descriptor-marker",
+                    "descriptor-empty-prefix",
+                    "descriptor-nonutf-prefix",
                     "managed-gather",
+                    "multi-producer",
+                    "multi-context",
+                    "multi-report",
+                    "transport-path",
+                    "transport-missing",
                 ] {
                     check_native_inputs(PushCase::Transfer(case)).unwrap();
                 }
@@ -11274,6 +11690,11 @@ mod native {
                     ("changed-manifest", 4, MANIFEST_CHANGED),
                     (
                         "detector-read-refused",
+                        4,
+                        "storage refused detector manifest",
+                    ),
+                    (
+                        "detector-carried-read-refused",
                         4,
                         "storage refused detector manifest",
                     ),

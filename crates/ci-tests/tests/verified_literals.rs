@@ -711,6 +711,69 @@ fn storage_short_read_and_host_collision() {
     assert(collision is Collision && keep is Keep && !ambiguous);
 }
 
+#[cfg(verus_keep_ghost)]
+fn live_storage_hit_uses_the_existing_session() {
+    use policy::retained_descriptors::reuse_session;
+    let hit = reuse_session(19u8,
+        |k:&u8| -> (r:Option<u8>) ensures *k == 19 ==> r == Some(42), { Some(42) },
+        |_:&u8| -> (r:Result<u8,u8>) ensures r == Err::<u8,u8>(17), { Err(17) },
+        |_:u8, _:&u8| {},
+    );
+    let miss = reuse_session(19u8,
+        |_:&u8| -> (r:Option<u8>) ensures r is None, { None },
+        |k:&u8| -> (r:Result<u8,u8>) ensures *k == 19 ==> r == Err::<u8,u8>(17), { Err(17) },
+        |_:u8, _:&u8| {},
+    );
+    assert(hit == Ok::<u8,u8>(42));
+    assert(miss == Err::<u8,u8>(17));
+}
+
+#[cfg(verus_keep_ghost)]
+fn carrier_preserves_empty_prefix_and_order() {
+    use policy::retained_descriptors::descriptor_carrier;
+    let mut names = Vec::new();
+    names.push("7".to_owned());
+    names.push("14".to_owned());
+    let with = descriptor_carrier(Some("".to_owned()),names.as_slice());
+    let without = descriptor_carrier(None,names.as_slice());
+    proof {
+        reveal_with_fuel(policy::retained_descriptors::descriptor_text,4);
+        reveal_strlit(""); reveal_strlit(","); reveal_strlit("7"); reveal_strlit("14");
+        reveal_strlit(",7,14"); reveal_strlit("7,14");
+        assert(with@ =~= ",7,14"@);
+        assert(without@ =~= "7,14"@);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+fn storage_managed_split_preserves_first_error(failed:bool) {
+    use policy::retained_descriptors::create_directory;
+    let checked = |_:&str| -> (r:Result<u8,String>)
+        ensures if failed { r matches Err(e) && e@ == "parent denied"@ } else { r == Ok::<u8,String>(7) },
+        { if failed { Err("parent denied".to_owned()) } else { Ok(7) } };
+    let split = |_:&str,_:&str| -> (r:Result<&str,String>)
+        ensures r matches Err(e) && e@ == "component denied"@,
+        { Err("component denied".to_owned()) };
+    let managed = |_:&str,_:&str| -> (r:Result<(),String>) ensures r.is_ok(), { Ok(()) };
+    let local = |_:u8| -> (r:Result<(),String>) ensures r.is_ok(), { Ok(()) };
+    let result = create_directory(Some("root"),"other",checked,split,managed,local);
+    if failed { assert(result matches Err(e) && e@ == "parent denied"@); }
+    else { assert(result matches Err(e) && e@ == "component denied"@); }
+}
+
+#[cfg(verus_keep_ghost)]
+fn descriptor_count_and_marker_have_distinct_errors() {
+    use policy::retained_descriptors::{descriptor_batch,transfer_marker,transferred};
+    let excessive = descriptor_batch(33,32);
+    let empty = descriptor_batch(0,32);
+    let bad_marker = transfer_marker(1,2,false);
+    let next = transferred(0,32,32,32);
+    assert(excessive.is_err());
+    assert(empty == Ok::<bool,&str>(false));
+    assert(!bad_marker);
+    assert(next == Ok::<Option<usize>,&str>(Some(32)));
+}
+
 fn cache_writers_and_fallbacks() {
     let read_only = policy::cache_projection::writer(false,true,"bootstrap","work");
     let early = policy::cache_projection::writer(true,true,"bootstrap","work");
@@ -3995,6 +4058,41 @@ fn gather_validates_the_program_and_bounds_before_the_environment() {
     );
     config.gather.program.clear();
     assert_eq!(validate(&config), Err("invalid command/bounds".into()));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn download_retry_distinguishes_absence_null_and_invalid_policy() {
+    use chrono_ci::units::{Config, validate};
+    use serde_json::{Value, json};
+    let source: Value =
+        serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
+    let absent: Config = serde_json::from_value(source.clone()).unwrap();
+    assert!(absent.gather.download_retry.is_none());
+    let mut explicit = source;
+    for value in [
+        Value::Null,
+        json!({"max_attempts":2,"delay_seconds":"1","http_statuses":[503]}),
+        json!({"max_attempts":2,"delay_seconds":1}),
+        json!({"max_attempts":2,"delay_seconds":1,"http_statuses":[503],"extra":true}),
+    ] {
+        explicit["gather"]["download_retry"] = value;
+        assert!(serde_json::from_value::<Config>(explicit.clone()).is_err());
+    }
+    explicit["gather"]["download_retry"] =
+        json!({"max_attempts":2,"delay_seconds":1,"http_statuses":[503]});
+    let enabled: Config = serde_json::from_value(explicit.clone()).unwrap();
+    assert!(enabled.gather.download_retry.is_some());
+    validate(&enabled).unwrap();
+    for value in [
+        json!({"max_attempts":0,"delay_seconds":1,"http_statuses":[503]}),
+        json!({"max_attempts":2,"delay_seconds":60,"http_statuses":[503]}),
+        json!({"max_attempts":2,"delay_seconds":1,"http_statuses":[503,503]}),
+        json!({"max_attempts":2,"delay_seconds":1,"http_statuses":[200]}),
+    ] {
+        explicit["gather"]["download_retry"] = value;
+        assert!(validate(&serde_json::from_value::<Config>(explicit.clone()).unwrap()).is_err());
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
