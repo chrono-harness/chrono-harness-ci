@@ -11126,8 +11126,6 @@ mod native {
         }
     }
 
-    // Exercise the actual scoped profile lookup before any workflow can be written.
-
     const STANDALONE_PROFILE: &str = ".chrono-harness/ci/standalone.json";
 
     fn registered_profile_precedes_generation() {
@@ -11145,6 +11143,18 @@ mod native {
         assert_eq!(
             generate().unwrap_err(),
             "workflow units differ from check profile assignments"
+        );
+        assert_eq!(
+            reads().lines().collect::<Vec<_>>(),
+            [STANDALONE_PROFILE, PROFILE]
+        );
+        assert!(!root.join(WORKFLOW).exists());
+
+        publish(&root.join("profile-reply"), b"registered-unit-context");
+        fs::remove_file(root.join("profile-paths")).unwrap();
+        assert_eq!(
+            generate().unwrap_err(),
+            "unit report must be uploaded and separate from context"
         );
         assert_eq!(
             reads().lines().collect::<Vec<_>>(),
@@ -11270,7 +11280,10 @@ mod native {
         input.read_line(&mut request).unwrap();
         assert!(request.ends_with('\n'));
 
-        if matches!(case, "two-profiles" | "standalone-profile-refused") {
+        if matches!(
+            case,
+            "two-profiles" | "registered-unit-context" | "standalone-profile-refused"
+        ) {
             let request_json: Value = serde_json::from_str(&request).unwrap();
             let path = request_json["path"].as_str().unwrap();
             assert_eq!(
@@ -11290,10 +11303,14 @@ mod native {
                 println!("{}", json!({"Err":"standalone profile refused"}));
             } else {
                 let mut profile = scoped_check_profile();
-                if path == PROFILE {
+                if path == PROFILE && case == "two-profiles" {
                     let units = profile["units"].as_object_mut().unwrap();
                     let original = units.remove("ci").unwrap();
                     units.insert("other".into(), original);
+                }
+                if path == PROFILE && case == "registered-unit-context" {
+                    profile["units"]["ci"]["report_path"] =
+                        json!(".chrono-harness/state/ci/event.json");
                 }
                 println!("{}", json!({"Ok":profile}));
             }

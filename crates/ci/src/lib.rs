@@ -149,67 +149,81 @@ pub(crate) open spec fn branch_predicates(name: Seq<char>, branches: Seq<String>
 {
     if n <= 0 { Seq::empty() }
     else {
-        let sep = if n == 1 { ""@ } else { " || "@ };
+        let sep = if n == 1 { Seq::empty() } else { " || "@ };
         branch_predicates(name, branches, n - 1) + sep
             + branch_predicate(name, branches[n - 1]@)
     }
 }
 
 pub(crate) open spec fn event_clause(push: bool, branches: Seq<String>) -> Seq<char> {
-    if exists|i:int| 0 <= i < branches.len() && #[trigger] branches[i]@ == ":default"@ {
+    if event_default(branches) {
         (if push { " && (github.event_name != 'push' || "@ }
          else { " && (github.event_name != 'pull_request' || "@ }) +
         branch_predicates(if push { "github.ref_name"@ } else { "github.base_ref"@ },
             branches, branches.len() as int) + ")"@
-    } else { ""@ }
+    } else { Seq::empty() }
 }
 
-fn append_event_clause(out: &mut String, push: bool, branches: &[String])
-    ensures final(out)@ == old(out)@ + event_clause(push, branches@),
+fn render_event_clause(push: bool, branches: &[String]) -> (out: String)
+    ensures out@ == event_clause(push, branches@),
 {
-    if !uses_event_default(branches) { return; }
+    if !uses_event_default(branches) {
+        return String::new();
+    }
     let prefix = if push { " && (github.event_name != 'push' || " }
         else { " && (github.event_name != 'pull_request' || " };
     let name = if push { "github.ref_name" } else { "github.base_ref" };
-    out.push_str(prefix);
+    let mut out = prefix.to_owned();
     let mut i = 0;
     while i < branches.len()
         invariant i <= branches.len(),
             prefix@ == if push { " && (github.event_name != 'push' || "@ }
                 else { " && (github.event_name != 'pull_request' || "@ },
             name@ == if push { "github.ref_name"@ } else { "github.base_ref"@ },
-            out@ == old(out)@ + prefix@ + branch_predicates(name@, branches@, i as int),
+            event_default(branches@),
+            out@ == prefix@ + branch_predicates(name@, branches@, i as int),
         decreases branches.len() - i,
     {
+        let ghost before = out@;
         if i != 0 { out.push_str(" || "); }
+        assert(out@ =~= before + (if i == 0 { Seq::empty() } else { " || "@ }));
+        let ghost beginning = out@;
         out.push_str(name);
         out.push_str(" == ");
         let branch = branches[i].as_str();
         if str::eq(branch, ":default") {
             out.push_str("github.event.repository.default_branch");
         } else {
-            out.push('\'');
-            append_event_literal(out, branch);
-            out.push('\'');
+            out.push_str("'");
+            append_event_literal(&mut out, branch);
+            out.push_str("'");
         }
-        assert(out@ =~= old(out)@ + prefix@ + branch_predicates(name@, branches@, i + 1))
+        assert(branch@ == branches@[i as int]@);
+        assert(out@ =~= beginning + branch_predicate(name@, branch@));
+        assert(branch_predicates(name@, branches@, i + 1) =~=
+            branch_predicates(name@, branches@, i as int)
+            + (if i == 0 { Seq::empty() } else { " || "@ })
+            + branch_predicate(name@, branch@))
             by { reveal_with_fuel(branch_predicates, 2); }
+        assert(out@ =~= prefix@ + branch_predicates(name@, branches@, i + 1));
         i += 1;
     }
-    out.push(')');
-    assert(out@ =~= old(out)@ + event_clause(push, branches@));
+    out.push_str(")");
+    out
 }
 
 pub(crate) fn workflow_event_condition(push: &[String], pull: &[String]) -> (out: String)
     ensures out@ == "github.event.deleted != true"@ + event_clause(true, push@) + event_clause(false, pull@),
 {
     let mut out = "github.event.deleted != true".to_owned();
-    append_event_clause(&mut out, true, push);
-    append_event_clause(&mut out, false, pull);
+    let push = render_event_clause(true,push);
+    let pull = render_event_clause(false,pull);
+    out.push_str(push.as_str());
+    out.push_str(pull.as_str());
     out
 }
 
-const WORKFLOW_DISPATCH: &str = r#"  workflow_dispatch:
+pub(crate) const WORKFLOW_DISPATCH: &str = r#"  workflow_dispatch:
     inputs:
       base:
         description: Full base commit OID (omit only with initial)
@@ -235,31 +249,21 @@ fn workflow_branches<'a,F: Fn(&'a [String]) -> String>(branches: &'a [String], e
     if uses_event_default(branches) { "[\"**\"]".to_owned() } else { encode(branches) }
 }
 
-open spec fn event_default(branches: Seq<String>) -> bool {
+pub(crate) open spec fn event_default(branches: Seq<String>) -> bool {
     exists|i:int| 0 <= i < branches.len() && #[trigger] branches[i]@ == ":default"@
 }
 
 #[verifier::prophetic]
-spec fn header_branch<'a,F: Fn(&'a [String]) -> String>(branches: &'a [String], encode: &F, text: String) -> bool {
+pub(crate) open spec fn header_branch<'a,F: Fn(&'a [String]) -> String>(branches: &'a [String], encode: &F, text: String) -> bool {
     if event_default(branches@) { text@ == "[\"**\"]"@ } else { encode.ensures((branches,),text) }
 }
 
-#[verifier::prophetic]
-spec fn header_shape<'a,F: Fn(&'a [String]) -> String>(
-    marker: &str, name: &str, reuse: bool, collect: bool, read_actions: bool,
-    push: &'a [String], pull: &'a [String], encode: &F, out: String,
-) -> bool {
-    let prefix = marker@ + "name: "@ + name@ + "\non:\n"@;
-    let permissions = "permissions:\n  contents: read\n"@ +
-        (if read_actions { "  actions: read\n"@ } else { ""@ });
-    if reuse {
-        out@ == prefix + "  workflow_call:\n"@ + permissions
-    } else {
-        exists|p:String,q:String| #[trigger] header_branch(push,encode,p) &&
-            #[trigger] header_branch(pull,encode,q) &&
-            out@ == prefix + "  push:\n    branches: "@ + p@ + "\n  pull_request:\n    branches: "@ + q@ + "\n"@ +
-                (if collect { ""@ } else { WORKFLOW_DISPATCH@ }) + permissions
-    }
+fn workflow_permissions(read_actions: bool) -> (out: &'static str)
+    ensures out@ == if read_actions { "permissions:\n  contents: read\n  actions: read\n"@ }
+        else { "permissions:\n  contents: read\n"@ },
+{
+    if read_actions { "permissions:\n  contents: read\n  actions: read\n" }
+    else { "permissions:\n  contents: read\n" }
 }
 
 pub(crate) fn workflow_header_text<'a,F: Fn(&'a [String]) -> String>(
@@ -268,35 +272,52 @@ pub(crate) fn workflow_header_text<'a,F: Fn(&'a [String]) -> String>(
 ) -> (out: String)
     requires !reuse && !event_default(push@) ==> encode.requires((push,)),
         !reuse && !event_default(pull@) ==> encode.requires((pull,)),
-    ensures header_shape(marker,name,reuse,collect,read_actions,push,pull,&encode,out),
+    ensures if reuse {
+        out@ == marker@ + "name: "@ + name@ + "\non:\n  workflow_call:\n"@
+            + (if read_actions { "permissions:\n  contents: read\n  actions: read\n"@ }
+                else { "permissions:\n  contents: read\n"@ })
+    } else {
+        exists|p:String,q:String| #[trigger] header_branch(push,&encode,p) &&
+            #[trigger] header_branch(pull,&encode,q) &&
+            out@ == marker@ + "name: "@ + name@ + "\non:\n  push:\n    branches: "@ + p@
+                + "\n  pull_request:\n    branches: "@ + q@ + "\n"@
+                + (if collect { ""@ } else { WORKFLOW_DISPATCH@ })
+                + (if read_actions { "permissions:\n  contents: read\n  actions: read\n"@ }
+                    else { "permissions:\n  contents: read\n"@ })
+    },
 {
     let mut out = marker.to_owned();
     out.push_str("name: ");
     out.push_str(name);
-    out.push_str("\non:\n");
+    let permissions = workflow_permissions(read_actions);
     if reuse {
-        out.push_str("  workflow_call:\npermissions:\n  contents: read\n");
-        if read_actions { out.push_str("  actions: read\n"); }
+        out.push_str("\non:\n  workflow_call:\n");
+        out.push_str(permissions);
         return out;
     }
-    {
-        let p = workflow_branches(push, &encode);
-        let q = workflow_branches(pull, &encode);
-        assert(header_branch(push,&encode,p));
-        assert(header_branch(pull,&encode,q));
-        out.push_str("  push:\n    branches: ");
-        out.push_str(p.as_str());
-        out.push_str("\n  pull_request:\n    branches: ");
-        out.push_str(q.as_str());
-        out.push_str("\n");
-        if !collect { out.push_str(WORKFLOW_DISPATCH); }
-        out.push_str("permissions:\n  contents: read\n");
-        if read_actions { out.push_str("  actions: read\n"); }
-        assert(header_shape(marker,name,reuse,collect,read_actions,push,pull,&encode,out)) by {
-            assert(header_branch(push,&encode,p) && header_branch(pull,&encode,q));
-        }
-        out
+    let p = workflow_branches(push, &encode);
+    let q = workflow_branches(pull, &encode);
+    assert(header_branch(push,&encode,p));
+    assert(header_branch(pull,&encode,q));
+    out.push_str("\non:\n  push:\n    branches: ");
+    out.push_str(p.as_str());
+    out.push_str("\n  pull_request:\n    branches: ");
+    out.push_str(q.as_str());
+    out.push_str("\n");
+    let manual = if collect { "" } else { WORKFLOW_DISPATCH };
+    out.push_str(manual);
+    out.push_str(permissions);
+    assert(out@ =~= marker@ + "name: "@ + name@ + "\non:\n  push:\n    branches: "@ + p@
+                + "\n  pull_request:\n    branches: "@ + q@ + "\n"@
+                + (if collect { ""@ } else { WORKFLOW_DISPATCH@ }) + permissions@);
+    assert(exists|s:String,t:String| #[trigger] header_branch(push,&encode,s) &&
+        #[trigger] header_branch(pull,&encode,t) &&
+        out@ == marker@ + "name: "@ + name@ + "\non:\n  push:\n    branches: "@ + s@
+                + "\n  pull_request:\n    branches: "@ + t@ + "\n"@
+                + (if collect { ""@ } else { WORKFLOW_DISPATCH@ }) + permissions@) by {
+        assert(header_branch(push,&encode,p) && header_branch(pull,&encode,q));
     }
+    out
 }
 
 pub(crate) fn workflow_checkout_ref(scoped: bool, reusable: bool) -> (reference: &'static str)
@@ -375,7 +396,7 @@ pub(crate) fn selected_cache_job<P,T,V,B>(
            ==> #[trigger] apply.requires((t,policy)),
     ensures match render {
         Err(e) => out==Err::<T,String>(e),
-        Ok(body) => (policy is Some && out matches Err(e) && validate.ensures((policy.unwrap(),),Err(e))) ||
+        Ok(body) => (out matches Err(e) && policy is Some && validate.ensures((policy.unwrap(),),Err(e))) ||
             (policy is None || validate.ensures((policy.unwrap(),),Ok(()))) && apply.ensures((body,policy),out),
     },
 {
@@ -420,7 +441,8 @@ fn path_ends(path: &str, suffix: &str) -> (out: bool)
 fn workflow_path_policy(path: &str) -> (out: Result<(), &'static str>)
     ensures out.is_ok() == (
         cache_action::path_part(path.spec_bytes(),0,".github/workflows/".spec_bytes()) &&
-        cache_action::path_part(path.spec_bytes(),path.spec_bytes().len()-4,".yml".spec_bytes())),
+        cache_action::path_part(path.spec_bytes(),
+            path.spec_bytes().len()-".yml".spec_bytes().len(),".yml".spec_bytes())),
         out is Err ==> out == Err::<(),&str>("workflow must be .github/workflows/*.yml"),
 {
     if path_starts(path, ".github/workflows/") && path_ends(path, ".yml") { Ok(()) }
@@ -478,7 +500,7 @@ pub(crate) fn facts_ownership(
     } else { Ok(()) }
 }
 
-open spec fn path_overlap_spec(a: &str, b: &str) -> bool {
+pub(crate) open spec fn path_overlap_spec(a: &str, b: &str) -> bool {
     a@ == b@ ||
     (a.spec_bytes().len() < b.spec_bytes().len() && b.spec_bytes()[a.spec_bytes().len() as int] == 47 &&
      cache_action::path_part(b.spec_bytes(),0,a.spec_bytes())) ||

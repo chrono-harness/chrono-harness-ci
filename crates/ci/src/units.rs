@@ -141,45 +141,23 @@ pub(crate) fn artifact_path_policy<L: FnOnce(&str) -> Result<(),String>>(
     }
 }
 
-/// Consume the original answers before the original lock and pass the resulting
-/// configuration to the renderer even when no optional input is registered.
-pub(crate) fn render_inputs<'a,S,T,A,L,R>(
-    state:S, answers:Option<&'a str>, lock:Option<&'a str>, workflow:&'a str,
-    read_answers:A, read_lock:L, render:R,
-) -> (out:Result<T,String>)
-    where A:FnOnce(S,&'a str)->Result<S,String>,
-        L:FnOnce(S,&'a str,&'a str)->Result<S,String>,
-        R:FnOnce(S)->Result<T,String>,
-    requires forall|s:S,p:&str| answers==Some(p) ==> #[trigger] read_answers.requires((s,p)),
-        forall|s:S,p:&str| lock==Some(p) ==> #[trigger] read_lock.requires((s,p,workflow)),
-        forall|s:S| #[trigger] render.requires((s,)),
-    ensures
-        (answers is Some && out matches Err(e) && read_answers.ensures((state,answers.unwrap()),Err(e))) ||
-        (exists|a:S| (#[trigger] read_answers.ensures((state,answers.unwrap()),Ok(a)) && answers is Some ||
-                        answers is None && a==state) &&
-            ((lock is Some && out matches Err(e) && read_lock.ensures((a,lock.unwrap(),workflow),Err(e))) ||
-            (exists|b:S| (#[trigger] read_lock.ensures((a,lock.unwrap(),workflow),Ok(b)) && lock is Some ||
-                            lock is None && b==a) && render.ensures((b,),out)))),
+pub(crate) fn load_render_input<S,I,F:FnOnce(S,I)->Result<S,String>>(
+    state:Result<S,String>, input:Option<I>, read:F,
+) -> (out:Result<S,String>)
+    requires forall|s:S,i:I| state==Ok(s) && input==Some(i) ==> #[trigger] read.requires((s,i)),
+    ensures match state {
+        Err(e) => out==Err::<S,String>(e),
+        Ok(s) => match input {
+            Some(i) => read.ensures((s,i),out),
+            None => out==Ok::<S,String>(s),
+        },
+    },
 {
-    let ready = match answers {
-        Some(path) => {
-            let loaded = read_answers(state,path);
-            assert(read_answers.ensures((state,path),loaded));
-            loaded?
-        }
-        None => state,
-    };
-    let resolved = match lock {
-        Some(path) => {
-            let loaded = read_lock(ready,path,workflow);
-            assert(read_lock.ensures((ready,path,workflow),loaded));
-            loaded?
-        }
-        None => ready,
-    };
-    let out = render(resolved);
-    assert(render.ensures((resolved,),out));
-    out
+    let ready = state?;
+    match input {
+        Some(input) => read(ready,input),
+        None => Ok(ready),
+    }
 }
 
 /// The decoded provider routes to exactly one profile protocol after an
@@ -194,7 +172,7 @@ pub(crate) fn resolve_profile<'a,T,S,F,C>(
         full ==> read_full.requires((profile,)),
         !full ==> read_scoped.requires((profile,)),
     ensures
-        (standalone is Some && out matches Err(e) && check_standalone.ensures((standalone.unwrap(),),Err(e))) ||
+        (out matches Err(e) && standalone is Some && check_standalone.ensures((standalone.unwrap(),),Err(e))) ||
         (standalone is None || check_standalone.ensures((standalone.unwrap(),),Ok(()))) &&
             (if full { read_full.ensures((profile,),out) } else { read_scoped.ensures((profile,),out) }),
 {
@@ -905,10 +883,10 @@ impl Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9865f1bf8b8510a9ce526adcbcd29ca9cb5f807d548e068e297a7374e7995df2 Maps host paths, credentials, protected unit originals and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
+// verus-boundary b13abed16bc3265c941f6420d4da4c3b53486cf59dec5bd381a3c0065226a466 Maps host paths, credentials, protected unit originals and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
 pub fn validate(c: &Config) -> Result<(), String> {
     let steps = unit_policy_order();
-    crate::verified_literals::visit(None, steps.len(), |mut contexts, i| {
+    crate::verified_literals::visit(BTreeSet::new(), steps.len(), |mut contexts, i| {
         match steps[i] {
             UnitPolicyStep::Provider => {
             if c.collection.selected_preparation.is_some() {
@@ -1179,7 +1157,7 @@ pub fn validate(c: &Config) -> Result<(), String> {
             }
             UnitPolicyStep::Jobs => {
             let mut names = BTreeSet::from([c.collection.name.clone()]);
-            let mut contexts = BTreeSet::from([c.collection.context_path.clone()]);
+                contexts.insert(c.collection.context_path.clone());
             for (id, unit) in &c.units {
                 crate::units::id(id)?;
                 if let Some(config) = &unit.judge_config {
@@ -1193,7 +1171,6 @@ pub fn validate(c: &Config) -> Result<(), String> {
                     return Err("unit job name/context collision".into());
                 }
             }
-            return Ok(Some(contexts));
             }
             UnitPolicyStep::Transport => {
             crate::observed::CommandSpec {
@@ -1242,7 +1219,6 @@ pub fn validate(c: &Config) -> Result<(), String> {
             }
             }
             UnitPolicyStep::Collection => {
-            let contexts = contexts.as_mut().expect("validated unit contexts");
             for path in [&c.gather.manifest_path, &c.gather.report_path] {
                 crate::units::artifact_path(path)?;
                 if !path.starts_with(&c.collection.artifact_directory) || !contexts.insert(path.clone()) {
@@ -1415,7 +1391,7 @@ pub fn render(c: &Config, config_path: &str) -> Result<BTreeMap<String, String>,
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7b068e28748e6be3613e6a2bc74376392d9efcbc0ef83bcf206ff94d8f70417d Supplies YAML and lock file bytes to template_update and the locked reference resolver.
+// verus-boundary 0ac5ea7fe4ae1fbd4a721d1f8f635750a0529d3697028c8026d7ff12cd2df63f Supplies YAML and lock file bytes to template_update and the locked reference resolver.
 pub fn render_from(
     c: &Config,
     config_path: &str,
@@ -1427,11 +1403,9 @@ pub fn render_from(
         return Err("unit source must belong to host CI configuration".into());
     }
     let binding = c.template_branch_binding.as_ref();
-    render_inputs(
-        (c.clone(), read),
+    let projected = load_render_input(
+        Ok((c.clone(), read)),
         binding.map(|binding| binding.answers.as_str()),
-        c.actions_lock.as_deref(),
-        &c.collection.workflow_path,
         |(mut resolved, mut read), path| {
             let binding = binding.expect("registered template branch binding");
             relative_path(path)?;
@@ -1445,14 +1419,20 @@ pub fn render_from(
             binding.project(&mut resolved.collection, &read(path)?)?;
             Ok((resolved, read))
         },
-        |(mut resolved, mut read), path, workflow| {
+    );
+    let (resolved, _) = load_render_input(
+        projected,
+        c.actions_lock
+            .as_deref()
+            .map(|path| (path, c.collection.workflow_path.as_str())),
+        |(mut resolved, mut read), (path, workflow)| {
             let (checkout, upload) = super::actions_lock::resolve(&read(path)?, workflow)?;
             resolved.collection.checkout_action = checkout;
             resolved.collection.upload_artifact_action = upload;
             Ok((resolved, read))
         },
-        |(resolved, _)| super::gating::render(&resolved, config_path),
-    )
+    )?;
+    super::gating::render(&resolved, config_path)
 }
 
 #[cfg(not(verus_keep_ghost))]
