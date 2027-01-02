@@ -11127,6 +11127,38 @@ mod native {
     }
 
     // Exercise the actual scoped profile lookup before any workflow can be written.
+
+    const STANDALONE_PROFILE: &str = ".chrono-harness/ci/standalone.json";
+
+    fn registered_profile_precedes_generation() {
+        let mut config: chrono_ci::units::Config =
+            serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let runner = root.join(&config.collection.runner);
+        fs::create_dir_all(runner.parent().unwrap()).unwrap();
+        symlink(env::current_exe().unwrap(), runner).unwrap();
+        config.standalone_profile = Some(STANDALONE_PROFILE.into());
+        publish(&root.join("profile-reply"), b"two-profiles");
+        let generate = || chrono_ci::units::generate(&root, PROVIDER, &config, false);
+        let reads = || fs::read_to_string(root.join("profile-paths")).unwrap();
+        assert_eq!(
+            generate().unwrap_err(),
+            "workflow units differ from check profile assignments"
+        );
+        assert_eq!(
+            reads().lines().collect::<Vec<_>>(),
+            [STANDALONE_PROFILE, PROFILE]
+        );
+        assert!(!root.join(WORKFLOW).exists());
+
+        publish(&root.join("profile-reply"), b"standalone-profile-refused");
+        fs::remove_file(root.join("profile-paths")).unwrap();
+        assert_eq!(generate().unwrap_err(), "standalone profile refused");
+        assert_eq!(reads(), format!("{STANDALONE_PROFILE}\n"));
+        assert!(!root.join(WORKFLOW).exists());
+    }
+
     fn check_profile_reply() {
         let config: chrono_ci::units::Config =
             serde_json::from_str(include_str!("fixtures/github-units-v1.json")).unwrap();
@@ -11237,6 +11269,37 @@ mod native {
         let mut request = String::new();
         input.read_line(&mut request).unwrap();
         assert!(request.ends_with('\n'));
+
+        if matches!(case, "two-profiles" | "standalone-profile-refused") {
+            let request_json: Value = serde_json::from_str(&request).unwrap();
+            let path = request_json["path"].as_str().unwrap();
+            assert_eq!(
+                request_json,
+                json!({"operation":"scoped-check-profile","path":path})
+            );
+            assert!(matches!(path, STANDALONE_PROFILE | PROFILE), "{path}");
+            use std::io::Write;
+            let mut states = fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open("profile-paths")
+                .unwrap();
+            writeln!(states, "{path}").unwrap();
+            if case == "standalone-profile-refused" {
+                assert_eq!(path, STANDALONE_PROFILE);
+                println!("{}", json!({"Err":"standalone profile refused"}));
+            } else {
+                let mut profile = scoped_check_profile();
+                if path == PROFILE {
+                    let units = profile["units"].as_object_mut().unwrap();
+                    let original = units.remove("ci").unwrap();
+                    units.insert("other".into(), original);
+                }
+                println!("{}", json!({"Ok":profile}));
+            }
+            assert_eq!(input.read_line(&mut request).unwrap(), 0);
+            return;
+        }
         assert_eq!(
             serde_json::from_str::<Value>(&request).unwrap(),
             json!({"operation":"scoped-check-profile","path":PROFILE})
@@ -11901,6 +11964,7 @@ mod native {
                     check_native_inputs(PushCase::Git(case)).unwrap();
                 }
                 check_profile_reply();
+                registered_profile_precedes_generation();
                 local_collection_handoff();
                 scoped_replies();
                 check_selected_reply();

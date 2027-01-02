@@ -126,6 +126,45 @@ fn unit_deadline_preserves_all_fragments(dir: &str, failure: &str, parts: &[&str
 
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+fn workflow_trigger_uses_its_own_branch() {
+    use super::policy::single_projection::workflow_event_condition;
+    let push = vec![":default".to_owned()];
+    let pull = Vec::<String>::new();
+    let condition = workflow_event_condition(&push,&pull);
+    proof {
+        use super::policy::single_projection::{event_clause, event_literal, branch_predicate, branch_predicates};
+        reveal_with_fuel(branch_predicates, 2);
+        reveal_with_fuel(event_literal, 2);
+        assert(event_clause(false,pull@) =~= ""@);
+        assert(branch_predicate("github.ref_name"@,push@[0]@)
+               =~= "github.ref_name == "@ + "github.event.repository.default_branch"@);
+        assert(condition@ =~= "github.event.deleted != true"@ +
+            " && (github.event_name != 'push' || "@ +
+            "github.ref_name == github.event.repository.default_branch"@ + ")"@);
+    }
+}
+
+fn workflow_scope_overrides_manual_checkout(manifest: String) {
+    use super::policy::{single_projection::{workflow_checkout_ref,workflow_command,workflow_credential,WorkflowCommand},units::Scope};
+    let collect = Scope::Collect { manifest };
+    assert(workflow_checkout_ref(true,true)@ == "github.sha"@);
+    assert(workflow_checkout_ref(false,false)@ == "inputs.candidate || github.sha"@);
+    assert(workflow_command(Some(&collect),Some("promotion")) matches WorkflowCommand::CollectWhen(name) && name@ == "promotion"@);
+    assert(workflow_credential(None)@ == ""@);
+}
+
+fn artifact_path_retains_the_native_lexical_failure(path: &str, original: String) {
+    use super::policy::units::artifact_path_policy;
+    let observed = artifact_path_policy(path, |argument:&str| -> (r:Result<(),String>)
+        requires argument == path,
+        ensures r == Err::<(),String>(original),
+        { Err(original.clone()) });
+    assert(observed == Err::<(),String>(original));
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod projection {
     use chrono_ci::units::{Config, render, render_from};
@@ -1479,6 +1518,175 @@ mod projection {
         assert!(
             upload.ends_with("for actions/upload-artifact@v4.6.2"),
             "{upload}"
+        );
+    }
+
+    #[test]
+    fn fixed_projection_consumes_answers_then_the_named_lock() {
+        use std::cell::RefCell;
+
+        const ANSWERS: &str = ".chrono-harness/template-answers.yml";
+        let mut config = host(true);
+        config.collection.push_branches = vec!["dev".into(), ":default".into()];
+        config.collection.pull_request_branches = vec![":default".into()];
+        config.template_branch_binding = Some(chrono_ci::units::TemplateBranchBinding {
+            answers: ANSWERS.into(),
+            template_repository: "org/template".into(),
+        });
+
+        let reads = RefCell::new(Vec::new());
+        let refused = render_from(&config, SOURCE, |path| {
+            reads.borrow_mut().push(path.to_owned());
+            if path == ANSWERS {
+                Err("original answers read failure".into())
+            } else {
+                panic!("lock read after answers failure: {path}")
+            }
+        });
+        assert_eq!(refused.unwrap_err(), "original answers read failure");
+        assert_eq!(reads.take(), [ANSWERS]);
+
+        // Both workflow keys resolve to valid, different actions.
+        let alternate = LOCK
+            .replace(WORKFLOW, ".github/workflows/alternate.yml")
+            .replace("v4.4.0", "v4.4.1")
+            .replace("v4.6.2", "v4.6.3");
+        let lock = LOCK.replace(
+            "dependencies:\n",
+            &format!(
+                "{}dependencies:\n",
+                alternate
+                    .split("workflows:\n")
+                    .nth(1)
+                    .unwrap()
+                    .split("dependencies:")
+                    .next()
+                    .unwrap()
+            ),
+        );
+        let dependencies = alternate.split_once("dependencies:\n").unwrap().1;
+        let lock = format!("{lock}{dependencies}");
+        let output = render_from(&config, SOURCE, |path| {
+            reads.borrow_mut().push(path.to_owned());
+            match path {
+                ANSWERS => Ok(b"repository: org/consumer\ndev_branch: 'Release+1'\n".to_vec()),
+                LOCK_PATH => Ok(lock.as_bytes().to_vec()),
+                _ => panic!("unexpected input {path}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(reads.take(), [ANSWERS, LOCK_PATH]);
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&output[WORKFLOW]).unwrap();
+        assert_eq!(yaml["on"]["push"]["branches"][0], "dev");
+        assert_eq!(yaml["on"]["push"]["branches"][1], "Release\\+1");
+        assert_eq!(yaml["on"]["pull_request"]["branches"][0], "Release\\+1");
+        assert!(yaml["on"].get("workflow_dispatch").is_none());
+        assert_eq!(yaml["permissions"]["actions"], "read");
+        let detect = yaml["jobs"]["detect"]["steps"].as_sequence().unwrap();
+        assert!(
+            detect
+                .iter()
+                .any(|step| step["uses"] == "actions/checkout@v4.4.0")
+        );
+        let aggregate = yaml["jobs"]["aggregate"]["steps"].as_sequence().unwrap();
+        assert!(
+            aggregate
+                .iter()
+                .any(|step| step["uses"] == "actions/upload-artifact@v4.6.2")
+        );
+        assert!(!output[WORKFLOW].contains("actions/checkout@v4.4.1"));
+        assert!(!output[WORKFLOW].contains("actions/upload-artifact@v4.6.3"));
+        let checkout = aggregate
+            .iter()
+            .find(|step| step["name"] == "Check out exact candidate")
+            .unwrap();
+        assert_eq!(checkout["with"]["ref"], "${{ github.sha }}");
+        let core = aggregate
+            .iter()
+            .find(|step| step["name"] == "Canonical harness check")
+            .unwrap();
+        assert_eq!(core["env"]["GH_TOKEN"], "${{ github.token }}");
+        assert!(
+            core["run"]
+                .as_str()
+                .unwrap()
+                .contains("'check' '--collect'")
+        );
+    }
+
+    #[test]
+    fn standalone_projection_distinguishes_push_and_pull_guards() {
+        let mut config = host(false).collection;
+        config.push_branches = vec![":default".into(), "O'Neil".into(), "dev".into()];
+        config.pull_request_branches = vec!["review".into(), ":default".into()];
+        config.include_hidden_files = true;
+        let direct = chrono_ci::render(&config, SOURCE).unwrap();
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&direct).unwrap();
+        assert_eq!(yaml["on"]["push"]["branches"][0], "**");
+        assert_eq!(yaml["on"]["pull_request"]["branches"][0], "**");
+        assert_eq!(
+            yaml["on"]["workflow_dispatch"]["inputs"]["candidate"]["required"],
+            true
+        );
+        assert_eq!(yaml["permissions"]["contents"], "read");
+        assert!(yaml["permissions"].get("actions").is_none());
+        assert_eq!(
+            yaml["jobs"]["check"]["if"],
+            "${{ github.event.deleted != true && (github.event_name != 'push' || github.ref_name == github.event.repository.default_branch || github.ref_name == 'O''Neil' || github.ref_name == 'dev') && (github.event_name != 'pull_request' || github.base_ref == 'review' || github.base_ref == github.event.repository.default_branch) }}"
+        );
+        assert_eq!(
+            yaml["jobs"]["check"]["steps"][0]["with"]["ref"],
+            "${{ inputs.candidate || github.sha }}"
+        );
+        let steps = yaml["jobs"]["check"]["steps"].as_sequence().unwrap();
+        assert_eq!(steps.last().unwrap()["with"]["include-hidden-files"], true);
+    }
+
+    #[test]
+    fn workflow_validation_keeps_the_original_first_error() {
+        let mut config = host(false);
+        config.collection.facts_config = Some(config.collection.context_path.clone());
+        config
+            .collection
+            .pull_request_branches
+            .push("integration/**".into());
+        assert_eq!(
+            chrono_ci::render(&config.collection, SOURCE).unwrap_err(),
+            "facts_config must name a separate host policy input"
+        );
+        config.collection.facts_config = Some(".chrono-harness/config.json".into());
+        assert_eq!(
+            chrono_ci::render(&config.collection, SOURCE).unwrap_err(),
+            "integration/** PR targets require an integration/** push filter"
+        );
+
+        let mut config = host(true);
+        config.collection.workflow_call_only = true;
+        config.gather.manifest_path = ".chrono-harness/state/../bad".into();
+        let fail = |c: &Config| {
+            render_from(c, SOURCE, |_| panic!("read despite invalid policy")).unwrap_err()
+        };
+        assert_eq!(
+            fail(&config),
+            "unit workflow_call_only and reusable_caller must be configured together"
+        );
+        config.collection.workflow_call_only = false;
+        assert_eq!(
+            fail(&config),
+            "invalid relative path: \".chrono-harness/state/../bad\""
+        );
+        config.gather.manifest_path = ".chrono-harness/state-other/bad".into();
+        assert_eq!(
+            fail(&config),
+            "unit reports and collection manifests must reside in .chrono-harness/state/"
+        );
+        config.gather.manifest_path = ".chrono-harness/state/collection/manifest.json".into();
+        assert!(
+            render_from(&config, SOURCE, |path| {
+                assert_eq!(path, LOCK_PATH);
+                Ok(LOCK.as_bytes().to_vec())
+            })
+            .is_ok()
         );
     }
 
