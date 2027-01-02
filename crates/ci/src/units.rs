@@ -5,9 +5,11 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::single_projection::uses_event_default;
+use super::single_projection::{ascii_fold, unicode_control};
+#[cfg(verus_keep_ghost)]
+use super::single_projection::{fold_ascii_byte, is_unicode_control, uses_event_default};
 #[cfg(not(verus_keep_ghost))]
-use super::uses_event_default;
+use super::{fold_ascii_byte, is_unicode_control, uses_event_default};
 #[cfg(verus_keep_ghost)]
 use super::{identifier, identifier_byte};
 #[cfg(not(verus_keep_ghost))]
@@ -20,14 +22,91 @@ verus! {
 pub const SCHEMA: &'static str = "chrono-github-units/v1";
 pub const FULL_SCHEMA: &'static str = "chrono-github-units/v2";
 
-pub fn template_update(same:bool,repository:bool,branch:bool,illegal:bool,range:bool,reflog:bool)
-    -> (decision:Result<bool,&'static str>)
-    ensures (decision is Ok) == (same || repository && branch && !illegal && !range && !reflog),
-        decision is Ok ==> decision.unwrap() == !same,
-        decision is Err ==> decision->Err_0@ == "template answers require a bound repository and valid default branch"@,
+pub(crate) open spec fn template_repository_matches(repository:&str, template:&str) -> bool {
+    &&& repository.spec_bytes().len() == template.spec_bytes().len()
+    &&& forall|i:int| 0 <= i < repository.spec_bytes().len() ==>
+        ascii_fold(#[trigger] repository.spec_bytes()[i]) == ascii_fold(template.spec_bytes()[i])
+}
+
+fn same_template_repository(repository:&str, template:&str) -> (same:bool)
+    ensures same == template_repository_matches(repository,template),
 {
-    if same { return Ok(false); }
-    if repository && branch && !(illegal || range || reflog) { Ok(true) }
+    let repository_bytes = repository.as_bytes();
+    let template_bytes = template.as_bytes();
+    if repository_bytes.len() != template_bytes.len() { return false; }
+    let mut i = 0;
+    while i < repository_bytes.len()
+        invariant
+            repository_bytes@ == repository.spec_bytes(), template_bytes@ == template.spec_bytes(),
+            i <= repository_bytes.len() == template_bytes.len(),
+            forall|j:int| 0 <= j < i ==>
+                ascii_fold(#[trigger] repository_bytes@[j]) == ascii_fold(template_bytes@[j]),
+        decreases repository_bytes.len() - i,
+    {
+        if fold_ascii_byte(repository_bytes[i]) != fold_ascii_byte(template_bytes[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) open spec fn template_branch_character(ch:char) -> bool {
+    !(unicode_control(ch) || ch == ' ' || ch == '~' || ch == '^' || ch == ':'
+        || ch == '?' || ch == '*' || ch == '[' || ch == '\\')
+}
+
+pub(crate) open spec fn template_branch_pair(previous:char, current:char) -> bool {
+    !(previous == '.' && current == '.' || previous == '@' && current == '{')
+}
+
+pub(crate) open spec fn valid_template_branch(branch:Seq<char>) -> bool {
+    &&& branch.len() > 0
+    &&& forall|i:int| 0 <= i < branch.len() ==> template_branch_character(#[trigger] branch[i])
+    &&& forall|i:int| 1 <= i < branch.len() ==> template_branch_pair(branch[i-1], #[trigger] branch[i])
+}
+
+fn template_branch_valid(branch:&str) -> (valid:bool)
+    ensures valid == valid_template_branch(branch@),
+{
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    let mut chars = branch.chars();
+    let mut previous = '\0';
+    let ghost mut i = 0int;
+    loop
+        invariant
+            0 <= i <= branch@.len(), chars.remaining() == branch@.skip(i),
+            previous == if i == 0 { '\0' } else { branch@[i-1] },
+            forall|j:int| 0 <= j < i ==> template_branch_character(#[trigger] branch@[j]),
+            forall|j:int| 1 <= j < i ==> template_branch_pair(branch@[j-1], #[trigger] branch@[j]),
+        decreases branch@.len() - i,
+    {
+        let Some(ch) = chars.next() else { return !branch.is_empty(); };
+        proof { assert(ch == branch@[i]); branch@.lemma_seq_skip_skip(i); }
+        if is_unicode_control(ch) || matches!(ch, ' '|'~'|'^'|':'|'?'|'*'|'['|'\\') {
+            assert(!template_branch_character(branch@[i]));
+            return false;
+        }
+        if previous == '.' && ch == '.' || previous == '@' && ch == '{' {
+            assert(i > 0 && !template_branch_pair(branch@[i-1],branch@[i]));
+            return false;
+        }
+        previous = ch;
+        proof { i=i+1; }
+    }
+}
+
+pub(crate) fn template_update<'a>(repository:&str, template:&str, branch:&'a str)
+    -> (decision:Result<Option<&'a str>,&'static str>)
+    ensures decision == if template_repository_matches(repository,template) {
+        Ok(None)
+    } else if repository@.len() > 0 && valid_template_branch(branch@) {
+        Ok(Some(branch))
+    } else { Err("template answers require a bound repository and valid default branch") },
+{
+    if same_template_repository(repository,template) { return Ok(None); }
+    if !repository.is_empty() && template_branch_valid(branch) { Ok(Some(branch)) }
     else { Err("template answers require a bound repository and valid default branch") }
 }
 
@@ -407,7 +486,7 @@ pub(crate) fn project_template_branches(items:&mut Vec<String>, literal:&str)
     *items=out;
 }
 
-pub(crate) fn load_render_input<S,I,F:FnOnce(S,I)->Result<S,String>>(
+fn load_render_input<S,I,F:FnOnce(S,I)->Result<S,String>>(
     state:Result<S,String>, input:Option<I>, read:F,
 ) -> (out:Result<S,String>)
     requires forall|s:S,i:I| state==Ok(s) && input==Some(i) ==> #[trigger] read.requires((s,i)),
@@ -424,6 +503,35 @@ pub(crate) fn load_render_input<S,I,F:FnOnce(S,I)->Result<S,String>>(
         Some(input) => read(ready,input),
         None => Ok(ready),
     }
+}
+
+pub(crate) fn load_render_inputs<S,A,L,F,G>(
+    state:S, answers:Option<A>, lock:Option<L>, read_answers:F, read_lock:G,
+) -> (out:Result<S,String>)
+    where F:FnOnce(S,A)->Result<S,String>, G:FnOnce(S,L)->Result<S,String>,
+    requires
+        forall|a:A| answers == Some(a) ==> #[trigger] read_answers.requires((state,a)),
+        forall|s:S,l:L| lock == Some(l) && (match answers {
+            Some(a) => read_answers.ensures((state,a),Ok::<S,String>(s)),
+            None => s == state,
+        }) ==> #[trigger] read_lock.requires((s,l)),
+    ensures
+        (answers is Some && out is Err && read_answers.ensures((state,answers.unwrap()),out))
+        || (exists|s:S| #![auto]
+            (answers is Some && read_answers.ensures((state,answers.unwrap()),Ok::<S,String>(s))
+                || answers is None && s == state)
+            && (lock is Some && read_lock.ensures((s,lock.unwrap()),out)
+                || lock is None && out == Ok::<S,String>(s))),
+{
+    let answers_result = load_render_input(Ok(state),answers,read_answers);
+    let projected = answers_result?;
+    assert(answers is Some &&
+        read_answers.ensures((state,answers.unwrap()),Ok::<S,String>(projected))
+        || answers is None && projected == state);
+    let result = load_render_input(Ok(projected),lock,read_lock);
+    assert(lock is Some && read_lock.ensures((projected,lock.unwrap()),result)
+        || lock is None && result == Ok::<S,String>(projected));
+    result
 }
 
 /// The decoded provider routes to exactly one profile protocol after an
@@ -823,7 +931,7 @@ pub struct TemplateBranchBinding {
 
 #[cfg(not(verus_keep_ghost))]
 impl TemplateBranchBinding {
-    // verus-boundary 96844e4be63675053b5b542992b41855680664b750d25b19ef4bbf25bebf6957 Decodes YAML answers for template_update and escapes literal GitHub branch filters.
+    // verus-boundary d7d55ce622ac6b57592629032e02d4a519ace79a9e79980b69075f834d0ee9d4 Decodes YAML and passes the answer fields to template_update. Projects only its selected branch.
     fn project(&self, config: &mut super::Config, bytes: &[u8]) -> Result<(), String> {
         #[derive(Deserialize)]
         struct Answers {
@@ -832,23 +940,16 @@ impl TemplateBranchBinding {
         }
         let answers: Answers = serde_yaml_ng::from_slice(bytes)
             .map_err(|error| format!("{}: {error}", self.answers))?;
-        if !template_update(
-            answers
-                .repository
-                .eq_ignore_ascii_case(&self.template_repository),
-            !answers.repository.is_empty(),
-            !answers.dev_branch.is_empty(),
-            answers
-                .dev_branch
-                .chars()
-                .any(|ch| ch.is_control() || " ~^:?*[\\".contains(ch)),
-            answers.dev_branch.contains(".."),
-            answers.dev_branch.contains("@{"),
-        )? {
+        let Some(branch) = template_update(
+            &answers.repository,
+            &self.template_repository,
+            &answers.dev_branch,
+        )?
+        else {
             return Ok(());
-        }
+        };
         // Git ref names can contain literal Actions filter operators such as '+' and '!'.
-        let literal = escape_template_branch(&answers.dev_branch);
+        let literal = escape_template_branch(branch);
         project_template_branches(&mut config.push_branches, &literal);
         project_template_branches(&mut config.pull_request_branches, &literal);
         Ok(())
@@ -1611,7 +1712,7 @@ pub fn render(c: &Config, config_path: &str) -> Result<BTreeMap<String, String>,
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fa28b87ffcfe630169b58b69136bbbeac26aaa9630416a326df32c8175f08b1d Supplies YAML and lock file bytes to template_update and the locked reference resolver.
+// verus-boundary 152c5e0d5b31c882eeb63eb5ce9387914ffdab08887f87dfbadf8c940747aa3a Supplies the registered reader and paths to load_render_inputs, then renders the resolved workflow.
 pub fn render_from(
     c: &Config,
     config_path: &str,
@@ -1621,9 +1722,12 @@ pub fn render_from(
     relative_path(config_path)?;
     render_source(config_path)?;
     let binding = c.template_branch_binding.as_ref();
-    let projected = load_render_input(
-        Ok((c.clone(), read)),
+    let (resolved, _) = load_render_inputs(
+        (c.clone(), read),
         binding.map(|binding| binding.answers.as_str()),
+        c.actions_lock
+            .as_deref()
+            .map(|path| (path, c.collection.workflow_path.as_str())),
         |(mut resolved, mut read), path| {
             let binding = binding.expect("registered template branch binding");
             relative_path(path)?;
@@ -1631,12 +1735,6 @@ pub fn render_from(
             binding.project(&mut resolved.collection, &read(path)?)?;
             Ok((resolved, read))
         },
-    );
-    let (resolved, _) = load_render_input(
-        projected,
-        c.actions_lock
-            .as_deref()
-            .map(|path| (path, c.collection.workflow_path.as_str())),
         |(mut resolved, mut read), (path, workflow)| {
             let (checkout, upload) = super::actions_lock::resolve(&read(path)?, workflow)?;
             resolved.collection.checkout_action = checkout;

@@ -665,8 +665,18 @@ pub(crate) fn workflow_settings(
     Ok(())
 }
 
+pub(crate) open spec fn unicode_control(ch: char) -> bool {
+    (ch as int) < 32 || 127 <= (ch as int) <= 159
+}
+
+pub(crate) fn is_unicode_control(ch: char) -> (control:bool)
+    ensures control == unicode_control(ch),
+{
+    (ch as u32) < 32 || 127 <= (ch as u32) && (ch as u32) <= 159
+}
+
 pub(crate) open spec fn literal_branch_character(ch: char) -> bool {
-    !((ch as int) < 32 || 127 <= (ch as int) <= 159
+    !(unicode_control(ch)
       || ch == '*' || ch == '?' || ch == '[' || ch == ']' || ch == '+' || ch == '\\' || ch == ':')
 }
 
@@ -691,7 +701,7 @@ pub(crate) fn literal_event_branch(name: &str) -> (ok:bool)
         proof { assert(ch == name@[i]); name@.lemma_seq_skip_skip(i); }
         if first && ch=='!' { return false; }
         first = false;
-        if matches!(ch, '*'|'?'|'['|']'|'+'|'\\'|':') || (ch as u32) < 32 || 127 <= (ch as u32) && (ch as u32) <= 159 {
+        if matches!(ch, '*'|'?'|'['|']'|'+'|'\\'|':') || is_unicode_control(ch) {
             return false;
         }
         proof { i=i+1; }
@@ -735,6 +745,12 @@ pub(crate) open spec fn ascii_fold(byte:u8) -> u8 {
     if 65 <= byte <= 90 { (byte+32) as u8 } else { byte }
 }
 
+pub(crate) fn fold_ascii_byte(byte:u8) -> (folded:u8)
+    ensures folded == ascii_fold(byte),
+{
+    if 65 <= byte && byte <= 90 { byte+32 } else { byte }
+}
+
 pub(crate) open spec fn integration_prefix(text:&str) -> bool {
     &&& text.spec_bytes().len() >= "refs/heads/integration/".spec_bytes().len()
     &&& forall|i:int| 0 <= i < "refs/heads/integration/".spec_bytes().len() ==>
@@ -755,8 +771,7 @@ fn integration_baseline_prefix(text:&str) -> (found:bool)
             forall|j:int| 0 <= j < i ==> ascii_fold(#[trigger] bytes@[j]) == prefix@[j],
         decreases prefix.len()-i,
     {
-        let byte = bytes[i];
-        let folded = if 65 <= byte && byte <= 90 { byte+32 } else { byte };
+        let folded = fold_ascii_byte(bytes[i]);
         if folded != prefix[i] { return false; }
         i += 1;
     }

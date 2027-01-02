@@ -235,13 +235,57 @@ fn collection_output_inserts_only_a_path_owned_by_the_collection() {
     assert(result == Err::<(),&str>("collection output collision or outside uploaded artifact directory"));
 }
 fn failed_render_input_never_calls_the_lock(error:String) {
-    use super::policy::units::load_render_input;
-    let locked = load_render_input(
-        Err::<u8,String>(error.clone()),
+    use super::policy::units::load_render_inputs;
+    let locked = load_render_inputs(
+        1u8,
+        Some(".chrono-harness/template-answers.yml"),
         Some((".github/workflows/actions.lock", ".github/workflows/check.yml")),
+        |_:u8, path:&str| -> (out:Result<u8,String>)
+            requires path == ".chrono-harness/template-answers.yml",
+            ensures out == Err::<u8,String>(error), { Err(error.clone()) },
         |_:u8, _:(&str,&str)| -> Result<u8,String> requires false, { Ok(0) },
     );
     assert(locked == Err::<u8,String>(error));
+}
+
+fn bound_template_answer_selects_only_its_literal_branch() {
+    use super::policy::units::{
+        template_branch_character, template_branch_pair, template_repository_matches,
+        template_update, valid_template_branch,
+    };
+    proof {
+        reveal_strlit("A");
+        reveal_strlit("a");
+        reveal_strlit("b");
+        reveal_strlit("");
+        reveal_strlit("\u{85}");
+        reveal_strlit("x..y");
+        reveal_strlit("x@{y");
+        reveal_strlit("x.y@q{");
+        broadcast use vstd::string::is_ascii_spec_bytes;
+        assert(vstd::string::is_ascii("A"));
+        assert(vstd::string::is_ascii("a"));
+        assert(vstd::string::is_ascii("b"));
+        assert("A".spec_bytes()[0] == 65 && "a".spec_bytes()[0] == 97 && "b".spec_bytes()[0] == 98);
+        assert(template_repository_matches("A", "a"));
+        assert(!template_repository_matches("b", "a"));
+        assert(!template_branch_character("\u{85}"@[0]));
+        assert(!valid_template_branch("\u{85}"@));
+        assert(!template_branch_pair("x..y"@[1], "x..y"@[2]));
+        assert(!valid_template_branch("x..y"@));
+        assert(!template_branch_pair("x@{y"@[1], "x@{y"@[2]));
+        assert(!valid_template_branch("x@{y"@));
+        assert(valid_template_branch("x.y@q{"@));
+    }
+    let same = template_update("A", "a", "\u{85}");
+    assert(same == Ok::<Option<&str>,&str>(None));
+    let empty = template_update("", "a", "x.y@q{");
+    let control = template_update("b", "a", "\u{85}");
+    let dots = template_update("b", "a", "x..y");
+    let reflog = template_update("b", "a", "x@{y");
+    let different = template_update("b", "a", "x.y@q{");
+    assert(empty is Err && control is Err && dots is Err && reflog is Err);
+    assert(different == Ok::<Option<&str>,&str>(Some("x.y@q{")));
 }
 }
 
@@ -1859,6 +1903,61 @@ mod projection {
         assert_eq!(
             yaml["on"]["pull_request"]["branches"],
             serde_yaml_ng::to_value(["review", "Trunk"]).unwrap()
+        );
+
+        for (repo, branch) in [
+            ("''", "Trunk"),
+            ("org/consumer", "''"),
+            ("org/consumer", "'x~y'"),
+            ("org/consumer", "'x^y'"),
+            ("org/consumer", "'x:y'"),
+            ("org/consumer", "'x?y'"),
+            ("org/consumer", "'x*y'"),
+            ("org/consumer", "'x[y'"),
+            ("org/consumer", "'x\\y'"),
+            ("org/consumer", "\"x\\u0085y\""),
+            ("org/consumer", "'x..y'"),
+            ("org/consumer", "'x@{y'"),
+        ] {
+            let answers = format!("repository: {repo}\ndev_branch: {branch}\n");
+            assert_eq!(
+                render(&config, SOURCE, answers.as_bytes()).unwrap_err(),
+                "template answers require a bound repository and valid default branch",
+                "{repo} {branch}"
+            );
+            assert_eq!(reads.take(), [ANSWERS], "{repo} {branch}");
+        }
+        let same = b"repository: Org/Template\ndev_branch: \"x\\u0085y\"\n";
+        let unprojected = render(&config, SOURCE, same).unwrap();
+        assert_eq!(reads.take(), [ANSWERS, LOCK_PATH]);
+        assert!(unprojected[WORKFLOW].contains("github.event.repository.default_branch"));
+        let refused_lock = render_from(&config, SOURCE, |path| {
+            reads.borrow_mut().push(path.to_owned());
+            match path {
+                ANSWERS => Ok(same.to_vec()),
+                LOCK_PATH => Err("registered lock unavailable".to_owned()),
+                _ => panic!("read outside registered inputs: {path}"),
+            }
+        });
+        assert_eq!(refused_lock.unwrap_err(), "registered lock unavailable");
+        assert_eq!(reads.take(), [ANSWERS, LOCK_PATH]);
+
+        config
+            .template_branch_binding
+            .as_mut()
+            .unwrap()
+            .template_repository = "org/Ä".into();
+        let different = "repository: Org/ä\ndev_branch: '!x.y@q{+]'\n";
+        let output = render(&config, SOURCE, different.as_bytes()).unwrap();
+        assert_eq!(reads.take(), [ANSWERS, LOCK_PATH]);
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&output[WORKFLOW]).unwrap();
+        assert_eq!(
+            yaml["on"]["push"]["branches"],
+            serde_yaml_ng::to_value(["HEADS", r"\!x.y@q{\+\]", "Trunk"]).unwrap()
+        );
+        assert_eq!(
+            yaml["on"]["pull_request"]["branches"],
+            serde_yaml_ng::to_value(["review", r"\!x.y@q{\+\]"]).unwrap()
         );
 
         config
