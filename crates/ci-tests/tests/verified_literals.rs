@@ -2375,7 +2375,7 @@ fn detector_output_retention_and_append_preserve_first_error(raw: &str, failure:
     let result = deliver_detection(true, raw,
         |input: &str| -> (out: Result<(), String>)
             requires input@ == raw@, ensures out == Err::<(), _>(failure),
-        { Err(failure) },
+        { Err(failure.clone()) },
         |_: &str| -> (out: Result<u8, String>) requires false, { Ok(0) },
         |_: u8| -> (out: Result<(), String>) requires false, { Ok(()) });
     assert(result == Err::<(), _>(failure));
@@ -2427,9 +2427,12 @@ fn fixed_event_window_uses_the_detector_fields() {
     assert(candidate == Err::<_, &str>("event missing string input"));
     assert(source == Err::<_, &str>("detector source missing"));
     assert(range == Ok::<_, &str>((false, Some("base"), "candidate", "source")));
-    assert(manual_initial(Some(false), None) == Ok::<_, &str>(false));
-    assert(manual_initial(None, Some("true")) == Ok::<_, &str>(true));
-    assert(manual_initial(None, Some(" TRUE ")) is Err);
+    let false_value = manual_initial(Some(false), None);
+    let true_text = manual_initial(None, Some("true"));
+    let invalid = manual_initial(None, Some(" TRUE "));
+    assert(false_value == Ok::<_, &str>(false));
+    assert(true_text == Ok::<_, &str>(true));
+    assert(invalid is Err);
 }
 
 #[cfg(verus_keep_ghost)]
@@ -2469,6 +2472,30 @@ fn failed_configuration_stops_before_original_head(candidate: &str, original: St
             ensures out == Ok::<_, String>(false),
         { Ok(false) });
     assert(wrong matches Checkout::Head(error) && error@ == "checkout is not exact event candidate"@);
+}
+
+#[cfg(verus_keep_ghost)]
+fn local_collection_preserves_report_bound_and_manifest_authority(path: &str, error: String) {
+    use policy::check_inputs::{bounded_local_report, publish_local_manifest};
+    let missing = bounded_local_report(None, 123456,
+        |_: &str, _: u64| -> (out: Result<String, String>) requires false, { Err(error.clone()) });
+    assert(missing matches Err(e) && e@ == "required unit missing provider registration"@);
+    let refused = bounded_local_report(Some(path), 123456,
+        |name: &str, limit: u64| -> (out: Result<String, String>)
+            requires name@ == path@, limit == 123456,
+            ensures out == Err::<String, _>(error),
+        { Err(error.clone()) });
+    assert(refused == Err::<(&str, String), _>(error));
+    let invalid = publish_local_manifest(None, path, &[],
+        |_: &str| -> (out: Result<(), String>) requires false, { Ok(()) },
+        |_: &str, _: &[u8]| -> (out: Result<(), String>) requires false, { Ok(()) });
+    assert(invalid matches Err(e) && e@ == "local endpoint/CI collection manifest bindings disagree"@);
+    let rejected = publish_local_manifest(Some(path), path, &[],
+        |name: &str| -> (out: Result<(), String>)
+            requires name@ == path@, ensures out == Err::<(), _>(error),
+        { Err(error) },
+        |_: &str, _: &[u8]| -> (out: Result<(), String>) requires false, { Ok(()) });
+    assert(rejected == Err::<(), _>(error));
 }
 
 #[cfg(verus_keep_ghost)]

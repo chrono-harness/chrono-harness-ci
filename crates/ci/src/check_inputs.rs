@@ -411,6 +411,52 @@ pub(crate) fn native_event_inputs<T, Read, Payload>(
     Ok((event, decoded, revision?))
 }
 
+pub(crate) fn bounded_local_report<'a, Read>(
+    path: Option<&'a str>, limit: u64, read: Read,
+) -> (out: Result<(&'a str, String), String>)
+    where Read: FnOnce(&'a str, u64) -> Result<String, String>,
+    requires path is Some ==> read.requires((path.unwrap(), limit)),
+    ensures match path {
+        None => out matches Err(e) && e@ == "required unit missing provider registration"@,
+        Some(path) => (out matches Err(e) && read.ensures((path, limit), Err(e))) ||
+            (out matches Ok((observed, hash)) && observed == path
+                && read.ensures((path, limit), Ok(hash))),
+    },
+{
+    match path {
+        Some(path) => {
+            let hash = read(path, limit);
+            assert(read.ensures((path, limit), hash));
+            Ok((path, hash?))
+        },
+        None => Err("required unit missing provider registration".to_owned()),
+    }
+}
+
+pub(crate) fn publish_local_manifest<'a, Verify, Publish>(
+    scope: Option<&str>, path: &'a str, bytes: &'a [u8], verify: Verify, publish: Publish,
+) -> (out: Result<(), String>)
+    where Verify: FnOnce(&'a str) -> Result<(), String>,
+        Publish: FnOnce(&'a str, &'a [u8]) -> Result<(), String>,
+    requires scope.is_some() && scope.unwrap()@ == path@ ==> verify.requires((path,)),
+        scope.is_some() && scope.unwrap()@ == path@ && verify.ensures((path,), Ok(()))
+            ==> publish.requires((path, bytes)),
+    ensures if scope.is_some() && scope.unwrap()@ == path@ {
+        (out matches Err(e) && verify.ensures((path,), Err(e))) ||
+            (verify.ensures((path,), Ok(())) && publish.ensures((path, bytes), out))
+    } else {
+        out matches Err(e) && e@ == "local endpoint/CI collection manifest bindings disagree"@
+    },
+{
+    if !super::text_is(scope, path) {
+        return Err("local endpoint/CI collection manifest bindings disagree".to_owned());
+    }
+    let checked = verify(path);
+    assert(verify.ensures((path,), checked));
+    checked?;
+    publish(path, bytes)
+}
+
 // Only an absolute supplied path may be observed against the current directory.
 pub fn source_root<F>(absolute: bool, compare: F) -> (out: Result<bool, String>)
     where F: FnOnce() -> Result<bool, String>,
@@ -489,24 +535,24 @@ fn local_manifest(
         .map_err(|e| e.to_string())?;
     let reports = crate::verified_literals::visit(Vec::new(), required.len(), |mut reports, i| {
         let unit = &required[i];
-        let input = registered
-            .get(unit)
-            .ok_or("required unit missing provider registration")?;
-        let digest: String =
-            crate::runtime_session::Session::query(&req.host_root, &c.collection.runner, "retained-artifacts-v1", json!({"operation":"bounded-file-sha256","path":input.report_path,"limit":report_limit}))
-                .map_err(|e| {
-                format!(
-                    "missing/invalid registered unit report {unit} at {}: {e}",
-                    input.report_path
+        let (path, report) = bounded_local_report(
+            registered.get(unit).map(|input| input.report_path.as_str()),
+            report_limit,
+            |path, limit| {
+                crate::runtime_session::Session::query(
+                    &req.host_root,
+                    &c.collection.runner,
+                    "retained-artifacts-v1",
+                    json!({"operation":"bounded-file-sha256","path":path,"limit":limit}),
                 )
-            })?;
-        reports.push(json!({
-            "unit": unit,
-            "path": input.report_path,
-            "sha256": digest,
-            "runner_sha256": pins["runner_sha256"].as_str().ok_or("runner pin")?,
-            "judge_sha256": pins["judge_sha256"].as_str().ok_or("judge pin")?
-        }));
+                .map_err(|e| {
+                    format!("missing/invalid registered unit report {unit} at {path}: {e}")
+                })
+            },
+        )?;
+        reports.push(json!({"unit": unit, "path": path, "sha256":report,
+            "runner_sha256":pins["runner_sha256"].as_str().ok_or("runner pin")?,
+            "judge_sha256":pins["judge_sha256"].as_str().ok_or("judge pin")?}));
         Ok::<_, String>(reports)
     })?;
     let schema = if full {
@@ -516,25 +562,26 @@ fn local_manifest(
     };
     let manifest = json!({"schema":schema,"reports":reports});
     let raw = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-    if p.scope
-        != Some(Scope::Collect {
-            manifest: c.gather.manifest_path.clone(),
-        })
-    {
-        return Err("local endpoint/CI collection manifest bindings disagree".into());
-    }
-    let unit_paths = registered
-        .values()
-        .map(|u| u.report_path.clone())
-        .collect::<Vec<_>>();
-    let profile = units::profile(&req.host_root, c)?;
-    crate::runtime_session::Session::query::<()>(
-        &req.host_root,
-        &c.collection.runner,
-        "judge-evidence-v1",
-        json!({"operation":"collection-paths","manifest":c.gather.manifest_path,"report":profile.report_path,"units":unit_paths}),
+    let scope = match &p.scope {
+        Some(Scope::Collect { manifest }) => Some(manifest.as_str()),
+        _ => None,
+    };
+    publish_local_manifest(
+        scope,
+        &c.gather.manifest_path,
+        &raw,
+        |manifest| {
+            let unit_paths: Vec<_> = registered.values().map(|unit| &unit.report_path).collect();
+            let profile = units::profile(&req.host_root, c)?;
+            crate::runtime_session::Session::query(
+                &req.host_root,
+                &c.collection.runner,
+                "judge-evidence-v1",
+                json!({"operation":"collection-paths","manifest":manifest,"report":profile.report_path,"units":unit_paths}),
+            )
+        },
+        |path, bytes| publish(&req.host_root, path, bytes),
     )?;
-    publish(&req.host_root, &c.gather.manifest_path, &raw)?;
     let mut evidence = json!({"schema":"chrono-local-collection-inputs/v1","manifest_path":c.gather.manifest_path,"manifest_sha256":sha256(&raw),"manifest":manifest,"expected_executables":pins,"endpoint_evidence":p.evidence,"requirements":requirements});
     // Collection must retain the endpoint producer's actual observation before
     // dispatch preserves it in the final response. Its context remains original.
