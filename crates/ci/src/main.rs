@@ -9,15 +9,13 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5e764ce63241ae8d2483d634f06d4d2501de2f09bf73d7df6b9c095b5d6a3d5c Maps OS help arguments and exact locale spellings to embedded text resources.
+// verus-boundary 8e7feebaa8dc573a9963ef9ae1ba116e8887f2593ea1931886e03b24a7499946 Supplies the OS argument count, flag and locale to help_language and selects the embedded text.
 pub fn help(args: &[std::ffi::OsString]) -> Option<&'static str> {
-    match args {
-        [flag] if flag == "--help" => Some(include_str!("help.txt")),
-        [flag, locale] if flag == "--help" && locale == "en" => Some(include_str!("help.txt")),
-        [flag, locale] if flag == "--help" && locale == "zh-CN" => {
-            Some(include_str!("help.zh-CN.txt"))
-        }
-        _ => None,
+    let flag = args.first().and_then(|arg| arg.to_str()) == Some("--help");
+    let locale = args.get(1).and_then(|arg| arg.to_str());
+    match help_language(args.len(), flag, locale)? {
+        HelpLanguage::English => Some(include_str!("help.txt")),
+        HelpLanguage::Chinese => Some(include_str!("help.zh-CN.txt")),
     }
 }
 
@@ -224,6 +222,30 @@ use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 verus! {
+pub(crate) enum HelpLanguage { English, Chinese }
+
+pub(crate) fn help_language(count: usize, flag: bool, locale: Option<&str>)
+    -> (out: Option<HelpLanguage>)
+    ensures out == if !flag { None } else if count == 1 {
+        Some(HelpLanguage::English)
+    } else if count == 2 {
+        match locale {
+            Some(name) if name@ == "en"@ => Some(HelpLanguage::English),
+            Some(name) if name@ == "zh-CN"@ => Some(HelpLanguage::Chinese),
+            _ => None,
+        }
+    } else { None },
+{
+    if !flag { return None; }
+    if count == 1 { return Some(HelpLanguage::English); }
+    if count != 2 { return None; }
+    match locale {
+        Some(name) if name == "en" => Some(HelpLanguage::English),
+        Some(name) if name == "zh-CN" => Some(HelpLanguage::Chinese),
+        _ => None,
+    }
+}
+
 pub fn failure_code(scope:bool) -> (code:u8)
     ensures code == if scope { 2u8 } else { 1u8 },
 { if scope { 2 } else { 1 } }

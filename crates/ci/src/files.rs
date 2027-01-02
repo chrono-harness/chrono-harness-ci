@@ -11,9 +11,13 @@ pub open spec fn unsafe_position(b:Seq<u8>,i:int) -> bool {
         (i+2 == b.len() || b[i+2] == 47))
 }
 
+pub open spec fn lexical_path_spec(b:Seq<u8>) -> bool {
+    b.len() > 0 && b[0] != 47 && !(b[0] == 46 && (b.len() == 1 || b[1] == 47))
+        && forall|i:int| 0 <= i < b.len() ==> !unsafe_position(b,i)
+}
+
 pub fn lexical_path(b:&[u8]) -> (ok:bool)
-    ensures ok == (b.len() > 0 && b[0] != 47 && !(b[0] == 46 && (b.len() == 1 || b[1] == 47))
-        && forall|i:int| 0 <= i < b.len() ==> !unsafe_position(b@,i)),
+    ensures ok == lexical_path_spec(b@),
 {
     if b.len() == 0 || b[0] == 47 || b[0] == 46 && (b.len() == 1 || b[1] == 47) {
         return false;

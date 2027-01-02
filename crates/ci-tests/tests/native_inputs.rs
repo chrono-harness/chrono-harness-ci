@@ -7327,6 +7327,78 @@ mod native {
         }
     }
 
+    fn full_initialization_preflights_collection_and_preserves_adopted_config() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let adopted = root.join(".chrono-harness/ci/full.json");
+        let source = root.join("full-source.json");
+        let output = root.join(WORKFLOW);
+        let linked = root.join(".chrono-harness/state/manifest-link");
+        let manifest = ".chrono-harness/state/manifest-link/wire.json";
+        let mut full = full_config(COLLECTION);
+        let write_source = |value: &Value| publish(&source, &serde_json::to_vec(value).unwrap());
+        fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        symlink(root, &linked).unwrap();
+        full["scope"] = json!({"kind":"collect","manifest":manifest});
+        write_source(&full);
+        assert_eq!(
+            chrono_ci::init(root, &source).unwrap_err(),
+            format!("symlink path is not allowed: {}", linked.display())
+        );
+        assert!(!adopted.exists() && !output.exists());
+
+        full["scope"] = json!({"kind":"unit","unit":"ci"});
+        write_source(&full);
+        publish(&output, b"# unowned\n");
+        assert_eq!(
+            chrono_ci::init(root, &source).unwrap_err(),
+            format!("unowned workflow collision: {WORKFLOW}")
+        );
+        assert!(!adopted.exists());
+        assert_eq!(fs::read(&output).unwrap(), b"# unowned\n");
+        fs::remove_file(&output).unwrap();
+        assert_eq!(chrono_ci::init(root, &source), Ok(true));
+        let configured = fs::read(&adopted).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&configured).unwrap(), full);
+        let workflow = fs::read(&output).unwrap();
+        let rendered: Value = serde_yaml_ng::from_slice(&workflow).unwrap();
+        let expected = "'.chrono-harness/bin/chrono-harness' 'check' '--unit' 'ci'\n";
+        assert!(
+            rendered["jobs"]["check"]["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|step| step["name"] == "Canonical full harness check"
+                    && step["run"] == expected)
+        );
+
+        full["scope"] = json!({"kind":"collect","manifest":manifest});
+        write_source(&full);
+        assert_eq!(chrono_ci::init(root, &source), Ok(false));
+        assert_eq!(fs::read(&adopted).unwrap(), configured);
+        assert_eq!(fs::read(&output).unwrap(), workflow);
+
+        let path = ".chrono-harness/ci/full.json";
+        let args = [
+            "migrate",
+            "--host-root",
+            root.to_str().unwrap(),
+            "--config",
+            path,
+            "--from",
+            path,
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            chrono_ci::dispatch(&args).unwrap_err(),
+            "migration supports current scoped standalone and unit sources; full/release contracts require their own explicit migration"
+        );
+        assert_eq!(fs::read(&adopted).unwrap(), configured);
+        assert_eq!(fs::read(&output).unwrap(), workflow);
+    }
+
     fn full_config(directory: &str) -> Value {
         let runner = ".chrono-harness/bin/chrono-harness";
         json!({
@@ -10630,6 +10702,7 @@ mod native {
             None => {
                 inventory_listing();
                 check_generated_profiles();
+                full_initialization_preflights_collection_and_preserves_adopted_config();
                 check_short_inputs();
                 check_selected_preparation();
                 for case in [

@@ -538,3 +538,290 @@ fn conflict_only_on_first_adoption(path:&str, bytes:Vec<u8>, other:Vec<u8>, exis
     else { assert(result matches Err(e) && e@ == "initial inventory adoption collision: "@ + path@); }
 }
 }
+
+#[test]
+fn migration_checks_exact_old_files_before_installing_and_retiring() {
+    use serde_json::{Value, json};
+    use std::{fs, process::Command};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let old_source = ".chrono-harness/ci/github.json";
+    let snapshot = ".chrono-harness/ci/snapshot.json";
+    let next_source = ".chrono-harness/ci/next.json";
+    let old_workflow = ".github/workflows/check.yml";
+    let next_workflow = ".github/workflows/next.yml";
+    let inventory = ".chrono-harness/ci/initial.json";
+    let old = json!({
+        "schema":"chrono-github-ci/v4", "workflow_path":old_workflow,"name":"old check",
+        "runs_on":"macos-15","push_branches":["dev"],"pull_request_branches":["dev"],
+        "branch_creation_base_ref":"refs/heads/dev","timeout_minutes":1,
+        "checkout_action":format!("actions/checkout@{}", "1".repeat(40)),
+        "upload_artifact_action":format!("actions/upload-artifact@{}", "2".repeat(40)),
+        "bootstrap":["offline"],"runner":"bin/runner","generator":"bin/ci",
+        "check_config":".chrono-harness/ci/check.json","facts_config":".chrono-harness/config.json",
+        "context_path":".chrono-harness/state/evidence/context.json",
+        "artifact_directory":".chrono-harness/state/evidence/",
+        "initial_inventory":{"path":inventory,"profile":{
+            "schema":"chrono-initial-check/v2","host_config":".chrono-harness/config.json",
+            "judges":[{"id":"inventory","executable":"bin/inventory","argv":[],
+                "selector":"every-initial","after":[],"modes":["inventory"]}],
+            "timeout_seconds":30,"stdout_limit_bytes":1024
+        }}
+    });
+    let source = root.join("seed.json");
+    fs::write(&source, old.to_string()).unwrap();
+    assert_eq!(chrono_ci::init(root, &source), Ok(true));
+    let old_bytes = fs::read(root.join(old_source)).unwrap();
+    let old_yaml = fs::read(root.join(old_workflow)).unwrap();
+    let inventory_bytes = fs::read(root.join(inventory)).unwrap();
+    fs::write(root.join(snapshot), &old_bytes).unwrap();
+    let mut next = old;
+    next["workflow_path"] = json!(next_workflow);
+    next["name"] = json!("next check");
+    let next_bytes = next.to_string().into_bytes();
+    fs::write(root.join(next_source), &next_bytes).unwrap();
+
+    let run = |from: &str, previous: Option<&str>| {
+        let mut command = Command::new(std::env::var_os("CHRONO_TEST_CI").unwrap());
+        command.current_dir(root).env_clear().args([
+            "migrate",
+            "--host-root",
+            ".",
+            "--config",
+            next_source,
+            "--from",
+            from,
+        ]);
+        if let Some(path) = previous {
+            command.args(["--previous-config", path]);
+        }
+        command.output().unwrap()
+    };
+    let refuses = |out: std::process::Output, message: String| {
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, format!("E_CI: {message}\n").as_bytes());
+        assert_eq!(fs::read(root.join(old_source)).unwrap(), old_bytes);
+        assert_eq!(fs::read(root.join(snapshot)).unwrap(), old_bytes);
+        assert_eq!(fs::read(root.join(next_source)).unwrap(), next_bytes);
+        assert_eq!(fs::read(root.join(inventory)).unwrap(), inventory_bytes);
+    };
+    refuses(
+        run(snapshot, Some(".chrono-harness/ci-other/old.json")),
+        "CI source must be an explicit host CI path".into(),
+    );
+    assert_eq!(fs::read(root.join(old_workflow)).unwrap(), old_yaml);
+    let mut drifted = old_yaml.clone();
+    drifted.extend_from_slice(b"# keep local edit\n");
+    fs::write(root.join(old_workflow), &drifted).unwrap();
+    fs::write(root.join(next_workflow), b"# unowned\n").unwrap();
+    refuses(
+        run(snapshot, Some(old_source)),
+        format!("previous projection differs; preserve host edits: {old_workflow}"),
+    );
+    assert_eq!(fs::read(root.join(old_workflow)).unwrap(), drifted);
+    assert_eq!(fs::read(root.join(next_workflow)).unwrap(), b"# unowned\n");
+    fs::write(root.join(old_workflow), &old_yaml).unwrap();
+    refuses(
+        run(snapshot, Some(old_source)),
+        format!("new workflow collision; preserve host file: {next_workflow}"),
+    );
+    assert_eq!(fs::read(root.join(next_workflow)).unwrap(), b"# unowned\n");
+    fs::remove_file(root.join(next_workflow)).unwrap();
+
+    // Fail the real installation after preflight and verify that retirement stops.
+    let stage = root
+        .join(next_workflow)
+        .with_file_name(format!(".chrono-ci-{}.tmp", std::process::id()));
+    fs::write(&stage, b"busy").unwrap();
+    let args = [
+        "migrate",
+        "--host-root",
+        root.to_str().unwrap(),
+        "--config",
+        next_source,
+        "--from",
+        snapshot,
+        "--previous-config",
+        old_source,
+    ]
+    .map(str::to_owned);
+    let error = chrono_ci::dispatch(&args).unwrap_err();
+    let busy = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&stage)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        format!("migration stopped after writing [] and retiring []: {busy}")
+    );
+    assert_eq!(fs::read(&stage).unwrap(), b"busy");
+    assert_eq!(fs::read(root.join(old_workflow)).unwrap(), old_yaml);
+    assert_eq!(fs::read(root.join(old_source)).unwrap(), old_bytes);
+    assert!(!root.join(next_workflow).exists());
+    fs::remove_file(stage).unwrap();
+
+    let output = run(snapshot, Some(old_source));
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["previous_input"], json!(snapshot));
+    assert_eq!(report["previous_config"], json!(old_source));
+    assert_eq!(report["written_workflows"], json!([next_workflow]));
+    assert_eq!(report["retired_workflows"], json!([old_workflow]));
+    assert_eq!(report["retired_source"], json!(old_source));
+    assert!(!root.join(old_workflow).exists() && !root.join(old_source).exists());
+    assert_eq!(fs::read(root.join(snapshot)).unwrap(), old_bytes);
+    assert_eq!(fs::read(root.join(next_source)).unwrap(), next_bytes);
+    assert_eq!(fs::read(root.join(inventory)).unwrap(), inventory_bytes);
+    let workflow: serde_yaml_ng::Value =
+        serde_yaml_ng::from_slice(&fs::read(root.join(next_workflow)).unwrap()).unwrap();
+    assert_eq!(workflow["name"].as_str(), Some("next check"));
+    let output = run(next_source, None);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["previous_config"], json!(next_source));
+    assert_eq!(report["retired_source"], Value::Null);
+    assert_eq!(report["written_workflows"], json!([]));
+    assert_eq!(report["retired_workflows"], json!([]));
+    assert_eq!(fs::read(root.join(next_source)).unwrap(), next_bytes);
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn staged_output_keeps_the_first_write_or_sync_error(bytes:&[u8], error:String) {
+    use super::policy::single_projection::staged_output;
+    let no_sync = |_:&u8| -> Result<(),String> requires false, { Ok(()) };
+    let no_publish = || -> Result<(),String> requires false, { Ok(()) };
+    let write_error = staged_output(13u8,bytes,
+        |f:&u8,b:&[u8]| -> (r:Result<(),String>) requires *f == 13 && b == bytes,
+            ensures r == Err::<(),String>(error), { Err(error.clone()) },
+        no_sync,no_publish);
+    assert(write_error == Err::<(),String>(error));
+    let synced_error = staged_output(13u8,bytes,
+        |f:&u8,b:&[u8]| -> (r:Result<(),String>) requires *f == 13 && b == bytes, ensures r is Ok,
+            { Ok(()) },
+        |f:&u8| -> (r:Result<(),String>) requires *f == 13, ensures r == Err::<(),String>(error),
+            { Err(error.clone()) },
+        no_publish);
+    assert(synced_error == Err::<(),String>(error));
+}
+
+fn migration_stops_at_the_original_error(error:String) {
+    use super::policy::migrate::migration_apply;
+    let no_retire = |s:u8| -> (r:(u8,Result<(),String>)) ensures r.0 == s && r.1 is Ok,
+        { (s,Ok(())) };
+    let first = migration_apply(5u8,
+        |s:u8| -> (r:(u8,Result<(),String>)) requires s == 5,
+            ensures r == (7u8,Err::<(),String>(error)), { (7,Err(error.clone())) },
+        no_retire, || -> (r:Result<(),String>) ensures r is Ok, { Ok(()) });
+    assert(first == (7u8,Err::<(),String>(error)));
+    let retired = migration_apply(5u8,
+        |s:u8| -> (r:(u8,Result<(),String>)) requires s == 5, ensures r == (7u8,Ok::<(),String>(())),
+            { (7,Ok(())) },
+        |s:u8| -> (r:(u8,Result<(),String>)) ensures if s == 7 { r == (9u8,Err::<(),String>(error)) }
+            else { r.1 is Ok }, { if s == 7 { (9,Err(error.clone())) } else { (s,Ok(())) } },
+        || -> (r:Result<(),String>) ensures r is Ok, { Ok(()) });
+    assert(retired == (9u8,Err::<(),String>(error)));
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn initialization_runs_inventory_then_config_then_workflow(
+    path:&str, workflow:&str, inventory:&[u8], yaml:&[u8], first:String, second:String,
+)
+    requires path@ != workflow@, first != second,
+{
+    use super::policy::single_projection::initialize_output;
+    let rejected = initialize_output(Some((path,inventory)),true,(workflow,yaml,false),
+        || -> (r:Result<(),String>) ensures r == Err::<(),String>(second), { Err(second.clone()) },
+        |p:&str,b:&[u8]| -> (r:Result<(),String>)
+            requires (p == path && b == inventory) || (p == workflow && b == yaml),
+            ensures if p@ == path@ { r == Err::<(),String>(first) } else { r is Ok },
+            { if str::eq(p,path) { Err(first.clone()) } else { Ok(()) } });
+    assert(rejected == Err::<bool,String>(first));
+    let configured = initialize_output(None,true,(workflow,yaml,false),
+        || -> (r:Result<(),String>) ensures r == Err::<(),String>(second), { Err(second.clone()) },
+        |p:&str,b:&[u8]| -> (r:Result<(),String>) requires p == workflow && b == yaml,
+            ensures r == Err::<(),String>(first), { Err(first.clone()) });
+    assert(configured == Err::<bool,String>(second));
+}
+
+fn action_lock_precedes_upload(first:String,other:String)
+    requires first != other,
+{
+    use super::policy::actions_lock::locked_pair;
+    let resolved = locked_pair(|repo:&str,checkout:bool| -> (r:Result<u8,String>)
+        requires (repo@ == "actions/checkout"@ && checkout)
+            || (repo@ == "actions/upload-artifact"@ && !checkout),
+        ensures if checkout { r == Err::<u8,String>(first) } else { r == Err::<u8,String>(other) },
+        { if checkout { Err(first.clone()) } else { Err(other.clone()) } });
+    assert(resolved == Err::<(u8,u8),String>(first));
+}
+
+fn help_requires_exact_arity(locale:&str) {
+    use super::policy::cli_completion::{HelpLanguage,help_language};
+    let default = help_language(1,true,None);
+    assert(default == Some(HelpLanguage::English));
+    let extra = help_language(3,true,Some(locale));
+    assert(extra == None::<HelpLanguage>);
+    let other = help_language(2,false,Some(locale));
+    assert(other == None::<HelpLanguage>);
+}
+
+fn retire_refuses_original_path_and_bytes(path:&str, bytes:&[u8], message:String) {
+    use super::policy::migrate::retire_exact;
+    let result = retire_exact(path,bytes,
+        |p:&str,b:&[u8]| -> (r:Result<(),String>) requires p == path && b == bytes,
+            ensures r == Err::<(),String>(message), { Err(message.clone()) },
+        |_:&str| -> Result<(),String> requires false, { Ok(()) });
+    assert(result == Err::<(),String>(message));
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn collection_checks_only_the_configured_manifest(manifest:String, error:String) {
+    use super::policy::{full_profile::check_scope_manifest,units::Scope};
+    let collect = Some(Scope::Collect{manifest:manifest.clone()});
+    let read = check_scope_manifest(&collect,
+        |p:&String| -> (r:Result<(),String>) requires p == &manifest,
+            ensures r == Err::<(),String>(error), { Err(error.clone()) });
+    assert(read == Err::<(),String>(error));
+    let never = |_:&String| -> Result<(),String> requires false, { Ok(()) };
+    let all = check_scope_manifest(&None,never);
+    assert(all == Ok::<(),String>(()));
+}
+
+fn full_runner_argv_keeps_the_program_and_omits_the_manifest(runner:&str, manifest:String) {
+    use super::policy::units::Scope;
+    let arguments = Scope::runner_argv(runner,&Some(Scope::Collect{manifest}));
+    assert(arguments@.len() == 3 && arguments@[0]@ == runner@
+        && arguments@[1]@ == "check"@ && arguments@[2]@ == "--collect"@);
+}
+
+fn byte_quoting_preserves_the_multibyte_prefix() {
+    use super::policy::single_projection::{quoted_bytes,shell_bytes};
+    let original = [195u8,169u8,39u8];
+    let out = shell_bytes(&original);
+    reveal_with_fuel(quoted_bytes,5);
+    assert(out@ == seq![39u8,195u8,169u8,39u8,34u8,39u8,34u8,39u8,39u8]);
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn previous_migration_data_requires_the_complete_original(path:&str, old:&[u8], observed:&[u8])
+    requires observed@ != old@,
+{
+    use super::policy::migrate::require_previous_bytes;
+    let refused = require_previous_bytes(path,observed,old);
+    assert(refused matches Err(e) && e@ == "previous projection differs; preserve host edits: "@ + path@);
+    let same = require_previous_bytes(path,old,old);
+    assert(same is Ok);
+}
+}

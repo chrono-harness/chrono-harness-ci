@@ -28,13 +28,33 @@ pub fn repository_identity(checkout: bool, owner: u64, repo: u64) -> (valid: boo
 {
     owner == 44036562 && repo == (if checkout { 197814629 } else { 192625955 })
 }
+
+pub(crate) fn locked_pair<T, F: Fn(&str,bool) -> Result<T,String>>(resolve: F)
+    -> (out: Result<(T,T),String>)
+    requires resolve.requires(("actions/checkout",true)),
+        forall|a:T| resolve.ensures(("actions/checkout",true),Ok(a))
+            ==> resolve.requires(("actions/upload-artifact",false)),
+    ensures
+        (out matches Err(e) && resolve.ensures(("actions/checkout",true),Err(e)))
+        || exists|a:T| #[trigger] resolve.ensures(("actions/checkout",true),Ok(a)) &&
+            match out {
+                Ok((first,second)) => first == a && resolve.ensures(("actions/upload-artifact",false),Ok(second)),
+                Err(error) => resolve.ensures(("actions/upload-artifact",false),Err(error)),
+            },
+{
+    let first = resolve("actions/checkout",true);
+    assert(resolve.ensures(("actions/checkout",true),first));
+    let checkout = first?;
+    let upload = resolve("actions/upload-artifact",false)?;
+    Ok((checkout,upload))
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) const PATH: &str = ".github/workflows/actions.lock";
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7b790cdacfeebf84bc44f707d8d81535fdef1cfa36463b9e147239f7238b9fca Decodes YAML keys and dependency rows for visit, choose_action and locked_reference.
+// verus-boundary 35a9916b3358e85d3e8e77786321b8e38a3154513d1db0abc56b23533afda445 Decodes the named YAML dependency rows for locked_pair, visit, choose_action and locked_reference.
 pub(crate) fn resolve(bytes: &[u8], workflow: &str) -> Result<(String, String), String> {
     use serde_yaml_ng::Value;
     // Value rejects duplicate mapping keys, including repeated dependency records.
@@ -90,8 +110,5 @@ pub(crate) fn resolve(bytes: &[u8], workflow: &str) -> Result<(String, String), 
         }
         Ok(name.to_string())
     };
-    Ok((
-        resolve_action("actions/checkout", true)?,
-        resolve_action("actions/upload-artifact", false)?,
-    ))
+    locked_pair(resolve_action)
 }

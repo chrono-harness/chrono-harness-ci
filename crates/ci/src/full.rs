@@ -1,8 +1,8 @@
 //! Fixed full-governance context transport; the configured judges own admission.
 #[cfg(not(verus_keep_ghost))]
 use super::{
-    Generation, action, full_oid, generation_inputs, output_preflight, publish_generation, scalar,
-    shell, write_file,
+    Generation, action, full_oid, generation_inputs, initialize_output, output_preflight,
+    publish_generation, scalar, shell, write_file,
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::units::Scope;
@@ -169,11 +169,9 @@ fn source_path(c: &Config, path: &str) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3ddd05cc6b203cd64909b845f28d8f1aa169d39991b4d8db5b3c889de5c8b3ee Marshals the declared scope as the native runner command.
+// verus-boundary 18aefebb2c2bb8526e24c416c2d3e79aece5b888e258b3c390faaf796fa6578e Supplies the native runner and declared scope to runner_argv.
 pub fn argv(c: &Config) -> Vec<String> {
-    let mut args = vec![c.runner.clone(), "check".into()];
-    args.extend(Scope::short_argv(&c.scope));
-    args
+    Scope::runner_argv(&c.runner, &c.scope)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -245,13 +243,10 @@ jobs:
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1413767ce3b3deed5d0ed6a49e3c3651189023834edecd325c4f060b10ab8ded Reads ancestor metadata for the collection manifest if present.
+// verus-boundary d87ba07b42ed569a34f8592b3007ef4bbc4cd24fa464e30d80e8f0f2220ebd4f Supplies no_symlink_parents to check_scope_manifest for the active manifest.
 fn scope_preflight(root: &Path, c: &Config) -> Result<(), String> {
-    if let Some(Scope::Collect { manifest }) = &c.scope {
-        // Evidence provisioning and admission remain caller/bootstrap and full-core work.
-        no_symlink_parents(root, manifest)?;
-    }
-    Ok(())
+    // Evidence provisioning and admission remain caller/bootstrap and full-core work.
+    check_scope_manifest(&c.scope, |path| no_symlink_parents(root, path).map(drop))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -270,7 +265,7 @@ pub(crate) fn generate(root: &Path, path: &str, c: &Config, verify: bool) -> Res
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1e23125a9662d0bff2b9092de8bff99e321b966095c4bc72b11a1925ed186efc Reads or initializes the host configuration and writes only preflighted changed files.
+// verus-boundary 7cd110a83384aa7448605e601398df206c47e3cb29fb9bfee3928d99dc441a01 Loads the adopted configuration and passes the preflighted files to initialize_output.
 pub(crate) fn init(root: &Path, incoming: Config) -> Result<bool, String> {
     let target = no_symlink_parents(root, ADOPTED)?;
     let existing = target.exists();
@@ -282,17 +277,19 @@ pub(crate) fn init(root: &Path, incoming: Config) -> Result<bool, String> {
     let rendered = render(&c, ADOPTED)?;
     scope_preflight(root, &c)?;
     let same = output_preflight(root, &c.workflow_path, &rendered, &marker(ADOPTED))?;
-    if !existing {
-        write_file(
-            root,
-            ADOPTED,
-            &(serde_json::to_string_pretty(&c).map_err(|e| e.to_string())? + "\n").into_bytes(),
-        )?;
-    }
-    if !same {
-        write_file(root, &c.workflow_path, rendered.as_bytes())?;
-    }
-    Ok(!existing || !same)
+    initialize_output(
+        None,
+        !existing,
+        (&c.workflow_path, rendered.as_bytes(), same),
+        || {
+            write_file(
+                root,
+                ADOPTED,
+                &(serde_json::to_string_pretty(&c).map_err(|e| e.to_string())? + "\n").into_bytes(),
+            )
+        },
+        |path, bytes| write_file(root, path, bytes),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -993,6 +990,8 @@ pub fn prepare(
     Ok(report)
 }
 
+#[cfg(verus_keep_ghost)]
+use super::units::Scope;
 #[cfg(verus_keep_ghost)]
 use super::{
     codec, fixed_publication_candidate, full_oid, hex_digit, identifier, identifier_byte,
@@ -4311,6 +4310,21 @@ pub fn policy_path(host:bool,root:bool,state:bool,overlap:bool) -> (valid:bool)
     ensures valid == (host && !root && !state && !overlap),
 {
     host && !(root || state || overlap)
+}
+
+pub(crate) fn check_scope_manifest<F: FnOnce(&String) -> Result<(),String>>(
+    scope: &Option<Scope>, check: F,
+) -> (out: Result<(),String>)
+    requires scope matches Some(Scope::Collect{manifest}) ==> check.requires((manifest,)),
+    ensures match scope {
+        Some(Scope::Collect{manifest}) => check.ensures((manifest,),out),
+        _ => out == Ok::<(),String>(()),
+    },
+{
+    match scope {
+        Some(Scope::Collect{manifest}) => check(manifest),
+        _ => Ok(()),
+    }
 }
 
 pub const SCHEMA: &'static str = "chrono-github-full-ci/v2";

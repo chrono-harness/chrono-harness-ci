@@ -3,6 +3,13 @@
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
+#[cfg(verus_keep_ghost)]
+use super::{cache_action, files};
+#[cfg(not(verus_keep_ghost))]
+use crate::{cache_action, files};
 
 verus! {
 pub enum Output { Keep, Write, Collision }
@@ -31,6 +38,70 @@ pub fn previous_bytes_match(actual: &[u8], expected: &[u8]) -> (matches: bool)
 {
     super::incremental_receipts::equal_bytes(actual, expected)
 }
+
+pub(crate) fn require_previous_bytes(path: &str, actual: &[u8], expected: &[u8])
+    -> (out: Result<(),String>)
+    ensures if actual@ == expected@ { out is Ok }
+        else { out matches Err(e) && e@ == "previous projection differs; preserve host edits: "@ + path@ },
+{
+    if previous_bytes_match(actual,expected) { Ok(()) }
+    else { Err(String::from_str("previous projection differs; preserve host edits: ").concat(path)) }
+}
+
+pub(crate) enum SourcePath { Relative, Outside, Owned }
+
+pub(crate) fn classify_source(path: &str) -> (kind: SourcePath)
+    ensures if !files::lexical_path_spec(path.spec_bytes()) { kind is Relative }
+        else if cache_action::path_part(path.spec_bytes(),0,".chrono-harness/ci/".spec_bytes()) {
+            kind is Owned
+        } else { kind is Outside },
+{
+    if !files::lexical_path(path.as_bytes()) { SourcePath::Relative }
+    else if cache_action::has_part(path.as_bytes(),0,".chrono-harness/ci/".as_bytes()) {
+        SourcePath::Owned
+    } else { SourcePath::Outside }
+}
+
+pub(crate) fn retire_exact<C,D>(
+    path: &str, expected: &[u8], check: C, delete: D,
+) -> (out: Result<(),String>)
+    where C: FnOnce(&str,&[u8]) -> Result<(),String>, D: FnOnce(&str) -> Result<(),String>,
+    requires check.requires((path,expected)),
+        check.ensures((path,expected),Ok(())) ==> delete.requires((path,)),
+    ensures
+        check.ensures((path,expected),Ok(())) && delete.ensures((path,),out)
+        || (out is Err && check.ensures((path,expected),out)),
+{
+    let checked = check(path,expected);
+    assert(check.ensures((path,expected),checked));
+    checked?;
+    delete(path)
+}
+
+/// Only a fully checked installation may retire the old workflows and source.
+pub(crate) fn migration_apply<S,W,R,D>(state: S, install: W, retire: R, retire_source: D)
+    -> (out: (S,Result<(),String>))
+    where W: FnOnce(S) -> (S,Result<(),String>), R: FnOnce(S) -> (S,Result<(),String>),
+        D: FnOnce() -> Result<(),String>,
+    requires install.requires((state,)), forall|s:S| retire.requires((s,)),
+        retire_source.requires(()),
+    ensures exists|s:S, installed:Result<(),String>|
+        #[trigger] install.ensures((state,),(s,installed)) &&
+        if installed is Err { out == (s,installed) }
+        else { exists|t:S, retired:Result<(),String>|
+            #[trigger] retire.ensures((s,),(t,retired)) && out.0 == t &&
+            if retired is Err { out.1 == retired } else { retire_source.ensures((),out.1) }
+        },
+{
+    let (s,installed) = install(state);
+    assert(install.ensures((state,),(s,installed)));
+    if installed.is_err() { return (s,installed); }
+    let (t,retired) = retire(s);
+    assert(retire.ensures((s,),(t,retired)));
+    if retired.is_err() { return (t,retired); }
+    (t,retire_source())
+}
+
 }
 #[cfg(not(verus_keep_ghost))]
 use super::*;
@@ -38,13 +109,13 @@ use super::*;
 use std::collections::BTreeMap;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 966b7495cb47d105e17c6a7f246173e956cdc931832be7640bc3137f888867a9 Requires a relative path below the host CI configuration directory.
+// verus-boundary bd117c6c94a42f5114eeabb02fba0c4a93fbfc1fdcc75880045a499fbed32307 Formats classify_source rejection for a native host CI path.
 fn source_path(path: &str) -> Result<(), String> {
-    relative_path(path)?;
-    if !path.starts_with(".chrono-harness/ci/") {
-        return Err("CI source must be an explicit host CI path".into());
+    match classify_source(path) {
+        SourcePath::Relative => Err(format!("invalid relative path: {path:?}")),
+        SourcePath::Outside => Err("CI source must be an explicit host CI path".into()),
+        SourcePath::Owned => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -64,19 +135,14 @@ fn previous(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 356369fec092f4e3f9eb07f26b71aecbc7b928e9999e624cf1e59423bbe5f80f Reads a previous output and requires previous_bytes_match before retirement.
+// verus-boundary 85a427fbbfafc99f81c34a3038b4619ac4bdfda87c22f5322bfde6ca658f2641 Reads a previously generated path and passes both byte slices to require_previous_bytes.
 fn exact(root: &Path, path: &str, expected: &[u8]) -> Result<(), String> {
     let actual = fs::read(no_symlink_parents(root, path)?).map_err(|e| format!("{path}: {e}"))?;
-    if !previous_bytes_match(&actual, expected) {
-        return Err(format!(
-            "previous projection differs; preserve host edits: {path}"
-        ));
-    }
-    Ok(())
+    require_previous_bytes(path, &actual, expected)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6983b5e43d1c8a2e2ebd6ffbb0db65ed9c051bbd4cca5ffe4e8f7480a0300cac Uses target, preflight, retired_source and ordered visits to guard native projection writes and removals.
+// verus-boundary d4929af781ec1dc2ac43ce5cfb797cdfa287c1081aa2b741d134b3559a2bda18 Observes old and new files for preflight, then supplies the ordered native writes and deletions to migration_apply.
 pub fn migrate(root: &Path, input: &str, old_source: &str, source: &str) -> Result<String, String> {
     relative_path(input)?;
     source_path(old_source)?;
@@ -156,26 +222,38 @@ pub fn migrate(root: &Path, input: &str, old_source: &str, source: &str) -> Resu
 
     let mut written = vec![];
     let mut removed = vec![];
-    let result: Result<(), String> = (|| {
-        crate::verified_literals::visit(&mut written, writes.len(), |written, i| {
-            let (path, text) = writes[i];
-            write_file(root, path, text.as_bytes())?;
-            written.push(path.clone());
-            Ok::<_, String>(written)
-        })?;
-        crate::verified_literals::visit(&mut removed, retire.len(), |removed, i| {
-            let path = &retire[i];
-            exact(root, path, old[path].as_bytes())?;
-            fs::remove_file(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?;
-            removed.push(path.clone());
-            Ok::<_, String>(removed)
-        })?;
-        if let Some(path) = retire_source {
-            exact(root, path, &old_bytes)?;
-            fs::remove_file(no_symlink_parents(root, path)?).map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    })();
+    let check = |path: &str, bytes: &[u8]| exact(root, path, bytes);
+    let delete =
+        |path: &str| fs::remove_file(no_symlink_parents(root, path)?).map_err(|e| e.to_string());
+    let (_, result) = migration_apply(
+        (&mut written, &mut removed),
+        |(written, removed)| {
+            let result =
+                crate::verified_literals::visit(&mut *written, writes.len(), |written, i| {
+                    let (path, text) = writes[i];
+                    write_file(root, path, text.as_bytes())?;
+                    written.push(path.clone());
+                    Ok::<_, String>(written)
+                })
+                .map(drop);
+            ((written, removed), result)
+        },
+        |(written, removed)| {
+            let result =
+                crate::verified_literals::visit(&mut *removed, retire.len(), |removed, i| {
+                    let path = &retire[i];
+                    retire_exact(path, old[path].as_bytes(), check, delete)?;
+                    removed.push(path.clone());
+                    Ok::<_, String>(removed)
+                })
+                .map(drop);
+            ((written, removed), result)
+        },
+        || match retire_source {
+            Some(path) => retire_exact(path, &old_bytes, check, delete),
+            None => Ok(()),
+        },
+    );
     result.map_err(|e| {
         format!("migration stopped after writing {written:?} and retiring {removed:?}: {e}")
     })?;
