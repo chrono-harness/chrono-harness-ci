@@ -88,6 +88,427 @@ fn artifact_hidden_files(enabled: bool) -> (yaml:&'static str)
     if enabled { "          include-hidden-files: true\n" } else { "" }
 }
 
+fn uses_event_default(branches: &[String]) -> (selected: bool)
+    ensures selected == event_default(branches@),
+{
+    allocation::names_batch(branches, ":default")
+}
+
+/// Literal branch names use the GitHub expression escape for a single quote.
+pub(crate) open spec fn event_literal(chars: Seq<char>, n: int) -> Seq<char>
+    decreases n,
+{
+    if n <= 0 { Seq::empty() }
+    else {
+        let c = chars[n - 1];
+        let prefix = event_literal(chars, n - 1).push(c);
+        if c == '\'' { prefix.push(c) } else { prefix }
+    }
+}
+
+fn append_event_literal(out: &mut String, value: &str)
+    ensures final(out)@ == old(out)@ + event_literal(value@, value@.len() as int),
+{
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    let mut chars = value.chars();
+    let ghost mut n = 0int;
+    loop
+        invariant
+            0 <= n <= value@.len(), chars.remaining() == value@.skip(n),
+            out@ == old(out)@ + event_literal(value@, n),
+        decreases value@.len() - n,
+    {
+        match chars.next() {
+            None => { return; }
+            Some(c) => {
+                out.push(c);
+                if c == '\'' { out.push(c); }
+                assert(out@ =~= old(out)@ + event_literal(value@, n + 1)) by {
+                    reveal_with_fuel(event_literal, 2);
+                }
+                proof {
+                    value@.lemma_seq_skip_skip(n);
+                    n = n + 1;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) open spec fn branch_predicate(name: Seq<char>, branch: Seq<char>) -> Seq<char> {
+    name + " == "@ + if branch == ":default"@ {
+        "github.event.repository.default_branch"@
+    } else {
+        "'"@ + event_literal(branch, branch.len() as int) + "'"@
+    }
+}
+
+pub(crate) open spec fn branch_predicates(name: Seq<char>, branches: Seq<String>, n: int) -> Seq<char>
+    decreases n,
+{
+    if n <= 0 { Seq::empty() }
+    else {
+        let sep = if n == 1 { Seq::empty() } else { " || "@ };
+        branch_predicates(name, branches, n - 1) + sep
+            + branch_predicate(name, branches[n - 1]@)
+    }
+}
+
+pub(crate) open spec fn event_clause(push: bool, branches: Seq<String>) -> Seq<char> {
+    if event_default(branches) {
+        (if push { " && (github.event_name != 'push' || "@ }
+         else { " && (github.event_name != 'pull_request' || "@ }) +
+        branch_predicates(if push { "github.ref_name"@ } else { "github.base_ref"@ },
+            branches, branches.len() as int) + ")"@
+    } else { Seq::empty() }
+}
+
+fn render_event_clause(push: bool, branches: &[String]) -> (out: String)
+    ensures out@ == event_clause(push, branches@),
+{
+    if !uses_event_default(branches) {
+        return String::new();
+    }
+    let prefix = if push { " && (github.event_name != 'push' || " }
+        else { " && (github.event_name != 'pull_request' || " };
+    let name = if push { "github.ref_name" } else { "github.base_ref" };
+    let mut out = prefix.to_owned();
+    let mut i = 0;
+    while i < branches.len()
+        invariant i <= branches.len(),
+            prefix@ == if push { " && (github.event_name != 'push' || "@ }
+                else { " && (github.event_name != 'pull_request' || "@ },
+            name@ == if push { "github.ref_name"@ } else { "github.base_ref"@ },
+            event_default(branches@),
+            out@ == prefix@ + branch_predicates(name@, branches@, i as int),
+        decreases branches.len() - i,
+    {
+        let ghost before = out@;
+        if i != 0 { out.push_str(" || "); }
+        assert(out@ =~= before + (if i == 0 { Seq::empty() } else { " || "@ }));
+        let ghost beginning = out@;
+        out.push_str(name);
+        out.push_str(" == ");
+        let branch = branches[i].as_str();
+        if str::eq(branch, ":default") {
+            out.push_str("github.event.repository.default_branch");
+        } else {
+            out.push_str("'");
+            append_event_literal(&mut out, branch);
+            out.push_str("'");
+        }
+        assert(branch@ == branches@[i as int]@);
+        assert(out@ =~= beginning + branch_predicate(name@, branch@));
+        assert(branch_predicates(name@, branches@, i + 1) =~=
+            branch_predicates(name@, branches@, i as int)
+            + (if i == 0 { Seq::empty() } else { " || "@ })
+            + branch_predicate(name@, branch@))
+            by { reveal_with_fuel(branch_predicates, 2); }
+        assert(out@ =~= prefix@ + branch_predicates(name@, branches@, i + 1));
+        i += 1;
+    }
+    out.push_str(")");
+    out
+}
+
+pub(crate) fn workflow_event_condition(push: &[String], pull: &[String]) -> (out: String)
+    ensures out@ == "github.event.deleted != true"@ + event_clause(true, push@) + event_clause(false, pull@),
+{
+    let mut out = "github.event.deleted != true".to_owned();
+    let push = render_event_clause(true,push);
+    let pull = render_event_clause(false,pull);
+    out.push_str(push.as_str());
+    out.push_str(pull.as_str());
+    out
+}
+
+pub(crate) const WORKFLOW_DISPATCH: &str = r#"  workflow_dispatch:
+    inputs:
+      base:
+        description: Full base commit OID (omit only with initial)
+        required: false
+        type: string
+      candidate:
+        description: Full candidate commit OID
+        required: true
+        type: string
+      initial:
+        description: Explicit parentless initial inventory
+        required: true
+        default: false
+        type: boolean
+"#;
+
+fn workflow_branches<'a,F: Fn(&'a [String]) -> String>(branches: &'a [String], encode: &F)
+    -> (out: String)
+    requires !event_default(branches@) ==> encode.requires((branches,)),
+    ensures if event_default(branches@) { out@ == "[\"**\"]"@ }
+        else { encode.ensures((branches,),out) },
+{
+    if uses_event_default(branches) { "[\"**\"]".to_owned() } else { encode(branches) }
+}
+
+pub(crate) open spec fn event_default(branches: Seq<String>) -> bool {
+    exists|i:int| 0 <= i < branches.len() && #[trigger] branches[i]@ == ":default"@
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn header_branch<'a,F: Fn(&'a [String]) -> String>(branches: &'a [String], encode: &F, text: String) -> bool {
+    if event_default(branches@) { text@ == "[\"**\"]"@ } else { encode.ensures((branches,),text) }
+}
+
+fn workflow_permissions(read_actions: bool) -> (out: &'static str)
+    ensures out@ == if read_actions { "permissions:\n  contents: read\n  actions: read\n"@ }
+        else { "permissions:\n  contents: read\n"@ },
+{
+    if read_actions { "permissions:\n  contents: read\n  actions: read\n" }
+    else { "permissions:\n  contents: read\n" }
+}
+
+pub(crate) fn workflow_header_text<'a,F: Fn(&'a [String]) -> String>(
+    marker: &str, name: &str, reuse: bool, collect: bool, read_actions: bool,
+    push: &'a [String], pull: &'a [String], encode: F,
+) -> (out: String)
+    requires !reuse && !event_default(push@) ==> encode.requires((push,)),
+        !reuse && !event_default(pull@) ==> encode.requires((pull,)),
+    ensures if reuse {
+        out@ == marker@ + "name: "@ + name@ + "\non:\n  workflow_call:\n"@
+            + (if read_actions { "permissions:\n  contents: read\n  actions: read\n"@ }
+                else { "permissions:\n  contents: read\n"@ })
+    } else {
+        exists|p:String,q:String| #[trigger] header_branch(push,&encode,p) &&
+            #[trigger] header_branch(pull,&encode,q) &&
+            out@ == marker@ + "name: "@ + name@ + "\non:\n  push:\n    branches: "@ + p@
+                + "\n  pull_request:\n    branches: "@ + q@ + "\n"@
+                + (if collect { ""@ } else { WORKFLOW_DISPATCH@ })
+                + (if read_actions { "permissions:\n  contents: read\n  actions: read\n"@ }
+                    else { "permissions:\n  contents: read\n"@ })
+    },
+{
+    let mut out = marker.to_owned();
+    out.push_str("name: ");
+    out.push_str(name);
+    let permissions = workflow_permissions(read_actions);
+    if reuse {
+        out.push_str("\non:\n  workflow_call:\n");
+        out.push_str(permissions);
+        return out;
+    }
+    let p = workflow_branches(push, &encode);
+    let q = workflow_branches(pull, &encode);
+    assert(header_branch(push,&encode,p));
+    assert(header_branch(pull,&encode,q));
+    out.push_str("\non:\n  push:\n    branches: ");
+    out.push_str(p.as_str());
+    out.push_str("\n  pull_request:\n    branches: ");
+    out.push_str(q.as_str());
+    out.push_str("\n");
+    let manual = if collect { "" } else { WORKFLOW_DISPATCH };
+    out.push_str(manual);
+    out.push_str(permissions);
+    assert(out@ =~= marker@ + "name: "@ + name@ + "\non:\n  push:\n    branches: "@ + p@
+                + "\n  pull_request:\n    branches: "@ + q@ + "\n"@
+                + (if collect { ""@ } else { WORKFLOW_DISPATCH@ }) + permissions@);
+    assert(exists|s:String,t:String| #[trigger] header_branch(push,&encode,s) &&
+        #[trigger] header_branch(pull,&encode,t) &&
+        out@ == marker@ + "name: "@ + name@ + "\non:\n  push:\n    branches: "@ + s@
+                + "\n  pull_request:\n    branches: "@ + t@ + "\n"@
+                + (if collect { ""@ } else { WORKFLOW_DISPATCH@ }) + permissions@) by {
+        assert(header_branch(push,&encode,p) && header_branch(pull,&encode,q));
+    }
+    out
+}
+
+pub(crate) fn workflow_checkout_ref(scoped: bool, reusable: bool) -> (reference: &'static str)
+    ensures reference@ == if scoped { "github.sha"@ }
+        else if reusable { "github.event_name == 'workflow_dispatch' && github.event.inputs.candidate || github.sha"@ }
+        else { "inputs.candidate || github.sha"@ },
+{
+    if scoped { "github.sha" }
+    else if reusable { "github.event_name == 'workflow_dispatch' && github.event.inputs.candidate || github.sha" }
+    else { "inputs.candidate || github.sha" }
+}
+
+pub(crate) fn workflow_credential(scope: Option<&units::Scope>) -> (env: &'static str)
+    ensures env@ == if scope matches Some(units::Scope::Collect { .. }) {
+        "          GH_TOKEN: ${{ github.token }}\n"@
+    } else { ""@ },
+{
+    if matches!(scope, Some(units::Scope::Collect { .. })) {
+        "          GH_TOKEN: ${{ github.token }}\n"
+    } else { "" }
+}
+
+pub(crate) fn separate_failed_upload<'a>(directory: Option<&'a str>, normal: &str) -> (selected: Option<&'a str>)
+    ensures selected == match directory { Some(path) if path@ != normal@ => Some(path), _ => None },
+{
+    match directory { Some(path) if !str::eq(path,normal) => Some(path), _ => None }
+}
+
+pub(crate) enum WorkflowCommand<'a> {
+    All,
+    Unit(&'a str),
+    Collect,
+    CollectWhen(&'a str),
+}
+
+pub(crate) fn workflow_command<'a>(scope:Option<&'a units::Scope>, alternate:Option<&'a str>)
+    -> (command:WorkflowCommand<'a>)
+    ensures match scope {
+        None => command is All,
+        Some(units::Scope::Unit { unit }) => command matches WorkflowCommand::Unit(u) && u@ == unit@,
+        Some(units::Scope::Collect { .. }) => if alternate is Some {
+            command matches WorkflowCommand::CollectWhen(p) && p == alternate.unwrap()
+        } else { command is Collect },
+    },
+{
+    match scope {
+        None => WorkflowCommand::All,
+        Some(units::Scope::Unit { unit }) => WorkflowCommand::Unit(unit.as_str()),
+        Some(units::Scope::Collect { .. }) => match alternate {
+            None => WorkflowCommand::Collect,
+            Some(output) => WorkflowCommand::CollectWhen(output),
+        },
+    }
+}
+
+pub(crate) fn workflow_delivery_scope(scope:Option<&units::Scope>) -> (name:&str)
+    ensures name@ == match scope {
+        None => "all"@,
+        Some(units::Scope::Unit { unit }) => unit@,
+        Some(units::Scope::Collect { .. }) => "collect"@,
+    },
+{
+    match scope {
+        None => "all",
+        Some(units::Scope::Unit { unit }) => unit.as_str(),
+        Some(units::Scope::Collect { .. }) => "collect",
+    }
+}
+
+pub(crate) fn selected_cache_job<P,T,V,B>(
+    render:Result<T,String>, policy:Option<&P>, validate:V, apply:B,
+) -> (out:Result<T,String>)
+    where V:FnOnce(&P)->Result<(),String>, B:FnOnce(T,Option<&P>)->Result<T,String>,
+    requires forall|p:&P| policy==Some(p) && render is Ok ==> #[trigger] validate.requires((p,)),
+        forall|t:T| render==Ok(t) && (policy is None || validate.ensures((policy.unwrap(),),Ok(())))
+           ==> #[trigger] apply.requires((t,policy)),
+    ensures match render {
+        Err(e) => out==Err::<T,String>(e),
+        Ok(body) => (out matches Err(e) && policy is Some && validate.ensures((policy.unwrap(),),Err(e))) ||
+            (policy is None || validate.ensures((policy.unwrap(),),Ok(()))) && apply.ensures((body,policy),out),
+    },
+{
+    let job = render?;
+    if let Some(cache) = policy {
+        let checked = validate(cache);
+        assert(validate.ensures((cache,),checked));
+        checked?;
+    }
+    let output = apply(job,policy);
+    assert(apply.ensures((job,policy),output));
+    output
+}
+
+
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Copy))]
+#[derive(PartialEq, Eq)]
+pub(crate) enum WorkflowPolicyStep { Provider, Preparation, Paths, Ownership, Artifacts, Facts, Inventory, Settings, Branches, Baselines }
+
+pub(crate) fn workflow_policy_order() -> (steps:[WorkflowPolicyStep;10])
+    ensures steps@ == seq![WorkflowPolicyStep::Provider, WorkflowPolicyStep::Preparation, WorkflowPolicyStep::Paths, WorkflowPolicyStep::Ownership, WorkflowPolicyStep::Artifacts, WorkflowPolicyStep::Facts, WorkflowPolicyStep::Inventory, WorkflowPolicyStep::Settings, WorkflowPolicyStep::Branches, WorkflowPolicyStep::Baselines],
+{
+    [WorkflowPolicyStep::Provider, WorkflowPolicyStep::Preparation, WorkflowPolicyStep::Paths, WorkflowPolicyStep::Ownership, WorkflowPolicyStep::Artifacts, WorkflowPolicyStep::Facts, WorkflowPolicyStep::Inventory, WorkflowPolicyStep::Settings, WorkflowPolicyStep::Branches, WorkflowPolicyStep::Baselines]
+}
+
+
+fn path_starts(path: &str, prefix: &str) -> (out: bool)
+    ensures out == cache_action::path_part(path.spec_bytes(), 0, prefix.spec_bytes()),
+{
+    cache_action::has_part(path.as_bytes(), 0, prefix.as_bytes())
+}
+
+fn path_ends(path: &str, suffix: &str) -> (out: bool)
+    ensures out == cache_action::path_part(path.spec_bytes(),
+        path.spec_bytes().len() - suffix.spec_bytes().len(), suffix.spec_bytes()),
+{
+    let path = path.as_bytes();
+    let suffix = suffix.as_bytes();
+    path.len() >= suffix.len() && cache_action::has_part(path, path.len() - suffix.len(), suffix)
+}
+
+fn workflow_path_policy(path: &str) -> (out: Result<(), &'static str>)
+    ensures out.is_ok() == (
+        cache_action::path_part(path.spec_bytes(),0,".github/workflows/".spec_bytes()) &&
+        cache_action::path_part(path.spec_bytes(),
+            path.spec_bytes().len()-".yml".spec_bytes().len(),".yml".spec_bytes())),
+        out is Err ==> out == Err::<(),&str>("workflow must be .github/workflows/*.yml"),
+{
+    if path_starts(path, ".github/workflows/") && path_ends(path, ".yml") { Ok(()) }
+    else { Err("workflow must be .github/workflows/*.yml") }
+}
+
+pub(crate) fn workflow_provider(schema: &str, facts: Option<&str>) -> (out: Result<(), &'static str>)
+    ensures out.is_ok() == (schema@ == "chrono-github-ci/v4"@ && facts is Some),
+        out is Err ==> out == Err::<(),&str>("unsupported CI provider/schema"),
+{
+    if str::eq(schema,"chrono-github-ci/v4") && facts.is_some() { Ok(()) }
+    else { Err("unsupported CI provider/schema") }
+}
+
+pub(crate) fn workflow_host_ownership(full: bool, profile: &str, context: &str)
+    -> (out: Result<(), &'static str>)
+    ensures out.is_ok() == (
+        cache_action::path_part(context.spec_bytes(),0,".chrono-harness/".spec_bytes()) &&
+        if full {
+            cache_action::path_part(profile.spec_bytes(),0,".chrono-harness/".spec_bytes()) &&
+            !cache_action::path_part(profile.spec_bytes(),0,".chrono-harness/state/".spec_bytes())
+        } else { cache_action::path_part(profile.spec_bytes(),0,".chrono-harness/ci/".spec_bytes()) }),
+        out is Err ==> out == Err::<(),&str>("CI host configuration/context ownership invalid"),
+{
+    if policy_owned(full, path_starts(profile,".chrono-harness/"),
+        path_starts(profile,".chrono-harness/state/"), path_starts(profile,".chrono-harness/ci/"),
+        path_starts(context,".chrono-harness/")) { Ok(()) }
+    else { Err("CI host configuration/context ownership invalid") }
+}
+
+pub(crate) fn workflow_context_path(context: &str, artifacts: &str) -> (out: Result<(), &'static str>)
+    ensures out.is_ok() == cache_action::path_part(context.spec_bytes(),0,artifacts.spec_bytes()),
+        out is Err ==> out == Err::<(),&str>("context must reside in artifact directory"),
+{
+    if path_starts(context,artifacts) { Ok(()) }
+    else { Err("context must reside in artifact directory") }
+}
+
+pub(crate) fn facts_ownership(
+    path: &str, artifact: &str, context: &str, runner: &str, generator: &str, inventory: Option<&str>,
+) -> (out: Result<(), &'static str>)
+    ensures out.is_ok() == (
+        cache_action::path_part(path.spec_bytes(),0,".chrono-harness/".spec_bytes()) &&
+        !cache_action::path_part(path.spec_bytes(),0,artifact.spec_bytes()) &&
+        !path_overlap_spec(path,context) && !path_overlap_spec(path,runner) &&
+        !path_overlap_spec(path,generator) && (inventory is None || !path_overlap_spec(path,inventory.unwrap()))),
+        out is Err ==> out == Err::<(), &str>("facts_config must name a separate host policy input"),
+{
+    if !cache_action::has_part(path.as_bytes(),0,".chrono-harness/".as_bytes())
+        || cache_action::has_part(path.as_bytes(),0,artifact.as_bytes())
+        || overlap(path,context) || overlap(path,runner) || overlap(path,generator)
+        || match inventory { Some(p) => overlap(path,p), None => false }
+    {
+        Err("facts_config must name a separate host policy input")
+    } else { Ok(()) }
+}
+
+pub(crate) open spec fn path_overlap_spec(a: &str, b: &str) -> bool {
+    a@ == b@ ||
+    (a.spec_bytes().len() < b.spec_bytes().len() && b.spec_bytes()[a.spec_bytes().len() as int] == 47 &&
+     cache_action::path_part(b.spec_bytes(),0,a.spec_bytes())) ||
+    (b.spec_bytes().len() < a.spec_bytes().len() && a.spec_bytes()[b.spec_bytes().len() as int] == 47 &&
+     cache_action::path_part(a.spec_bytes(),0,b.spec_bytes()))
+}
+
+
 fn under(path:&[u8], parent:&[u8]) -> (inside:bool)
     ensures inside == (parent.len() < path.len() && path@[parent.len() as int] == 47 &&
         cache_action::path_part(path@,0,parent@)),
@@ -946,9 +1367,9 @@ const EVENT_DEFAULT: &str = ":default";
 
 #[cfg(not(verus_keep_ghost))]
 impl Config {
-    // verus-boundary 7f993f7c279b3658f070e0d9afbc57244d1fae826c235308a2374c650db5640b Projects the configured branch list into names_batch with the event-default sentinel.
+    // verus-boundary ff913a60932fe3041b07c9f1cf6204b87c7b1d58313a61f15b691997b1f2c443 Projects the configured branch list into names_batch with the event-default sentinel.
     fn selects_event_default(branches: &[String]) -> bool {
-        crate::allocation::names_batch(branches, EVENT_DEFAULT)
+        uses_event_default(branches)
     }
 
     // verus-boundary 11763cae8c38cc90fd2b80e0d8370f101a5f2f96a4838afdc35d1f0c835fc588 Projects the event default branch for creation_reference.
@@ -959,215 +1380,205 @@ impl Config {
         )
     }
 
-    // verus-boundary 623f9f51914c86aeedf36121feae5d7a581340eac8051eb2cf8468c185314177 Renders branch expressions for events selecting the live repository default.
+    // verus-boundary dafb6f7488890c10d320ae38bae43282441cf8a64292b0e72bbe8e03e037ceb6 Renders branch expressions for events selecting the live repository default.
     fn event_condition(&self) -> String {
-        let mut terms = vec!["github.event.deleted != true".to_owned()];
-        for (event, name, branches) in [
-            ("push", "github.ref_name", &self.push_branches),
-            (
-                "pull_request",
-                "github.base_ref",
-                &self.pull_request_branches,
-            ),
-        ] {
-            if !Self::selects_event_default(branches) {
-                continue;
-            }
-            let matches: Vec<_> = branches
-                .iter()
-                .map(|branch| {
-                    if branch == EVENT_DEFAULT {
-                        format!("{name} == github.event.repository.default_branch")
-                    } else {
-                        format!("{name} == '{}'", branch.replace('\'', "''"))
-                    }
-                })
-                .collect();
-            terms.push(format!(
-                "(github.event_name != '{event}' || {})",
-                matches.join(" || ")
-            ));
-        }
-        terms.join(" && ")
+        workflow_event_condition(&self.push_branches, &self.pull_request_branches)
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ea2d87e583418eaea83aff28b7aa235876f3b5fd79eab9ec59769380a13dd622 Projects host paths and branch declarations into policy_owned, overlap, integration_target and target_filter. Normalizes baseline prefixes to match Actions startsWith.
+// verus-boundary cfb7328be4e17d6ecdd3caceaf288ac3ee9e474db0da5fd3ce9a5d7202a38748 Projects host paths and branch declarations into policy_owned, overlap, integration_target and target_filter. Normalizes baseline prefixes to match Actions startsWith.
 fn validate_policy(c: &Config, full_policy: bool) -> Result<(), String> {
-    if c.schema != "chrono-github-ci/v4" || c.facts_config.is_none() {
-        return Err("unsupported CI provider/schema".into());
-    }
-    if let Some(preparation) = &c.selected_preparation {
-        preparation.validate(c.timeout_minutes)?;
-    }
-    for p in [
-        &c.workflow_path,
-        &c.runner,
-        &c.generator,
-        &c.check_config,
-        &c.context_path,
-    ] {
-        relative_path(p)?;
-    }
-    if !c.workflow_path.starts_with(".github/workflows/") || !c.workflow_path.ends_with(".yml") {
-        return Err("workflow must be .github/workflows/*.yml".into());
-    }
-    if !policy_owned(
-        full_policy,
-        c.check_config.starts_with(".chrono-harness/"),
-        c.check_config.starts_with(".chrono-harness/state/"),
-        c.check_config.starts_with(".chrono-harness/ci/"),
-        c.context_path.starts_with(".chrono-harness/"),
-    ) {
-        return Err("CI host configuration/context ownership invalid".into());
-    }
-    for directory in std::iter::once(&c.artifact_directory).chain(&c.failure_artifact_directory) {
-        if !directory.ends_with('/') {
-            return Err("artifact directories must end /".into());
-        }
-        relative_path(directory.trim_end_matches('/'))?;
-    }
-    if !c.context_path.starts_with(&c.artifact_directory) {
-        return Err("context must reside in artifact directory".into());
-    }
-    if let Some(path) = &c.facts_config {
-        relative_path(path)?;
-        if !path.starts_with(".chrono-harness/")
-            || path.starts_with(&c.artifact_directory)
-            || [&c.context_path, &c.runner, &c.generator]
-                .iter()
-                .any(|p| overlap(path, p))
-            || c.initial_inventory
-                .as_ref()
-                .is_some_and(|p| overlap(path, &p.path))
-        {
-            return Err("facts_config must name a separate host policy input".into());
-        }
-    }
-    if let Some(initial) = &c.initial_inventory {
-        relative_path(&initial.path)?;
-        initial.profile.validate()?;
-        if !initial.path.starts_with(".chrono-harness/ci/")
-            || initial.path.starts_with(&c.artifact_directory)
-            || [
-                &c.check_config,
-                &c.context_path,
+    let steps = workflow_policy_order();
+    crate::verified_literals::visit(false, steps.len(), |target, i| {
+        match steps[i] {
+            WorkflowPolicyStep::Provider => {
+                workflow_provider(&c.schema, c.facts_config.as_deref())?;
+            }
+            WorkflowPolicyStep::Preparation => {
+            if let Some(preparation) = &c.selected_preparation {
+                preparation.validate(c.timeout_minutes)?;
+            }
+            }
+            WorkflowPolicyStep::Paths => {
+            for p in [
+                &c.workflow_path,
                 &c.runner,
                 &c.generator,
-                &initial.profile.host_config,
-            ]
-            .iter()
-            .any(|path| overlap(&initial.path, path))
-            || initial
-                .profile
-                .judges
-                .iter()
-                .any(|b| overlap(&initial.path, &b.executable))
-        {
-            return Err("initial inventory output must have separate CI-owned path".into());
-        }
-    }
-    if c.name.is_empty()
-        || c.runs_on.is_empty()
-        || c.push_branches.is_empty()
-        || c.pull_request_branches.is_empty()
-        || c.timeout_minutes == 0
-        || c.bootstrap.is_empty()
-        || c.bootstrap.iter().any(|v| v.contains(['\0', '\n', '\r']))
-    {
-        return Err("missing/invalid CI settings".into());
-    }
-    let target = integration_target(&c.push_branches, &c.pull_request_branches)?;
-    for (push, branches) in [(true, &c.push_branches), (false, &c.pull_request_branches)] {
-        if target {
-            for branch in branches {
-                let excluded = branch.strip_prefix('!');
-                if !target_filter(push, excluded.is_some(), excluded.unwrap_or(branch)) {
-                    return Err(format!(
-                        "filter {branch:?} conflicts with integration/** targets"
-                    ));
+                &c.check_config,
+                &c.context_path,
+            ] {
+                relative_path(p)?;
+            }
+            }
+            WorkflowPolicyStep::Ownership => {
+                workflow_path_policy(&c.workflow_path)?;
+                workflow_host_ownership(full_policy, &c.check_config, &c.context_path)?;
+            }
+            WorkflowPolicyStep::Artifacts => {
+            for directory in std::iter::once(&c.artifact_directory).chain(&c.failure_artifact_directory) {
+                if !path_ends(directory, "/") {
+                    return Err("artifact directories must end /".into());
+                }
+                relative_path(directory.trim_end_matches('/'))?;
+            }
+                workflow_context_path(&c.context_path, &c.artifact_directory)?;
+            }
+            WorkflowPolicyStep::Facts => {
+            if let Some(path) = &c.facts_config {
+                relative_path(path)?;
+                facts_ownership(
+                    path,
+                    &c.artifact_directory,
+                    &c.context_path,
+                    &c.runner,
+                    &c.generator,
+                    c.initial_inventory.as_ref().map(|initial| initial.path.as_str()),
+                )?;
+            }
+            }
+            WorkflowPolicyStep::Inventory => {
+            if let Some(initial) = &c.initial_inventory {
+                relative_path(&initial.path)?;
+                initial.profile.validate()?;
+                if !initial.path.starts_with(".chrono-harness/ci/")
+                    || initial.path.starts_with(&c.artifact_directory)
+                    || [
+                        &c.check_config,
+                        &c.context_path,
+                        &c.runner,
+                        &c.generator,
+                        &initial.profile.host_config,
+                    ]
+                    .iter()
+                    .any(|path| overlap(&initial.path, path))
+                    || initial
+                        .profile
+                        .judges
+                        .iter()
+                        .any(|b| overlap(&initial.path, &b.executable))
+                {
+                    return Err("initial inventory output must have separate CI-owned path".into());
                 }
             }
-        }
-        if Config::selects_event_default(branches)
-            && branches.iter().any(|branch| {
-                branch != EVENT_DEFAULT
-                    && (branch.is_empty()
-                        || branch.starts_with('!')
-                        || branch.chars().any(|ch| {
-                            ch.is_control()
-                                || matches!(ch, '*' | '?' | '[' | ']' | '+' | '\\' | ':')
-                        }))
-            })
-        {
-            return Err("default branch selection takes literal additional branch names".into());
-        }
-    }
-    if (c.branch_creation_base_ref != EVENT_DEFAULT
-        && !c.branch_creation_base_ref.starts_with("refs/heads/"))
-        || c.branch_creation_base_ref.contains([' ', '\n', '\0'])
-    {
-        return Err("branch creation requires explicit refs/heads/... baseline".into());
-    }
-    for (i, rule) in c.push_baselines.iter().enumerate() {
-        // GitHub Actions startsWith in the standalone job is case-insensitive.
-        if target
-            && rule
-                .ref_prefix
-                .to_ascii_lowercase()
-                .starts_with("refs/heads/integration/")
-        {
-            return Err("integration/** targets cannot use a development push baseline".into());
-        }
-        if !rule.ref_prefix.starts_with("refs/heads/")
-            || !rule.ref_prefix.ends_with('/')
-            || rule.ref_prefix.len() <= "refs/heads/".len()
-            || rule
-                .ref_prefix
-                .contains([' ', '\n', '\r', '\0', '*', '?', '[', '\\'])
-            || !rule.base_ref.starts_with("refs/heads/")
-            || rule.base_ref.contains([' ', '\n', '\r', '\0'])
-            || rule.base_ref.starts_with(&rule.ref_prefix)
-        {
-            return Err(
-                "invalid push baseline: literal branch prefix and separate baseline ref required"
-                    .into(),
-            );
-        }
-        if c.push_baselines[..i].iter().any(|other| {
-            rule.ref_prefix.starts_with(&other.ref_prefix)
-                || other.ref_prefix.starts_with(&rule.ref_prefix)
-        }) {
-            return Err("ambiguous overlapping push baseline prefixes".into());
-        }
-    }
-    Ok(())
-}
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 4404bcce67abc7eb83465a246e6177719ff37823bf1aa582bb836c5b77b3c3e2 Projects validated single-check cache and workflow registration into the existing job anchors.
-pub fn render(c: &Config, config_path: &str) -> Result<String, String> {
-    let job = with_action_pins(c, || {
-        render_job(c, config_path, None, "chrono-check", false, None)
-    })?;
-    if let Some(cache) = &c.persistent_cache {
-        cache::validate(cache, &["check".to_owned()].into_iter().collect())?;
-        if let Some(consumer) = cache.jobs.get("check") {
-            let saves = consumer.save_caches.as_ref().unwrap_or(&consumer.caches);
-            if !cache::single_check_saves(saves.len(), cache.protected_save.is_some()) {
-                return Err("single-check cache writers require protected_save".into());
+            }
+            WorkflowPolicyStep::Settings => {
+            if c.name.is_empty()
+                || c.runs_on.is_empty()
+                || c.push_branches.is_empty()
+                || c.pull_request_branches.is_empty()
+                || c.timeout_minutes == 0
+                || c.bootstrap.is_empty()
+                || c.bootstrap.iter().any(|v| v.contains(['\0', '\n', '\r']))
+            {
+                return Err("missing/invalid CI settings".into());
+            }
+            }
+            WorkflowPolicyStep::Branches => {
+            let target = integration_target(&c.push_branches, &c.pull_request_branches)?;
+            for (push, branches) in [(true, &c.push_branches), (false, &c.pull_request_branches)] {
+                if target {
+                    for branch in branches {
+                        let excluded = branch.strip_prefix('!');
+                        if !target_filter(push, excluded.is_some(), excluded.unwrap_or(branch)) {
+                            return Err(format!(
+                                "filter {branch:?} conflicts with integration/** targets"
+                            ));
+                        }
+                    }
+                }
+                if Config::selects_event_default(branches)
+                    && branches.iter().any(|branch| {
+                        branch != EVENT_DEFAULT
+                            && (branch.is_empty()
+                                || branch.starts_with('!')
+                                || branch.chars().any(|ch| {
+                                    ch.is_control()
+                                        || matches!(ch, '*' | '?' | '[' | ']' | '+' | '\\' | ':')
+                                }))
+                    })
+                {
+                    return Err("default branch selection takes literal additional branch names".into());
+                }
+            }
+            if (c.branch_creation_base_ref != EVENT_DEFAULT
+                && !c.branch_creation_base_ref.starts_with("refs/heads/"))
+                || c.branch_creation_base_ref.contains([' ', '\n', '\0'])
+            {
+                return Err("branch creation requires explicit refs/heads/... baseline".into());
+            }
+                return Ok(target);
+            }
+            WorkflowPolicyStep::Baselines => {
+            for (i, rule) in c.push_baselines.iter().enumerate() {
+                // GitHub Actions startsWith in the standalone job is case-insensitive.
+                if target
+                    && rule
+                        .ref_prefix
+                        .to_ascii_lowercase()
+                        .starts_with("refs/heads/integration/")
+                {
+                    return Err("integration/** targets cannot use a development push baseline".into());
+                }
+                if !rule.ref_prefix.starts_with("refs/heads/")
+                    || !rule.ref_prefix.ends_with('/')
+                    || rule.ref_prefix.len() <= "refs/heads/".len()
+                    || rule
+                        .ref_prefix
+                        .contains([' ', '\n', '\r', '\0', '*', '?', '[', '\\'])
+                    || !rule.base_ref.starts_with("refs/heads/")
+                    || rule.base_ref.contains([' ', '\n', '\r', '\0'])
+                    || rule.base_ref.starts_with(&rule.ref_prefix)
+                {
+                    return Err(
+                        "invalid push baseline: literal branch prefix and separate baseline ref required"
+                            .into(),
+                    );
+                }
+                if c.push_baselines[..i].iter().any(|other| {
+                    rule.ref_prefix.starts_with(&other.ref_prefix)
+                        || other.ref_prefix.starts_with(&rule.ref_prefix)
+                }) {
+                    return Err("ambiguous overlapping push baseline prefixes".into());
+                }
+            }
             }
         }
-    }
-    let job = cache::project(
+        Ok(target)
+    })
+    .map(drop)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary a5695313dee1a627efebfbc8f4ef16414d9d69300a48aa95b518d9af4791638b Projects validated single-check cache and workflow registration into the existing job anchors.
+pub fn render(c: &Config, config_path: &str) -> Result<String, String> {
+    let job = selected_cache_job(
+        with_action_pins(c, || {
+            render_job(c, config_path, None, "chrono-check", false, None)
+        }),
         c.persistent_cache.as_ref(),
-        "check",
-        job,
-        "          persist-credentials: true\n",
-        "Bootstrap registered tools",
-        "Canonical harness check",
-        None,
-        None,
-        Some("Preserve actual check evidence"),
+        |cache| {
+            cache::validate(cache, &["check".to_owned()].into_iter().collect())?;
+            if let Some(consumer) = cache.jobs.get("check") {
+                let saves = consumer.save_caches.as_ref().unwrap_or(&consumer.caches);
+                if !cache::single_check_saves(saves.len(), cache.protected_save.is_some()) {
+                    return Err("single-check cache writers require protected_save".into());
+                }
+            }
+            Ok(())
+        },
+        |job, cache| {
+            cache::project(
+                cache,
+                "check",
+                job,
+                "          persist-credentials: true\n",
+                "Bootstrap registered tools",
+                "Canonical harness check",
+                None,
+                None,
+                Some("Preserve actual check evidence"),
+            )
+        },
     )?;
     let header = render_header(c, None, false, MARKER);
     let job = job.replacen("github.event.deleted != true", &c.event_condition(), 1);
@@ -1175,69 +1586,27 @@ pub fn render(c: &Config, config_path: &str) -> Result<String, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6d93b41ff24ad2272d75a839da3d29b4ada9bfa0f28b06e137fbf8bcbb529e1f Serializes permissions and the selected workflow triggers including collection dispatch.
+// verus-boundary 7e0d2b483a66e554c12cdcb369e73465461e6afed3b73687524bce9d24150e64 Serializes permissions and the selected workflow triggers including collection dispatch.
 fn render_header(
     c: &Config,
     scope: Option<&crate::units::Scope>,
     read_actions: bool,
     marker: &str,
 ) -> String {
-    let permissions = if read_actions {
-        "  actions: read\n"
-    } else {
-        ""
-    };
-    if c.workflow_call_only {
-        return format!(
-            "{marker}name: {}\non:\n  workflow_call:\npermissions:\n  contents: read\n{permissions}",
-            scalar(&c.name)
-        );
-    }
-    let manual_dispatch = if matches!(scope, Some(crate::units::Scope::Collect { .. })) {
-        ""
-    } else {
-        r#"  workflow_dispatch:
-    inputs:
-      base:
-        description: Full base commit OID (omit only with initial)
-        required: false
-        type: string
-      candidate:
-        description: Full candidate commit OID
-        required: true
-        type: string
-      initial:
-        description: Explicit parentless initial inventory
-        required: true
-        default: false
-        type: boolean
-"#
-    };
-    let trigger = |branches: &[String]| {
-        if Config::selects_event_default(branches) {
-            "[\"**\"]".to_owned()
-        } else {
-            serde_json::to_string(branches).unwrap()
-        }
-    };
-    format!(
-        r#"{marker}name: {name}
-on:
-  push:
-    branches: {push}
-  pull_request:
-    branches: {pr}
-{manual_dispatch}permissions:
-  contents: read
-{permissions}"#,
-        name = scalar(&c.name),
-        push = trigger(&c.push_branches),
-        pr = trigger(&c.pull_request_branches),
+    workflow_header_text(
+        marker,
+        &scalar(&c.name),
+        c.workflow_call_only,
+        matches!(scope, Some(crate::units::Scope::Collect { .. })),
+        read_actions,
+        &c.push_branches,
+        &c.pull_request_branches,
+        |branches| serde_json::to_string(branches).unwrap(),
     )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 75f382d4f378e2e996a643e013eb14b3ee00f10b776d8f8c85b4ecf73fb6046a Formats the selected scope, pinned checkout and artifact_hidden_files decisions for the GitHub job.
+// verus-boundary 34de1f4c56493265c3659031ae76f44106c2120481f7ea1edb6c2c0ec230e19b Formats the selected scope, pinned checkout and artifact_hidden_files decisions for the GitHub job.
 fn render_job(
     c: &Config,
     config_path: &str,
@@ -1261,23 +1630,15 @@ fn render_job(
         .collect::<Vec<_>>()
         .join(" ");
     let check = {
-        let suffix = match scope {
-            None => String::new(),
-            Some(crate::units::Scope::Unit { unit }) => {
-                format!(" '--unit' {}", shell(unit))
+        let suffix = match workflow_command(scope, standalone.map(|(output, _)| output)) {
+            WorkflowCommand::All => String::new(),
+            WorkflowCommand::Unit(unit) => format!(" '--unit' {}", shell(unit)),
+            WorkflowCommand::Collect => " '--collect'".into(),
+            WorkflowCommand::CollectWhen(output) => {
+                format!(" ${{{{ needs.detect.outputs.{output} == '' && '--collect' || '' }}}}")
             }
-            Some(crate::units::Scope::Collect { .. }) => match standalone {
-                Some((output, _)) => {
-                    format!(" ${{{{ needs.detect.outputs.{output} == '' && '--collect' || '' }}}}")
-                }
-                None => " '--collect'".into(),
-            },
         };
-        let credentials = if matches!(scope, Some(crate::units::Scope::Collect { .. })) {
-            "          GH_TOKEN: ${{ github.token }}\n"
-        } else {
-            ""
-        };
+        let credentials = workflow_credential(scope);
         format!(
             "      - name: Canonical harness check\n        shell: bash\n        env:\n          CHRONO_CHECK_SOURCE: ci\n          CHRONO_WORKFLOW_REVISION: ${{{{ github.workflow_sha }}}}\n{credentials}        run: |\n          {} 'check'{suffix}\n",
             shell(&c.runner)
@@ -1288,13 +1649,7 @@ fn render_job(
     } else {
         String::new()
     };
-    let checkout_ref = if scope.is_some() {
-        "github.sha"
-    } else if c.workflow_call_only {
-        "github.event_name == 'workflow_dispatch' && github.event.inputs.candidate || github.sha"
-    } else {
-        "inputs.candidate || github.sha"
-    };
+    let checkout_ref = workflow_checkout_ref(scope.is_some(), c.workflow_call_only);
     let rendered = format!(
         r#"{job_name}    if: ${{{{ github.event.deleted != true }}}}
     runs-on: {runs_on}
@@ -1326,11 +1681,10 @@ fn render_job(
         hidden_files = artifact_hidden_files(c.include_hidden_files),
         artifacts = scalar(&c.artifact_directory)
     );
-    let rendered = if let Some(directory) = c
-        .failure_artifact_directory
-        .as_ref()
-        .filter(|d| **d != c.artifact_directory)
-    {
+    let rendered = if let Some(directory) = separate_failed_upload(
+        c.failure_artifact_directory.as_deref(),
+        &c.artifact_directory,
+    ) {
         format!(
             "{rendered}      - name: Preserve failed job diagnostics\n        if: ${{{{ failure() }}}}\n        uses: {}\n        with:\n          name: diagnostics-{artifact_prefix}-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}\n          path: {}\n          if-no-files-found: error\n{}",
             c.upload_artifact_action,
@@ -1341,11 +1695,7 @@ fn render_job(
         rendered
     };
     let rendered = if c.retention_delivery {
-        let selected = match scope {
-            Some(crate::units::Scope::Unit { unit }) => unit.as_str(),
-            Some(crate::units::Scope::Collect { .. }) => "collect",
-            None => "all",
-        };
+        let selected = workflow_delivery_scope(scope);
         let delivery = |profile: &str, scope: &str| {
             format!(
                 "{} retention --host-root . --delivered-check {} --scope {} --artifact-id-env CHRONO_DELIVERED_ARTIFACT --artifact-digest-env CHRONO_DELIVERED_DIGEST",

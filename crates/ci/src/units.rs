@@ -107,6 +107,83 @@ pub fn separate_upload(inside:bool,overlaps:bool) -> (ok:bool)
     inside && !overlaps
 }
 
+
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Copy))]
+#[derive(PartialEq, Eq)]
+pub(crate) enum UnitPolicyStep { Provider, Reusable, Cache, Shape, FullInputs, FullOutputs, Gate, Actions, Jobs, Transport, Retry, Collection }
+
+pub(crate) fn unit_policy_order() -> (steps:[UnitPolicyStep;12])
+    ensures steps@ == seq![UnitPolicyStep::Provider, UnitPolicyStep::Reusable, UnitPolicyStep::Cache, UnitPolicyStep::Shape, UnitPolicyStep::FullInputs, UnitPolicyStep::FullOutputs, UnitPolicyStep::Gate, UnitPolicyStep::Actions, UnitPolicyStep::Jobs, UnitPolicyStep::Transport, UnitPolicyStep::Retry, UnitPolicyStep::Collection],
+{
+    [UnitPolicyStep::Provider, UnitPolicyStep::Reusable, UnitPolicyStep::Cache, UnitPolicyStep::Shape, UnitPolicyStep::FullInputs, UnitPolicyStep::FullOutputs, UnitPolicyStep::Gate, UnitPolicyStep::Actions, UnitPolicyStep::Jobs, UnitPolicyStep::Transport, UnitPolicyStep::Retry, UnitPolicyStep::Collection]
+}
+
+pub(crate) fn artifact_path_policy<L: FnOnce(&str) -> Result<(),String>>(
+    path: &str, lexical: L,
+) -> (out:Result<(),String>)
+    requires lexical.requires((path,)),
+    ensures exists|r:Result<(),String>| #[trigger] lexical.ensures((path,),r) &&
+        match r {
+            Err(e) => out == Err::<(),String>(e),
+            Ok(()) => if super::cache_action::path_part(path.spec_bytes(),0,
+                ".chrono-harness/state/".spec_bytes()) { out is Ok }
+            else { out matches Err(e) &&
+                e@ == "unit reports and collection manifests must reside in .chrono-harness/state/"@ },
+        },
+{
+    let checked = lexical(path);
+    assert(lexical.ensures((path,),checked));
+    checked?;
+    if super::cache_action::has_part(path.as_bytes(),0,".chrono-harness/state/".as_bytes()) {
+        Ok(())
+    } else {
+        Err("unit reports and collection manifests must reside in .chrono-harness/state/".to_owned())
+    }
+}
+
+pub(crate) fn load_render_input<S,I,F:FnOnce(S,I)->Result<S,String>>(
+    state:Result<S,String>, input:Option<I>, read:F,
+) -> (out:Result<S,String>)
+    requires forall|s:S,i:I| state==Ok(s) && input==Some(i) ==> #[trigger] read.requires((s,i)),
+    ensures match state {
+        Err(e) => out==Err::<S,String>(e),
+        Ok(s) => match input {
+            Some(i) => read.ensures((s,i),out),
+            None => out==Ok::<S,String>(s),
+        },
+    },
+{
+    let ready = state?;
+    match input {
+        Some(input) => read(ready,input),
+        None => Ok(ready),
+    }
+}
+
+/// The decoded provider routes to exactly one profile protocol after an
+/// optional standalone profile has been admitted.
+pub(crate) fn resolve_profile<'a,T,S,F,C>(
+    standalone: Option<&'a str>, full: bool, profile: &'a str,
+    check_standalone:S, read_full:F, read_scoped:C,
+) -> (out: Result<T,String>)
+    where S:FnOnce(&'a str)->Result<(),String>, F:FnOnce(&'a str)->Result<T,String>,
+        C:FnOnce(&'a str)->Result<T,String>,
+    requires forall|p:&str| standalone==Some(p) ==> #[trigger] check_standalone.requires((p,)),
+        full ==> read_full.requires((profile,)),
+        !full ==> read_scoped.requires((profile,)),
+    ensures
+        (out matches Err(e) && standalone is Some && check_standalone.ensures((standalone.unwrap(),),Err(e))) ||
+        (standalone is None || check_standalone.ensures((standalone.unwrap(),),Ok(()))) &&
+            (if full { read_full.ensures((profile,),out) } else { read_scoped.ensures((profile,),out) }),
+{
+    if let Some(path) = standalone {
+        let observed = check_standalone(path);
+        assert(check_standalone.ensures((path,),observed));
+        observed?;
+    }
+    if full { read_full(profile) } else { read_scoped(profile) }
+}
+
 /// Validate the runner spelling first. Only a nonempty parent is inspected:
 /// the executable itself may link to a package manager installation.
 pub(crate) fn checked_runner<'a,P,F:FnOnce(&'a str)->Result<P,String>>(
@@ -298,14 +375,9 @@ pub(crate) fn id(s: &str) -> Result<(), String> {
         .ok_or_else(|| format!("invalid CI unit ID: {s:?}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 36fafca083e2c815bfdab17a7ff3403a3b72eabc714ee788d946b157eebcdf46 Applies the lexical and host state prefix checks to the artifact path.
+// verus-boundary 77b894bf4e1c98521bf88a95a25849f63090ccfa08f2dc50cf1601365da87d5a Applies the lexical and host state prefix checks to the artifact path.
 pub(crate) fn artifact_path(path: &str) -> Result<(), String> {
-    relative_path(path)?;
-    crate::verified_literals::require_all(
-        &[path.starts_with(".chrono-harness/state/")],
-        "unit reports and collection manifests must reside in .chrono-harness/state/",
-    )?;
-    Ok(())
+    artifact_path_policy(path, relative_path)
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary bfa4b35a96e794686f0f6abdd0b5ce9eed60a83df44ec4489affa2e5aa2f65cb Supplies platform path-component prefix observations to overlaps.
@@ -811,339 +883,369 @@ impl Config {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d7de25717f5b7bb91868eafdffcfde773e5fd6ba86e4fa73618a095214b74408 Maps host paths, credentials, protected unit originals and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
+// verus-boundary b13abed16bc3265c941f6420d4da4c3b53486cf59dec5bd381a3c0065226a466 Maps host paths, credentials, protected unit originals and retry configuration to standalone_profile, baseline_artifact, transport_environment and retry_policy.
 pub fn validate(c: &Config) -> Result<(), String> {
-    if c.collection.selected_preparation.is_some() {
-        return Err("selected preparation requires a single check provider".into());
-    }
-    if c.generated_template_baseline && c.standalone_profile.is_none() {
-        return Err("generated template comparison requires a standalone profile".into());
-    }
-    if let Some(path) = &c.standalone_profile {
-        relative_path(path)?;
-        if !standalone_profile(
-            c.schema == FULL_SCHEMA,
-            path.starts_with(".chrono-harness/ci/"),
-            path == &c.collection.check_config,
-        ) {
-            return Err(
-                "standalone profile must name a separate scoped CI policy for full units".into(),
-            );
-        }
-    }
-    if c.collection.workflow_call_only != c.reusable_caller.is_some() {
-        return Err(
-            "unit workflow_call_only and reusable_caller must be configured together".into(),
-        );
-    }
-    if let Some(caller) = &c.reusable_caller {
-        relative_path(&caller.workflow)?;
-        let file = Path::new(&caller.workflow);
-        if file.parent() != Some(Path::new(".github/workflows"))
-            || !matches!(
-                file.extension().and_then(|ext| ext.to_str()),
-                Some("yml" | "yaml")
-            )
-            || caller.workflow == c.collection.workflow_path
-            || caller.job.trim().is_empty()
-            || caller.job.chars().any(char::is_control)
-        {
-            return Err(
-                "reusable_caller requires a distinct workflow path and its displayed job name"
-                    .into(),
-            );
-        }
-    }
-    if let Some(cache) = &c.persistent_cache {
-        let mut jobs: BTreeSet<_> = c.units.keys().map(|id| super::gating::job_id(id)).collect();
-        jobs.insert("aggregate".into());
-        jobs.insert("detect".into());
-        super::cache::validate(cache, &jobs)?;
-    }
-    if !matches!(c.schema.as_str(), SCHEMA | FULL_SCHEMA)
-        || c.units.is_empty()
-        || c.collection.initial_inventory.is_some()
-    {
-        return Err("unit workflows require explicit units and the scoped initial contract".into());
-    }
-    match (&c.full_contexts, c.schema.as_str()) {
-        (None, SCHEMA) => {}
-        (Some(contexts), FULL_SCHEMA)
-            if contexts.units.keys().collect::<Vec<_>>() == c.units.keys().collect::<Vec<_>>() =>
-        {
-            if let Some(origin) = &contexts.worktree_origin {
-                artifact_path(&origin.retained_inputs)?;
-                for (unit, source) in &origin.baseline_unit_originals {
-                    if let Some(registration) = &source.protected_registration {
-                        crate::files::relative_path(&registration.path)?;
-                        if !c.collection.push_branches.contains(&registration.branch)
-                            || !super::full_oid(&registration.commit)
-                            || registration.branch == source.branch
-                        {
-                            return Err(format!(
-                                "invalid protected baseline registration for unit {unit}"
-                            ));
-                        }
-                    }
-                    if let Some(detector) = &source.detector_artifact {
-                        if detector.artifact_id == 0
-                            || detector.artifact_id == source.artifact_id
-                            || !crate::codec::is_digest(&detector.archive_sha256)
-                        {
-                            return Err(format!(
-                                "invalid protected detector artifact for unit {unit}"
-                            ));
-                        }
-                    }
-                    if !baseline_artifact(
-                        c.units.contains_key(unit),
-                        super::full_oid(&source.commit),
-                        c.collection.push_branches.contains(&source.branch),
-                        source.run,
-                        source.attempt,
-                        source.artifact_id,
-                        crate::codec::is_digest(&source.archive_sha256),
-                        source
-                            .download_action
-                            .strip_prefix("actions/download-artifact@")
-                            .is_some_and(super::branch_creation::github_oid),
-                    ) {
-                        return Err(format!(
-                            "invalid protected baseline artifact for unit {unit}"
-                        ));
-                    }
-                }
-                if let Some(policy) = &origin.initial_publication {
-                    if let Some(path) = &policy.registration_path {
-                        crate::files::relative_path(path)?;
-                    }
-                    if let Some(path) = &policy.correction_path {
-                        crate::files::relative_path(path)?;
-                        if policy.registration_path.as_ref() == Some(path) {
-                            return Err(
-                                "publication correction cannot edit the registration".into()
-                            );
-                        }
-                    }
-                    let reference = &c.collection.branch_creation_base_ref;
-                    if policy.actor_id == 0
-                        || policy.owner_id == 0
-                        || policy.template_id == 0
-                        || c.standalone_profile.is_none()
-                        || !reference.strip_prefix("refs/heads/").is_some_and(|branch| {
-                            c.collection
-                                .push_branches
-                                .iter()
-                                .any(|registered| registered == branch)
-                        })
-                        || c.collection
-                            .push_baselines
-                            .iter()
-                            .any(|rule| reference.starts_with(&rule.ref_prefix))
-                    {
-                        return Err("initial publication requires positive GitHub identities, a registered default branch push and a standalone profile".into());
-                    }
-                }
-                for (target, source) in &origin.promotions {
-                    let literal = |branch: &str| {
-                        !branch.starts_with('-')
-                            && !branch.contains("..")
-                            && !branch.ends_with('.')
-                            && branch.split('/').all(|part| {
-                                !part.is_empty()
-                                    && !part.starts_with('.')
-                                    && !part.ends_with(".lock")
-                            })
-                            && branch.bytes().all(|b| {
-                                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/')
-                            })
-                    };
-                    if c.standalone_profile.is_none()
-                        || target == source
-                        || !literal(target)
-                        || !literal(source)
-                        || !c.collection.push_branches.contains(target)
-                        || !c.collection.push_branches.contains(source)
-                        || !c.collection.pull_request_branches.contains(target)
-                        || c.collection.push_baselines.iter().any(|rule| {
-                            format!("refs/heads/{target}").starts_with(&rule.ref_prefix)
-                        })
-                    {
-                        return Err("promotion requires separate registered development and target branches and a standalone profile".into());
-                    }
-                }
-                if let Some(path) = &origin.integration_evidence {
-                    artifact_path(path)?;
-                }
-                if c.job_gating.detector.evidence_directory.is_none()
-                    || !c
-                        .gather
-                        .credential_environment
-                        .iter()
-                        .any(|name| name == "GH_TOKEN")
-                    || !c
-                        .gather
-                        .inherit_environment
-                        .iter()
-                        .any(|name| name == "GH_TOKEN")
-                {
-                    return Err("automatic worktree origin requires detector evidence and its registered GH_TOKEN transport".into());
-                }
+    let steps = unit_policy_order();
+    crate::verified_literals::visit(BTreeSet::new(), steps.len(), |mut contexts, i| {
+        match steps[i] {
+            UnitPolicyStep::Provider => {
+            if c.collection.selected_preparation.is_some() {
+                return Err("selected preparation requires a single check provider".into());
             }
-            let mut inputs = vec![(&contexts.collection, c.workflow(None)?)];
-            for (id, path) in &contexts.units {
-                inputs.push((path, c.workflow(Some(id))?));
+            if c.generated_template_baseline && c.standalone_profile.is_none() {
+                return Err("generated template comparison requires a standalone profile".into());
             }
-            for (path, workflow) in inputs {
-                crate::units::artifact_path(path)?;
-                if !separate_upload(
-                    Path::new(path).starts_with(&workflow.artifact_directory),
-                    path_overlap(path, &workflow.context_path),
+            if let Some(path) = &c.standalone_profile {
+                relative_path(path)?;
+                if !standalone_profile(
+                    c.schema == FULL_SCHEMA,
+                    path.starts_with(".chrono-harness/ci/"),
+                    path == &c.collection.check_config,
                 ) {
-                    return Err("full context must be a separate declared upload input".into());
+                    return Err(
+                        "standalone profile must name a separate scoped CI policy for full units".into(),
+                    );
                 }
             }
-        }
-        _ => {
-            return Err(
-                "v1 units are scoped; v2 requires exact full context mappings and short workflows"
-                    .into(),
-            );
-        }
-    }
-    if let Some(contexts) = &c.full_contexts {
-        let outputs: Vec<_> = std::iter::once(&c.collection.context_path)
-            .chain(c.units.values().map(|u| &u.context_path))
-            .chain([
-                &c.gather.manifest_path,
-                &c.gather.report_path,
-                &c.gather.download_directory,
-            ])
-            .collect();
-        for input in std::iter::once(&contexts.collection).chain(contexts.units.values()) {
-            if outputs
-                .iter()
-                .any(|output| crate::units::path_overlap(input, output))
-            {
-                return Err("full context overlaps provider publication".into());
             }
-        }
-        if let Some(origin) = &contexts.worktree_origin {
-            if outputs
-                .iter()
-                .copied()
-                .chain(std::iter::once(&contexts.collection))
-                .chain(contexts.units.values())
-                .chain(origin.integration_evidence.iter())
-                .any(|path| path_overlap(&origin.retained_inputs, path))
-            {
+            UnitPolicyStep::Reusable => {
+            if c.collection.workflow_call_only != c.reusable_caller.is_some() {
                 return Err(
-                    "native retained input path overlaps provider input or publication".into(),
+                    "unit workflow_call_only and reusable_caller must be configured together".into(),
                 );
             }
-        }
-        let mut roots = vec![&c.collection.artifact_directory];
-        for unit in c.units.values() {
-            if roots
-                .iter()
-                .any(|root| crate::units::path_overlap(&unit.artifact_directory, root))
+            if let Some(caller) = &c.reusable_caller {
+                relative_path(&caller.workflow)?;
+                let file = Path::new(&caller.workflow);
+                if file.parent() != Some(Path::new(".github/workflows"))
+                    || !matches!(
+                        file.extension().and_then(|ext| ext.to_str()),
+                        Some("yml" | "yaml")
+                    )
+                    || caller.workflow == c.collection.workflow_path
+                    || caller.job.trim().is_empty()
+                    || caller.job.chars().any(char::is_control)
+                {
+                    return Err(
+                        "reusable_caller requires a distinct workflow path and its displayed job name"
+                            .into(),
+                    );
+                }
+            }
+            }
+            UnitPolicyStep::Cache => {
+            if let Some(cache) = &c.persistent_cache {
+                let mut jobs: BTreeSet<_> = c.units.keys().map(|id| super::gating::job_id(id)).collect();
+                jobs.insert("aggregate".into());
+                jobs.insert("detect".into());
+                super::cache::validate(cache, &jobs)?;
+            }
+            }
+            UnitPolicyStep::Shape => {
+            if !matches!(c.schema.as_str(), SCHEMA | FULL_SCHEMA)
+                || c.units.is_empty()
+                || c.collection.initial_inventory.is_some()
             {
-                return Err("full units require separate upload ownership".into());
+                return Err("unit workflows require explicit units and the scoped initial contract".into());
             }
-            roots.push(&unit.artifact_directory);
-        }
-    }
-    super::gating::validate(c, &c.job_gating)?;
-    let policy = || super::validate_policy(&c.collection, c.schema == FULL_SCHEMA);
-    if lock_selected(
-        c.actions_lock.as_deref(),
-        &c.collection.checkout_action,
-        &c.collection.upload_artifact_action,
-    )? {
-        policy()?;
-    } else {
-        super::with_action_pins(&c.collection, policy)?;
-    }
-    let mut names = BTreeSet::from([c.collection.name.clone()]);
-    let mut contexts = BTreeSet::from([c.collection.context_path.clone()]);
-    for (id, unit) in &c.units {
-        crate::units::id(id)?;
-        if let Some(config) = &unit.judge_config {
-            if c.schema != FULL_SCHEMA {
-                return Err("unit judge_config requires full contexts".into());
             }
-            relative_path(config)?;
+            UnitPolicyStep::FullInputs => {
+            match (&c.full_contexts, c.schema.as_str()) {
+                (None, SCHEMA) => {}
+                (Some(contexts), FULL_SCHEMA)
+                    if contexts.units.keys().collect::<Vec<_>>() == c.units.keys().collect::<Vec<_>>() =>
+                {
+                    if let Some(origin) = &contexts.worktree_origin {
+                        artifact_path(&origin.retained_inputs)?;
+                        for (unit, source) in &origin.baseline_unit_originals {
+                            if let Some(registration) = &source.protected_registration {
+                                crate::files::relative_path(&registration.path)?;
+                                if !c.collection.push_branches.contains(&registration.branch)
+                                    || !super::full_oid(&registration.commit)
+                                    || registration.branch == source.branch
+                                {
+                                    return Err(format!(
+                                        "invalid protected baseline registration for unit {unit}"
+                                    ));
+                                }
+                            }
+                            if let Some(detector) = &source.detector_artifact {
+                                if detector.artifact_id == 0
+                                    || detector.artifact_id == source.artifact_id
+                                    || !crate::codec::is_digest(&detector.archive_sha256)
+                                {
+                                    return Err(format!(
+                                        "invalid protected detector artifact for unit {unit}"
+                                    ));
+                                }
+                            }
+                            if !baseline_artifact(
+                                c.units.contains_key(unit),
+                                super::full_oid(&source.commit),
+                                c.collection.push_branches.contains(&source.branch),
+                                source.run,
+                                source.attempt,
+                                source.artifact_id,
+                                crate::codec::is_digest(&source.archive_sha256),
+                                source
+                                    .download_action
+                                    .strip_prefix("actions/download-artifact@")
+                                    .is_some_and(super::branch_creation::github_oid),
+                            ) {
+                                return Err(format!(
+                                    "invalid protected baseline artifact for unit {unit}"
+                                ));
+                            }
+                        }
+                        if let Some(policy) = &origin.initial_publication {
+                            if let Some(path) = &policy.registration_path {
+                                crate::files::relative_path(path)?;
+                            }
+                            if let Some(path) = &policy.correction_path {
+                                crate::files::relative_path(path)?;
+                                if policy.registration_path.as_ref() == Some(path) {
+                                    return Err(
+                                        "publication correction cannot edit the registration".into()
+                                    );
+                                }
+                            }
+                            let reference = &c.collection.branch_creation_base_ref;
+                            if policy.actor_id == 0
+                                || policy.owner_id == 0
+                                || policy.template_id == 0
+                                || c.standalone_profile.is_none()
+                                || !reference.strip_prefix("refs/heads/").is_some_and(|branch| {
+                                    c.collection
+                                        .push_branches
+                                        .iter()
+                                        .any(|registered| registered == branch)
+                                })
+                                || c.collection
+                                    .push_baselines
+                                    .iter()
+                                    .any(|rule| reference.starts_with(&rule.ref_prefix))
+                            {
+                                return Err("initial publication requires positive GitHub identities, a registered default branch push and a standalone profile".into());
+                            }
+                        }
+                        for (target, source) in &origin.promotions {
+                            let literal = |branch: &str| {
+                                !branch.starts_with('-')
+                                    && !branch.contains("..")
+                                    && !branch.ends_with('.')
+                                    && branch.split('/').all(|part| {
+                                        !part.is_empty()
+                                            && !part.starts_with('.')
+                                            && !part.ends_with(".lock")
+                                    })
+                                    && branch.bytes().all(|b| {
+                                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/')
+                                    })
+                            };
+                            if c.standalone_profile.is_none()
+                                || target == source
+                                || !literal(target)
+                                || !literal(source)
+                                || !c.collection.push_branches.contains(target)
+                                || !c.collection.push_branches.contains(source)
+                                || !c.collection.pull_request_branches.contains(target)
+                                || c.collection.push_baselines.iter().any(|rule| {
+                                    format!("refs/heads/{target}").starts_with(&rule.ref_prefix)
+                                })
+                            {
+                                return Err("promotion requires separate registered development and target branches and a standalone profile".into());
+                            }
+                        }
+                        if let Some(path) = &origin.integration_evidence {
+                            artifact_path(path)?;
+                        }
+                        if c.job_gating.detector.evidence_directory.is_none()
+                            || !c
+                                .gather
+                                .credential_environment
+                                .iter()
+                                .any(|name| name == "GH_TOKEN")
+                            || !c
+                                .gather
+                                .inherit_environment
+                                .iter()
+                                .any(|name| name == "GH_TOKEN")
+                        {
+                            return Err("automatic worktree origin requires detector evidence and its registered GH_TOKEN transport".into());
+                        }
+                    }
+                    let mut inputs = vec![(&contexts.collection, c.workflow(None)?)];
+                    for (id, path) in &contexts.units {
+                        inputs.push((path, c.workflow(Some(id))?));
+                    }
+                    for (path, workflow) in inputs {
+                        crate::units::artifact_path(path)?;
+                        if !separate_upload(
+                            Path::new(path).starts_with(&workflow.artifact_directory),
+                            path_overlap(path, &workflow.context_path),
+                        ) {
+                            return Err("full context must be a separate declared upload input".into());
+                        }
+                    }
+                }
+                _ => {
+                    return Err(
+                        "v1 units are scoped; v2 requires exact full context mappings and short workflows"
+                            .into(),
+                    );
+                }
+            }
+            }
+            UnitPolicyStep::FullOutputs => {
+            if let Some(contexts) = &c.full_contexts {
+                let outputs: Vec<_> = std::iter::once(&c.collection.context_path)
+                    .chain(c.units.values().map(|u| &u.context_path))
+                    .chain([
+                        &c.gather.manifest_path,
+                        &c.gather.report_path,
+                        &c.gather.download_directory,
+                    ])
+                    .collect();
+                for input in std::iter::once(&contexts.collection).chain(contexts.units.values()) {
+                    if outputs
+                        .iter()
+                        .any(|output| crate::units::path_overlap(input, output))
+                    {
+                        return Err("full context overlaps provider publication".into());
+                    }
+                }
+                if let Some(origin) = &contexts.worktree_origin {
+                    if outputs
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(&contexts.collection))
+                        .chain(contexts.units.values())
+                        .chain(origin.integration_evidence.iter())
+                        .any(|path| path_overlap(&origin.retained_inputs, path))
+                    {
+                        return Err(
+                            "native retained input path overlaps provider input or publication".into(),
+                        );
+                    }
+                }
+                let mut roots = vec![&c.collection.artifact_directory];
+                for unit in c.units.values() {
+                    if roots
+                        .iter()
+                        .any(|root| crate::units::path_overlap(&unit.artifact_directory, root))
+                    {
+                        return Err("full units require separate upload ownership".into());
+                    }
+                    roots.push(&unit.artifact_directory);
+                }
+            }
+            }
+            UnitPolicyStep::Gate => {
+            super::gating::validate(c, &c.job_gating)?;
+            }
+            UnitPolicyStep::Actions => {
+            let policy = || super::validate_policy(&c.collection, c.schema == FULL_SCHEMA);
+            if lock_selected(
+                c.actions_lock.as_deref(),
+                &c.collection.checkout_action,
+                &c.collection.upload_artifact_action,
+            )? {
+                policy()?;
+            } else {
+                super::with_action_pins(&c.collection, policy)?;
+            }
+            }
+            UnitPolicyStep::Jobs => {
+            let mut names = BTreeSet::from([c.collection.name.clone()]);
+                contexts.insert(c.collection.context_path.clone());
+            for (id, unit) in &c.units {
+                crate::units::id(id)?;
+                if let Some(config) = &unit.judge_config {
+                    if c.schema != FULL_SCHEMA {
+                        return Err("unit judge_config requires full contexts".into());
+                    }
+                    relative_path(config)?;
+                }
+                super::validate_policy(&c.workflow(Some(id))?, c.schema == FULL_SCHEMA)?;
+                if !names.insert(unit.name.clone()) || !contexts.insert(unit.context_path.clone()) {
+                    return Err("unit job name/context collision".into());
+                }
+            }
+            }
+            UnitPolicyStep::Transport => {
+            crate::observed::CommandSpec {
+                program: c.gather.program.clone(),
+                args: vec![],
+                env: BTreeMap::new(),
+                timeout_seconds: c.gather.timeout_seconds,
+                output_limit_bytes: c.gather.output_limit_bytes,
+            }
+            .validate()?;
+            let inherited: BTreeSet<_> = c.gather.inherit_environment.iter().collect();
+            let credentials: BTreeSet<_> = c.gather.credential_environment.iter().collect();
+            if !transport_environment(
+                c.gather.inherit_environment.len(),
+                inherited.len(),
+                c.gather.credential_environment.len(),
+                credentials.len(),
+                c.gather
+                    .inherit_environment
+                    .iter()
+                    .chain(c.gather.environment.keys())
+                    .any(|s| s.is_empty() || s.contains(['=', '\0'])),
+                c.gather.environment.values().any(|s| s.contains('\0')),
+                credentials.iter().any(|s| !inherited.contains(s)),
+                c.gather.environment.keys().any(|s| credentials.contains(s)),
+                ["GH_TOKEN", "GITHUB_TOKEN"].iter().any(|key| {
+                    inherited.iter().any(|s| s.as_str() == *key)
+                        && !credentials.iter().any(|s| s.as_str() == *key)
+                }),
+            ) {
+                return Err("invalid transport environment or credential omission declaration".into());
+            }
+            }
+            UnitPolicyStep::Retry => {
+            if let Some(retry) = &c.gather.download_retry {
+                let statuses: BTreeSet<_> = retry.http_statuses.iter().copied().collect();
+                if !retry_policy(
+                    retry.max_attempts,
+                    retry.delay_seconds,
+                    c.gather.timeout_seconds,
+                    statuses.len(),
+                    &retry.http_statuses,
+                ) {
+                    return Err("invalid bounded artifact download retry policy".into());
+                }
+            }
+            }
+            UnitPolicyStep::Collection => {
+            for path in [&c.gather.manifest_path, &c.gather.report_path] {
+                crate::units::artifact_path(path)?;
+                if !path.starts_with(&c.collection.artifact_directory) || !contexts.insert(path.clone()) {
+                    return Err(
+                        "collection output collision or outside uploaded artifact directory".into(),
+                    );
+                }
+            }
+            if !c.gather.download_directory.ends_with('/') {
+                return Err("download_directory must end /".into());
+            }
+            crate::units::artifact_path(c.gather.download_directory.trim_end_matches('/'))?;
+            if !c
+                .gather
+                .download_directory
+                .starts_with(&c.collection.artifact_directory)
+                || contexts
+                    .iter()
+                    .any(|p| p.starts_with(&c.gather.download_directory))
+            {
+                return Err("download directory overlaps context/collection outputs".into());
+            }
+            }
         }
-        super::validate_policy(&c.workflow(Some(id))?, c.schema == FULL_SCHEMA)?;
-        if !names.insert(unit.name.clone()) || !contexts.insert(unit.context_path.clone()) {
-            return Err("unit job name/context collision".into());
-        }
-    }
-    crate::observed::CommandSpec {
-        program: c.gather.program.clone(),
-        args: vec![],
-        env: BTreeMap::new(),
-        timeout_seconds: c.gather.timeout_seconds,
-        output_limit_bytes: c.gather.output_limit_bytes,
-    }
-    .validate()?;
-    let inherited: BTreeSet<_> = c.gather.inherit_environment.iter().collect();
-    let credentials: BTreeSet<_> = c.gather.credential_environment.iter().collect();
-    if !transport_environment(
-        c.gather.inherit_environment.len(),
-        inherited.len(),
-        c.gather.credential_environment.len(),
-        credentials.len(),
-        c.gather
-            .inherit_environment
-            .iter()
-            .chain(c.gather.environment.keys())
-            .any(|s| s.is_empty() || s.contains(['=', '\0'])),
-        c.gather.environment.values().any(|s| s.contains('\0')),
-        credentials.iter().any(|s| !inherited.contains(s)),
-        c.gather.environment.keys().any(|s| credentials.contains(s)),
-        ["GH_TOKEN", "GITHUB_TOKEN"].iter().any(|key| {
-            inherited.iter().any(|s| s.as_str() == *key)
-                && !credentials.iter().any(|s| s.as_str() == *key)
-        }),
-    ) {
-        return Err("invalid transport environment or credential omission declaration".into());
-    }
-    if let Some(retry) = &c.gather.download_retry {
-        let statuses: BTreeSet<_> = retry.http_statuses.iter().copied().collect();
-        if !retry_policy(
-            retry.max_attempts,
-            retry.delay_seconds,
-            c.gather.timeout_seconds,
-            statuses.len(),
-            &retry.http_statuses,
-        ) {
-            return Err("invalid bounded artifact download retry policy".into());
-        }
-    }
-    for path in [&c.gather.manifest_path, &c.gather.report_path] {
-        crate::units::artifact_path(path)?;
-        if !path.starts_with(&c.collection.artifact_directory) || !contexts.insert(path.clone()) {
-            return Err(
-                "collection output collision or outside uploaded artifact directory".into(),
-            );
-        }
-    }
-    if !c.gather.download_directory.ends_with('/') {
-        return Err("download_directory must end /".into());
-    }
-    crate::units::artifact_path(c.gather.download_directory.trim_end_matches('/'))?;
-    if !c
-        .gather
-        .download_directory
-        .starts_with(&c.collection.artifact_directory)
-        || contexts
-            .iter()
-            .any(|p| p.starts_with(&c.gather.download_directory))
-    {
-        return Err("download directory overlaps context/collection outputs".into());
-    }
-    Ok(())
+        Ok(contexts)
+    })
+    .map(drop)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1156,13 +1258,19 @@ pub(super) struct ScopedProfile {
     pub retained_reference: bool,
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 745775462d5220b1b18278891908591eec642bb8e8c8ffa23be41c1a2b47f7d6 Requests the scoped profile through the retained-artifacts-v1 capability.
+// verus-boundary 3ab1e2602b472a0d6006d784096e7aa4632af1e9bddecf5baecc678a33c5d34c Requests the scoped profile through the retained-artifacts-v1 capability.
 pub(super) fn scoped_profile(root: &Path, c: &Config) -> Result<ScopedProfile, String> {
+    read_scoped_profile(root, &c.collection.runner, &c.collection.check_config)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 478a2290f1bc64279c4a6ff3feb3f69e64380f0d4deb24c87a957e9048e7dca4 Requests only the selected scoped profile from the original runner.
+fn read_scoped_profile(root: &Path, runner: &str, path: &str) -> Result<ScopedProfile, String> {
     crate::runtime_session::Session::query(
         root,
-        &c.collection.runner,
+        runner,
         "retained-artifacts-v1",
-        json!({"operation":"scoped-check-profile","path":c.collection.check_config}),
+        json!({"operation":"scoped-check-profile","path":path}),
     )
 }
 
@@ -1173,61 +1281,60 @@ pub(super) struct Profile {
     pub judge: Option<crate::observed::CommandSpec>,
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f4454786f9c90fa2d9a7c106b9af02a8dc3a3e1abc82c96f79758e967a29894d Decodes the installed check profile, comparing registered units and report paths with separate_upload.
+// verus-boundary 4cffbb694d78e8955be0ed1e82dc3a95f39fc8a2093c5f77cffb085061f9ba89 Decodes the installed check profile, comparing registered units and report paths with separate_upload.
 pub(super) fn profile(root: &Path, c: &Config) -> Result<Profile, String> {
-    if let Some(path) = &c.standalone_profile {
-        let scoped: ScopedProfile = crate::runtime_session::Session::query(
-            root,
-            &c.collection.runner,
-            "retained-artifacts-v1",
-            json!({"operation":"scoped-check-profile","path":path}),
-        )?;
-        if scoped.schema != "chrono-ci-check/v3"
-            || scoped
-                .units
-                .as_object()
-                .is_none_or(|units| units.is_empty())
-            || !Path::new(&scoped.report_path).starts_with(&c.collection.artifact_directory)
-            || path_overlap(&scoped.report_path, &c.collection.context_path)
-        {
-            return Err(
-                "standalone branch inventory requires declared scoped units and an uploaded report"
+    let runner = &c.collection.runner;
+    let profile = resolve_profile(
+        c.standalone_profile.as_deref(),
+        c.schema == FULL_SCHEMA,
+        &c.collection.check_config,
+        |path| {
+            let scoped = read_scoped_profile(root, runner, path)?;
+            if scoped.schema != "chrono-ci-check/v3"
+                || scoped
+                    .units
+                    .as_object()
+                    .is_none_or(|units| units.is_empty())
+                || !Path::new(&scoped.report_path).starts_with(&c.collection.artifact_directory)
+                || path_overlap(&scoped.report_path, &c.collection.context_path)
+            {
+                return Err(
+                    "standalone branch inventory requires declared scoped units and an uploaded report"
+                        .into(),
+                );
+            }
+            Ok(())
+        },
+        |path| {
+            let raw = crate::runtime_session::Session::selected_config(root, runner, path)?;
+            let block: Option<Value> = crate::runtime_session::Session::query(
+                root,
+                runner,
+                "judge-evidence-v1",
+                json!({"operation":"full-execution-units","profile":raw}),
+            )?;
+            let block = block.ok_or("full provider requires registered full units")?;
+            Ok(Profile {
+                units: serde_json::from_value(block["units"].clone()).map_err(|e| e.to_string())?,
+                report_path: block["report_path"]
+                    .as_str()
+                    .ok_or("full collection report path")?
                     .into(),
-            );
-        }
-    }
-    let profile = if c.schema == FULL_SCHEMA {
-        let raw = crate::runtime_session::Session::selected_config(
-            root,
-            &c.collection.runner,
-            &c.collection.check_config,
-        )?;
-        let block: Option<Value> = crate::runtime_session::Session::query(
-            root,
-            &c.collection.runner,
-            "judge-evidence-v1",
-            json!({"operation":"full-execution-units","profile":raw}),
-        )?;
-        let block = block.ok_or("full provider requires registered full units")?;
-        Profile {
-            units: serde_json::from_value(block["units"].clone()).map_err(|e| e.to_string())?,
-            report_path: block["report_path"]
-                .as_str()
-                .ok_or("full collection report path")?
-                .into(),
-            judge: None,
-        }
-    } else {
-        let profile = scoped_profile(root, c)?;
-        if profile.schema != "chrono-ci-check/v3" {
-            return Err("v1 unit provider requires chrono-ci-check/v3".into());
-        }
-        Profile {
-            units: serde_json::from_value(profile.units).map_err(|e| e.to_string())?,
-            report_path: profile.report_path,
-            judge: Some(profile.judge),
-        }
-    };
+                judge: None,
+            })
+        },
+        |path| {
+            let profile = read_scoped_profile(root, runner, path)?;
+            if profile.schema != "chrono-ci-check/v3" {
+                return Err("v1 unit provider requires chrono-ci-check/v3".into());
+            }
+            Ok(Profile {
+                units: serde_json::from_value(profile.units).map_err(|e| e.to_string())?,
+                report_path: profile.report_path,
+                judge: Some(profile.judge),
+            })
+        },
+    )?;
     let units = &profile.units;
     if units.keys().collect::<Vec<_>>() != c.units.keys().collect::<Vec<_>>() {
         return Err("workflow units differ from check profile assignments".into());
@@ -1284,33 +1391,47 @@ pub fn render(c: &Config, config_path: &str) -> Result<BTreeMap<String, String>,
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5258a705c82fe46b4a9bd6d7bf6a5474e2c90cdc8091d8755d748553c986f678 Supplies YAML and lock file bytes to template_update and the locked reference resolver.
+// verus-boundary 0ac5ea7fe4ae1fbd4a721d1f8f635750a0529d3697028c8026d7ff12cd2df63f Supplies YAML and lock file bytes to template_update and the locked reference resolver.
 pub fn render_from(
     c: &Config,
     config_path: &str,
-    mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    read: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<BTreeMap<String, String>, String> {
     validate(c)?;
     relative_path(config_path)?;
     if !config_path.starts_with(".chrono-harness/ci/") {
         return Err("unit source must belong to host CI configuration".into());
     }
-    let mut resolved = c.clone();
-    crate::verified_literals::optional(c.template_branch_binding.as_ref(), |binding| {
-        relative_path(&binding.answers)?;
-        if binding.template_repository.split('/').count() != 2
-            || binding.template_repository.split('/').any(str::is_empty)
-        {
-            return Err("template branch binding requires the template owner/repository".into());
-        }
-        binding.project(&mut resolved.collection, &read(&binding.answers)?)
-    })?;
-    if let Some(path) = &c.actions_lock {
-        let (checkout, upload) =
-            super::actions_lock::resolve(&read(path)?, &c.collection.workflow_path)?;
-        resolved.collection.checkout_action = checkout;
-        resolved.collection.upload_artifact_action = upload;
-    }
+    let binding = c.template_branch_binding.as_ref();
+    let projected = load_render_input(
+        Ok((c.clone(), read)),
+        binding.map(|binding| binding.answers.as_str()),
+        |(mut resolved, mut read), path| {
+            let binding = binding.expect("registered template branch binding");
+            relative_path(path)?;
+            if binding.template_repository.split('/').count() != 2
+                || binding.template_repository.split('/').any(str::is_empty)
+            {
+                return Err(
+                    "template branch binding requires the template owner/repository".into(),
+                );
+            }
+            binding.project(&mut resolved.collection, &read(path)?)?;
+            Ok((resolved, read))
+        },
+    );
+    let (resolved, _) = load_render_input(
+        projected,
+        c.actions_lock
+            .as_deref()
+            .map(|path| (path, c.collection.workflow_path.as_str())),
+        |(mut resolved, mut read), (path, workflow)| {
+            let (checkout, upload) = super::actions_lock::resolve(&read(path)?, workflow)?;
+            resolved.collection.checkout_action = checkout;
+            resolved.collection.upload_artifact_action = upload;
+            Ok((resolved, read))
+        },
+    )?;
     super::gating::render(&resolved, config_path)
 }
 
